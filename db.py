@@ -44,12 +44,14 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 import nodes
 import prosody_analyzer
+from text_clean import clean_display_text, is_apparatus_line
 
 from dotenv import load_dotenv
 load_dotenv()
 
 DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql+psycopg2://localhost:5432/postgres"
+    "DATABASE_URL",
+    "postgresql+psycopg2://postgres:postgres@localhost:5432/postgres",
 )
 
 engine = create_engine(DATABASE_URL)
@@ -70,6 +72,7 @@ class PoemNodeRow(Base):
     meter = Column(String)
     syllable_count = Column(Integer)
     prosody_vector = Column(ARRAY(Float))
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -81,6 +84,7 @@ class PoemAnnotationNodeRow(Base):
     book_number = Column(Integer)
     line_number = Column(Integer)
     text = Column(Text)
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -101,6 +105,7 @@ class PlayNodeRow(Base):
     meter = Column(String)
     syllable_count = Column(Integer)
     prosody_vector = Column(ARRAY(Float))
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -116,6 +121,7 @@ class GeneralNodeRow(Base):
     # either shape round-trips without a cast error.
     identifier = Column(JSONB)
     text = Column(JSONB)
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -131,6 +137,7 @@ class ShortGeneralNodeRow(Base):
     meter = Column(String)
     syllable_count = Column(Integer)
     prosody_vector = Column(ARRAY(Float))
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -149,6 +156,7 @@ class ChapterProseNodeRow(Base):
     meter = Column(String)
     syllable_count = Column(Integer)
     prosody_vector = Column(ARRAY(Float))
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -162,6 +170,7 @@ class MiscRow(Base):
     source = Column(String, nullable=False, index=True)
     category = Column(String, nullable=False, index=True)
     data = Column(JSONB)
+    embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -172,16 +181,25 @@ def init_db():
         print(f"  - {table.name}")
 
 
+def _clean_text(value):
+    if isinstance(value, str):
+        return clean_display_text(value)
+    return value
+
+
 def _row_for_node(source: str, category: str, node):
     """Dispatch a single node object to the right ORM row, based on its
     actual nodes.py class. Returns None (and prints a warning) for a
     type not covered by any table."""
     if isinstance(node, nodes.PoemNode):
+        line = _clean_text(node.line or "")
+        if is_apparatus_line(line):
+            return None
         # Compute prosody for poem lines (full phonetic encoding)
-        prosody = prosody_analyzer.analyze_prosody(node.line or "", include_phoneme_sequence=True)
+        prosody = prosody_analyzer.analyze_prosody(line, include_phoneme_sequence=True)
         return PoemNodeRow(
             source=source, category=category,
-            book_number=node.book_number, line_number=node.line_number, line=node.line,
+            book_number=node.book_number, line_number=node.line_number, line=line,
             stress_notation=prosody['stress_notation'],
             meter=prosody['meter'],
             syllable_count=prosody['syllable_count'],
@@ -190,19 +208,23 @@ def _row_for_node(source: str, category: str, node):
     if isinstance(node, nodes.PoemAnnotationNode):
         return PoemAnnotationNodeRow(
             source=source, category=category,
-            book_number=node.book_number, line_number=node.line_number, text=node.text,
+            book_number=node.book_number, line_number=node.line_number,
+            text=_clean_text(node.text),
         )
     if isinstance(node, nodes.PlayNode):
+        line = _clean_text(node.line)
+        if is_apparatus_line(line) and not node.is_stage_direction:
+            return None
         # Compute prosody for play lines (skip stage directions, full phonetic encoding)
         prosody = None
-        if node.line and not node.is_stage_direction:
-            prosody = prosody_analyzer.analyze_prosody(node.line, include_phoneme_sequence=True)
+        if line and not node.is_stage_direction:
+            prosody = prosody_analyzer.analyze_prosody(line, include_phoneme_sequence=True)
         
         return PlayNodeRow(
             source=source, category=category,
             node_id=str(node.id), act_number=node.act_number, scene_number=str(node.scene_number),
             speaker=node.speaker, characters_present=node.characters_present,
-            line=node.line, is_stage_direction=node.is_stage_direction,
+            line=line, is_stage_direction=node.is_stage_direction,
             stress_notation=prosody['stress_notation'] if prosody else None,
             meter=prosody['meter'] if prosody else None,
             syllable_count=prosody['syllable_count'] if prosody else None,
@@ -211,38 +233,48 @@ def _row_for_node(source: str, category: str, node):
     if isinstance(node, nodes.GeneralNode):
         return GeneralNodeRow(
             source=source, category=category,
-            title=node.title, identifier=node.identifier, text=node.text,
+            title=node.title, identifier=node.identifier, text=_clean_text(node.text),
         )
     if isinstance(node, nodes.ShortGeneralNode):
+        text = _clean_text(node.text or "")
+        if is_apparatus_line(text):
+            return None
         # Compute prosody for short text nodes (full phonetic encoding)
-        prosody = prosody_analyzer.analyze_prosody(node.text or "", include_phoneme_sequence=True)
+        prosody = prosody_analyzer.analyze_prosody(text, include_phoneme_sequence=True)
         return ShortGeneralNodeRow(
             source=source, category=category,
-            title=node.title, text=node.text,
+            title=node.title, text=text,
             stress_notation=prosody['stress_notation'],
             meter=prosody['meter'],
             syllable_count=prosody['syllable_count'],
             prosody_vector=prosody['prosody_vector'],
         )
     if isinstance(node, nodes.ChapterProseNode):
+        text = _clean_text(node.text or "")
+        annotation = _clean_text(node.annotation) if node.annotation else node.annotation
         # Compute prosody for chapter prose (first sentence only for performance, full phonetic)
-        first_sentence = (node.text or "").split('.')[0] if node.text else ""
+        first_sentence = text.split('.')[0] if text else ""
         prosody = prosody_analyzer.analyze_prosody(first_sentence, include_phoneme_sequence=True) if first_sentence else None
         return ChapterProseNodeRow(
             source=source, category=category,
             node_id=str(node.id), chapter_number=node.chapter_number,
-            subtitle=node.subtitle, text=node.text, annotation=node.annotation,
+            subtitle=node.subtitle, text=text, annotation=annotation,
             stress_notation=prosody['stress_notation'] if prosody else None,
             meter=prosody['meter'] if prosody else None,
             syllable_count=prosody['syllable_count'] if prosody else None,
             prosody_vector=prosody['prosody_vector'] if prosody else None,
         )
     if isinstance(node, dict):
-        return MiscRow(source=source, category=category, data=node)
+        data = dict(node)
+        if isinstance(data.get("text"), str):
+            data["text"] = _clean_text(data["text"])
+        if isinstance(data.get("line"), str):
+            data["line"] = _clean_text(data["line"])
+        return MiscRow(source=source, category=category, data=data)
     
     # Auto-wrap plain strings as dicts so they can be stored in MiscRow
     if isinstance(node, str):
-        return MiscRow(source=source, category=category, data={"text": node})
+        return MiscRow(source=source, category=category, data={"text": _clean_text(node)})
 
     # Unrecognized type - will be logged in summary
     return None
@@ -346,6 +378,24 @@ def clear_source(source: str):
             )
         session.commit()
         print(f"[db] cleared existing rows for {source}")
+    finally:
+        session.close()
+
+
+def clear_source_categories(source: str, categories: list[str]):
+    """Delete rows for specific categories of a source, leaving the rest intact."""
+    session = SessionLocal()
+    try:
+        for table in Base.metadata.sorted_tables:
+            session.execute(
+                text(
+                    f"DELETE FROM {table.name} WHERE source = :source "
+                    f"AND category = ANY(:categories)"
+                ),
+                {"source": source, "categories": categories},
+            )
+        session.commit()
+        print(f"[db] cleared {categories} for {source}")
     finally:
         session.close()
 

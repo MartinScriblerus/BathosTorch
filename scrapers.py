@@ -47,12 +47,15 @@ I left it alone and did not silently "fix" it.
 """
 
 from bs4 import BeautifulSoup
+from pathlib import Path
 import re
 import time
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import nodes as nodes
+
+_HTML_SOURCES = Path(__file__).resolve().parent / "html_sources"
 
 _executor = ThreadPoolExecutor()
 
@@ -99,13 +102,21 @@ def roman_to_arabic(roman: str, default: int = 0) -> int:
 
 
 async def _sents_from_divs(divs, sent_tokenize) -> list[str]:
-    """Shared first pass: pull text out of every div, tokenize into
-    sentences, and flatten into one list. Used by every scraper below."""
+    """Shared first pass: pull text out of every element, tokenize into
+    sentences, and flatten into one list. Poem blocks keep verse lines
+    instead of being sentence-tokenized into prose blobs.
+
+    `inner_text()` is already plain text (BeautifulSoup wrapper or
+    Playwright); do not re-parse it as HTML.
+    """
     sents: list[str] = []
     for div in divs:
         content_text = await div.inner_text()
-        soup = BeautifulSoup(content_text, "html.parser").get_text()
-        sents.extend(sent_tokenize(soup, "english"))
+        class_name = (await div.get_attribute("class")) or ""
+        if "poem" in class_name.split():
+            sents.extend(line.strip() for line in content_text.splitlines() if line.strip())
+        else:
+            sents.extend(sent_tokenize(content_text, "english"))
     return sents
 
 
@@ -160,228 +171,213 @@ _exit_pattern = r'\bexit\b'
 _character_name_pattern = r"[\w\s]+\.?"
 
 
+def _cached_soup(filename: str) -> BeautifulSoup:
+    path = _HTML_SOURCES / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}")
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if raw.startswith("Result:"):
+        raw = raw.split("Result:", 1)[1].strip()
+        if raw.startswith('"'):
+            raw = raw[1:]
+        if raw.endswith('"'):
+            raw = raw[:-1]
+    return BeautifulSoup(raw, "html.parser")
+
+
+def _heading_text(tag) -> str:
+    return " ".join(tag.get_text(" ", strip=True).split())
+
+
+def _paras_until_heading(start_tag) -> list[str]:
+    texts: list[str] = []
+    for sib in start_tag.find_next_siblings():
+        if sib.name in {"h1", "h2", "h3", "h4"}:
+            break
+        if sib.name != "p":
+            continue
+        text = re.sub(r"\[\d+\]", "", sib.get_text(" ", strip=True))
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _br_lines(tag) -> list[str]:
+    if tag is None:
+        return []
+    for br in tag.find_all("br"):
+        br.replace_with("\n")
+    lines: list[str] = []
+    for raw in tag.get_text("\n").splitlines():
+        line = re.sub(r"\[\d+\]", "", raw)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
 async def scraper_three_hours(divs, sent_tokenize):
     start = time.time()
     print("in three hours -> scrape")
 
+    soup = _cached_soup("three_hours.html")
     scriblerus_data = {
-        "three_hours_harrington_intro": [],
         "three_hours_prologue": [],
         "three_hours_dramatic_personae": [],
         "three_hours_play": [],
         "three_hours_key_to_marriage": [],
         "three_hours_letter_to_publisher": [],
     }
-
-    current_state = ''
+    # Harrington 1961 intro is a later editor — skip until Pope/Gay/Arbuthnot.
     current_act = 0
-    current_speaker = ''
-    is_stage_direction = False
-    characters_present: list[str] = []
-    scrape_ready = False
+    node_id = 0
+    speaker = "no speaker"
 
-    start_pattern = r'It is a privilege'
-    end_intro_pattern = r'Dashenka in The Cherry Orchard.'
-    prologue_pattern = r'Spoke by Mr. Wilks.'
-    dramatic_personae_pattern = r'Dramatis Personæ.'
-    new_act_pattern = r'ACT ([IVXLCDM]+)'
-    key_to_marriage_pattern = r'To Sir H. M.'
-    letter_to_publisher_pattern = r'To the Publisher.'
-    end_pattern = r'PUBLICATIONS OF THE AUGUSTAN REPRINT SOCIETY'
-    editors_intro_pattern = r'It is a privilege'
-    epilogue_pattern = r'Epilogue'
-
-    sents = await _sents_from_divs(divs, sent_tokenize)
-
-    for id, sent in enumerate(sents):
-        if re.findall(_exit_pattern, sent):
-            for name in re.findall(_three_hours_full_name_pattern, sent):
-                if name in characters_present:
-                    characters_present.remove(name)
-
-        sent = re.sub(r'\n|\[\d+\]', '', sent)
-
-        if re.findall(start_pattern, sent):
-            sent = ('It is a privilege to have a part in this reprint of '
-                     'what is certainly one of the wittiest plays in the '
-                     'language, and one of the most neglected.')
-            scrape_ready = True
-        if not scrape_ready:
+    for tag in soup.find_all(["h2", "h3", "p"]):
+        title = _heading_text(tag)
+        if tag.name in {"h2", "h3"}:
+            if re.search(r"PROLOGUE", title, re.I) and re.search(r"Spoke by Mr", title, re.I):
+                poem = tag.find_next("div", class_="poem")
+                lines = _br_lines(poem) if poem else _paras_until_heading(tag)
+                for i, text in enumerate(lines, 1):
+                    scriblerus_data["three_hours_prologue"].append(
+                        nodes.PoemNode(book_number=1, line_number=i, line=text)
+                    )
+            elif re.search(r"Dramatis Person", title, re.I):
+                texts = _paras_until_heading(tag)
+                table = tag.find_next("table")
+                if table and not texts:
+                    texts = [re.sub(r"\s+", " ", table.get_text(" ", strip=True))]
+                for text in texts:
+                    scriblerus_data["three_hours_dramatic_personae"].append(
+                        nodes.ShortGeneralNode(title="Dramatis Personae", text=text)
+                    )
+            elif m := re.match(r"ACT\s+([IVXLCDM]+)", title, re.I):
+                current_act = roman_to_arabic(m.group(1), default=current_act)
+            elif tag.get("id") == "KEY" or re.search(r"K\s*E\s*Y", title, re.I):
+                current_act = 0
+                for text in _paras_until_heading(tag):
+                    scriblerus_data["three_hours_key_to_marriage"].append(
+                        nodes.ShortGeneralNode(title="Key to the Comedy", text=text)
+                    )
+            elif re.search(r"^A LETTER", title, re.I):
+                current_act = 0
+                for text in _paras_until_heading(tag):
+                    scriblerus_data["three_hours_letter_to_publisher"].append(
+                        nodes.ShortGeneralNode(title="Letter to the Publisher", text=text)
+                    )
             continue
 
-        if re.findall(r'\[', sent):
-            is_stage_direction = True
-
-        match_speaker = re.search(_character_name_pattern, sent)
-        if match_speaker:
-            is_stage_direction = False
-            name = match_speaker.group().strip(",")
-            if any(name.strip(".") in n for n in THREE_HOURS_CHARACTER_MAP):
-                current_speaker = name
-                actual_speaker = THREE_HOURS_CHARACTER_MAP.get(current_speaker)
-                if actual_speaker is not None and current_state == "in_play":
-                    if actual_speaker not in characters_present:
-                        characters_present.append(actual_speaker)
-
-        match_new_act = re.findall(new_act_pattern, sent)
-        if match_new_act:
-            characters_present = []
-            current_act = roman_to_arabic(match_new_act[0], default=current_act)
-
-        if re.findall(editors_intro_pattern, sent):
-            current_state = "in_editors_intro"
-        if re.findall(end_intro_pattern, sent):
-            current_state = ""
-        if re.findall(prologue_pattern, sent):
-            current_state = "in_prologue"
-        if re.findall(dramatic_personae_pattern, sent):
-            current_state = "in_dramatic_personae"
-        if match_new_act:
-            current_state = "in_play"
-        if re.findall(key_to_marriage_pattern, sent):
-            current_state = "in_key_to_marriage"
-        if re.findall(letter_to_publisher_pattern, sent):
-            current_state = "in_letter_to_publisher"
-        if re.findall(end_pattern, sent):
-            characters_present = []
-            current_state = "end"
+        if current_act < 1:
             continue
-        if re.findall(epilogue_pattern, sent):
-            current_state = "in_epilogue"
-
-        if current_state == "in_editors_intro":
-            scriblerus_data["three_hours_harrington_intro"].append(nodes.ShortGeneralNode(
-                title="Harrington 1962 intro to Three Hours After Marriage",
-                text=sent
-            ))
-        elif current_state == "in_prologue":
-            scriblerus_data["three_hours_prologue"].append(nodes.PoemNode(
-                book_number=1, line_number=None, line=sent
-            ))
-        elif current_state == "in_dramatic_personae":
-            scriblerus_data["three_hours_dramatic_personae"].append(nodes.ShortGeneralNode(
-                title="Dramatic Personae in Three Hours After Marriage",
-                text=sent
-            ))
-        elif current_state == "in_play":
-            scriblerus_data["three_hours_play"].append(nodes.PlayNode(
-                id=id,
-                act_number=current_act,
-                scene_number="1",
-                speaker=THREE_HOURS_CHARACTER_MAP.get(current_speaker, 'no speaker'),
-                characters_present=characters_present,
-                line=sent,
-                is_stage_direction=is_stage_direction,
-            ))
-        elif current_state == "in_key_to_marriage":
-            scriblerus_data["three_hours_key_to_marriage"].append(nodes.ShortGeneralNode(
-                title="Key to Marriage in Three Hours After Marriage",
-                text=sent
-            ))
-        elif current_state == "in_letter_to_publisher":
-            scriblerus_data["three_hours_letter_to_publisher"].append(nodes.ShortGeneralNode(
-                title="Letter to Publisher in Three Hours After Marriage",
-                text=sent
-            ))
+        if tag.find_parent(["h2", "h3"]):
+            continue
+        text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
+        if len(text) < 2:
+            continue
+        if re.match(r"PUBLICATIONS OF THE AUGUSTAN", text):
+            break
+        is_sd = text.startswith("[")
+        name_match = re.match(r"^([A-Z][\w.\s]{0,20}\.)\s+", text)
+        if name_match and name_match.group(1) in THREE_HOURS_CHARACTER_MAP:
+            speaker = name_match.group(1)
+        scriblerus_data["three_hours_play"].append(nodes.PlayNode(
+            id=node_id,
+            act_number=current_act,
+            scene_number="1",
+            speaker=THREE_HOURS_CHARACTER_MAP.get(speaker, speaker),
+            characters_present=[],
+            line=text,
+            is_stage_direction=is_sd,
+        ))
+        node_id += 1
 
     print(f"Elapsed time in Three Hours After Marriage: {time.time() - start:.4f}s")
-    return {'three_hours_after_marriage': scriblerus_data}
+    for key, items in scriblerus_data.items():
+        print(f"  {key}: {len(items)}")
+    return scriblerus_data
 
 
 # ---------------------------------------------------------------------------
-# A Tale of a Tub  (deduplicated — was identical in docs 19 and 21)
+# A Tale of a Tub
 # ---------------------------------------------------------------------------
+
+def _tub_section_key(title: str) -> str | None:
+    t = re.sub(r"p\.\s*\d+", "", title, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip()
+    if re.search(r"FOOTNOTES", t, re.I):
+        return "end"
+    if re.search(r"^CONTENTS\.?$", t, re.I):
+        return None
+    if re.search(r"ORIGINAL ADVERTISEMENT", t, re.I):
+        return "advertisement"
+    if re.search(r"JOHN LORD SOMERS", t, re.I):
+        return "dedication_somers"
+    if re.search(r"EPISTLE DEDICATORY", t, re.I):
+        return "dedication_posterity"
+    if re.search(r"THE PREFACE", t, re.I):
+        return "preface"
+    if m := re.search(r"SECTION\s+([IVXLCDM]+)", t, re.I):
+        n = roman_to_arabic(m.group(1).upper())
+        if 1 <= n <= 11:
+            return f"section_{n}"
+    if re.search(r"THE CONCLUSION", t, re.I):
+        return "conclusion"
+    if re.search(r"HISTORY OF MARTIN", t, re.I):
+        return "the_history_of_martin"
+    if re.search(r"UNIVERSAL BENEFIT", t, re.I):
+        return "universal_benefit"
+    if re.search(r"DIGRESSION ON THE NATURE", t, re.I):
+        return "the_history_of_martin"
+    return None
+
 
 async def scraper_tale_of_a_tub(divs, sent_tokenize):
     start = time.time()
     print("in tale of a tub -> scrape")
+    soup = _cached_soup("tale_of_a_tub.html")
 
-    scriblerus_data = {f'section_{n}': [] for n in range(1, 12)}
+    scriblerus_data = {f"section_{n}": [] for n in range(1, 12)}
     scriblerus_data.update({
-        'conclusion': [],
-        'the_history_of_martin': [],
-        'universal_benefit': [],
+        "advertisement": [],
+        "dedication_somers": [],
+        "dedication_posterity": [],
+        "preface": [],
+        "conclusion": [],
+        "the_history_of_martin": [],
+        "universal_benefit": [],
     })
 
-    current_state = ''
-    section_num = 0
-    scrape_ready = False
-    section_title = ''
-    do_get_section_title = False
-
-    in_conclusion_pattern = r'THE CONCLUSION.'
-    in_history_of_martin_pattern = r'THE HISTORY OF MARTIN.'
-    start_pattern = r'ORIGINAL ADVERTISEMENT.'
-
-    sents = await _sents_from_divs(divs, sent_tokenize)
-    
-    # Debug: print first 20 lines to see what text we're getting
-    debug_lines = []
-    for sent in sents[:5]:
-        for line in re.split(r'\n', sent):
-            debug_lines.append(line[:100])  # First 100 chars
-            if len(debug_lines) >= 20:
+    current = None
+    node_id = 0
+    for tag in soup.find_all(["h2", "h3", "p"]):
+        if tag.find_parent("table"):
+            continue
+        title = _heading_text(tag)
+        if tag.name in {"h2", "h3"}:
+            key = _tub_section_key(title)
+            if key == "end":
                 break
-        if len(debug_lines) >= 20:
-            break
-    if debug_lines:
-        print(f"[DEBUG tale_of_a_tub] First 20 lines:")
-        for i, l in enumerate(debug_lines, 1):
-            print(f"  {i}. {l}")
-        print(f"[DEBUG tale_of_a_tub] Looking for pattern: {start_pattern}")
-
-    for sent in sents:
-        for line in re.split(r'\n', sent):
-            if not scrape_ready and re.findall(start_pattern, line):
-                scrape_ready = True
-                print(f"[DEBUG tale_of_a_tub] Found start pattern!")
-
-            line = re.sub(r'p\. \d+|\d+|[\[\](){}]|[\t]', '', line).strip()
-            if len(line) < 1 or line == "." or not scrape_ready:
-                continue
-
-            if do_get_section_title:
-                do_get_section_title = False
-                section_title = line
-
-            if re.findall(r'Section (\w+)', line, re.IGNORECASE):
-                do_get_section_title = True
-                section_num += 1
-
-            if re.findall(in_conclusion_pattern, line):
-                current_state = "in_conclusion"
-            if re.findall(r'PROJECT FOR THE UNIVERSAL BENEFIT OF MANKIND.', line):
-                current_state = "in_universal_benefit"
-            if re.findall(in_history_of_martin_pattern, line):
-                current_state = "in_history_of_martin"
-
-            if current_state == "":
-                key = f'section_{section_num}'
-                if key in scriblerus_data:
-                    scriblerus_data[key].append(nodes.GeneralNode(
-                        title="tale_of_a_tub",
-                        identifier=key,
-                        text=line,
-                    ))
-            elif current_state == "in_conclusion":
-                scriblerus_data['conclusion'].append(nodes.GeneralNode(
-                    title="tale_of_a_tub", identifier="conclusion", text=line,
-                ))
-            elif current_state == "in_history_of_martin":
-                scriblerus_data['the_history_of_martin'].append(nodes.GeneralNode(
-                    title="tale_of_a_tub", identifier="history of martin", text=line,
-                ))
-            elif current_state == "in_universal_benefit":
-                if re.findall(r'FOOTNOTES.', line):
-                    current_state = "end"
-                    continue
-                scriblerus_data['universal_benefit'].append(nodes.GeneralNode(
-                    title="tale_of_a_tub",
-                    identifier="a project for the universal benefit of mankind",
-                    text=line,
-                ))
+            if key:
+                current = key
+            continue
+        if not current:
+            continue
+        text = re.sub(r"\[\d+[a-z]?\]", "", tag.get_text(" ", strip=True))
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) < 8:
+            continue
+        scriblerus_data[current].append(nodes.GeneralNode(
+            title="tale_of_a_tub",
+            identifier=f"{current}_{node_id}",
+            text=text,
+        ))
+        node_id += 1
 
     print(f"Elapsed time in A Tale of a Tub: {time.time() - start:.4f}s")
+    for key, items in scriblerus_data.items():
+        print(f"  {key}: {len(items)}")
     return scriblerus_data
 
 
@@ -420,98 +416,67 @@ def _get_beggars_opera_character(short_name: str) -> str:
     return BEGGARS_OPERA_CHARACTER_MAP.get(short_name, short_name)
 
 
+def _match_beggars_speaker(text: str) -> str | None:
+    stripped = text.lstrip()
+    for short in BEGGARS_OPERA_CHARACTER_NAMES:
+        if stripped.startswith(short):
+            return short
+    return None
+
+
 async def scraper_beggars_opera(divs, sent_tokenize):
     start = time.time()
     print("in beggar's opera -> scrape")
+    soup = _cached_soup("beggars_opera.html")
 
     scriblerus_data = {"beggars_opera": []}
-
     current_act = 0
     current_scene = 0
-    current_air = 0
-    current_speaker = ''
-    is_stage_direction = False
-    characters_present: list[str] = []
-    play_ready = False
-    play_done = False
+    current_speaker = ""
+    started = False
+    node_id = 0
 
-    start_pattern = r'If Poverty be a Title to Poetry'
-    new_act_pattern = r'ACT ([IVXLCDM]+)\.'
-    new_scene_pattern = r'SCENE ([IVXLCDM]+)\.'
-    new_air_pattern = r'([IVXLCDM]+)\.'
-    new_air_name_pattern = r'([IVXLCDM]+)\.\s*(.*?)(?=\.)'
-    end_pattern = r'END OF THE PROJECT GUTENBERG EBOOK'
-
-    sents = await _sents_from_divs(divs, sent_tokenize)
-
-    for id, sent in enumerate(sents):
-        if play_done:
-            return {"beggars_opera": scriblerus_data["beggars_opera"]}
-
-        # Fixed: originally `re.sub(r'.', '', sent)` — the unescaped `.`
-        # matched every character, so `is_exit` could never fire.
-        if re.findall(_exit_pattern, sent):
-            for name in re.findall(_beggars_opera_full_name_pattern, sent):
-                if name in characters_present:
-                    characters_present.remove(name)
-
-        if re.findall(start_pattern, sent):
-            play_ready = True
-        if not play_ready:
+    for tag in soup.find_all(["h2", "h3", "p"]):
+        title = _heading_text(tag)
+        if tag.name in {"h2", "h3"}:
+            if re.match(r"INTRODUCTION", title, re.I):
+                started = True
+                current_act = 0
+                current_scene = 0
+                continue
+            act_m = re.search(r"ACT\s+([IVXLCDM]+)", title, re.I)
+            scene_m = re.search(r"SCENE\s+([IVXLCDM]+)", title, re.I)
+            if act_m:
+                started = True
+                current_act = roman_to_arabic(act_m.group(1).upper(), default=current_act)
+            if scene_m:
+                current_scene = roman_to_arabic(scene_m.group(1).upper(), default=current_scene)
             continue
 
-        if re.findall(r'\[', sent):
-            is_stage_direction = True
-
-        match_speaker = re.search(_character_name_pattern, sent)
-        if match_speaker:
-            is_stage_direction = False
-            name = match_speaker.group().strip(",")
-            if name == "Mrs.":
-                current_speaker = ''.join(re.findall(_character_name_pattern, sent))
-            elif any(name.strip(".") in n for n in BEGGARS_OPERA_CHARACTER_NAMES):
-                current_speaker = name
-            char = _get_beggars_opera_character(current_speaker)
-            if char not in characters_present:
-                characters_present.append(char)
-
-        match_new_act = re.findall(new_act_pattern, sent)
-        if match_new_act:
-            characters_present = []
-            current_act = roman_to_arabic(match_new_act[0], default=current_act)
-
-        match_new_scene = re.findall(new_scene_pattern, sent)
-        if match_new_scene:
-            characters_present = []
-            current_scene = roman_to_arabic(match_new_scene[0], default=current_scene)
-
-        match_new_air_name = re.findall(new_air_name_pattern, sent)
-        if match_new_air_name:
-            # Fixed: was indexing into match_new_air, not this match.
-            current_air = roman_to_arabic(match_new_air_name[0][0], default=current_air)
-        else:
-            match_new_air = re.findall(new_air_pattern, sent)
-            if match_new_air:
-                current_air = roman_to_arabic(match_new_air[0], default=current_air)
-
-        if re.findall(end_pattern, sent):
-            play_done = True
-            characters_present = []
+        if not started:
             continue
-
-        if sent and not play_done:
-            scriblerus_data["beggars_opera"].append(nodes.PlayNode(
-                id=id,
-                act_number=current_act,
-                scene_number=current_scene,
-                speaker=_get_beggars_opera_character(current_speaker),
-                characters_present=characters_present,
-                line=sent,
-                is_stage_direction=is_stage_direction,
-            ))
+        text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True)).strip()
+        if re.search(r"END OF THE PROJECT GUTENBERG", text, re.I):
+            break
+        if len(text) < 2:
+            continue
+        speaker = _match_beggars_speaker(text)
+        if speaker:
+            current_speaker = speaker
+        scriblerus_data["beggars_opera"].append(nodes.PlayNode(
+            id=node_id,
+            act_number=current_act,
+            scene_number=current_scene,
+            speaker=_get_beggars_opera_character(current_speaker),
+            characters_present=[],
+            line=text,
+            is_stage_direction=text.startswith("["),
+        ))
+        node_id += 1
 
     print(f"Elapsed time in The Beggar's Opera: {time.time() - start:.4f}s")
-    return {"beggars_opera": scriblerus_data["beggars_opera"]}
+    print(f"  beggars_opera: {len(scriblerus_data['beggars_opera'])}")
+    return scriblerus_data
 
 
 # ---------------------------------------------------------------------------
@@ -521,119 +486,70 @@ async def scraper_beggars_opera(divs, sent_tokenize):
 async def scraper_gulliver(divs, sent_tokenize):
     start = time.time()
     print("in gulliver -> scrape")
+    soup = _cached_soup("gulliver.html")
 
     scriblerus_data = {
-        'publisher_to_reader': [],
-        'gulliver_to_sympson': [],
-        'part_1': [],
-        'part_2': [],
-        'part_3': [],
-        'part_4': [],
+        "publisher_to_reader": [],
+        "gulliver_to_sympson": [],
+        "part_1": [],
+        "part_2": [],
+        "part_3": [],
+        "part_4": [],
     }
+    section = None
+    part_num = 0
+    chapter_num = 0
+    node_id = 0
 
-    current_state = 'in_publisher_to_reader'
-    chapter_num = 1
-    part_num = 1
-    part_title = ''
-    do_get_part_title = False
-    scrape_ready = False
-    chapter_title = ''
-    do_get_chapter_title = False
-
-    in_publisher_to_reader_pattern = r'As given in the original edition'
-    letter_to_sympson_pattern = r'A LETTER FROM CAPTAIN GULLIVER TO HIS COUSIN SYMPSON.'
-    start_pattern = r'THE PUBLISHER TO THE READER.'
-    end_pattern = r'that they will not presume to come in my sight.'
-
-    sents = await _sents_from_divs(divs, sent_tokenize)
-
-    for sent in sents:
-        for line in re.split(r'\n', sent):
-            if do_get_chapter_title:
-                do_get_chapter_title = False
-                chapter_title = line
-
-            if not scrape_ready and re.findall(start_pattern, line):
-                scrape_ready = True
-            if not scrape_ready:
+    for tag in soup.find_all(["h2", "h3", "p"]):
+        if tag.find_parent("table"):
+            continue
+        title = _heading_text(tag)
+        if tag.name in {"h2", "h3"}:
+            if re.fullmatch(r"Contents", title, re.I):
                 continue
-            if len(line) < 1 or line == ".":
-                continue
+            if re.search(r"PUBLISHER TO THE READER", title, re.I):
+                section = "publisher_to_reader"
+            elif re.search(r"LETTER FROM CAPTAIN GULLIVER", title, re.I):
+                section = "gulliver_to_sympson"
+            elif m := re.search(r"PART\s+(I{1,3}|IV)\.", title, re.I):
+                part_num = roman_to_arabic(m.group(1).upper())
+                section = f"part_{part_num}"
+                chapter_num = 0
+            elif section and section.startswith("part_") and (
+                m := re.match(r"CHAPTER\s+([IVXLCDM]+)", title, re.I)
+            ):
+                chapter_num = roman_to_arabic(m.group(1).upper(), default=chapter_num)
+            continue
 
-            match_part1 = re.findall(r'A VOYAGE TO LILLIPUT.', line)
-            match_part2 = re.findall(r'A VOYAGE TO BROBDINGNAG.', line)
-            match_part3 = re.findall(r'A VOYAGE TO LAPUTA, BALNIBARBI, GLUBBDUBDRIB, LUGGNAGG AND JAPAN.', line)
-            match_part4 = re.findall(r'A VOYAGE TO THE COUNTRY OF THE HOUYHNHNMS.', line)
-            match_generic_part = re.findall(r'PART I\.|PART II\.|PART III\.|PART IV\.', line)
-            match_chapter = re.findall(r'CHAPTER (X{1,2}|IX|V?I{1,3}|IV|I{1,3})\.', line)
-
-            # Fixed: previously `match_generic_part` also fired on the same
-            # line as match_part1-4 (since "PART I." satisfies both
-            # patterns), double-incrementing part_num. Made mutually
-            # exclusive with elif.
-            if match_part1:
-                part_num, chapter_num = 1, 1
-                do_get_part_title = True
-            elif match_part2:
-                part_num, chapter_num = 2, 1
-                do_get_part_title = True
-            elif match_part3:
-                part_num, chapter_num = 3, 1
-                do_get_part_title = True
-            elif match_part4:
-                part_num, chapter_num = 4, 1
-                do_get_part_title = True
-            elif match_generic_part:
-                part_num += 1
-                do_get_part_title = True
-
-            if match_chapter:
-                do_get_chapter_title = True
-                chapter_num += 1
-
-            if do_get_part_title:
-                do_get_part_title = False
-                part_title = line
-
-            if re.findall(in_publisher_to_reader_pattern, line):
-                current_state = "in_publisher_to_reader"
-            if re.findall(letter_to_sympson_pattern, line):
-                current_state = "in_letter_to_sympson"
-            if re.findall(r'April 2, 1727', line):
-                current_state = "gulliver_text"
-
-            if current_state == "gulliver_text":
-                clean_line = re.sub(r'p\. \d+|\d+|[\[\](){}]|[\t]', '', line).strip()
-                key = f'part_{part_num}'
-                if key in scriblerus_data:
-                    scriblerus_data[key].append(nodes.GeneralNode(
-                        title=f"chapter_{chapter_num}",
-                        identifier=f"{part_title} / {chapter_title}",
-                        text=clean_line,
-                    ))
-            elif current_state == "in_publisher_to_reader":
-                clean_line = re.sub(r'p\. \d+|\d+|[\[\](){}]|[\t]', '', line).strip()
-                scriblerus_data['publisher_to_reader'].append(nodes.GeneralNode(
-                    title="publisher_to_reader",
-                    identifier="publisher_to_reader",
-                    text=clean_line,
-                ))
-            elif current_state == "in_letter_to_sympson":
-                scriblerus_data['gulliver_to_sympson'].append(nodes.GeneralNode(
-                    title="gulliver_to_sympson",
-                    identifier="gulliver_to_sympson",
-                    text=line,
-                ))
-
-            if re.findall(end_pattern, line):
-                print(f"Elapsed time in Gulliver's Travels: {time.time() - start:.4f}s")
-                return scriblerus_data
+        if section is None:
+            continue
+        text = re.sub(r"\[\d+\]", "", tag.get_text(" ", strip=True))
+        text = re.sub(r"\s+", " ", text).strip()
+        if re.search(r"END OF THE PROJECT GUTENBERG", text, re.I):
+            break
+        if len(text) < 12 and not re.search(r"\d{4}", text):
+            continue
+        if section.startswith("part_"):
+            scriblerus_data[section].append(nodes.ChapterProseNode(
+                id=node_id,
+                chapter_number=chapter_num,
+                subtitle=f"Part {part_num}, Chapter {chapter_num}",
+                text=text,
+            ))
+        else:
+            scriblerus_data[section].append(nodes.GeneralNode(
+                title=section,
+                identifier=f"{section}_{node_id}",
+                text=text,
+            ))
+        node_id += 1
 
     print(f"Elapsed time in Gulliver's Travels: {time.time() - start:.4f}s")
-    return {'gulliver_data': scriblerus_data}
+    for key, items in scriblerus_data.items():
+        print(f"  {key}: {len(items)}")
+    return scriblerus_data
 
-
-# (remaining scrapers appended below this line)
 
 
 # ---------------------------------------------------------------------------
@@ -670,23 +586,29 @@ async def scraper_volume_one(divs, sent_tokenize):
         "in_pastorals_intro_end_match": r'he showed his face in the',
         "in_discourse_on_pastorals_match": r'a greater number of any sort of verses than',
         "in_discourse_on_pastorals_end_match": r'have not wanted care to imitate',
-        "in_pastorals_spring_match": r'First in these fields I try',
+        "in_pastorals_spring_match": r'THE FIRST PASTORAL',
         "in_pastorals_spring_end_match": r'And from the Pleiads',
-        "in_pastorals_summer_match": r'he seeks no better name',
+        "in_pastorals_summer_match": r'Led forth his flocks',
         "in_pastorals_summer_end_match": r'By night he scorches',
-        "in_pastorals_autumn_match": r'Beneath the shade a spreading',
+        "in_pastorals_autumn_match": r'THE THIRD PASTORAL',
         "in_pastorals_autumn_end_match": r'And the low sun had lengthened',
         "in_pastorals_winter_match": r'THE FOURTH PASTORAL',
         "in_pastorals_winter_end_match": r'And from the Pleiads',
-        "in_messiah_intro_match": r'Ye Nymphs of Solyma',
-        "in_messiah_poem_match": r'thy own Messiah reigns',
-        "in_messiah_poem_end_match": r'classed by Pope among his Pastorals',
-        "in_winsor_forest_intro_match": r'To the Right Honourable George',
+        "in_messiah_intro_match": r"IN IMITATION OF VIRGIL",
+        "in_messiah_poem_match": r'Ye Nymphs of Solyma',
+        "in_messiah_poem_end_match": r'thy own Messiah reigns',
+        "in_windsor_forest_intro_match": r'To the Right Honourable George',
         "in_windsor_forest_intro_end_match": r'numerous verse was extinct',
-        "in_windsor_forest_poem_match": r'GEORGE LORD LANSDOWN',
+        "in_windsor_forest_poem_match": r'Thy forest, Windsor',
         "in_windsor_forest_poem_end_match": r'fields I sung the sylvan strains',
     }
-    ignorecase_states = {"in_pastorals_winter_match", "in_winsor_forest_intro_match"}
+    ignorecase_states = {
+        "in_pastorals_spring_match",
+        "in_pastorals_autumn_match",
+        "in_pastorals_winter_match",
+        "in_windsor_forest_intro_match",
+        "in_messiah_intro_match",
+    }
 
     sents = await _sents_from_divs(divs, sent_tokenize)
 
@@ -696,16 +618,11 @@ async def scraper_volume_one(divs, sent_tokenize):
             if len(line) < 1:
                 continue
 
-            matched_state = None
             for state, pattern in patterns.items():
                 flags = re.IGNORECASE if state in ignorecase_states else 0
                 if re.findall(pattern, line, flags):
-                    matched_state = state
+                    current_state = state
                     break
-            if matched_state:
-                current_state = matched_state
-            else:
-                continue
 
             if current_state == "in_tof_intro_match":
                 scriblerus_data["temple_of_fame_intro"].append(nodes.ShortGeneralNode(
@@ -1192,6 +1109,397 @@ async def scraper_dunciad(divs, sent_tokenize):
     return results
 
 
+def _clean_dunciad_line(text: str) -> str:
+    text = re.sub(r'\[\s*R\s*\d+\s*\]', '', text)
+    text = re.sub(r'\[\d+\]', '', text)
+    text = re.sub(r'^\s*\d+\s+', '', text)
+    text = re.sub(r'^Y\s+ET\b', 'YET', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def _fetch_wikisource_html(url: str) -> str:
+    import html_cache
+    html, _ = html_cache.load_html(html_cache.url_cache_name(url), [url])
+    return html
+
+
+def _wikisource_note_text(li) -> str:
+    text = li.get_text('\n', strip=True)
+    text = re.sub(r'^↑\s*', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def _parse_dunciad_footnote(note_text: str) -> tuple[int | None, str, bool]:
+    """Return (line_number, body, is_remark)."""
+    is_remark = bool(re.match(
+        r'^(The Dunciad, Book IV\.|Ver\.\s*1,\s*&?c\.|Ver\.\s*1\.)',
+        note_text,
+        re.I,
+    ))
+    match = re.search(r'Ver\.?\s*(\d+)', note_text, re.I)
+    line_number = int(match.group(1)) if match else None
+    return line_number, note_text, is_remark
+
+
+async def scraper_dunciad_book4(divs, sent_tokenize):
+    """Wikisource four-book Dunciad, Book IV only.
+    Mirrors the three-book paratext categories:
+      - dunciad_summaries (argument)
+      - dunciad_poem
+      - dunciad_ftns
+      - dunciad_ftns_remarks
+      - dunciad_appendices (Imitations)
+    https://en.wikisource.org/wiki/The_Dunciad/Book_4
+    """
+    start = time.time()
+    print("in dunciad book 4 -> scrape")
+
+    url = 'https://en.wikisource.org/wiki/The_Dunciad/Book_4'
+    html = _fetch_wikisource_html(url)
+    soup = BeautifulSoup(html, 'html.parser')
+    content = soup.select_one('div.mw-parser-output')
+    if content is None:
+        raise RuntimeError('Could not find mw-parser-output on Wikisource page')
+
+    summaries: list = []
+    poem_lines: list = []
+    ftns: list = []
+    remarks: list = []
+    appendices: list = []
+
+    # --- Argument -> dunciad_summaries (same shape as books 1-3) ---
+    argument_started = False
+    for p in content.find_all('p', recursive=True):
+        text = re.sub(r'\s+', ' ', p.get_text(' ', strip=True))
+        if not text:
+            continue
+        if text == 'ARGUMENT.':
+            argument_started = True
+            continue
+        if argument_started:
+            if 'The Poet being' in text:
+                summaries.append({
+                    'dunciad_book_summary': text,
+                    'current_book': 4,
+                })
+            elif summaries:
+                summaries.append({
+                    'dunciad_book_summary': text,
+                    'current_book': 4,
+                })
+            if re.search(r'yet a moment, one dim Ray', text, re.I):
+                break
+
+    # --- Poem lines ---
+    line_num = 0
+    for span in content.select('span.ws-poem-line'):
+        raw = span.get_text(' ', strip=True)
+        cleaned = _clean_dunciad_line(raw)
+        if len(cleaned) < 3:
+            continue
+        line_num += 1
+        poem_lines.append(nodes.PoemNode(
+            book_number=4, line_number=line_num, line=cleaned
+        ))
+        if re.search(r'universal Darkness buries All', cleaned, re.I):
+            break
+
+    # --- Footnotes and Imitations ---
+    ref_ols = content.select('ol.references')
+    if ref_ols:
+        for li in ref_ols[0].find_all('li', recursive=False):
+            note_text = _wikisource_note_text(li)
+            if len(note_text) < 10:
+                continue
+            line_number, body, is_remark = _parse_dunciad_footnote(note_text)
+            if is_remark or line_number is None:
+                remarks.append(nodes.PoemNode(
+                    book_number=4,
+                    line_number=line_number or 0,
+                    line=body,
+                ))
+            else:
+                ftns.append(nodes.PoemNode(
+                    book_number=4,
+                    line_number=line_number,
+                    line=body,
+                ))
+
+        if len(ref_ols) > 1:
+            for li in ref_ols[1].find_all('li', recursive=False):
+                note_text = _wikisource_note_text(li)
+                if len(note_text) > 5:
+                    appendices.append(note_text)
+
+    print(f"Elapsed time in Dunciad Book 4: {time.time() - start:.4f}s")
+    print(f"  summaries={len(summaries)} poem={len(poem_lines)} "
+          f"ftns={len(ftns)} remarks={len(remarks)} appendices={len(appendices)}")
+    return {
+        'fourbk_dunciad': {
+            'dunciad_summaries': summaries,
+            'dunciad_poem': poem_lines,
+            'dunciad_ftns': ftns,
+            'dunciad_ftns_remarks': remarks,
+            'dunciad_appendices': appendices,
+        }
+    }
+
+
+_DUNCIAD_1743_PARATEXT = [
+    ("Advert", "advert"),
+    ("Advertisement_to_the_Reader", "advertisement_to_the_reader"),
+    ("By_Authority", "by_authority"),
+    ("A_Letter_to_the_Publisher", "letter_to_the_publisher"),
+    ("Martinus_Scriblerus", "martinus_scriblerus"),
+    ("Testimonies_of_Authors", "testimonies_of_authors"),
+    ("Martinus_Scriblerus_of_the_Poem", "scriblerus_of_the_poem"),
+    ("Ricardus_Aristarchus_of_the_hero_of_the_poem", "aristarchus_of_the_hero"),
+    ("Appendix_1", "appendix_1"),
+    ("Appendix_2", "appendix_2"),
+    ("Appendix_3", "appendix_3"),
+    ("Appendix_4", "appendix_4"),
+    ("Appendix_5", "appendix_5"),
+    ("Appendix_6", "appendix_6"),
+    ("Appendix_7", "appendix_7"),
+    ("Appendix_8", "appendix_8"),
+    ("Declaration", "declaration"),
+    ("Index_of_Persons", "index_of_persons"),
+    ("Index_of_Matters", "index_of_matters"),
+]
+
+_WS_CHROME = (
+    "Jump to content", "Retrieved from", "This page was last edited",
+    "Add languages", "Layout 2", "←", "→",
+)
+
+
+def _ws_plain(el) -> str:
+    text = re.sub(r"\[\d+\]", "", el.get_text(""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_ws_chrome(text: str) -> bool:
+    if not text:
+        return True
+    if any(marker in text for marker in _WS_CHROME):
+        return True
+    if re.fullmatch(r"[A-Z]", text):
+        return True
+    return False
+
+
+def _extract_dunciad_1743_page(content, *, is_index: bool) -> list[str]:
+    for junk in content.select(
+        ".noprint, .mw-editsection, .ws-noexport, table.ambox, "
+        "#toc, .toc, .sister-wikipedia"
+    ):
+        junk.decompose()
+    for drop in content.select(".dropinitial"):
+        drop.replace_with(drop.get_text(strip=True))
+
+    if is_index:
+        lines = [_ws_plain(li) for li in content.find_all("li")
+                 if not li.find_parent("ol", class_="references")]
+        if not any(len(t) >= 8 and not _is_ws_chrome(t) for t in lines):
+            lines = [_ws_plain(span) for span in content.select("span.ws-poem-line")]
+        items: list[str] = []
+        for text in lines:
+            if _is_ws_chrome(text) or re.fullmatch(r"FINIS\.?", text, re.I):
+                continue
+            if text.startswith("—") and items:
+                items[-1] = f"{items[-1]} {text}"
+                continue
+            if len(text) < 8:
+                continue
+            items.append(text)
+        return items
+
+    seen: set[int] = set()
+    items = []
+    for el in content.find_all(["p", "li"]):
+        if id(el) in seen:
+            continue
+        seen.add(id(el))
+        if el.find_parent("li") and el.name == "p":
+            continue
+        text = _ws_plain(el)
+        if _is_ws_chrome(text) or len(text) < 12:
+            continue
+        if re.fullmatch(r"FINIS\.?", text, re.I):
+            continue
+        items.append(text)
+    return items
+
+
+_MD_CHROME = (
+    "Wikisource, the free online library",
+    "Layout 2",
+    "Retrieved from",
+    "Jump to content",
+)
+
+
+def _paras_from_markdown(md: str, *, is_index: bool) -> list[str]:
+    """Whole paragraphs / index entries from a Wikisource markdown snapshot."""
+    cleaned: list[str] = []
+    for raw in md.splitlines():
+        line = raw.strip()
+        if line.startswith("# ") or line.startswith("The Dunciad/"):
+            continue
+        if line in {"---", "Search"} or any(marker in line for marker in _MD_CHROME):
+            cleaned.append("")
+            continue
+        cleaned.append(line)
+
+    if is_index:
+        items: list[str] = []
+        for line in cleaned:
+            if line.startswith("- "):
+                text = re.sub(r"\s+", " ", line[2:]).strip()
+                if len(text) >= 8 and not re.fullmatch(r"[A-Z]", text):
+                    items.append(text)
+            elif line and not re.fullmatch(r"[A-Z]", line) and "," in line and len(line) >= 12:
+                items.append(re.sub(r"\s+", " ", line))
+        return items
+
+    paras: list[str] = []
+    buf: list[str] = []
+    for line in cleaned + [""]:
+        if not line:
+            text = re.sub(r"\s+", " ", " ".join(buf)).strip()
+            buf = []
+            if len(text) < 12:
+                continue
+            if re.fullmatch(r"[IVX]+\.?|[A-Z]{1,3}\.", text):
+                continue
+            paras.append(text)
+        else:
+            buf.append(line)
+    return paras
+
+
+def _dunciad_1743_texts(key: str, path: str) -> list[str]:
+    is_index = key.startswith("index_")
+    url = f"https://en.wikisource.org/wiki/The_Dunciad/{path}"
+    try:
+        html = _fetch_wikisource_html(url)
+        soup = BeautifulSoup(html, "html.parser")
+        content = soup.select_one("div.mw-parser-output")
+        if content is not None:
+            texts = _extract_dunciad_1743_page(content, is_index=is_index)
+            if texts:
+                return texts
+    except Exception as exc:
+        print(f"  [html] {key}: {exc}")
+
+    import html_cache
+    md_path = html_cache.HTML_SOURCES / "dunciad_1743" / f"{key}.md"
+    if md_path.is_file() and md_path.stat().st_size > 40:
+        return _paras_from_markdown(md_path.read_text(encoding="utf-8"), is_index=is_index)
+    return []
+
+
+async def scraper_dunciad_1743_paratext(divs, sent_tokenize):
+    """1743 four-book Dunciad apparatus from Wikisource.
+
+    Prefaces, Scriblerus/Aristarchus essays, appendices, declaration,
+    and both indices. Books I–IV stay on the existing poem scrapers.
+    One paragraph or index entry per row — not sentence-split.
+    """
+    start = time.time()
+    print("in dunciad 1743 paratext -> scrape")
+    data: dict[str, list] = {}
+
+    for path, key in _DUNCIAD_1743_PARATEXT:
+        texts = _dunciad_1743_texts(key, path)
+        data[key] = [
+            nodes.GeneralNode(title=key, identifier=f"{key}_{i}", text=text)
+            for i, text in enumerate(texts, 1)
+        ]
+        print(f"  {key}: {len(data[key])}")
+
+    print(f"Elapsed time in Dunciad 1743 paratext: {time.time() - start:.4f}s")
+    return {"fourbk_dunciad": data}
+
+
+def _lines_from_poem_div(poem_div) -> list[str]:
+    """Extract verse lines from Wikisource div.poem, merging drop-cap fragments."""
+    work = BeautifulSoup(str(poem_div), "html.parser")
+    root = work.find(True)
+    if root is None:
+        return []
+    for tag in root.find_all(["style", "link"]):
+        tag.decompose()
+    for tag in root.select("span.wst-pline, .ws-pagenum, .pagenum"):
+        tag.decompose()
+    for drop in root.select(".dropinitial"):
+        drop.replace_with(drop.get_text(strip=True))
+    for br in root.find_all("br"):
+        br.replace_with("\n")
+    raw_lines = [re.sub(r"\s+", " ", line).strip() for line in root.get_text("").splitlines()]
+    return [line for line in raw_lines if line and not re.fullmatch(r"\d+", line)]
+
+
+async def scraper_essay_on_man_1751(divs, sent_tokenize):
+    """1751 Edinburgh edition from Wikisource (James Reid, Leith).
+    https://en.wikisource.org/wiki/An_Essay_on_Man
+    """
+    start = time.time()
+    print("in essay on man 1751 -> scrape")
+
+    base = 'https://en.wikisource.org/wiki/An_Essay_on_Man'
+    chapters = [
+        ('Chapter_1', 'design', None),
+        ('Chapter_2', 'contents', None),
+        ('Chapter_3', 'epistle_1', 1),
+        ('Chapter_4', 'epistle_2', 2),
+        ('Chapter_5', 'epistle_3', 3),
+        ('Chapter_6', 'epistle_4', 4),
+        ('Chapter_7', 'universal_prayer', 5),
+        ('Notes', 'notes', None),
+    ]
+
+    scriblerus_data = {key: [] for _, key, _ in chapters}
+
+    for chapter_path, key, book_number in chapters:
+        html = _fetch_wikisource_html(f'{base}/{chapter_path}')
+        soup = BeautifulSoup(html, 'html.parser')
+        content = soup.select_one('div.mw-parser-output')
+        if content is None:
+            continue
+
+        if book_number is not None:
+            line_num = 0
+            for poem_div in content.select('div.poem'):
+                for line in _lines_from_poem_div(poem_div):
+                    line_num += 1
+                    scriblerus_data[key].append(nodes.PoemNode(
+                        book_number=book_number,
+                        line_number=line_num,
+                        line=line,
+                    ))
+        else:
+            for p in content.find_all('p'):
+                text = re.sub(r'\s+', ' ', p.get_text(' ', strip=True))
+                if len(text) < 30:
+                    continue
+                if any(skip in text for skip in (
+                    'Jump to content', 'Retrieved from', 'This page was last edited',
+                    '←', '→', 'Add languages',
+                )):
+                    continue
+                scriblerus_data[key].append(nodes.ShortGeneralNode(
+                    title=key, text=text
+                ))
+
+    print(f"Elapsed time in Essay on Man 1751: {time.time() - start:.4f}s")
+    for k, v in scriblerus_data.items():
+        print(f"  {k}: {len(v)}")
+    return scriblerus_data
+
+
 # ---------------------------------------------------------------------------
 # Peri Bathous (The Art of Sinking in Poetry)
 # ---------------------------------------------------------------------------
@@ -1337,8 +1645,15 @@ async def scraper_moral_essays(divs, sent_tokenize):
         ("in_second_horatian_epistle", r'Ludentis', False, 'second_horatian_epistle', 7, "poem"),
         ("in_donne_satire_two", r'Yes; thank my stars', False, 'donne_satire_two', 8, "poem"),
         ("in_donne_satire_four", r'if it be my time', False, 'donne_satire_four', 9, "poem"),
-        ("in_epilogue_dialogue_one", r'EPILOGUE', True, 'epilogue_dialogue_one', 10, "poem"),
-        ("in_epilogue_dialogue_two", r'Tis all a libel', False, 'epilogue_dialogue_two', 11, "poem"),
+        # pg2428 also contains Essay on Man before the Moral Essays proper.
+        # Skip it — we scrape EoM from essay_on_man_1751. Without this, a
+        # loose "Epilogue to the Satires" match in editorial prose can dump
+        # the entire Essay on Man into epilogue_dialogue_one.
+        ("skip_essay_on_man", r'(?i)^\s*AN ESSAY ON MAN\b', False, None, None, "skip"),
+        # Title line only (must start the line). Editorial sentences like
+        # "used as the Epilogue to the Satires were first published" must not match.
+        ("in_epilogue_dialogue_one", r'(?i)^\s*EPILOGUE TO THE SATIRES\b', False, 'epilogue_dialogue_one', 10, "poem"),
+        ("in_epilogue_dialogue_two", r"(?i)Tis all a libel|’Tis all a libel|'Tis all a libel", False, 'epilogue_dialogue_two', 11, "poem"),
         # Fixed: original had a typo -- "in_volune_end" in the append
         # check vs "in_volume_end" at assignment -- so this early-return
         # branch could never fire. Spelling now matches in both places.
@@ -1355,7 +1670,7 @@ async def scraper_moral_essays(divs, sent_tokenize):
             matched = None
             for state, pattern, ignorecase, *_ in transitions:
                 flags = re.IGNORECASE if ignorecase else 0
-                if re.findall(pattern, line, flags):
+                if re.search(pattern, line, flags):
                     matched = state
                     break
             if matched:
@@ -1369,6 +1684,8 @@ async def scraper_moral_essays(divs, sent_tokenize):
             if node_type == "end":
                 print(f"Elapsed time in Moral Essays: {time.time() - start:.4f}s")
                 return scriblerus_data
+            elif node_type == "skip":
+                continue
             elif node_type == "short":
                 scriblerus_data[key].append(nodes.ShortGeneralNode(title=key, text=line))
             elif node_type == "poem":
@@ -1387,103 +1704,194 @@ async def scraper_moral_essays(divs, sent_tokenize):
 # Miscellanies
 # ---------------------------------------------------------------------------
 
+_MISC_HEAD_KEYS = [
+    (r"BOOKSELLERS ADVERTISEMENT", "advertisement"),
+    (r"NARRATIVE OF Dr|Deplorable FRENZY", "deplorable_frenzy"),
+    (r"Revenge by POISON|Horrid and Barbarous REVENGE", "revenge_by_poison"),
+    (r"FURTHER ACCOUNT|Deplorable Condition OF Mr", "curll_deplorable_condition"),
+    (r"Strange but True RELATION HOW EDMUND CURLL", "curll_converted"),
+    (r"Revenge AGAINST PUNNING", "revenge_against_punning"),
+    (r"WONDERFUL WONDER of WONDERS", "wonderful_wonder_1"),
+    (r"WONDER Of all the Wonders", "wonderful_wonder_2"),
+    (r"MAYOR and ALDERMEN|Humble Petition Of the Colliers", "humble_petition"),
+    (r"Trade and Mistery of UPHOL|examining the Trade", "examining_drugs"),
+    (r"Annus Mirabilis", "annus_mirabilis"),
+    (r"ORIGINE of SCIENCES|MARTINUS SCRIBLERUS, Concerning the ORIGIN", "origin_of_sciences"),
+    (r"VIRGILIUS RESTAURATUS", "virgilius_restauratus"),
+    (r"cannot Rain but it Pours|LONDON strow", "cannot_rain"),
+    (r"INFALIBLE SCHEME", "infallible_schemes"),
+    (r"MODEST PROPOSAL", "modest_proposal"),
+    (r"VINDICATION OF THE Lord|Lord CARTERET", "vindication_of_carteret"),
+    (r"Fates of CLERGYMEN", "fates_of_clergymen"),
+    (r"Modern Education", "on_modern_education"),
+    (r"A LETTER TO THE INTELLIGENCER", "letter_intelligencer"),
+    (r"SECOND LETTER TO THE Intelligencer", "second_letter_intelligencer"),
+    (r"True and Faithful NARRATIVE", "true_faithful_narrative"),
+    (r"JOURNAL OF A Modern LADY", "journal_modern_lady"),
+    (r"THE COUNTRY LIFE", "country_life"),
+    (r"Cutting down the OLD", "cutting_old_thorn"),
+    (r"A PASTORAL DIALOGUE", "pastoral_dialogue"),
+    (r"Mary the Cook-Maid", "mary_the_cook"),
+    (r"Mad MULLINIX|Mad MULLINEUX", "mad_mullineux_and_timothy"),
+    (r"England.s Arch-Poet|compleat Catalogue of his Works", "england_arch_poet"),
+    (r"writing the Dunciad", "swift_to_pope_while_writing_dunciad"),
+    (r"BOUNCE TO FOP", "bounce_to_fop"),
+    (r"Countess of B", "countess_cutting_paper"),
+    (r"certain Lady at Court", "certain_lady_at_court"),
+    (r"SOLDIER AND A SCHOLAR", "soldier_scholar"),
+    (r"TO Doctor D|LIBELS Writ against him", "to_dr_dly"),
+    (r"^EPITAPH of By Words|^EPITAPH \[ of By", "epitaph_on_francis"),
+    (r"^EPIGRAM\.?$|^Another\.$", "peter_epigram"),
+    (r"HERE lies a round Woman|round Woman", "epitaph_round_woman"),
+    (r"worthy Prelate", "epigram_on_a_prelate"),
+    (r"from the FRENCH", "epigram_from_french"),
+    (r"Kit-Cat", "epigram_kit_kats"),
+    (r"Temple of Fame", "to_a_lady_temple_of_fame"),
+]
+
+_MISC_FOLD = re.compile(
+    r"Mrs\.?\s*Curll|Instructions to a Porter|PRAYER\.?\s*\(To save"
+    r"|POSTSCRIPT|Shewing the miserable Fates|^BEING,|^And Lastly"
+    r"|Epistle from a Dog|Written to the most Learned|For all Persons of Quality"
+    r"|^VERSES$|Arrival of a White Bear|wonderful Wild Man",
+    re.I,
+)
+_MISC_SKIP = re.compile(
+    r"Page\s+(\[unnumbered\]|\d+)|^\s*description\s*$|^ADVERTISEMENTS\.?$"
+    r"|Annotations Tools|About this Item|^Pages$|^Notes$"
+    r"|University of Michigan|Digital Collections|Policies and Copyright|Contact Us",
+    re.I,
+)
+_MISC_END = re.compile(r"BOOKS printed for", re.I)
+
+
+def _misc_plain(text: str) -> str:
+    text = text.replace("\u00ad", "").replace("∣", "")
+    text = re.sub(r"_\s*\+\s*_\s*\+\s*", "—", text)
+    text = re.sub(r"PAGE\s*(?:\[UNNUMBERED\]|\d+\.?)", "", text, flags=re.I)
+    text = re.sub(r"\\n", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _misc_heading_key(title: str, epitaph_n: list[int] | None = None) -> str | None:
+    t = _misc_plain(title)
+    if not t or _MISC_SKIP.search(t):
+        return None
+    if _MISC_END.search(t):
+        return "end"
+    if _MISC_FOLD.search(t):
+        return "keep"
+    if re.fullmatch(r"EPITAPH\.?", t, re.I):
+        n = (epitaph_n[0] + 1) if epitaph_n is not None else 1
+        if epitaph_n is not None:
+            epitaph_n[0] = n
+        return "epitaph_on_francis" if n == 1 else "epitaph_on_jack"
+    for pattern, key in _MISC_HEAD_KEYS:
+        if re.search(pattern, t, re.I):
+            return key
+    return "keep"
+
+
+def _keep_misc_para(text: str) -> bool:
+    if len(text) < 25:
+        return False
+    if re.search(r"Text Creation Partnership|CC0 1\.0 Public Domain", text, re.I):
+        return False
+    return not re.fullmatch(r"description|Page\s+\d+", text, re.I)
+
+
+def _article_paragraphs(article) -> list[str]:
+    texts: list[str] = []
+    for el in article.find_all(["p", "blockquote"]):
+        text = _misc_plain(el.get_text(" ", strip=True))
+        if _keep_misc_para(text):
+            texts.append(text)
+    if texts:
+        return texts
+
+    main = article.select_one("div.fullview-main") or article
+    text = _misc_plain(main.get_text(" ", strip=True))
+    for heading in article.find_all(["h3", "h4"]):
+        head = _misc_plain(_heading_text(heading))
+        if head and text.startswith(head):
+            text = text[len(head):].lstrip(" .")
+    return [text] if _keep_misc_para(text) else []
+
+
+def _article_chunks(article, headed: list[tuple[str, str]], current: str) -> list[tuple[str, str]]:
+    """One or more (piece_key, paragraph) pairs for a page.
+
+    Multi-title verse pages are split on the heading strings so Kit-Cat
+    and Temple of Fame do not share a blob.
+    """
+    paras = _article_paragraphs(article)
+    if len(headed) <= 1:
+        return [(current, text) for text in paras]
+
+    main = article.select_one("div.fullview-main") or article
+    full = _misc_plain(main.get_text(" ", strip=True))
+    chunks: list[tuple[str, str]] = []
+    for i, (title, key) in enumerate(headed):
+        start = full.lower().find(title.lower())
+        if start < 0:
+            continue
+        start += len(title)
+        if i + 1 < len(headed):
+            nxt = full.lower().find(headed[i + 1][0].lower(), start)
+            body = full[start:nxt if nxt >= 0 else None]
+        else:
+            body = full[start:]
+        body = body.lstrip(" .")
+        if _keep_misc_para(body):
+            chunks.append((key, body))
+    return chunks or [(current, text) for text in paras]
+
+
 async def scraper_miscellanies(divs, sent_tokenize):
+    """Pope/Swift 1742 Miscellanies: one paragraph per row, keyed by piece.
+
+    Walks ECCO article pages and real h3/h4 titles. Page-number headings,
+    Motte ads, and subtitle leaves stay folded into the parent piece.
+    """
     start = time.time()
     print("in miscellanies -> scrape")
+    soup = _cached_soup("miscellanies.html")
 
-    piece_keys = [
-        'advertisement', 'deplorable_frenzy', 'revenge_by_poison', 'curll_deplorable_condition',
-        'curll_converted', 'revenge_against_punning', 'wonderful_wonder_1', 'wonderful_wonder_2',
-        'humble_petition', 'examining_drugs', 'annus_mirabilis', 'virgilius_restauratus',
-        'origin_of_sciences', 'cannot_rain', 'infallible_schemes', 'modest_proposal',
-        'vindication_of_carteret', 'fates_of_clergymen', 'on_modern_education',
-        'second_letter_intelligencer', 'true_faithful_narrative', 'journal_modern_lady',
-        'country_life', 'cutting_old_thorn', 'pastoral_dialogue', 'mary_the_cook',
-        'mad_mullineux_and_timothy', 'epitaph_on_francis', 'peter_epigram', 'epitaph_round_woman',
-        'epigram_on_a_prelate', 'epigram_from_french', 'epitaph_on_jack', 'epigram_kit_kats',
-        'to_a_lady_temple_of_fame', 'england_arch_poet', 'swift_to_pope_while_writing_dunciad',
-        'bounce_to_fop', 'countess_cutting_paper', 'certain_lady_at_court', 'soldier_scholar',
-        'to_dr_dly',
-    ]
-    scriblerus_data = {k: [] for k in piece_keys}
+    piece_keys = [key for _, key in _MISC_HEAD_KEYS] + ["epitaph_on_jack"]
+    data: dict[str, list] = {key: [] for key in dict.fromkeys(piece_keys)}
 
-    piece_patterns = [
-        ("in_advertisement", 'advertisement', r'it contains the Remainder'),
-        ("in_deplorable", 'deplorable_frenzy', r'THE NARRATIVE OF Dr. Robert Norris'),
-        ("in_revenge_by_poison", 'revenge_by_poison', r'A full and true ACCOUNT OF A Horrid and Barbarous'),
-        ("deplorable_condition", 'curll_deplorable_condition', r'THE Publick is already acquainted with the Manner'),
-        ("curll_converted", 'curll_converted', r'A Strange but True RELATION HOW EDMUND CURLL'),
-        ("revenge_against_punning", 'revenge_against_punning', r'Revenge AGAINST PUNNING'),
-        ("wonderful_wonder_1", 'wonderful_wonder_1', r'THE WONDERFUL WONDER of WONDERS'),
-        ("wonderful_wonder_2", 'wonderful_wonder_2', r'THE WONDER Of all the Wonders'),
-        ("humble_petition", 'humble_petition', r'To the RIGHT HONOURABLE The MAYOR and ALDERMEN'),
-        ("examining_drugs", 'examining_drugs', r'Company exercising the Trade and Mistery'),
-        ("annus_mirabilis", 'annus_mirabilis', r'Annus Mirabilis'),
-        ("origin_of_sciences", 'origin_of_sciences', r'AN ESSAY Of the Learned MARTINUS SCRIBLERUS'),
-        ("virgilius_restauratus", 'virgilius_restauratus', r'VIRGILIUS RESTAURATUS'),
-        ("cannot_rain", 'cannot_rain', r'the Arrival of a White Bear'),
-        ("infallible_schemes", 'infallible_schemes', r'An INFALIBLE SCHEME To Pay'),
-        ("modest_proposal", 'modest_proposal', r'A MODEST PROPOSAL FOR'),
-        ("vindication_of_carteret", 'vindication_of_carteret', r'A VINDICATION OF THE Lord Lieutenant of Ireland'),
-        ("fates_of_clergymen", 'fates_of_clergymen', r'AN ESSAY ON THE Fates of CLERGYMEN'),
-        ("on_modern_education", 'on_modern_education', r'AN ESSAY ON Modern Education'),
-        ("second_letter_intelligencer", 'second_letter_intelligencer', r'A SECOND LETTER TO THE Intelligencer'),
-        ("true_faithful_narrative", 'true_faithful_narrative', r'A True and Faithful NARRATIVE OF'),
-        ("journal_modern_lady", 'journal_modern_lady', r'THE JOURNAL OF A Modern LADY'),
-        ("country_life", 'country_life', r'THE COUNTRY LIFE'),
-        ("cutting_old_thorn", 'cutting_old_thorn', r'Cutting down the OLD'),
-        ("pastoral_dialogue", 'pastoral_dialogue', r'A PASTORAL DIALOGUE'),
-        ("mary_the_cook", 'mary_the_cook', r'Mary the Cook-Maid'),
-        ("mad_mullineux_and_timothy", 'mad_mullineux_and_timothy', r'tis not my Bread and Butter'),
-        ("epitaph_on_francis", 'epitaph_on_francis', r'HERE continueth to rot'),
-        ("peter_epigram", 'peter_epigram', r'PEter complains, that God has given'),
-        ("epitaph_round_woman", 'epitaph_round_woman', r'HERE lies a round Woman'),
-        ("epigram_on_a_prelate", 'epigram_on_a_prelate', r'On seeing a worthy Prelate'),
-        ("epigram_from_french", 'epigram_from_french', r'SIR, I admit your gen'),
-        ("epitaph_on_jack", 'epitaph_on_jack', r'WELL then, poor'),
-        ("epigram_kit_kats", 'epigram_kit_kats', r'WHence deathless Kit-Cat took its Name'),
-        ("to_a_lady_temple_of_fame", 'to_a_lady_temple_of_fame', r'Fame with Men'),
-        ("england_arch_poet", 'england_arch_poet', r'was or will be half read'),
-        ("swift_to_pope_while_writing_dunciad", 'swift_to_pope_while_writing_dunciad', r'POpe has the Talent well to speak'),
-        ("bounce_to_fop", 'bounce_to_fop', r'TO thee sweet Fop'),
-        ("countess_cutting_paper", 'countess_cutting_paper', r'On the Countess of B'),
-        ("certain_lady_at_court", 'certain_lady_at_court', r'I Know the thing'),
-        ("soldier_scholar", 'soldier_scholar', r'THUS spoke to my Lady the Knight full of Care'),
-        ("dr_dly", 'to_dr_dly', r'some raw Youth in'),
-    ]
-    key_by_state = {state: key for state, key, _ in piece_patterns}
-    advertisement_pattern = piece_patterns[0][2]
-
-    current_state = ''
-    scrape_ready = False
-
-    sents = await _sents_from_divs(divs, sent_tokenize)
-
-    for sent in sents:
-        sent = re.sub(r'PAGE \[UNNUMBERED\]', '', sent)
-        sent = re.sub(r'PAGE \d+\.', '', sent)
-        sent = re.sub(r'PAGE(?: \d+)?|[\\/|]', '', sent)
-
-        for line in re.split(r'\n', sent):
-            if line == "description" or len(line) < 1:
-                continue
-            if not scrape_ready and re.findall(advertisement_pattern, line):
-                scrape_ready = True
-                current_state = "in_advertisement"
-            if not scrape_ready:
-                continue
-
-            for state, key, pattern in piece_patterns[1:]:
-                if re.findall(pattern, line, re.IGNORECASE):
-                    current_state = state
-                    break
-
-            key = key_by_state.get(current_state)
-            if key:
-                scriblerus_data[key].append(line)
+    current: str | None = None
+    epitaph_n = [0]
+    node_id = 0
+    for article in soup.select("article.fullview-page"):
+        headed: list[tuple[str, str]] = []
+        stopped = False
+        for heading in article.find_all(["h3", "h4"]):
+            decision = _misc_heading_key(_heading_text(heading), epitaph_n)
+            if decision == "end":
+                stopped = True
+                break
+            if decision and decision not in {None, "keep"}:
+                current = decision
+                headed.append((_misc_plain(_heading_text(heading)), current))
+        if stopped:
+            break
+        if not current:
+            continue
+        chunks = _article_chunks(article, headed, current)
+        for key, text in chunks:
+            data.setdefault(key, []).append(nodes.GeneralNode(
+                title=key,
+                identifier=f"{key}_{node_id}",
+                text=text,
+            ))
+            node_id += 1
 
     print(f"Elapsed time in Miscellanies: {time.time() - start:.4f}s")
-    return scriblerus_data
+    for key, items in data.items():
+        if items:
+            print(f"  {key}: {len(items)}")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -1606,7 +2014,7 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                 ))
 
         if current_state == 'essay_on_criticism_contents':
-            if re.findall(r'AN\n\nESSAY ON CRITICISM', sent):
+            if re.findall(r'AN\s+ESSAY ON CRITICISM', sent) or re.findall(r'greater want of skill', sent):
                 current_state = 'essay_on_criticism_poem'
             match = re.match(r'(\d+)\s*to\s*(\d+)\u2014(.*)', sent)
             if match:
@@ -1710,10 +2118,11 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                 if re.findall(r"\d+", line) or len(line) < 1:
                     continue
                 new_canto_match = re.findall(new_canto_matcher, line)
-                if re.findall(r' tribuisse tuis.\u2014Mart.', line):
-                    current_state = "rol_1712"
+                if re.search(r'tribuisse tuis', line) or re.search(r'UNFORTUNATE LADY', line):
+                    current_state = "rol_1712" if "tribuisse" in line else "unfortunate_lady_elwin_intro"
                     last_line_num = []
                     current_line_num = 0
+                    continue
                 if new_canto_match:
                     current_canto += 1
                     num = re.findall(rom_num_matcher, new_canto_match[0])
@@ -2019,6 +2428,289 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
 
 
 # ---------------------------------------------------------------------------
+# Pope's Iliad (Gutenberg 6130, files/6130-h)
+# ---------------------------------------------------------------------------
+
+_ILIAD_FN_REF = re.compile(r'\[\d+\]')
+_ILIAD_BOOK = re.compile(r'^BOOK\s+([IVXLCDM]+)\.?$', re.I)
+
+
+def _iliad_html_path() -> Path:
+    return _HTML_SOURCES / "pope_iliad.html"
+
+
+def _iliad_lines_from_p(p) -> list[str]:
+    for br in p.find_all("br"):
+        br.replace_with("\n")
+    lines: list[str] = []
+    for raw in p.get_text("\n").splitlines():
+        line = _ILIAD_FN_REF.sub("", raw)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _iliad_prose_from_p(p) -> str:
+    text = _ILIAD_FN_REF.sub("", p.get_text(" ", strip=True))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+async def scraper_pope_iliad(divs, sent_tokenize):
+    """Pope's Iliad from the local Gutenberg 6130-h snapshot.
+
+    Keeps Pope's verse and his preface/arguments. Drops Buckley's
+    19th-century introduction, Flaxman captions, and the footnote dump.
+    `divs` is unused — the markup is `div.chapter` / `<br>` verse, same
+    as essay_on_man_1751.
+    """
+    start = time.time()
+    print("in pope iliad -> scrape")
+
+    path = _iliad_html_path()
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing {path}. Save Gutenberg 6130-h.htm there "
+            "(https://www.gutenberg.org/files/6130/6130-h/6130-h.htm)."
+        )
+
+    soup = BeautifulSoup(path.read_text(encoding="utf-8", errors="replace"), "html.parser")
+    scriblerus_data: dict[str, list] = {"preface": []}
+    prose_id = 0
+
+    for chapter in soup.select("div.chapter"):
+        heading = chapter.find(["h1", "h2", "h3"])
+        title = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
+        book_match = _ILIAD_BOOK.match(title)
+
+        if re.search(r"PREFACE TO THE ILIAD", title, re.I):
+            for p in chapter.find_all("p"):
+                cls = p.get("class") or []
+                if any(c in cls for c in ("caption", "footnote", "center")):
+                    continue
+                text = _iliad_prose_from_p(p)
+                if len(text) < 40:
+                    continue
+                scriblerus_data["preface"].append(nodes.ChapterProseNode(
+                    id=prose_id, chapter_number=0, subtitle="Pope's Preface",
+                    text=text, annotation="",
+                ))
+                prose_id += 1
+            continue
+
+        if not book_match:
+            continue
+
+        book_number = roman_to_arabic(book_match.group(1).upper())
+        if book_number < 1:
+            continue
+        poem_key = f"book_{book_number:02d}"
+        arg_key = f"argument_{book_number:02d}"
+        scriblerus_data.setdefault(poem_key, [])
+        scriblerus_data.setdefault(arg_key, [])
+
+        line_num = 0
+        for p in chapter.find_all("p"):
+            cls = set(p.get("class") or [])
+            if cls & {"caption", "footnote", "center", "poem"}:
+                continue
+            if "letter" in cls:
+                text = _iliad_prose_from_p(p)
+                if text:
+                    scriblerus_data[arg_key].append(nodes.ChapterProseNode(
+                        id=prose_id, chapter_number=book_number,
+                        subtitle=f"Book {book_number} Argument",
+                        text=text, annotation="",
+                    ))
+                    prose_id += 1
+                continue
+            if cls:
+                continue
+            if not p.find("br"):
+                continue
+            for line in _iliad_lines_from_p(p):
+                line_num += 1
+                scriblerus_data[poem_key].append(nodes.PoemNode(
+                    book_number=book_number, line_number=line_num, line=line,
+                ))
+
+    print(f"Elapsed time in Pope Iliad: {time.time() - start:.4f}s")
+    for key in sorted(scriblerus_data):
+        print(f"  {key}: {len(scriblerus_data[key])}")
+    return scriblerus_data
+
+
+def _elwin_verse_lines(poem_el) -> list[str]:
+    lines: list[str] = []
+    spans = poem_el.select("span.i0, span.i1, span.i2, span.i3, span.i4")
+    if spans:
+        for span in spans:
+            text = re.sub(r"\[\d+\]", "", span.get_text(" ", strip=True))
+            text = re.sub(r"\s+", " ", text).strip()
+            text = re.sub(r"\s+\d+$", "", text)
+            if text and not re.fullmatch(r"\[?Pg\s*\d+\]?", text, re.I):
+                lines.append(text)
+        return lines
+    return _br_lines(poem_el)
+
+
+def _elwin_poems_until(start_heading, stop_re: re.Pattern) -> list[str]:
+    lines: list[str] = []
+    for el in start_heading.find_all_next(["div", "h2"]):
+        if el.name == "h2":
+            if stop_re.search(_heading_text(el)):
+                break
+            continue
+        if "poem" in (el.get("class") or []):
+            lines.extend(_elwin_verse_lines(el))
+    return lines
+
+
+async def scraper_elwin_later_poems(divs, sent_tokenize):
+    """Pope verse only from Elwin HTML: Unfortunate Lady, Eloisa, Universal Prayer.
+    Skips Elwin headnotes. Essay on Man stays on the 1751 Wikisource scrape.
+    """
+    start = time.time()
+    print("in elwin later poems -> scrape")
+    soup = _cached_soup("elwin_popeworks.html")
+    data = {
+        "unfortunate_lady_poem": [],
+        "eloisa_poem": [],
+        "universal_prayer_poem": [],
+    }
+
+    lady_h = next(
+        (h for h in soup.find_all("h2") if re.search(r"UNFORTUNATE LADY", _heading_text(h), re.I)),
+        None,
+    )
+    eloisa_anchor = soup.find(id="ELOISA_TO_ABELARD")
+    eloisa_h = eloisa_anchor.find_parent("h2") if eloisa_anchor else None
+    if eloisa_h is None:
+        eloisa_h = next(
+            (h for h in soup.find_all("h2") if re.search(r"ELOISA TO ABELARD", _heading_text(h), re.I)),
+            None,
+        )
+    prayer_h = next(
+        (h for h in soup.find_all("h2") if re.fullmatch(r"THE UNIVERSAL PRAYER\.?", _heading_text(h), re.I)),
+        None,
+    )
+
+    def _from_first(lines: list[str], start_re: re.Pattern) -> list[str]:
+        for i, line in enumerate(lines):
+            if start_re.search(line):
+                return lines[i:]
+        return lines
+
+    if lady_h:
+        raw = _elwin_poems_until(lady_h, re.compile(r"ELOISA TO ABELARD", re.I))
+        for i, line in enumerate(_from_first(raw, re.compile(r"What beck", re.I)), 1):
+            data["unfortunate_lady_poem"].append(nodes.PoemNode(1, i, line))
+    if eloisa_h:
+        raw = _elwin_poems_until(eloisa_h, re.compile(r"ESSAY ON MAN|UNIVERSAL PRAYER", re.I))
+        for i, line in enumerate(_from_first(raw, re.compile(r"In these deep solitudes", re.I)), 1):
+            data["eloisa_poem"].append(nodes.PoemNode(1, i, line))
+    if prayer_h:
+        raw = _elwin_poems_until(prayer_h, re.compile(r"APPENDIX|WARBURTON|COMMENTARY", re.I))
+        for i, line in enumerate(_from_first(raw, re.compile(r"Father of all", re.I)), 1):
+            data["universal_prayer_poem"].append(nodes.PoemNode(1, i, line))
+
+    print(f"Elapsed time in Elwin later poems: {time.time() - start:.4f}s")
+    for key, items in data.items():
+        print(f"  {key}: {len(items)}")
+    return data
+
+
+def _heading_has_id(tag, ids: set[str]) -> bool:
+    if tag.get("id") in ids:
+        return True
+    return bool(tag.find(id=lambda value: value in ids))
+
+
+def _warburton_paras_until(start, stop_ids: set[str]) -> list[str]:
+    texts: list[str] = []
+    for el in start.find_all_next(["p", "h2", "h3", "table"]):
+        if el.name in {"h2", "h3"}:
+            title = _heading_text(el)
+            if _heading_has_id(el, stop_ids) or re.search(
+                r"FOOTNOTES|END OF VOL", title, re.I
+            ):
+                break
+            continue
+        if el.find_parent("div", class_="footnotes"):
+            break
+        text = re.sub(r"\[\d+\]", "", el.get_text(" ", strip=True))
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) < 20:
+            continue
+        if re.match(r"END OF VOL", text, re.I):
+            break
+        if re.search(r"BRADBURY,\s*EVANS", text, re.I):
+            break
+        if re.fullmatch(r"THE COMMENTARY AND NOTES OF|WILLIAM WARBURTON, D\.D\.|ON THE|ESSAY ON MAN\.?", text, re.I):
+            continue
+        texts.append(text)
+    return texts
+
+
+def _warburton_from_elwin() -> dict[str, list]:
+    """Warburton's commentary as printed in the Elwin volume.
+
+    Pope appointed Warburton his literary executor; these notes are
+    authorized. Elwin's headnotes before each Warburton block are omitted.
+    """
+    soup = _cached_soup("elwin_popeworks.html")
+    data: dict[str, list] = {
+        "warburton_essay_on_eoc": [],
+        "warburton_essay_on_man_appendix": [],
+        "warburton_essay_on_man_notes": [],
+        "warburton_universal_prayer_notes": [],
+    }
+
+    starts = {
+        "warburton_essay_on_eoc": (soup.find(id="THE_COMMENTARY_AND_NOTES_OF"), {"RAPE_OF_THE_LOCK"}),
+        "warburton_essay_on_man_appendix": (soup.find(id="APPENDIX"), {"NOTES_MAN", "NOTES_OF_W_WARBURTON_ON_THE"}),
+        "warburton_essay_on_man_notes": (soup.find(id="NOTES_MAN"), {"NOTES_OF_W_WARBURTON_ON_THE", "FOOTNOTES"}),
+        "warburton_universal_prayer_notes": (soup.find(id="NOTES_OF_W_WARBURTON_ON_THE"), {"FOOTNOTES"}),
+    }
+    for key, (start, stops) in starts.items():
+        heading = start.find_parent("h2") if start is not None and start.name != "h2" else start
+        if heading is None:
+            print(f"  [warburton] missing start for {key}")
+            continue
+        for i, text in enumerate(_warburton_paras_until(heading, stops), 1):
+            data[key].append(nodes.GeneralNode(
+                title=key,
+                identifier=f"{key}_{i}",
+                text=text,
+            ))
+    return data
+
+
+async def scraper_warburton_eoc(divs, sent_tokenize):
+    start = time.time()
+    print("in warburton eoc -> scrape")
+    data = {"warburton_essay_on_eoc": _warburton_from_elwin()["warburton_essay_on_eoc"]}
+    print(f"Elapsed time in Warburton EoC: {time.time() - start:.4f}s")
+    print(f"  warburton_essay_on_eoc: {len(data['warburton_essay_on_eoc'])}")
+    return data
+
+
+async def scraper_warburton_eom(divs, sent_tokenize):
+    start = time.time()
+    print("in warburton eom -> scrape")
+    all_notes = _warburton_from_elwin()
+    data = {
+        "warburton_essay_on_man_appendix": all_notes["warburton_essay_on_man_appendix"],
+        "warburton_essay_on_man_notes": all_notes["warburton_essay_on_man_notes"],
+        "warburton_universal_prayer_notes": all_notes["warburton_universal_prayer_notes"],
+    }
+    print(f"Elapsed time in Warburton EoM: {time.time() - start:.4f}s")
+    for key, items in data.items():
+        print(f"  {key}: {len(items)}")
+    return data
+
+
+# ---------------------------------------------------------------------------
 # Dispatch table -- convenience for calling any scraper by name
 # ---------------------------------------------------------------------------
 
@@ -2031,8 +2723,15 @@ SCRAPERS = {
     'miscellanies': scraper_miscellanies,
     'memoirs_scriblerus': scraper_memoirs_scriblerus,
     'elwin_popeworks': scraper_elwin_popeworks,
+    'elwin_later_poems': scraper_elwin_later_poems,
+    'warburton_eoc': scraper_warburton_eoc,
+    'warburton_eom': scraper_warburton_eom,
     'three_hours': scraper_three_hours,
     'tale_of_a_tub': scraper_tale_of_a_tub,
     'beggars_opera': scraper_beggars_opera,
     'gulliver': scraper_gulliver,
+    'dunciad_book4': scraper_dunciad_book4,
+    'dunciad_1743_paratext': scraper_dunciad_1743_paratext,
+    'essay_on_man_1751': scraper_essay_on_man_1751,
+    'pope_iliad': scraper_pope_iliad,
 }

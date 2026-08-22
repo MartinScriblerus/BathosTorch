@@ -1,0 +1,19 @@
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  experimental: {
+    // Default rewrite proxy timeout is 30s; sound search can exceed that
+    // while the backend is scoring candidates.
+    proxyTimeout: 120_000,
+  },
+  async rewrites() {
+    return [
+      {
+        source: "/api-backend/:path*",
+        destination: "http://127.0.0.1:8000/:path*",
+      },
+    ];
+  },
+};
+
+export default nextConfig;

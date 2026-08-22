@@ -12,14 +12,13 @@ import os
 import time
 
 from contextlib import asynccontextmanager
-import ml
 
 models.Base.metadata.create_all(bind=engine)  # no-op since tables already exist
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    ml.load_model()   # warms the model into memory before serving any requests
+    # Do not warm MiniLM here — it holds ~1GB+ RSS. Sense search lazy-loads via ml.load_model().
     yield
 
 
@@ -31,11 +30,6 @@ class PromptRequest(BaseModel):
     prompt: str
 
 from fastapi.middleware.cors import CORSMiddleware
-
-from sentence_transformers import SentenceTransformer
-import torch
-
-model = SentenceTransformer("all-MiniLM-L6-v2")  # loads once at startup
 
 class UserOut(BaseModel):
     id: int
@@ -51,7 +45,11 @@ class PostsOut(BaseModel):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -98,6 +96,7 @@ def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)):
 
 @app.post("/posts", status_code=201, response_model=PostsOut)
 def create_post(payload: schemas.PostCreate, db: Session = Depends(get_db)):
+    import ml
     # optional but good practice: make sure the author actually exists
     author = db.query(models.User).filter(models.User.id == payload.author_id).first()
     if not author:
@@ -112,6 +111,7 @@ def create_post(payload: schemas.PostCreate, db: Session = Depends(get_db)):
 
 @app.post("/posts/{post_id}/similar")
 def find_similar(post_id: int, db: Session = Depends(get_db)):
+    import ml
     start = time.perf_counter()
     posts = db.query(models.Post).all()
 
@@ -166,8 +166,11 @@ class ScriblerusSearchRequest(BaseModel):
     query: str
     sources: list[str] | None = None
     categories: list[str] | None = None
+    works: list[str] | None = None
     limit: int = 20
     include_vectors: bool = False
+    relation: str = "similar"  # similar | opposite | orthogonal
+    max_syllables: int | None = None
 
 
 @app.post("/scriblerus/search")
@@ -192,8 +195,11 @@ def search_scriblerus(
         query=req.query,
         sources=req.sources,
         categories=req.categories,
+        works=req.works,
         limit=req.limit,
-        include_vectors=req.include_vectors
+        include_vectors=req.include_vectors,
+        relation=req.relation,
+        max_syllables=req.max_syllables,
     )
     return {
         "query": req.query,
@@ -258,7 +264,9 @@ class SoundSearchRequest(BaseModel):
     query: str
     sources: list[str] | None = None
     categories: list[str] | None = None
+    works: list[str] | None = None
     limit: int = 20
+    relation: str = "similar"  # similar | opposite | orthogonal
     meter_filter: str | None = None  # 'iambic', 'trochaic', 'anapestic', 'dactylic'
     min_syllables: int | None = None
     max_syllables: int | None = None
@@ -271,102 +279,203 @@ def search_by_sound(
 ):
     """
     Search for lines with similar phonetic/prosodic patterns.
-    
-    Uses 155-dim phonetic vectors encoding:
-    - Stress patterns (iambic, trochaic, etc.)
-    - Vowel distribution (assonance)
-    - Full phoneme sequences
-    - Alliteration scores
-    
-    Example request:
-    {
-        "query": "To err is human, to forgive divine",
-        "meter_filter": "iambic",
-        "min_syllables": 8,
-        "max_syllables": 12,
-        "limit": 10
-    }
-    
-    Returns lines that *sound similar* to the query, ranked by phonetic similarity.
+
+    Ranks by a composite phonetic score (stress contour, phoneme inventory,
+    onset/alliteration cascades, vowels, rhyme, syllable proximity) — not
+    raw cosine on the stored 155-d prosody blob.
     """
+    import literary_works
     import prosody_analyzer
-    import torch
-    import torch.nn.functional as F
-    
-    # Compute query prosody vector
-    query_analysis = prosody_analyzer.analyze_prosody(req.query, include_phoneme_sequence=True)
-    query_vector = torch.tensor(query_analysis['prosody_vector'], dtype=torch.float32)
-    
-    # Build SQL to get all rows with prosody vectors
-    from sqlalchemy import text, union_all, select, literal_column
-    from db import (
-        PoemNodeRow, PlayNodeRow, ShortGeneralNodeRow, 
-        ChapterProseNodeRow, engine
+    from sqlalchemy import text as sql_text
+
+    query_analysis = prosody_analyzer.analyze_prosody(req.query, include_phoneme_sequence=False)
+    # Default: keep candidates near the query's length. Meter stays in the scorer.
+    q_syl = int(query_analysis.get('syllable_count') or 0)
+    max_syllables = req.max_syllables if req.max_syllables is not None else (q_syl + 2 if q_syl else None)
+    min_syllables = req.min_syllables if req.min_syllables is not None else (
+        max(1, q_syl - 2) if q_syl >= 4 else None
     )
-    
-    # Union across all tables with prosody vectors
+    candidate_pool = max(req.limit * 10, 200)
+    # Hard cap scoring work — full-corpus phonetic re-analysis overheats 8GB machines.
+    MAX_SCORE = 2500
+
+    # Verse first; prose tables are larger and usually less useful for sound.
     tables = [
-        (PoemNodeRow, 'line'),
-        (PlayNodeRow, 'line'),
-        (ShortGeneralNodeRow, 'text'),
-        (ChapterProseNodeRow, 'text'),
+        ('poem_nodes', 'line'),
+        ('play_nodes', 'line'),
+        ('short_general_nodes', 'text'),
+        ('chapter_prose_nodes', 'text'),
     ]
-    
-    all_results = []
-    
-    for table_class, text_field in tables:
-        query_obj = db.query(
-            table_class.id,
-            table_class.source,
-            table_class.category,
-            getattr(table_class, text_field).label('text'),
-            table_class.prosody_vector,
-            table_class.meter,
-            table_class.syllable_count,
-            table_class.stress_notation
-        ).filter(
-            table_class.prosody_vector.isnot(None)
-        )
-        
-        # Apply filters
-        if req.sources:
-            query_obj = query_obj.filter(table_class.source.in_(req.sources))
-        if req.categories:
-            query_obj = query_obj.filter(table_class.category.in_(req.categories))
-        if req.meter_filter:
-            query_obj = query_obj.filter(table_class.meter == req.meter_filter)
-        if req.min_syllables:
-            query_obj = query_obj.filter(table_class.syllable_count >= req.min_syllables)
-        if req.max_syllables:
-            query_obj = query_obj.filter(table_class.syllable_count <= req.max_syllables)
-        
-        all_results.extend(query_obj.all())
-    
-    # Compute phonetic similarity for each result
+
     scored_results = []
-    for row in all_results:
-        if row.prosody_vector and len(row.prosody_vector) > 0:
-            row_vector = torch.tensor(row.prosody_vector, dtype=torch.float32)
-            
-            # Cosine similarity
-            similarity = F.cosine_similarity(
-                query_vector.unsqueeze(0),
-                row_vector.unsqueeze(0)
-            ).item()
-            
-            scored_results.append({
-                'id': row.id,
-                'source': row.source,
-                'category': row.category,
-                'text': row.text,
-                'similarity': float(similarity),
-                'meter': row.meter,
-                'syllable_count': row.syllable_count,
-                'stress_notation': row.stress_notation,
-            })
-    
-    # Sort by similarity
-    scored_results.sort(key=lambda x: x['similarity'], reverse=True)
+    seen_keys = set()
+    BATCH = 512
+    scored_count = 0
+
+    def _score_candidate(text_content, row_map, table_name):
+        phonetic = prosody_analyzer.windowed_phonetic_similarity(
+            query_analysis,
+            text_content,
+            candidate_stress_notation=row_map.get('stress_notation') if hasattr(row_map, 'get') else row_map['stress_notation'],
+            candidate_syllables=row_map.get('syllable_count') if hasattr(row_map, 'get') else row_map['syllable_count'],
+            candidate_meter=row_map.get('meter') if hasattr(row_map, 'get') else row_map['meter'],
+        )
+        lexical = scriblerus_search.lexical_match_score(req.query, text_content)
+        name_echo = prosody_analyzer.name_echo_score(req.query, text_content)
+        score = scriblerus_search.blend_sound_score(phonetic, lexical, name_echo)
+        return score, phonetic, lexical, name_echo
+
+    named_query = scriblerus_search.query_has_distinctive_names(req.query)
+
+    # Always include rows that literally contain the query's names (Ebn-Hai Paw-Waw, etc.)
+    for hit in scriblerus_search.fetch_lexical_hits(
+        db, req.query, req.sources, req.works, req.categories
+    ):
+        score, phonetic, lexical, name_echo = _score_candidate(hit['text'], hit, hit['table'])
+        if lexical < 0.5 and name_echo < 0.55:
+            continue
+        key = (hit['table'], hit['id'])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        scored_count += 1
+        scored_results.append({
+            'table': hit['table'],
+            'id': hit['id'],
+            'source': hit['source'],
+            'category': hit['category'],
+            'text': hit['text'],
+            'similarity': score,
+            'meter': hit.get('meter'),
+            'syllable_count': hit.get('syllable_count'),
+            'stress_notation': hit['stress_notation'],
+            '_phonetic': phonetic,
+            '_lexical': lexical,
+            '_name_echo': name_echo,
+        })
+
+    for table_name, text_field in tables:
+        if scored_count >= MAX_SCORE:
+            break
+
+        filters = [f"{text_field} IS NOT NULL"]
+        params: dict = {}
+
+        scope_clause, scope_params = literary_works.build_scope_filter(req.sources, req.works)
+        if scope_clause:
+            filters.append(scope_clause)
+            params.update(scope_params)
+        elif req.categories:
+            filters.append("category = ANY(:categories)")
+            params["categories"] = req.categories
+        if req.meter_filter:
+            filters.append("meter = :meter")
+            params["meter"] = req.meter_filter
+        if min_syllables:
+            filters.append("(syllable_count IS NULL OR syllable_count >= :min_syl)")
+            params["min_syl"] = min_syllables
+        if max_syllables:
+            filters.append("(syllable_count IS NULL OR syllable_count <= :max_syl)")
+            params["max_syl"] = max_syllables
+
+        where_clause = " AND ".join(filters)
+        offset = 0
+
+        while scored_count < MAX_SCORE:
+            batch_params = {**params, "lim": BATCH, "off": offset}
+            query_sql = f"""
+                SELECT id, source, category, {text_field} AS text,
+                       meter, syllable_count, stress_notation
+                FROM {table_name}
+                WHERE {where_clause}
+                ORDER BY id
+                LIMIT :lim OFFSET :off
+            """
+            rows = db.execute(sql_text(query_sql), batch_params).fetchall()
+            if not rows:
+                break
+
+            for row in rows:
+                if scored_count >= MAX_SCORE:
+                    break
+                row_map = row._mapping
+                category = row_map['category'] or ""
+                if scriblerus_search.is_excluded_sense_category(category):
+                    continue
+
+                text_content = scriblerus_search.clean_display_text(row_map['text'] or "")
+                if not scriblerus_search.is_searchable_sound_text(text_content):
+                    continue
+
+                key = (table_name, row_map['id'])
+                if key in seen_keys:
+                    continue
+                score, phonetic, lexical, name_echo = _score_candidate(text_content, row_map, table_name)
+                if phonetic < 0.55 and lexical < 0.5 and name_echo < 0.55:
+                    continue
+                seen_keys.add(key)
+                scored_count += 1
+                scored_results.append({
+                    'table': table_name,
+                    'id': row_map['id'],
+                    'source': row_map['source'],
+                    'category': row_map['category'],
+                    'text': text_content,
+                    'similarity': score,
+                    'meter': row_map['meter'],
+                    'syllable_count': row_map['syllable_count'],
+                    'stress_notation': row_map['stress_notation'],
+                    '_phonetic': phonetic,
+                    '_lexical': lexical,
+                    '_name_echo': name_echo,
+                })
+
+            offset += len(rows)
+            if len(rows) < BATCH:
+                break
+
+        if len(scored_results) > candidate_pool * 4:
+            scored_results = scriblerus_search.rank_by_relation(
+                scored_results, (req.relation or "similar").lower(), candidate_pool * 2
+            )
+
+    total_candidates = len(scored_results)
+    relation = (req.relation or "similar").lower()
+    has_name_hits = any((r.get("_lexical") or 0) >= 0.5 for r in scored_results)
+    scored_results = [
+        r for r in scored_results
+        if scriblerus_search.sound_hit_is_relevant(
+            r.get("_phonetic") or 0,
+            r.get("_lexical") or 0,
+            name_echo=r.get("_name_echo") or 0,
+            named_query=named_query,
+            has_name_hits=has_name_hits,
+        )
+    ]
+    ranked = scriblerus_search.rank_by_relation(scored_results, relation, candidate_pool)
+    # Keep name mentions and name-echoes; trim only generic phonetic tails.
+    if ranked and relation == "similar":
+        name_or_echo = [
+            r for r in ranked
+            if (r.get("_lexical") or 0) >= 0.5 or (r.get("_name_echo") or 0) >= 0.55
+        ]
+        others = [r for r in ranked if r not in name_or_echo]
+        if others:
+            best_other = others[0].get("similarity", 0) or 0
+            floor = max(0.55, best_other - 0.12)
+            others = [r for r in others if (r.get("similarity") or 0) >= floor]
+        ranked = name_or_echo + others
+        ranked.sort(key=lambda x: x.get("similarity", 0), reverse=True)
+    for r in ranked:
+        r.pop("_phonetic", None)
+        r.pop("_lexical", None)
+        r.pop("_name_echo", None)
+    clustered = scriblerus_search.cluster_overlapping_results(
+        scriblerus_search.dedupe_results(ranked)
+    )
+    final_results = scriblerus_search.enrich_results_with_sentence_context(
+        db, clustered[:req.limit]
+    )
     
     return {
         "query": req.query,
@@ -375,7 +484,7 @@ def search_by_sound(
             "syllables": query_analysis['syllable_count'],
             "stress": query_analysis['stress_notation'],
         },
-        "results": scored_results[:req.limit],
-        "count": len(scored_results[:req.limit]),
-        "total_candidates": len(scored_results)
+        "results": final_results,
+        "count": len(final_results),
+        "total_candidates": total_candidates
     }

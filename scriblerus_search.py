@@ -8,35 +8,87 @@ Provides semantic search across all scraped 18th century texts with:
 - Raw vector access for advanced analysis
 """
 
+from difflib import SequenceMatcher
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-import torch
-from sentence_transformers import SentenceTransformer
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, TYPE_CHECKING
 import json
+import re
 
-# Use the same model as posts for consistency
-_model: SentenceTransformer | None = None
-_embedding_cache: dict[str, torch.Tensor] = {}
+from text_clean import clean_display_text, is_apparatus_line
+
+if TYPE_CHECKING:
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+# Prefer sharing ml.py's singleton so we don't load MiniLM twice.
+_model = None
+_embedding_cache: dict[str, Any] = {}
+# Cap in-memory caches so repeated searches can't grow without bound.
+_MAX_EMBEDDING_CACHE = 512
+# Process DB vectors in chunks instead of materializing the whole corpus.
+_VECTOR_BATCH = 1024
+
+TABLES_WITH_SYLLABLES = {
+    "poem_nodes",
+    "play_nodes",
+    "short_general_nodes",
+    "chapter_prose_nodes",
+}
+
+# Later editors (Elwin, Buckley) are not the Scriblerus text. Warburton
+# stays: Pope named him literary executor. 1743 Dunciad paratext (Cleland,
+# Scriblerus, Aristarchus, appendices) may be relevant to Sense. Indices
+# and the 1729 Variorum sentence-rubble are not.
+EXCLUDED_SENSE_CATEGORIES = (
+    "threebk_dunciad.dunciad_index",
+    "threebk_dunciad.dunciad_essays_",
+    "threebk_dunciad.dunciad_appendices",
+    "fourbk_dunciad.index_",
+    "_elwin_",
+    "elwin_preface",
+    "elwin_intro",
+    "_contents",
+)
+
+MIN_SENSE_WORDS = 5
+MIN_SENSE_CHARS = 40
+MIN_SOUND_WORDS = 2
+MIN_SOUND_CHARS = 4
+MIN_SENSE_SIMILARITY = 0.35
+# Result-result overlap: catches near-duplicate lines across editions/sources.
+TEXT_OVERLAP_THRESHOLD = 0.82
+# Cluster only a ranked pool so we never do O(n²) on the full corpus.
+CLUSTER_POOL = 80
 
 
 def load_model():
     global _model
     if _model is None:
-        _model = SentenceTransformer("all-MiniLM-L6-v2")
+        try:
+            import ml
+            _model = ml.load_model()
+        except Exception:
+            from sentence_transformers import SentenceTransformer
+            _model = SentenceTransformer("all-MiniLM-L6-v2")
     return _model
 
 
-def embed_text(text: str) -> torch.Tensor:
-    """Generate embedding for a text string."""
+def embed_text(text: str):
+    """Generate embedding for a text string (always on CPU for DB vector compare)."""
+    import torch
     model = load_model()
     with torch.no_grad():
-        return model.encode([text], convert_to_tensor=True)[0]
+        vec = model.encode([text], convert_to_tensor=True)[0]
+    return vec.detach().cpu()
 
 
-def get_cached_embedding(cache_key: str, text: str) -> torch.Tensor:
-    """Get or compute embedding with caching."""
+def get_cached_embedding(cache_key: str, text: str):
+    """Get or compute embedding with a bounded cache."""
     if cache_key not in _embedding_cache:
+        if len(_embedding_cache) >= _MAX_EMBEDDING_CACHE:
+            # Drop an arbitrary older entry (dict preserves insertion order).
+            _embedding_cache.pop(next(iter(_embedding_cache)))
         _embedding_cache[cache_key] = embed_text(text)
     return _embedding_cache[cache_key]
 
@@ -44,6 +96,525 @@ def get_cached_embedding(cache_key: str, text: str) -> torch.Tensor:
 def clear_cache():
     """Clear embedding cache (useful after data changes)."""
     _embedding_cache.clear()
+
+
+def normalize_for_dedupe(text: str) -> str:
+    cleaned = clean_display_text(text).lower()
+    cleaned = re.sub(r"[^a-z0-9\s]", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep the highest-scoring copy of exactly identical lines."""
+    best: dict[str, Dict[str, Any]] = {}
+    for result in results:
+        key = normalize_for_dedupe(result.get("text") or "")
+        if not key:
+            continue
+        existing = best.get(key)
+        if existing is None or result.get("similarity", 0) > existing.get("similarity", 0):
+            best[key] = result
+    return list(best.values())
+
+
+def text_overlap_ratio(a: str, b: str) -> float:
+    na = normalize_for_dedupe(a)
+    nb = normalize_for_dedupe(b)
+    if not na or not nb:
+        return 0.0
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if shorter in longer and len(shorter) >= 20:
+        return len(shorter) / len(longer)
+    return SequenceMatcher(None, na, nb).ratio()
+
+
+def results_overlap(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    return text_overlap_ratio(a.get("text") or "", b.get("text") or "") >= TEXT_OVERLAP_THRESHOLD
+
+
+def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) -> str:
+    """
+    Truncate long prose so the snippet ends on sentence punctuation.
+    Stretches past soft_max to the next . ! ? … ; rather than cutting mid-clause.
+    """
+    t = (text or "").strip()
+    if not t or len(t) <= soft_max:
+        return t
+
+    window = t[:hard_max]
+    # Prefer first terminator at/after the soft limit (stretch forward).
+    match = re.search(r'[.!?…;]["\')\]]*', window[soft_max:])
+    if match:
+        return window[: soft_max + match.end()].rstrip()
+
+    # Else last terminator in the window (still a complete sentence if possible).
+    for i in range(len(window) - 1, max(soft_max // 2, 0), -1):
+        if window[i] in ".!?…;":
+            end = i + 1
+            while end < len(window) and window[end] in "\"')]":
+                end += 1
+            return window[:end].rstrip()
+
+    return window.rstrip()
+
+
+_SENTENCE_END_RE = re.compile(r'[.!?…;]["\')\]]*\s*$')
+
+
+TABLE_TEXT_FIELDS = {
+    "poem_nodes": "line",
+    "play_nodes": "line",
+    "short_general_nodes": "text",
+    "chapter_prose_nodes": "text",
+}
+
+
+def ends_with_sentence_punct(text: str) -> bool:
+    return bool(_SENTENCE_END_RE.search((text or "").strip()))
+
+
+def expand_to_period(
+    db: Session,
+    table: str,
+    row_id: int,
+    source: str,
+    category: Optional[str],
+    seed_text: str,
+    max_extra_lines: int = 8,
+    max_chars: int = 720,
+) -> str:
+    """
+    Grow a short verse/prose hit forward through following rows in the same
+    source (+ category) until the snippet ends on . ! ? … or ;
+    Caps extra lines and total length so OCR prose without periods cannot
+    dump a whole scene into the result card.
+    """
+    seed = clean_display_text(seed_text)
+    if not seed or ends_with_sentence_punct(seed):
+        return seed
+
+    text_field = TABLE_TEXT_FIELDS.get(table)
+    if not text_field:
+        return seed
+
+    params: Dict[str, Any] = {
+        "source": source,
+        "id": row_id,
+        "lim": max_extra_lines,
+    }
+    filters = ["source = :source", "id > :id", f"{text_field} IS NOT NULL"]
+    if category is not None:
+        filters.append("category = :category")
+        params["category"] = category
+
+    sql = f"""
+        SELECT id, {text_field} AS text
+        FROM {table}
+        WHERE {' AND '.join(filters)}
+        ORDER BY id ASC
+        LIMIT :lim
+    """
+    parts = [seed]
+    try:
+        rows = db.execute(text(sql), params).fetchall()
+    except Exception:
+        return seed
+
+    for row in rows:
+        nxt = clean_display_text(row._mapping["text"] or "")
+        if not nxt:
+            continue
+        parts.append(nxt)
+        joined = "\n".join(parts)
+        if ends_with_sentence_punct(nxt) or len(joined) >= max_chars:
+            break
+
+    return "\n".join(parts)
+
+
+def enrich_results_with_sentence_context(
+    db: Session,
+    results: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Attach match_text and expand text through the next period for display."""
+    enriched: List[Dict[str, Any]] = []
+    for result in results:
+        item = dict(result)
+        seed = item.get("text") or ""
+        item["match_text"] = seed
+        table = item.get("table") or ""
+        row_id = item.get("id")
+        source = item.get("source") or ""
+        if table and row_id is not None and source:
+            expanded = expand_to_period(
+                db,
+                table,
+                int(row_id),
+                source,
+                item.get("category"),
+                seed,
+            )
+            item["text"] = expanded
+            item["full_text"] = expanded
+        variants = []
+        for variant in item.get("variants") or []:
+            v = dict(variant)
+            v_seed = v.get("text") or ""
+            v["match_text"] = v_seed
+            v_table = v.get("table") or table
+            v_id = v.get("id")
+            v_source = v.get("source") or source
+            if v_table and v_id is not None and v_source:
+                v_expanded = expand_to_period(
+                    db,
+                    v_table,
+                    int(v_id),
+                    v_source,
+                    v.get("category") or item.get("category"),
+                    v_seed,
+                )
+                v["text"] = v_expanded
+                v["full_text"] = v_expanded
+            variants.append(v)
+        item["variants"] = variants
+        enriched.append(item)
+    return enriched
+
+
+def _variant_from_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": result["id"],
+        "table": result.get("table"),
+        "source": result.get("source"),
+        "category": result.get("category"),
+        "text": result.get("text"),
+        "match_text": result.get("match_text"),
+        "similarity": result.get("similarity"),
+    }
+
+
+def cluster_overlapping_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Group near-duplicate answer lines under one primary hit.
+    Uses fuzzy text match and embedding similarity between results.
+    """
+    sorted_results = sorted(results, key=lambda x: x.get("similarity", 0), reverse=True)
+    clusters: List[Dict[str, Any]] = []
+
+    for result in sorted_results:
+        merged = False
+        for cluster in clusters:
+            if results_overlap(result, cluster):
+                cluster.setdefault("variants", []).append(_variant_from_result(result))
+                merged = True
+                break
+        if not merged:
+            primary = dict(result)
+            primary["variants"] = []
+            clusters.append(primary)
+
+    return clusters
+
+
+def finalize_results(results: List[Dict[str, Any]], include_vectors: bool = False) -> List[Dict[str, Any]]:
+    finalized: List[Dict[str, Any]] = []
+    for result in results:
+        item = {k: v for k, v in result.items() if k != "_embedding"}
+        if not include_vectors:
+            item.pop("embedding", None)
+        variants = item.get("variants") or []
+        item["variants"] = [
+            {k: v for k, v in variant.items() if k != "_embedding"}
+            for variant in variants
+        ]
+        finalized.append(item)
+    return finalized
+
+
+def cheap_syllable_count(text: str) -> int:
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    if not words:
+        return 0
+    return sum(max(1, len(re.findall(r"[aeiouy]+", word))) for word in words)
+
+
+def is_excluded_sense_category(category: str) -> bool:
+    cat = (category or "").lower()
+    return any(marker in cat for marker in EXCLUDED_SENSE_CATEGORIES)
+
+
+def is_searchable_sense_text(text: str) -> bool:
+    cleaned = clean_display_text(text)
+    if is_apparatus_line(cleaned):
+        return False
+    if len(cleaned) < MIN_SENSE_CHARS:
+        return False
+    words = re.findall(r"[a-zA-Z']+", cleaned)
+    return len(words) >= MIN_SENSE_WORDS
+
+
+def is_searchable_sound_text(text: str) -> bool:
+    cleaned = clean_display_text(text)
+    if is_apparatus_line(cleaned):
+        return False
+    if len(cleaned) < MIN_SOUND_CHARS:
+        return False
+    words = re.findall(r"[a-zA-Z']+", cleaned)
+    if len(words) < MIN_SOUND_WORDS:
+        return False
+    # Drop ALL-CAPS titles / section headers (not spoken verse)
+    letters = re.sub(r'[^A-Za-z]', '', cleaned)
+    if len(letters) >= 8 and letters.isupper():
+        return False
+    # Drop page/line citation crumbs
+    if re.fullmatch(r"p\.\s*\d+\.?", cleaned.strip(), flags=re.IGNORECASE):
+        return False
+    if re.fullmatch(r"\[\d{1,4}\]", cleaned.strip()):
+        return False
+    return True
+
+
+_LEXICAL_STOP = {
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for",
+    "by", "with", "from", "as", "is", "are", "was", "were", "be", "been", "that",
+    "this", "his", "her", "its", "their", "our", "my", "your", "not", "no", "nor",
+    "so", "if", "then", "than", "too", "very", "can", "may", "will", "shall",
+    "do", "did", "does", "have", "has", "had", "who", "whom", "which", "what",
+    "when", "where", "how", "all", "any", "each", "few", "more", "most", "other",
+    "some", "such", "into", "over", "after", "before", "between", "through",
+}
+
+
+def _query_chunks(query: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[a-z0-9]+", (query or "").lower())
+
+
+def _token_is_name_like(token: str) -> bool:
+    if not token or token in _LEXICAL_STOP:
+        return False
+    if "-" in token:
+        return True
+    if len(token) >= 5:
+        return True
+    return False
+
+
+def name_spans_from_query(query: str) -> List[str]:
+    """
+    Name-boundary policy (we do not guess from phonetics alone):
+
+    1. If the typed query is short and every chunk is name-like, the whole
+       query is one name. Hyphen and space are the same, so
+       "Ebn-Hai Paw-Waw" == "Ebn-Hai-Paw-Waw".
+    2. Otherwise keep hyphenated compounds as spans, not "hai"/"paw" crumbs.
+    3. Quoted text (later) or corpus-attested forms can tighten this; until
+       then the typed line is the authority.
+    """
+    chunks = _query_chunks(query)
+    if not chunks:
+        return []
+    if 1 <= len(chunks) <= 6 and all(_token_is_name_like(c) for c in chunks):
+        parts: List[str] = []
+        for chunk in chunks:
+            parts.extend(p for p in chunk.split("-") if p)
+        return ["-".join(parts)]
+    return [c for c in chunks if "-" in c or (len(c) >= 5 and c not in _LEXICAL_STOP)]
+
+
+def distinctive_query_tokens(query: str) -> List[str]:
+    """Name spans first, then their 2-part compounds — not bare 3-letter crumbs."""
+    tokens: List[str] = []
+    for span in name_spans_from_query(query):
+        tokens.append(span)
+        parts = [p for p in span.split("-") if p]
+        if len(parts) >= 4:
+            for i in range(len(parts) - 1):
+                tokens.append(f"{parts[i]}-{parts[i + 1]}")
+        elif len(parts) == 2:
+            tokens.append(span)
+    seen = set()
+    out = []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def lexical_search_patterns(query: str) -> List[str]:
+    """ILIKE patterns for a whole name and its compounds, not 'hai'/'hair'."""
+    patterns: List[str] = []
+    for token in distinctive_query_tokens(query):
+        patterns.append(token)
+        patterns.append(token.replace("-", " "))
+        compact = token.replace("-", "")
+        if len(compact) >= 6:
+            patterns.append(compact)
+    seen = set()
+    out = []
+    for p in patterns:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def lexical_match_score(query: str, text: str) -> float:
+    """
+    1.0 if the whole name span is present (hyphen/space/compact).
+    Partial compound overlap is weaker so 'Paw-Waw' alone is not the full name.
+    """
+    spans = name_spans_from_query(query)
+    if not spans:
+        return 0.0
+    hay = clean_display_text(text).lower()
+    hay_compact = re.sub(r"[^a-z0-9]", "", hay)
+    hay_folded = re.sub(r"[\s\-]+", "-", hay)
+
+    best = 0.0
+    for span in spans:
+        compact = span.replace("-", "")
+        spaced = span.replace("-", " ")
+        if span in hay_folded or span in hay or spaced in hay or (
+            len(compact) >= 6 and compact in hay_compact
+        ):
+            best = max(best, 1.0)
+            continue
+        parts = [p for p in span.split("-") if p]
+        if len(parts) >= 2:
+            hit_compounds = 0
+            compounds = [f"{parts[i]}-{parts[i + 1]}" for i in range(len(parts) - 1)]
+            for comp in compounds:
+                if comp in hay_folded or comp.replace("-", " ") in hay or comp.replace("-", "") in hay_compact:
+                    hit_compounds += 1
+            if compounds:
+                best = max(best, 0.45 * (hit_compounds / len(compounds)))
+    return float(min(1.0, best))
+
+
+def blend_sound_score(phonetic: float, lexical: float, name_echo: float = 0.0) -> float:
+    """Exact names and satiric name-echoes outrank generic phone overlap."""
+    if lexical >= 0.5:
+        return max(phonetic, name_echo, 0.72 + 0.28 * lexical)
+    if name_echo >= 0.55:
+        return max(phonetic, 0.58 + 0.36 * name_echo)
+    return phonetic
+
+
+def query_has_distinctive_names(query: str) -> bool:
+    """True when the query is (or contains) a name span, not ordinary verse."""
+    return bool(name_spans_from_query(query))
+
+
+def sound_hit_is_relevant(
+    phonetic: float,
+    lexical: float,
+    *,
+    name_echo: float = 0.0,
+    named_query: bool = False,
+    has_name_hits: bool = False,
+) -> bool:
+    """
+    Relevant if the line names the query, echoes its name-sound, or
+    (for ordinary queries) has a real phonetic match.
+
+    When the query is a distinctive name and those passages exist,
+    generic phone-overlap without a name echo is not relevant.
+    """
+    if lexical >= 0.5 or name_echo >= 0.55:
+        return True
+    if named_query and has_name_hits:
+        return False
+    return phonetic >= 0.55
+
+
+SOUND_TEXT_TABLES = [
+    ("poem_nodes", "line"),
+    ("play_nodes", "line"),
+    ("short_general_nodes", "text"),
+    ("chapter_prose_nodes", "text"),
+]
+
+
+def fetch_lexical_hits(
+    db: Session,
+    query: str,
+    sources: Optional[List[str]] = None,
+    works: Optional[List[str]] = None,
+    categories: Optional[List[str]] = None,
+    limit_per_table: int = 80,
+) -> List[Dict[str, Any]]:
+    """Pull rows that actually contain the query's distinctive names/tokens."""
+    import literary_works
+
+    patterns = lexical_search_patterns(query)
+    if not patterns:
+        return []
+
+    hits: List[Dict[str, Any]] = []
+    for table_name, text_field in SOUND_TEXT_TABLES:
+        filters = [f"{text_field} IS NOT NULL"]
+        params: Dict[str, Any] = {}
+        like_clauses = []
+        for i, pat in enumerate(patterns):
+            key = f"p{i}"
+            like_clauses.append(f"CAST({text_field} AS TEXT) ILIKE :{key}")
+            params[key] = f"%{pat}%"
+        filters.append("(" + " OR ".join(like_clauses) + ")")
+
+        scope_clause, scope_params = literary_works.build_scope_filter(sources, works)
+        if scope_clause:
+            filters.append(scope_clause)
+            params.update(scope_params)
+        elif categories:
+            filters.append("category = ANY(:categories)")
+            params["categories"] = categories
+
+        sql = f"""
+            SELECT id, source, category, {text_field} AS text,
+                   meter, syllable_count, stress_notation
+            FROM {table_name}
+            WHERE {" AND ".join(filters)}
+            LIMIT :lim
+        """
+        params["lim"] = limit_per_table
+        try:
+            rows = db.execute(text(sql), params).fetchall()
+        except Exception:
+            continue
+        for row in rows:
+            row_map = row._mapping
+            text_content = clean_display_text(row_map["text"] or "")
+            if not text_content:
+                continue
+            hits.append({
+                "table": table_name,
+                "id": row_map["id"],
+                "source": row_map["source"],
+                "category": row_map["category"],
+                "text": text_content,
+                "meter": row_map["meter"] if "meter" in row_map else None,
+                "syllable_count": row_map["syllable_count"] if "syllable_count" in row_map else None,
+                "stress_notation": row_map["stress_notation"] if "stress_notation" in row_map else None,
+            })
+    return hits
+
+
+def rank_by_relation(
+    results: List[Dict[str, Any]],
+    relation: str = "similar",
+    limit: int = 20,
+    score_key: str = "similarity",
+) -> List[Dict[str, Any]]:
+    """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0)."""
+    rel = (relation or "similar").lower()
+    if rel == "opposite":
+        results.sort(key=lambda x: x[score_key])
+    elif rel == "orthogonal":
+        results.sort(key=lambda x: abs(x[score_key]))
+    else:
+        results.sort(key=lambda x: x[score_key], reverse=True)
+    return results[:limit]
 
 
 def extract_text_from_row(row_dict: Dict) -> str:
@@ -67,8 +638,11 @@ def search_literature(
     query: str,
     sources: Optional[List[str]] = None,
     categories: Optional[List[str]] = None,
+    works: Optional[List[str]] = None,
     limit: int = 20,
-    include_vectors: bool = False
+    include_vectors: bool = False,
+    relation: str = "similar",
+    max_syllables: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Semantic search across all Scriblerus literature tables.
@@ -77,88 +651,173 @@ def search_literature(
         db: Database session
         query: Search query text
         sources: Optional list of source names to filter (e.g., ['gulliver', 'dunciad'])
-        categories: Optional list of categories to filter
+        categories: Optional list of categories to filter (legacy)
+        works: Optional literary work ids (refines within a collection)
         limit: Maximum number of results
         include_vectors: Whether to include raw embedding vectors in results
+        relation: similar | opposite | orthogonal
+        max_syllables: optional explicit cap (sound-style); not inferred from query
     
     Returns:
-        List of search results with similarity scores, sorted by relevance
+        List of search results with similarity scores, ranked by relation
     """
-    # Get query embedding
+    import literary_works
+
     query_embedding = embed_text(query)
+    candidate_cap = max(limit * 4, CLUSTER_POOL)
     
-    # Union query across all tables
+    # Each table with its text column and whether it's JSONB
     tables = [
-        'poem_nodes',
-        'poem_annotation_nodes',
-        'play_nodes',
-        'general_nodes',
-        'short_general_nodes',
-        'chapter_prose_nodes',
-        'misc_rows'
+        ('poem_nodes',            'line', False),
+        ('poem_annotation_nodes', 'text', False),
+        ('play_nodes',            'line', False),
+        ('general_nodes',         'text', True),
+        ('short_general_nodes',   'text', False),
+        ('chapter_prose_nodes',   'text', False),
+        ('misc_rows',             'data', True),
     ]
     
     results = []
     
-    for table in tables:
-        # Build filter clauses
-        filters = []
-        if sources:
-            source_list = "', '".join(sources)
-            filters.append(f"source IN ('{source_list}')")
-        if categories:
-            cat_list = "', '".join(categories)
-            filters.append(f"category IN ('{cat_list}')")
+    for table, text_col, is_jsonb in tables:
+        filters = ["embedding IS NOT NULL"]
+        params: dict = {}
+        scope_clause, scope_params = literary_works.build_scope_filter(sources, works)
+        if scope_clause:
+            filters.append(scope_clause)
+            params.update(scope_params)
+        elif categories:
+            filters.append("category = ANY(:categories)")
+            params["categories"] = categories
+        has_syllables = table in TABLES_WITH_SYLLABLES
+        if max_syllables and has_syllables:
+            filters.append("syllable_count <= :max_syl")
+            params["max_syl"] = max_syllables
         
-        where_clause = " AND ".join(filters) if filters else "1=1"
-        
-        # Fetch rows from this table
-        query_sql = f"""
-            SELECT *
-            FROM {table}
-            WHERE {where_clause}
-            LIMIT 1000
-        """
-        
-        rows = db.execute(text(query_sql)).fetchall()
-        
-        for row in rows:
-            row_dict = dict(row._mapping)
-            text_content = extract_text_from_row(row_dict)
-            
-            if not text_content:
+        where_clause = " AND ".join(filters)
+        syllable_select = ", syllable_count" if has_syllables else ""
+        offset = 0
+
+        # Stream rows in batches so we never hold ~34k Python float arrays at once.
+        while True:
+            batch_params = {**params, "lim": _VECTOR_BATCH, "off": offset}
+            query_sql = f"""
+                SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
+                FROM {table}
+                WHERE {where_clause}
+                ORDER BY id
+                LIMIT :lim OFFSET :off
+            """
+            rows = db.execute(text(query_sql), batch_params).fetchall()
+            if not rows:
+                break
+
+            embeddings = []
+            kept_rows = []
+            for row in rows:
+                row_map = row._mapping
+                category = row_map['category'] or ""
+                if is_excluded_sense_category(category):
+                    continue
+
+                raw_text = row_map['txt']
+                text_content = clean_display_text(
+                    extract_text_from_row({'text': raw_text} if is_jsonb else {'line': raw_text})
+                )
+                if not is_searchable_sense_text(text_content):
+                    continue
+
+                syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)
+                if max_syllables and syllable_count and syllable_count > max_syllables:
+                    continue
+
+                emb = row_map['embedding']
+                if not emb:
+                    continue
+
+                embeddings.append(emb)
+                kept_rows.append((row_map, text_content, syllable_count, category))
+
+            if embeddings:
+                import torch
+                row_embeddings = torch.tensor(embeddings, dtype=torch.float32)
+                similarities = torch.nn.functional.cosine_similarity(
+                    query_embedding.unsqueeze(0), row_embeddings
+                )
+                sim_list = similarities.tolist()
+                del row_embeddings, similarities, embeddings
+
+                for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
+                    similarity = float(sim_list[i])
+                    lexical = lexical_match_score(query, text_content)
+                    if lexical >= 0.5:
+                        similarity = max(similarity, 0.5 + 0.5 * lexical)
+                    if (relation or "similar").lower() == "similar" and similarity < MIN_SENSE_SIMILARITY:
+                        continue
+
+                    result = {
+                        'table': table,
+                        'id': row_map['id'],
+                        'source': row_map['source'],
+                        'category': category,
+                        # Seed line/chunk; enrich expands through next period for display.
+                        'text': text_content,
+                        'full_text': text_content,
+                        'similarity': similarity,
+                        'syllable_count': syllable_count,
+                    }
+                    if include_vectors:
+                        result['embedding'] = row_map['embedding']
+                    results.append(result)
+
+            offset += len(rows)
+            if len(rows) < _VECTOR_BATCH:
+                break
+
+        # Trim early so results don't grow to the full corpus.
+        if len(results) > candidate_cap * 3:
+            results = rank_by_relation(results, relation, candidate_cap * 2)
+
+    # Names and rare tokens (Ebn-Hai Paw-Waw) often miss MiniLM; inject those rows.
+    if (relation or "similar").lower() == "similar":
+        seen = {(r.get("table"), r.get("id")) for r in results}
+        for hit in fetch_lexical_hits(db, query, sources, works, categories):
+            lex = lexical_match_score(query, hit["text"])
+            if lex < 0.5:
                 continue
-            
-            # Compute embedding and similarity
-            cache_key = f"{table}:{row_dict['id']}"
-            row_embedding = get_cached_embedding(cache_key, text_content)
-            similarity = torch.nn.functional.cosine_similarity(
-                query_embedding.unsqueeze(0),
-                row_embedding.unsqueeze(0)
-            ).item()
-            
-            result = {
-                'table': table,
-                'id': row_dict['id'],
-                'source': row_dict['source'],
-                'category': row_dict['category'],
-                'text': text_content[:500],  # Truncate for display
-                'full_text': text_content,
-                'similarity': float(similarity),
-                'metadata': {
-                    k: v for k, v in row_dict.items()
-                    if k not in ['id', 'source', 'category', 'text', 'line', 'data', 'inserted_at']
-                }
-            }
-            
-            if include_vectors:
-                result['embedding'] = row_embedding.tolist()
-            
-            results.append(result)
+            key = (hit["table"], hit["id"])
+            blended = 0.5 + 0.5 * lex
+            if key in seen:
+                for r in results:
+                    if (r.get("table"), r.get("id")) == key:
+                        r["similarity"] = max(r.get("similarity") or 0, blended)
+                        break
+            else:
+                seen.add(key)
+                results.append({
+                    "table": hit["table"],
+                    "id": hit["id"],
+                    "source": hit["source"],
+                    "category": hit["category"],
+                    "text": hit["text"],
+                    "full_text": hit["text"],
+                    "similarity": blended,
+                    "syllable_count": hit.get("syllable_count"),
+                })
+
+        # If this is a named query and those passages exist, drop embedding-only neighbors.
+        if query_has_distinctive_names(query) and any(
+            lexical_match_score(query, r.get("text") or "") >= 0.5 for r in results
+        ):
+            results = [
+                r for r in results
+                if lexical_match_score(query, r.get("text") or "") >= 0.5
+            ]
     
-    # Sort by similarity and return top results
-    results.sort(key=lambda x: x['similarity'], reverse=True)
-    return results[:limit]
+    ranked = rank_by_relation(dedupe_results(results), relation, max(limit * 4, CLUSTER_POOL))
+    clustered = cluster_overlapping_results(ranked)
+    enriched = enrich_results_with_sentence_context(db, clustered[:limit])
+    return finalize_results(enriched, include_vectors=include_vectors)
 
 
 def get_by_source_category(

@@ -19,6 +19,24 @@ __pycache__/
 venv/
 ENV/
 env/
+backups/*.dump
+
+# Fetched scrape caches — keep locally, do not commit.
+# ECCO snapshots already in git (dunciad, memoirs, miscellanies, pope_letters)
+# cannot be re-fetched from Michigan.
+html_sources/remote_*.html
+html_sources/dunciad_1743/
+html_sources/*.tmp
+html_sources/beggars_opera.html
+html_sources/dunciad_book4.html
+html_sources/elwin_popeworks.html
+html_sources/essay_on_man_index.html
+html_sources/gulliver.html
+html_sources/moral_essays.html
+html_sources/peri_bathous.html
+html_sources/pope_iliad.html
+html_sources/tale_of_a_tub.html
+html_sources/three_hours.html
 
 # Next.js and React specific
 node_modules/

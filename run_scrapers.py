@@ -1,143 +1,354 @@
 """
 Runner for scrapers.py.
 
-This does three things:
-1. Launches a headless browser (Playwright), navigates to each source
-   page, and collects the `div` elements each scraper function expects
-   as its `divs` argument.
-2. Runs the appropriate scraper against those divs.
-3. Pushes the resulting nodes into Postgres (via db.py).
+1. Load each source's HTML from html_sources/ (fetch+cache if missing).
+2. Select DOM nodes with BeautifulSoup (no Playwright).
+3. Run the scraper, sanity-check the result, then push to Postgres.
+4. Backfill missing MiniLM embeddings so Sense works without a second command.
+
+A failed source does not abort the rest. Re-run a subset:
+    python run_scrapers.py memoirs_scriblerus gulliver
 """
 
-import asyncio
-import nltk
-from playwright.async_api import async_playwright
+from __future__ import annotations
 
-import scrapers
-from db import push_scraper_output, clear_source
+import asyncio
+import traceback
+
+import nltk
 from nltk.tokenize import sent_tokenize
+
+import html_cache
+import scrapers
+from db import push_scraper_output, clear_source, clear_source_categories, _flatten
 
 from dotenv import load_dotenv
 load_dotenv()
 
-# Make sure the punkt tokenizer data is available before anything calls
-# sent_tokenize. This is a one-time download, cached afterward.
 try:
-    nltk.data.find('tokenizers/punkt')
+    nltk.data.find("tokenizers/punkt")
 except LookupError:
-    nltk.download('punkt')
+    nltk.download("punkt")
 try:
-    nltk.data.find('tokenizers/punkt_tab')
+    nltk.data.find("tokenizers/punkt_tab")
 except LookupError:
-    nltk.download('punkt_tab')
-
-peri_bathous_url='https://en.wikisource.org/wiki/The_Works_of_the_Rev._Jonathan_Swift/Volume_17/Martinus_Scriblerus,_or_the_Art_of_Sinking_In_Poetry'
-three_hours_url='https://www.gutenberg.org/cache/epub/37667/pg37667-images.html'
-moral_essays_url='https://www.gutenberg.org/cache/epub/2428/pg2428-images.html'
-iliad_odyssey_url='https://www.gutenberg.org/cache/epub/6130/pg6130-images.html'
-volume_one_url='https://www.gutenberg.org/cache/epub/32190/pg32190-images.html'
-tale_of_a_tub_url='https://www.gutenberg.org/cache/epub/4737/pg4737-images.html'
-beggars_opera_url='https://www.gutenberg.org/cache/epub/2421/pg2421-images.html'
-swift_miscellanies_url='https://www.gutenberg.org/cache/epub/623/pg623-images.html'
-elwin_popeworks_url='https://www.gutenberg.org/files/43271/43271-h/43271-h.htm'
-gulliver_url='https://www.gutenberg.org/files/829/829-h/829-h.htm'
-pope_letters_url='	https://quod.lib.umich.edu/e/ecco/004809116.0001.002?rgn=main;view=fulltext'
-memoirs_scriblerus_url='https://quod.lib.umich.edu/e/ecco/004809278.0001.000?rgn=main;view=fulltext'
-dunciad_url='https://quod.lib.umich.edu/e/ecco/004809160.0001.000?rgn=main;view=fulltext'
-miscellanies_url='https://quod.lib.umich.edu/e/ecco/004898469.0001.000?rgn=main;view=fulltext'
+    nltk.download("punkt_tab")
 
 
-# Each entry: scraper name -> (source URL, CSS selector for the divs
-# that scraper expects to iterate over).
+def _g(ebook_id: int) -> list[str]:
+    return html_cache.gutenberg_urls(ebook_id)
+
+
+# cache: filename under html_sources/
+# urls: tried in order if the cache is missing or looks like an error page
+# selectors: first CSS selector that matches wins
 SOURCES = {
-    # Gutenberg books - some use div.chapter, others use body > p depending on format
-    'volume_one':          {'url': volume_one_url, 'selector': 'body > p'},  # cache/epub format
-    'moral_essays':         {'url': moral_essays_url, 'selector': 'body > p'},  # cache/epub format
-    'elwin_popeworks':      {'url': elwin_popeworks_url, 'selector': 'body > p'},  # files format with body > p
-    'three_hours':          {'url': three_hours_url, 'selector': 'body > p'},  # cache/epub format
-    'tale_of_a_tub':        {'url': tale_of_a_tub_url, 'selector': 'body > p'},  # cache/epub format
-    'beggars_opera':        {'url': beggars_opera_url, 'selector': 'body > p'},  # cache/epub format
-    'gulliver':             {'url': gulliver_url, 'selector': 'div.chapter'},  # files format with div.chapter
-    
-    # Wikisource - use mw-parser-output p for content
-    'peri_bathous':         {'url': peri_bathous_url, 'selector': 'div.mw-parser-output p'},
-    
-    # TCP-ECCO - downloaded HTML files (Cloudflare blocks live scraping)
-    'dunciad':              {'url': 'file:///Users/matthewreilly/Documents/twilio-prax/html_sources/dunciad.html', 'selector': 'div.fullview-main'},
-    'pope_letters':         {'url': 'file:///Users/matthewreilly/Documents/twilio-prax/html_sources/pope_letters.html', 'selector': 'div.fullview-main'},
-    'miscellanies':         {'url': 'file:///Users/matthewreilly/Documents/twilio-prax/html_sources/miscellanies.html', 'selector': 'div.fullview-main'},
-    'memoirs_scriblerus':   {'url': 'file:///Users/matthewreilly/Documents/twilio-prax/html_sources/memoirs_scriblerus.html', 'selector': 'div.fullview-main'},
+    "volume_one": {
+        "cache": "volume_one.html",
+        "urls": _g(32190),
+        "selectors": [
+            "body > p, div.poem, h2, h3, h4",
+            "div.chapter p, div.poem, h2, h3, h4",
+            "p, div.poem, h2, h3, h4",
+        ],
+        "min_items": 2000,
+        "must_contain": ["In that soft season"],
+    },
+    "moral_essays": {
+        "cache": "moral_essays.html",
+        "urls": _g(2428),
+        "selectors": [
+            "body > p, h3, h4, blockquote p",
+            "div.chapter p, h3, h4, blockquote p",
+            "p, h3, h4",
+        ],
+        "min_items": 800,
+        "must_contain": ["Shut, shut the door"],
+    },
+    "elwin_popeworks": {
+        "cache": "elwin_popeworks.html",
+        "urls": _g(43271),
+        "selectors": [
+            "body > p, div.poem, h2, h3",
+            "div.chapter p, div.poem, h2, h3",
+            "p, div.poem, h2, h3",
+        ],
+        "min_items": 1500,
+        "must_contain": ["What dire offence"],
+    },
+    "three_hours": {
+        "cache": "three_hours.html",
+        "urls": _g(37667),
+        "selectors": ["body > p", "div.chapter p", "p"],
+        "min_items": 200,
+        "must_contain": ["Welcome, my bride"],
+    },
+    "tale_of_a_tub": {
+        "cache": "tale_of_a_tub.html",
+        "urls": _g(4737),
+        "selectors": ["body > p", "div.chapter p", "p"],
+        "min_items": 200,
+        "must_contain": ["Whoever has an ambition"],
+    },
+    "beggars_opera": {
+        "cache": "beggars_opera.html",
+        "urls": _g(2421),
+        "selectors": ["body > p", "div.chapter p", "p"],
+        "min_items": 200,
+        "must_contain": ["Peachum"],
+    },
+    "gulliver": {
+        "cache": "gulliver.html",
+        "urls": _g(829),
+        "selectors": ["div.chapter", "div.chapter p", "p"],
+        "min_items": 200,
+        "must_contain": ["Lilliput", "Brobdingnag"],
+    },
+    "warburton_eoc": {
+        "cache": "elwin_popeworks.html",
+        "urls": _g(43271),
+        "selectors": ["p"],
+        "db_source": "elwin_popeworks",
+        "clear": False,
+        "clear_categories": ["warburton_essay_on_eoc"],
+        "min_items": 80,
+        "must_contain": ["An Essay."],
+    },
+    "warburton_eom": {
+        "cache": "elwin_popeworks.html",
+        "urls": _g(43271),
+        "selectors": ["p"],
+        "db_source": "essay_on_man_1751",
+        "clear": False,
+        "clear_categories": [
+            "warburton_essay_on_man_appendix",
+            "warburton_essay_on_man_notes",
+            "warburton_universal_prayer_notes",
+        ],
+        "min_items": 80,
+        "must_contain": ["vindicate the ways of God"],
+    },
+    "elwin_later_poems": {
+        "cache": "elwin_popeworks.html",
+        "urls": _g(43271),
+        "selectors": ["div.poem"],
+        "db_source": "elwin_popeworks",
+        "clear": False,
+        "clear_categories": [
+            "unfortunate_lady_poem",
+            "eloisa_poem",
+            "universal_prayer_poem",
+        ],
+        "min_items": 80,
+        "must_contain": ["What beck", "In these deep solitudes", "Father of all"],
+    },
+    "peri_bathous": {
+        "cache": "peri_bathous.html",
+        "urls": [
+            "https://en.wikisource.org/wiki/The_Works_of_the_Rev._Jonathan_Swift/Volume_17/Martinus_Scriblerus,_or_the_Art_of_Sinking_In_Poetry",
+        ],
+        "selectors": ["div.mw-parser-output p", "div.mw-parser-output"],
+        "min_items": 20,
+    },
+    "dunciad_1743_paratext": {
+        "cache": "dunciad_book4.html",
+        "urls": ["https://en.wikisource.org/wiki/The_Dunciad"],
+        "selectors": ["div.mw-parser-output"],
+        "db_source": "dunciad",
+        "clear": False,
+        "clear_categories": [
+            f"fourbk_dunciad.{key}" for _, key in scrapers._DUNCIAD_1743_PARATEXT
+        ],
+        "min_items": 80,
+        "must_contain": [
+            "I Have long had a design",
+            "Nature of Dunciad",
+            "Cibber",
+        ],
+    },
+    "dunciad_book4": {
+        "cache": "dunciad_book4.html",
+        "urls": ["https://en.wikisource.org/wiki/The_Dunciad/Book_4"],
+        "selectors": [
+            "div.mw-parser-output > p, span.ws-poem-line",
+            "div.mw-parser-output",
+        ],
+        "db_source": "dunciad",
+        "clear": False,
+        "clear_categories": [
+            "fourbk_dunciad.dunciad_summaries",
+            "fourbk_dunciad.dunciad_poem",
+            "fourbk_dunciad.dunciad_ftns",
+            "fourbk_dunciad.dunciad_ftns_remarks",
+            "fourbk_dunciad.dunciad_appendices",
+        ],
+        "min_items": 100,
+    },
+    "essay_on_man_1751": {
+        "cache": "essay_on_man_index.html",
+        "urls": ["https://en.wikisource.org/wiki/An_Essay_on_Man"],
+        "selectors": ["div.mw-parser-output"],
+        "min_items": 200,
+        "must_contain": ["AWAKE, my St"],
+    },
+    "dunciad": {
+        "cache": "dunciad.html",
+        "urls": [],
+        "selectors": ["div.fullview-main"],
+        "min_items": 500,
+    },
+    "pope_letters": {
+        "cache": "pope_letters.html",
+        "urls": [],
+        "selectors": ["div.fullview-main"],
+        "min_items": 50,
+    },
+    "miscellanies": {
+        "cache": "miscellanies.html",
+        "urls": [],
+        "selectors": ["div.fullview-main"],
+        "min_items": 200,
+        "must_contain": [
+            "melancholy Object",
+            "honest Man as his good Name",
+            "sweet Fop",
+        ],
+    },
+    "memoirs_scriblerus": {
+        "cache": "memoirs_scriblerus.html",
+        "urls": [],
+        "selectors": ["div.fullview-main"],
+        "min_items": 200,
+        "must_contain": ["Paw-Waw", "Ebn-Hai"],
+    },
+    "pope_iliad": {
+        "cache": "pope_iliad.html",
+        "urls": html_cache.gutenberg_urls(6130),
+        "selectors": ["div.chapter"],
+        "min_items": 15000,
+        "must_contain": ["Achilles"],
+    },
 }
 
 
-async def get_divs(page, url: str, selector: str):
-    await page.goto(url, wait_until="networkidle")
-    return await page.locator(selector).all()
+class SourceSanityError(RuntimeError):
+    pass
 
 
-async def run_one(browser, name: str, config: dict):
-    if config['url'] == 'TODO':
-        print(f"[skip] {name}: no URL configured in SOURCES yet")
-        return
-
-    page = await browser.new_page()
-    try:
-        print(f"[fetch] {name}: {config['url']}")
-        divs = await get_divs(page, config['url'], config['selector'])
-        print(f"[scrape] {name}: {len(divs)} divs found with selector '{config['selector']}'")
-        
-        if len(divs) == 0:
-            print(f"[WARNING] {name}: No divs found! Check selector and URL.")
-            return
-
-        scraper_fn = scrapers.SCRAPERS[name]
-        result = await scraper_fn(divs, sent_tokenize)
-        
-        # Log what the scraper returned
-        if isinstance(result, dict):
-            categories = list(result.keys())
-            total_items = sum(len(v) if isinstance(v, list) else 1 for v in result.values())
-            print(f"[result] {name}: returned {len(categories)} categories with {total_items} total items")
-            for cat, items in result.items():
-                if isinstance(items, list):
-                    print(f"  - {cat}: {len(items)} items")
-                elif isinstance(items, dict):
-                    print(f"  - {cat}: dict with {len(items)} keys")
-        elif isinstance(result, list):
-            print(f"[result] {name}: returned list with {len(result)} items")
-        else:
-            print(f"[result] {name}: returned {type(result).__name__}")
-
-        # Clear existing data to make this idempotent
-        print(f"[db] {name}: clearing existing data...")
-        clear_source(name)
-        
-        print(f"[db] {name}: pushing results to Postgres...")
-        push_scraper_output(name, result)
-        print(f"[done] {name}")
-    finally:
-        await page.close()
+def _item_text(item) -> str:
+    if item is None:
+        return ""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        text = item.get("text") or item.get("line") or ""
+        return text if isinstance(text, str) else str(text)
+    for attr in ("line", "text"):
+        value = getattr(item, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
-async def run_all(only: list[str] | None = None):
-    """Run every configured scraper, or a subset if `only` is given, e.g.
-    `run_all(['gulliver', 'dunciad'])`."""
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+def _result_stats(result) -> tuple[int, str]:
+    items = [item for _, item in _flatten(result)]
+    blob = "\n".join(_item_text(item) for item in items)
+    return len(items), blob
+
+
+def check_sanity(name: str, config: dict, result) -> None:
+    count, blob = _result_stats(result)
+    min_items = config.get("min_items", 1)
+    if count < min_items:
+        raise SourceSanityError(
+            f"{name}: only {count} items (need >= {min_items}); not writing"
+        )
+    for needle in config.get("must_contain") or []:
+        if needle.lower() not in blob.lower():
+            raise SourceSanityError(
+                f"{name}: missing expected text {needle!r}; not writing"
+            )
+
+
+def _log_result(name: str, result) -> None:
+    if isinstance(result, dict):
+        total = sum(len(v) if isinstance(v, list) else 1 for v in result.values())
+        print(f"[result] {name}: {len(result)} categories, {total} items")
+        for cat, items in result.items():
+            if isinstance(items, list):
+                print(f"  - {cat}: {len(items)}")
+            elif isinstance(items, dict):
+                print(f"  - {cat}: dict {len(items)} keys")
+    elif isinstance(result, list):
+        print(f"[result] {name}: list of {len(result)}")
+    else:
+        print(f"[result] {name}: {type(result).__name__}")
+
+
+async def run_one(name: str, config: dict) -> None:
+    cache_name = config["cache"]
+    html, origin = html_cache.load_html(cache_name, config.get("urls") or [])
+    print(f"[html] {name}: {origin} ({len(html)} bytes)")
+
+    selectors = config.get("selectors") or [config["selector"]]
+    divs, used_selector = html_cache.select_nodes(html, selectors)
+    print(f"[scrape] {name}: {len(divs)} nodes with '{used_selector}'")
+    if not divs:
+        raise SourceSanityError(f"{name}: selector matched nothing: {selectors}")
+
+    result = await scrapers.SCRAPERS[name](divs, sent_tokenize)
+    _log_result(name, result)
+    check_sanity(name, config, result)
+
+    db_source = config.get("db_source", name)
+    if config.get("clear", True):
+        print(f"[db] {name}: clearing {db_source}...")
+        clear_source(db_source)
+    elif config.get("clear_categories"):
+        print(f"[db] {name}: clearing categories {config['clear_categories']}...")
+        clear_source_categories(db_source, config["clear_categories"])
+
+    print(f"[db] {name}: pushing as source={db_source}...")
+    push_scraper_output(db_source, result)
+    print(f"[done] {name}")
+
+
+async def run_all(only: list[str] | None = None) -> None:
+    names = only or list(SOURCES.keys())
+    ok: list[str] = []
+    failed: list[tuple[str, str]] = []
+
+    for name in names:
+        if name not in scrapers.SCRAPERS:
+            print(f"[skip] {name}: not a known scraper")
+            continue
+        if name not in SOURCES:
+            print(f"[skip] {name}: not in SOURCES")
+            continue
         try:
-            names = only or list(SOURCES.keys())
-            for name in names:
-                if name not in scrapers.SCRAPERS:
-                    print(f"[skip] {name}: not a known scraper")
-                    continue
-                await run_one(browser, name, SOURCES[name])
-        finally:
-            await browser.close()
+            await run_one(name, SOURCES[name])
+            ok.append(name)
+        except Exception as exc:
+            failed.append((name, str(exc)))
+            print(f"[fail] {name}: {exc}")
+            traceback.print_exc()
+
+    print("\n=== scrape summary ===")
+    print(f"ok: {ok or 'none'}")
+    if failed:
+        print("failed:")
+        for name, err in failed:
+            print(f"  - {name}: {err}")
+
+    print("\n[embed] backfilling missing MiniLM vectors...")
+    try:
+        from backfill_embeddings import main as embed_missing
+        embed_missing()
+    except Exception as exc:
+        print(f"[embed] skipped: {exc}")
 
 
 if __name__ == "__main__":
     import sys
-    # `python run_scrapers.py` -> run everything configured
-    # `python run_scrapers.py gulliver dunciad` -> run just those
     requested = sys.argv[1:] or None
     asyncio.run(run_all(requested))

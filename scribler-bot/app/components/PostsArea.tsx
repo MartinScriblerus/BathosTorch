@@ -2,7 +2,6 @@ import { Post, PostsAreaProps } from "../constants";
 
 export default function PostsArea(props: PostsAreaProps) {
     const {currentUser, posts, names, clickedPost, getSimilarPosts} = props;
-    console.log("POSTS??? ", posts);
     return (
         <div 
             className="flex flex-col min-h-[60vh] w-[100%] max-h-60vh"

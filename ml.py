@@ -1,8 +1,16 @@
 from sentence_transformers import SentenceTransformer
 import torch
 
+# Cap BLAS/torch threads — on 8GB Macs, default thread storms heat + thrash swap.
+torch.set_num_threads(1)
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass
+
 _model: SentenceTransformer | None = None
 _embedding_cache: dict[int, torch.Tensor] = {}
+_MAX_EMBEDDING_CACHE = 512
 
 def load_model():
     global _model
@@ -13,11 +21,13 @@ def load_model():
 def embed(texts: list[str]) -> torch.Tensor:
     model = load_model()
     with torch.no_grad():
-        return model.encode(texts, convert_to_tensor=True)
+        return model.encode(texts, convert_to_tensor=True, show_progress_bar=False)
 
 def get_or_embed(post_id: int, text: str) -> torch.Tensor:
     if post_id not in _embedding_cache:
-        _embedding_cache[post_id] = embed([text])[0]
+        if len(_embedding_cache) >= _MAX_EMBEDDING_CACHE:
+            _embedding_cache.pop(next(iter(_embedding_cache)))
+        _embedding_cache[post_id] = embed([text])[0].detach().cpu()
     return _embedding_cache[post_id]
 
 def get_all_cached(posts: list) -> torch.Tensor:
