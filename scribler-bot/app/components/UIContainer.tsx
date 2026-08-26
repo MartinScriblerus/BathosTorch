@@ -1,8 +1,8 @@
 "use client"
-import { useEffect, useRef, useState } from "react";
-import { Post, User, GENERATE_STORY, POST, USERS, GET, POSTS, API_BASE_URL, SIMILAR, SenseQuery, SoundQuery, SCRB_SRCS } from "../constants";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Post, User, GENERATE_STORY, POST, USERS, GET, POSTS, API_BASE_URL, SIMILAR, SoundQuery, AskQuery, AskResult, SCRB_SRCS } from "../constants";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
-import {fetchData} from "../utils/utils";
+import {fetchData, streamAsk, buildSearchScope} from "../utils/utils";
 import InputArea from "./InputArea";
 import PreviewArea from "./PreviewArea";
 import PostsArea from "./PostsArea";
@@ -21,11 +21,8 @@ export default function UIContainer() {
     const [currentText, setCurrentText] = useState<string>("");
     const [currentStory, setCurrentStory] = useState<string>("");
 
-    const [currentSenseText, setCurrentSenseText] = useState<string>("");
     const [currentSoundText, setCurrentSoundText] = useState<string>("");
-    const [currentSense, setCurrentSense] = useState<SenseQuery>({
-        query: "",
-    });
+    const [currentAskText, setCurrentAskText] = useState<string>("");
     const [currentSound, setSoundQuery] = useState<SoundQuery>({
         query: "",
     });
@@ -33,31 +30,34 @@ export default function UIContainer() {
         query: "",
         results: [],
     });
+    const [askResult, setAskResult] = useState<AskResult | null>(null);
+    const [askThreadId, setAskThreadId] = useState<string | undefined>(undefined);
 
     const [availableSources, setAvailableSources] = useState<Map<string, boolean>>(
         () => new Map(DEFAULT_COLLECTION_IDS.map((id) => [id, false]))
     );
     const [selectedWorks, setSelectedWorks] = useState<Map<string, boolean>>(new Map());
     const [showSpinner, setShowSpinner] = useState(false);
+    const [searchPreview, setSearchPreview] = useState("");
 
-    const handleSoundText = (text: any) => {
+    const handleSoundText = useCallback((text: string) => {
         setCurrentSoundText(text);
-    };
+    }, []);
 
-    const handleSenseText = (text: any) => {
-        console.log("HEYA TEXT!!! ", text);
-        setCurrentSenseText(text);
-    };
+    const handleAskText = useCallback((text: string) => {
+        setCurrentAskText(text);
+    }, []);
 
     const hasFetched = useRef(false);
 
     const startSpinner = () => {
         if (showSpinner) return;
+        setSearchPreview("Parsing intent");
         setShowSpinner(true);
     }
     const stopSpinner = () => {
-        // if (!showSpinner) return;
         setShowSpinner(false);
+        setSearchPreview("");
     }
 
     useEffect(() => {
@@ -138,29 +138,63 @@ export default function UIContainer() {
         setSelectedWorks(worksMap);
     }
 
-    const getBySense = async (data: SenseQuery) => {
-        console.log("getBySense ??>> ");
-        try {
-            const result = await fetchData("scriblerus/search", POST, data);
-            setCurrentSense(data);
-            setSearchHits({ query: data.query, results: result?.results ?? [] });
-            return result;
-        } catch (e) {
-            console.error("sense search failed:", e);
-        } finally {
-            console.log("getBySense finally ??>> ");
-            stopSpinner();
-        }
-    };
-
     const getBySound = async (data: SoundQuery) => {
         try {
             const result = await fetchData("scriblerus/search-by-sound", POST, data);
             setSoundQuery(data);
             setSearchHits({ query: data.query, results: result?.results ?? [] });
+            setAskResult(null);
             return result;
         } catch (e) {
             console.error("sound search failed:", e);
+        } finally {
+            stopSpinner();
+        }
+    }
+
+    const getByAsk = async (data: AskQuery) => {
+        setCurrentAskText("");
+        try {
+            const result = await streamAsk({
+                question: data.question,
+                thread_id: askThreadId,
+                sense_query: data.sense_query,
+                sound_query: data.sound_query,
+                sources: data.sources,
+                works: data.works,
+                relation: data.relation,
+                min_syllables: data.min_syllables,
+                max_syllables: data.max_syllables,
+                limit: data.limit,
+            }, (preview) => {
+                setSearchPreview(preview);
+            });
+            setAskThreadId(result?.thread_id || askThreadId);
+            setAskResult({
+                answer: result?.answer || "",
+                analysis: result?.analysis,
+                citations: result?.citations || [],
+                thread_id: result?.thread_id,
+                phase: result?.phase,
+                agent: result?.agent,
+                awaiting_user: result?.awaiting_user,
+                verdict: result?.verdict,
+                stats: result?.stats,
+                intent_kind: result?.intent_kind,
+                research_interest: result?.research_interest,
+            });
+            setSearchHits({
+                query: result?.research_interest || result?.sense_query || data.question,
+                results: result?.citations ?? [],
+            });
+            return result;
+        } catch (e: any) {
+            console.error("ask failed:", e);
+            setAskResult({
+                answer: "",
+                error: e?.message || "Ask failed. Is the API running?",
+            });
+            setSearchHits({ query: data.question, results: [] });
         } finally {
             stopSpinner();
         }
@@ -188,24 +222,27 @@ export default function UIContainer() {
         >
             <main className="flex flex-col-reverse flex-1 w-full min-h-0 justify-between py-2 px-2 bg-white dark:bg-black">
                 <div className="grid w-full h-full min-h-0 grid-cols-5 gap-2">
-                    <div className="flex col-span-4 min-h-0 overflow-hidden">
+                    <div className="flex col-span-3 min-h-0 overflow-hidden">
                         <SimilarsArea 
-                        results={searchHits.results} query={searchHits.query} showSpinner={showSpinner} />
+                        results={searchHits.results} query={searchHits.query} showSpinner={showSpinner} searchPreview={searchPreview} askResult={askResult} soundScope={buildSearchScope(availableSources, selectedWorks)} />
                     </div>
-                    <div className="flex flex-col col-span-1 min-h-0 overflow-y-auto">
+                    <div className="flex flex-col col-span-2 min-h-0 overflow-y-auto">
                         <InputArea
-                            currentSenseText={currentSenseText}
                             currentSoundText={currentSoundText}
+                            currentAskText={currentAskText}
                             availableSources={availableSources}
                             selectedWorks={selectedWorks}
                             handleSoundText={handleSoundText}
-                            handleSenseText={handleSenseText}
+                            handleAskText={handleAskText}
                             getStory={getStory}
-                            getBySense={getBySense}
                             getBySound={getBySound}
+                            getByAsk={getByAsk}
                             updateAvailableSources={updateAvailableSources}
                             startSpinner={startSpinner}
                             stopSpinner={stopSpinner}
+                            showSpinner={showSpinner}
+                            searchPreview={searchPreview}
+                            askResult={askResult}
                         />
                         <SourcesArea
                             availableSources={availableSources}

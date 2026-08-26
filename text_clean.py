@@ -26,9 +26,14 @@ _NEWLINE_AS_N_BEFORE_WORD = re.compile(
 )
 _NEWLINE_AS_N_TO = re.compile(r"(?<=[a-z]{3})(?<!i)n(?=to\b)", re.IGNORECASE)
 _NEWLINE_AS_N_SHORT_LEFT = re.compile(
-    r"\b(of|to|in|on|or|as|at|an|by|if|is|it|no|so|up|he|me|my|we|us)n(?=[a-z]{3,})",
+    r"\b(then|that|this|with|when|from|are|was|the|and|but|for|not|"
+    r"his|her|had|has|of|to|in|on|or|as|at|an|by|if|is|it|no|so|up|"
+    r"he|me|my|we|us)n(?=[a-z]{3,})",
     re.IGNORECASE,
 )
+_NEWLINE_AS_N_BEFORE_SPACED_CAP = re.compile(r"(?<=[a-z])n(?=\s+[A-Z])")
+_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{5,})n([a-z]{3,}\b)")
+_NEWLINE_AS_N_SPACE_WORD = re.compile(r"(?<=\s)n(?=[a-z]{5,})")
 
 
 def repair_newline_as_n(text: str) -> str:
@@ -40,6 +45,9 @@ def repair_newline_as_n(text: str) -> str:
     t = _NEWLINE_AS_N_BEFORE_WORD.sub(" ", t)
     t = _NEWLINE_AS_N_TO.sub(" ", t)
     t = _NEWLINE_AS_N_SHORT_LEFT.sub(r"\1 ", t)
+    t = _NEWLINE_AS_N_BEFORE_SPACED_CAP.sub(" ", t)
+    t = _NEWLINE_AS_N_AFTER_PROPER.sub(r"\1 \2", t)
+    t = _NEWLINE_AS_N_SPACE_WORD.sub(" ", t)
     return t
 
 
@@ -73,6 +81,27 @@ def is_apparatus_line(text: str | None) -> bool:
     return bool(_APPARATUS_LINE.match(stripped))
 
 
+_CONTENTS_HEAD = re.compile(r"(?i)^\s*(the\s+)?contents\b")
+_MEMOIRS_TITLE = re.compile(r"(?i)memoirs of the extraordinary life")
+
+
+def is_title_or_contents_line(text: str | None) -> bool:
+    """True for TOC/title-page blobs (not verse, not a usable Sense hit)."""
+    if is_apparatus_line(text):
+        return True
+    stripped = str(text).strip()
+    if _MEMOIRS_TITLE.search(stripped):
+        return True
+    if _CONTENTS_HEAD.search(stripped):
+        return True
+    letters = re.sub(r"[^A-Za-z]", "", stripped)
+    if len(letters) >= 24:
+        upper = sum(1 for c in letters if c.isupper())
+        if upper / len(letters) >= 0.62:
+            return True
+    return False
+
+
 def clean_display_text(text: str) -> str:
     """Normalize scraper junk but keep poetic line breaks."""
     if not text:
@@ -89,6 +118,7 @@ def clean_display_text(text: str) -> str:
     cleaned = re.sub(r"\s+n(?:\s+n)+\s+", " ", cleaned)
 
     cleaned = re.sub(r"\s*\[\d{1,4}\]\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\[\d{1,4}\]", "", cleaned)
     cleaned = re.sub(r"^\s*p\.\s*\d+\.?\s*$", "", cleaned, flags=re.MULTILINE | re.IGNORECASE)
     cleaned = re.sub(r"\s+p\.\s*\d+\.?\s*$", "", cleaned, flags=re.MULTILINE | re.IGNORECASE)
 

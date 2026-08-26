@@ -1,6 +1,9 @@
 import datetime
 
-from fastapi import FastAPI, Depends, HTTPException
+import json
+
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 import models, schemas
 from database import engine, get_db
@@ -270,6 +273,9 @@ class SoundSearchRequest(BaseModel):
     meter_filter: str | None = None  # 'iambic', 'trochaic', 'anapestic', 'dactylic'
     min_syllables: int | None = None
     max_syllables: int | None = None
+    from_line: bool = False
+    exclude_table: str | None = None
+    exclude_id: int | None = None
 
 
 @app.post("/scriblerus/search-by-sound")
@@ -284,207 +290,124 @@ def search_by_sound(
     onset/alliteration cascades, vowels, rhyme, syllable proximity) — not
     raw cosine on the stored 155-d prosody blob.
     """
-    import literary_works
-    import prosody_analyzer
-    from sqlalchemy import text as sql_text
+    import scriblerus_sound
+    return scriblerus_sound.run_sound_search(db, req)
 
-    query_analysis = prosody_analyzer.analyze_prosody(req.query, include_phoneme_sequence=False)
-    # Default: keep candidates near the query's length. Meter stays in the scorer.
-    q_syl = int(query_analysis.get('syllable_count') or 0)
-    max_syllables = req.max_syllables if req.max_syllables is not None else (q_syl + 2 if q_syl else None)
-    min_syllables = req.min_syllables if req.min_syllables is not None else (
-        max(1, q_syl - 2) if q_syl >= 4 else None
-    )
-    candidate_pool = max(req.limit * 10, 200)
-    # Hard cap scoring work — full-corpus phonetic re-analysis overheats 8GB machines.
-    MAX_SCORE = 2500
 
-    # Verse first; prose tables are larger and usually less useful for sound.
-    tables = [
-        ('poem_nodes', 'line'),
-        ('play_nodes', 'line'),
-        ('short_general_nodes', 'text'),
-        ('chapter_prose_nodes', 'text'),
-    ]
+class AskRequest(BaseModel):
+    question: str
+    thread_id: str | None = None
+    sense_query: str | None = None
+    sound_query: str | None = None
+    sources: list[str] | None = None
+    works: list[str] | None = None
+    relation: str = "similar"
+    min_syllables: int | None = None
+    max_syllables: int | None = None
+    limit: int = 12
 
-    scored_results = []
-    seen_keys = set()
-    BATCH = 512
-    scored_count = 0
 
-    def _score_candidate(text_content, row_map, table_name):
-        phonetic = prosody_analyzer.windowed_phonetic_similarity(
-            query_analysis,
-            text_content,
-            candidate_stress_notation=row_map.get('stress_notation') if hasattr(row_map, 'get') else row_map['stress_notation'],
-            candidate_syllables=row_map.get('syllable_count') if hasattr(row_map, 'get') else row_map['syllable_count'],
-            candidate_meter=row_map.get('meter') if hasattr(row_map, 'get') else row_map['meter'],
-        )
-        lexical = scriblerus_search.lexical_match_score(req.query, text_content)
-        name_echo = prosody_analyzer.name_echo_score(req.query, text_content)
-        score = scriblerus_search.blend_sound_score(phonetic, lexical, name_echo)
-        return score, phonetic, lexical, name_echo
-
-    named_query = scriblerus_search.query_has_distinctive_names(req.query)
-
-    # Always include rows that literally contain the query's names (Ebn-Hai Paw-Waw, etc.)
-    for hit in scriblerus_search.fetch_lexical_hits(
-        db, req.query, req.sources, req.works, req.categories
-    ):
-        score, phonetic, lexical, name_echo = _score_candidate(hit['text'], hit, hit['table'])
-        if lexical < 0.5 and name_echo < 0.55:
-            continue
-        key = (hit['table'], hit['id'])
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        scored_count += 1
-        scored_results.append({
-            'table': hit['table'],
-            'id': hit['id'],
-            'source': hit['source'],
-            'category': hit['category'],
-            'text': hit['text'],
-            'similarity': score,
-            'meter': hit.get('meter'),
-            'syllable_count': hit.get('syllable_count'),
-            'stress_notation': hit['stress_notation'],
-            '_phonetic': phonetic,
-            '_lexical': lexical,
-            '_name_echo': name_echo,
-        })
-
-    for table_name, text_field in tables:
-        if scored_count >= MAX_SCORE:
-            break
-
-        filters = [f"{text_field} IS NOT NULL"]
-        params: dict = {}
-
-        scope_clause, scope_params = literary_works.build_scope_filter(req.sources, req.works)
-        if scope_clause:
-            filters.append(scope_clause)
-            params.update(scope_params)
-        elif req.categories:
-            filters.append("category = ANY(:categories)")
-            params["categories"] = req.categories
-        if req.meter_filter:
-            filters.append("meter = :meter")
-            params["meter"] = req.meter_filter
-        if min_syllables:
-            filters.append("(syllable_count IS NULL OR syllable_count >= :min_syl)")
-            params["min_syl"] = min_syllables
-        if max_syllables:
-            filters.append("(syllable_count IS NULL OR syllable_count <= :max_syl)")
-            params["max_syl"] = max_syllables
-
-        where_clause = " AND ".join(filters)
-        offset = 0
-
-        while scored_count < MAX_SCORE:
-            batch_params = {**params, "lim": BATCH, "off": offset}
-            query_sql = f"""
-                SELECT id, source, category, {text_field} AS text,
-                       meter, syllable_count, stress_notation
-                FROM {table_name}
-                WHERE {where_clause}
-                ORDER BY id
-                LIMIT :lim OFFSET :off
-            """
-            rows = db.execute(sql_text(query_sql), batch_params).fetchall()
-            if not rows:
-                break
-
-            for row in rows:
-                if scored_count >= MAX_SCORE:
-                    break
-                row_map = row._mapping
-                category = row_map['category'] or ""
-                if scriblerus_search.is_excluded_sense_category(category):
-                    continue
-
-                text_content = scriblerus_search.clean_display_text(row_map['text'] or "")
-                if not scriblerus_search.is_searchable_sound_text(text_content):
-                    continue
-
-                key = (table_name, row_map['id'])
-                if key in seen_keys:
-                    continue
-                score, phonetic, lexical, name_echo = _score_candidate(text_content, row_map, table_name)
-                if phonetic < 0.55 and lexical < 0.5 and name_echo < 0.55:
-                    continue
-                seen_keys.add(key)
-                scored_count += 1
-                scored_results.append({
-                    'table': table_name,
-                    'id': row_map['id'],
-                    'source': row_map['source'],
-                    'category': row_map['category'],
-                    'text': text_content,
-                    'similarity': score,
-                    'meter': row_map['meter'],
-                    'syllable_count': row_map['syllable_count'],
-                    'stress_notation': row_map['stress_notation'],
-                    '_phonetic': phonetic,
-                    '_lexical': lexical,
-                    '_name_echo': name_echo,
-                })
-
-            offset += len(rows)
-            if len(rows) < BATCH:
-                break
-
-        if len(scored_results) > candidate_pool * 4:
-            scored_results = scriblerus_search.rank_by_relation(
-                scored_results, (req.relation or "similar").lower(), candidate_pool * 2
-            )
-
-    total_candidates = len(scored_results)
-    relation = (req.relation or "similar").lower()
-    has_name_hits = any((r.get("_lexical") or 0) >= 0.5 for r in scored_results)
-    scored_results = [
-        r for r in scored_results
-        if scriblerus_search.sound_hit_is_relevant(
-            r.get("_phonetic") or 0,
-            r.get("_lexical") or 0,
-            name_echo=r.get("_name_echo") or 0,
-            named_query=named_query,
-            has_name_hits=has_name_hits,
-        )
-    ]
-    ranked = scriblerus_search.rank_by_relation(scored_results, relation, candidate_pool)
-    # Keep name mentions and name-echoes; trim only generic phonetic tails.
-    if ranked and relation == "similar":
-        name_or_echo = [
-            r for r in ranked
-            if (r.get("_lexical") or 0) >= 0.5 or (r.get("_name_echo") or 0) >= 0.55
-        ]
-        others = [r for r in ranked if r not in name_or_echo]
-        if others:
-            best_other = others[0].get("similarity", 0) or 0
-            floor = max(0.55, best_other - 0.12)
-            others = [r for r in others if (r.get("similarity") or 0) >= floor]
-        ranked = name_or_echo + others
-        ranked.sort(key=lambda x: x.get("similarity", 0), reverse=True)
-    for r in ranked:
-        r.pop("_phonetic", None)
-        r.pop("_lexical", None)
-        r.pop("_name_echo", None)
-    clustered = scriblerus_search.cluster_overlapping_results(
-        scriblerus_search.dedupe_results(ranked)
-    )
-    final_results = scriblerus_search.enrich_results_with_sentence_context(
-        db, clustered[:req.limit]
-    )
-    
-    return {
-        "query": req.query,
-        "query_prosody": {
-            "meter": query_analysis['meter'],
-            "syllables": query_analysis['syllable_count'],
-            "stress": query_analysis['stress_notation'],
-        },
-        "results": final_results,
-        "count": len(final_results),
-        "total_candidates": total_candidates
+@app.get("/scriblerus/ask/status")
+def ask_status(db: Session = Depends(get_db)):
+    """Postgres MiniLM coverage, research-graph health, optional Ollama."""
+    coverage = scriblerus_search.embedding_coverage(db)
+    import research_graph
+    payload = {
+        "postgres_vectors": coverage,
+        **research_graph.status(),
     }
+    try:
+        import scriblerus_rag
+        rag = scriblerus_rag.status()
+        payload["chroma"] = rag.get("chroma")
+        payload["ollama_detail"] = rag.get("ollama_detail")
+    except Exception:
+        pass
+    payload["postgres_vectors"] = coverage
+    return payload
+
+
+@app.post("/scriblerus/ask/retrieve")
+def ask_retrieve(req: AskRequest, db: Session = Depends(get_db)):
+    """
+    Agent 3 retrieve only — Postgres Sense (+ Sound if sound_query is set).
+    No Ollama, no Chroma, no Wikimedia.
+    """
+    import research_graph
+    sense_q = (req.sense_query or req.question or "").strip()
+    sound_q = (req.sound_query or "").strip()
+    if not sense_q and not sound_q:
+        raise HTTPException(status_code=400, detail="question or sense_query or sound_query is required")
+    sense_hits, sound_hits = research_graph.corpus_search({
+        "sense_query": sense_q,
+        "sound_query": sound_q,
+        "sources": req.sources or [],
+        "works": req.works or [],
+        "relation": req.relation,
+        "min_syllables": req.min_syllables,
+        "max_syllables": req.max_syllables,
+        "target_n": req.limit or 8,
+    })
+    results = list(sense_hits) + list(sound_hits)
+    return {
+        "query": sense_q or sound_q,
+        "results": results,
+        "sense_hits": sense_hits,
+        "sound_hits": sound_hits,
+        "count": len(results),
+        "backend": "postgres-minilm+sound",
+    }
+
+
+class ContextRequest(BaseModel):
+    question: str | None = None
+    table: str | None = None
+    id: int
+    source: str | None = None
+    category: str | None = None
+    text: str | None = None
+    match_text: str | None = None
+    full_text: str | None = None
+
+
+@app.post("/scriblerus/context")
+def line_context(req: ContextRequest):
+    """Circle out a couplet-window and return one situating note."""
+    import research_graph
+    hit = req.model_dump()
+    payload = research_graph.situate_hit(hit, ask=req.question or "")
+    if isinstance(payload, str):
+        return {"context": payload}
+    return payload
+
+
+def _sse(obj: dict) -> str:
+    return f"data: {json.dumps(obj, default=str)}\n\n"
+
+
+@app.post("/scriblerus/ask")
+def ask_corpus(req: AskRequest, request: Request):
+    """
+    Sense retrieve over Postgres MiniLM, then heuristic sign-off.
+    Send Accept: text/event-stream to get preview phrases as the graph runs,
+    then a type=done snapshot. Without that header, one JSON snapshot.
+    """
+    import research_graph
+    if not (req.question or "").strip():
+        raise HTTPException(status_code=400, detail="question is required")
+    payload = req.model_dump()
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept:
+        def gen():
+            for ev in research_graph.iter_research(req.thread_id, payload):
+                yield _sse(ev)
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    return research_graph.step_research(req.thread_id, payload)

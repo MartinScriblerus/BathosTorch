@@ -92,3 +92,66 @@ export const fetchData = async(endpoint: string, method: string, args?: any) => 
         throw e; // Re-throw so the calling component knows it failed
     }
 }
+
+/** Same-origin App Router proxy — Next rewrites buffer SSE. */
+export const askStreamUrl = (): string => "/api/scriblerus/ask";
+
+export type AskPreviewFn = (preview: string, phase?: string) => void;
+
+/** Stream LangGraph preview phrases, then return the type=done snapshot. */
+export const streamAsk = async (args: Record<string, unknown>, onPreview?: AskPreviewFn) => {
+    const url = askStreamUrl();
+    const response = await fetch(url, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+        },
+        body: JSON.stringify(args),
+        cache: "no-store",
+    });
+    if (!response.ok) {
+        const raw = await response.text();
+        console.error("Ask stream failed:", response.status, raw.slice(0, 300));
+        throw new Error(`Response status: ${response.status}`);
+    }
+    const ctype = response.headers.get("content-type") || "";
+    if (!ctype.includes("text/event-stream")) {
+        return await response.json();
+    }
+    if (!response.body) {
+        throw new Error("Ask stream had no body");
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let doneSnap: Record<string, unknown> | null = null;
+    const takeFrame = (frame: string) => {
+        for (const line of frame.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const payload = JSON.parse(line.slice(5).trim());
+            if (payload?.type === "preview" && payload.preview && onPreview) {
+                onPreview(String(payload.preview), payload.phase ? String(payload.phase) : undefined);
+            }
+            if (payload?.type === "done") {
+                doneSnap = payload;
+            }
+        }
+    };
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep = buf.indexOf("\n\n");
+        while (sep >= 0) {
+            takeFrame(buf.slice(0, sep));
+            buf = buf.slice(sep + 2);
+            sep = buf.indexOf("\n\n");
+        }
+    }
+    if (buf.trim()) takeFrame(buf);
+    if (!doneSnap) {
+        throw new Error("Ask stream ended without a result");
+    }
+    return doneSnap;
+};

@@ -1,76 +1,101 @@
 import { useEffect, useRef, useState } from "react";
-import { InputAreaProps, SenseQuery, SoundQuery } from "../constants";
-import { estimateSyllables, buildSearchScope } from "../utils/utils";
+import { InputAreaProps, AskQuery } from "../constants";
+import { buildSearchScope } from "../utils/utils";
 
 const DEFAULT_LIMIT = 20;
-type SearchMode = "sense" | "sound";
 type RelationMode = "similar" | "opposite" | "orthogonal";
 
 export default function InputArea(props: InputAreaProps) {
     const {
-        currentSenseText,
-        currentSoundText,
+        currentAskText,
         availableSources,
         selectedWorks,
-        handleSoundText,
-        handleSenseText,
-        getBySense,
-        getBySound,
+        handleAskText,
+        getByAsk,
         startSpinner,
+        showSpinner = false,
+        searchPreview = "",
+        askResult = null,
     } = props;
 
-    const [mode, setMode] = useState<SearchMode>("sense");
     const textRef = useRef<HTMLTextAreaElement>(null);
-    const estimatedSyllables = estimateSyllables(currentSoundText);
-    const [maxLengthOverride, setMaxLengthOverride] = useState<number | null>(null);
-    const [minLengthOverride, setMinLengthOverride] = useState<number | null>(null);
     const [relation, setRelation] = useState<RelationMode>("similar");
-
     const scope = buildSearchScope(availableSources, selectedWorks);
-    const isSense = mode === "sense";
+
+    const awaitingFollowup = Boolean(askResult?.awaiting_user) && !showSpinner;
+    const needFocus = askResult?.phase === "need_focus" || askResult?.verdict === "need_focus";
+    const askPlaceholder = showSpinner
+        ? (searchPreview || "Searching…")
+        : askResult?.awaiting_user && askResult.intent_kind === "direct"
+          ? "Name a motif to search, or ask another question"
+          : needFocus
+            ? "A line from the results, a speaker, or a tighter motif"
+            : askResult?.awaiting_user
+              ? "Your reply — a line, motif, or Club name to search next"
+              : "A question, line, or motif — Sense starts here";
+    const askBlurb = showSpinner
+        ? (searchPreview ? `${searchPreview}. This box is cleared for your next reply.` : "Searching the corpus. This box is cleared for your next reply.")
+        : awaitingFollowup && askResult?.intent_kind === "direct"
+          ? "That was a question. Type here to search, or ask something else."
+          : needFocus
+            ? "The last pass scattered. Send a tighter focus; the lines stay on the left."
+            : awaitingFollowup
+              ? "Waiting on you. This box is empty so you can answer without editing the last Ask."
+              : "Ask the corpus. After each round the box clears so you can reply.";
+    const askLabel = showSpinner
+        ? (searchPreview || "Searching")
+        : needFocus
+          ? "Bear down"
+          : awaitingFollowup
+            ? "Your reply"
+            : "Ask";
+    const askButton = showSpinner
+        ? (searchPreview || "Searching…")
+        : needFocus
+          ? "Bear down"
+          : awaitingFollowup
+            ? "Send reply"
+            : "Ask the corpus";
+
+    const prevAwaiting = useRef(false);
 
     useEffect(() => {
         textRef.current?.focus();
-    }, [mode]);
+    }, []);
+
+    useEffect(() => {
+        const now = Boolean(askResult?.awaiting_user) && !showSpinner;
+        if (now && !prevAwaiting.current) {
+            handleAskText("");
+            textRef.current?.focus();
+        }
+        prevAwaiting.current = now;
+    }, [askResult?.awaiting_user, askResult?.thread_id, showSpinner, handleAskText]);
 
     const focusTextarea = () => {
         textRef.current?.focus();
     };
 
-    const runSense = () => {
-        console.log("RUN SENSE ??>> ", currentSenseText.trim());
-        const query = currentSenseText.trim();
-        if (!query) return;
+    const runAsk = () => {
+        const question = currentAskText.trim();
+        if (!question || showSpinner) return;
         startSpinner();
-        const data: SenseQuery = {
-            query,
-            limit: DEFAULT_LIMIT,
+        handleAskText("");
+        const data: AskQuery = {
+            question,
+            sense_query: question,
             relation,
+            limit: 20,
             ...scope,
         };
-        getBySense(data);
-    };
-
-    const runSound = () => {
-        const query = currentSoundText.trim();
-        if (!query) return;
-        startSpinner();
-        const data: SoundQuery = {
-            query,
-            limit: DEFAULT_LIMIT,
-            relation,
-            ...scope,
-            ...(minLengthOverride ? { min_syllables: minLengthOverride } : {}),
-            ...(maxLengthOverride ? { max_syllables: maxLengthOverride } : {}),
-        };
-        getBySound(data);
+        getByAsk(data);
+        requestAnimationFrame(focusTextarea);
     };
 
     return (
         <div
             className="flex flex-col w-full shrink-0"
             onMouseDown={(e) => {
-                // Click empty panel chrome → focus the box; leave real controls alone.
                 const tag = (e.target as HTMLElement).tagName;
                 if (
                     tag === "TEXTAREA" ||
@@ -84,32 +109,12 @@ export default function InputArea(props: InputAreaProps) {
                 requestAnimationFrame(focusTextarea);
             }}
         >
-            <div className="flex w-[100%] mt-2 overflow-hidden rounded border border-zinc-500">
-                <button
-                    type="button"
-                    className="flex-1 min-h-[32px] text-sm"
-                    style={{
-                        background: isSense ? "purple" : "transparent",
-                        color: isSense ? "rgba(255,255,255,.92)" : "inherit",
-                        cursor: "pointer",
-                    }}
-                    onClick={() => setMode("sense")}
-                >
-                    Sense
-                </button>
-                <button
-                    type="button"
-                    className="flex-1 min-h-[32px] text-sm"
-                    style={{
-                        background: !isSense ? "royalblue" : "transparent",
-                        color: !isSense ? "rgba(255,255,255,.92)" : "inherit",
-                        cursor: "pointer",
-                    }}
-                    onClick={() => setMode("sound")}
-                >
-                    Sound
-                </button>
-            </div>
+            <p className="text-xs opacity-70 mt-2">
+                {askBlurb}
+            </p>
+            <label htmlFor="ask-box" className="text-xs mt-2 font-medium opacity-80">
+                {askLabel}
+            </label>
             <label className="flex items-center gap-2 text-xs mt-2">
                 <span>Compare</span>
                 <select
@@ -122,111 +127,37 @@ export default function InputArea(props: InputAreaProps) {
                     <option value="orthogonal">Orthogonal</option>
                 </select>
             </label>
-            {!isSense ? (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs mt-2">
-                <label className="flex items-center gap-2">
-                    <span>Min length</span>
-                    <input
-                        type="number"
-                        min={1}
-                        className="w-14 text-xs"
-                        value={minLengthOverride ?? ""}
-                        placeholder={
-                            estimatedSyllables >= 4
-                                ? String(Math.max(1, estimatedSyllables - 2))
-                                : "auto"
-                        }
-                        onChange={(e) => {
-                            if (e.target.value === "") {
-                                setMinLengthOverride(null);
-                                return;
-                            }
-                            setMinLengthOverride(Number(e.target.value));
-                        }}
-                    />
-                </label>
-                <label className="flex items-center gap-2">
-                    <span>Max length</span>
-                    <input
-                        type="number"
-                        min={1}
-                        className="w-14 text-xs"
-                        value={maxLengthOverride ?? ""}
-                        placeholder={estimatedSyllables ? String(estimatedSyllables + 2) : "auto"}
-                        onChange={(e) => {
-                            if (e.target.value === "") {
-                                setMaxLengthOverride(null);
-                                return;
-                            }
-                            setMaxLengthOverride(Number(e.target.value));
-                        }}
-                    />
-                </label>
-                <span className="opacity-70">
-                    {minLengthOverride === null && maxLengthOverride === null
-                        ? estimatedSyllables
-                            ? `auto ~${Math.max(1, estimatedSyllables - 2)}–${estimatedSyllables + 2} syllables`
-                            : "auto from your line"
-                        : "custom syllable band"}
-                </span>
-            </div>
-            ) : null}
 
-            {isSense ? (
-                <>
-                    <textarea
-                        ref={textRef}
-                        className="min-h-[128px] mt-2"
-                        placeholder="Search by sense"
-                        value={currentSenseText}
-                        onChange={(e) => handleSenseText(e.target.value)}
-                        onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) {
-                                e.preventDefault();
-                                runSense();
-                            }
-                        }}
-                    ></textarea>
-                    <button
-                        className="px-2 min-h-[32px] mb-2 mt-2"
-                        style={{
-                            background: "purple",
-                            color: "rgba(255,255,255,.92)",
-                            cursor: "pointer",
-                        }}
-                        onClick={runSense}
-                    >
-                        Get By Sense
-                    </button>
-                </>
-            ) : (
-                <>
-                    <textarea
-                        ref={textRef}
-                        className="min-h-[128px] mt-2"
-                        placeholder="Search by sound"
-                        value={currentSoundText}
-                        onChange={(e) => handleSoundText(e.target.value)}
-                        onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) {
-                                e.preventDefault();
-                                runSound();
-                            }
-                        }}
-                    ></textarea>
-                    <button
-                        className="px-2 min-h-[32px] mb-2 mt-2"
-                        style={{
-                            background: "royalblue",
-                            color: "rgba(255,255,255,.92)",
-                            cursor: "pointer",
-                        }}
-                        onClick={runSound}
-                    >
-                        Get By Sound
-                    </button>
-                </>
-            )}
+            <textarea
+                id="ask-box"
+                ref={textRef}
+                className="min-h-[128px] mt-2"
+                placeholder={askPlaceholder}
+                aria-label={askPlaceholder}
+                value={currentAskText}
+                disabled={showSpinner}
+                onChange={(e) => handleAskText(e.target.value)}
+                onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        runAsk();
+                    }
+                }}
+            ></textarea>
+            <button
+                type="button"
+                className="px-2 min-h-[32px] mb-2 mt-2"
+                disabled={showSpinner}
+                style={{
+                    background: "teal",
+                    color: "rgba(255,255,255,.92)",
+                    cursor: showSpinner ? "wait" : "pointer",
+                    opacity: showSpinner ? 0.7 : 1,
+                }}
+                onClick={runAsk}
+            >
+                {askButton}
+            </button>
         </div>
-    )
+    );
 }

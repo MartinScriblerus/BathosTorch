@@ -15,9 +15,11 @@ pg_isready -h localhost -p 5432
 source venv/bin/activate
 # first time only:
 #   python -m venv venv && source venv/bin/activate
-#   pip install -r requirements.txt   # or the packages already in venv
+#   pip install -r requirements.txt   # includes langgraph; or the packages already in venv
 #   playwright install chromium
 #   nltk downloads happen automatically in run_scrapers.py
+# Cursor / Pylance: interpreter is venv/bin/python (see .vscode/settings.json).
+# Do not use the leftover .venv — that is why "Import langgraph.graph could not be resolved".
 
 # 3. Create typed tables (needed once; restore also creates them)
 python db.py
@@ -147,3 +149,135 @@ Every row also has `source` (scraper name) and `category` (dict key from that sc
 ## After a scrape
 
 Restart the API so it sees new rows. If Sense still looks stale, `POST /scriblerus/clear-cache` (or restart) after embeddings finish.
+
+---
+
+## Ask / LangGraph
+
+Live Ask is `POST /scriblerus/ask` → `research_graph.step_research()` → `_run_until_wait()` → `build_langgraph().invoke(...)`. There is no second hand-rolled loop. `langgraph` is pinned in `requirements.txt`. Threads live in `_threads` (in-memory); `new_state()` builds the first `ResearchState`.
+
+The product is **line cards**, not a topical essay. Specialists `_note` internally. The reader sees **Provide context** and **Explore sound** on a card. Distinctive Sense hits (`role: echo`) get a stronger Sound control.
+
+There is **no topic table**. The next Sense query is mined from **the last retrieve** (hit lines and content words in MiniLM space), then MiniLM-nearby words of the original motif. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
+
+Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). RiTa.js wraps the same dictionary; it does not improve corpus ranking. Provide context does **not** use NLTK POS. Sense stays **all-MiniLM-L6-v2** in Postgres — do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
+
+### Topology
+
+```
+POST /scriblerus/ask
+        │
+        ▼
+dispatch          Resume by phase (intent on a new thread; followup after guide / need_focus).
+        │
+        ▼
+intent            Greeting / how-to → reply, END. Else research; sense_query = the motif.
+        │
+        ▼
+search            Postgres MiniLM cosine (poem / play / short prose / chapter).
+                  Floor = _sense_floor (eases on later widen loops).
+                  Caches unused neighbor queries from hit texts (_nearby_queries).
+        │
+        ▼
+language → topic → echo     Heuristic legibility / validity; tag unique-high as echo.
+        │                   No Sound scan here.
+        ▼
+reassess          Approve this pass into approved_hits. Then, in order:
+                    thin + unused next query + loops < MAX_LOOPS → widen
+                    unused good hit line and not yet _bore_down → bear_down
+                    this pass scattershot (many hits, low mean) → need_focus (WAIT)
+                    else → brief / guide (WAIT)
+        │
+        ├── widen     clear source/work filters; sense_query = unused neighbor; → search
+        ├── bear_down sense_query = unused approved line (echo / highest cosine first); → search
+        ├── need_focus WAIT. Reply with a line, speaker, or tighter motif.
+        ▼
+brief / guide     Citations are the product. WAIT.
+        │
+        ▼
+followup          After guide: new motif, reset approved. After need_focus: keep cards, Sense the focus.
+```
+
+LangGraph’s dict schema drops a node that returns `None` or the same object. Every node is `_lg_node`-wrapped and must return a **new** dict. `_lg_node` stamps `state["preview"]` from `_PREVIEW`: one short label per graph node (search is `Sense retrieve` / `Sense, wider` / `Sense a hit` depending on how that node was entered). `POST /scriblerus/ask` with `Accept: text/event-stream` streams those labels (`type=preview`) then a `type=done` snapshot; the UI reads that stream through `/api/scriblerus/ask` so the spinner tracks the live pass. Curl without the Accept header still gets one JSON body from `step_research()`.
+
+**Wait** (`awaiting_user`) is at `intent` (chat), `guide` (round done), or `need_focus` (scatter). The UI does not ask “reply yes to retrieve.”
+
+Draw it:
+
+```bash
+python3 -c "from research_graph import build_langgraph; print(build_langgraph().get_graph().draw_mermaid())"
+```
+
+### Conditional edges
+
+| From | Router | Destinations |
+|---|---|---|
+| `dispatch` | `state["phase"]` | live node, or `followup` if paused at guide / need_focus |
+| `intent` | research vs chat | `search`, `brief`, or `END` |
+| `reassess` | `_reassess` verdict | `widen`, `bear_down`, `END` (need_focus), or `brief` |
+| `widen` / `bear_down` | always | `search` |
+| `brief` | always | `END` |
+| `followup` | next motif vs chat | `search` or `intent` |
+
+### What the reader sees
+
+JSON still has `channel`, `role`, `approved` for the pipeline. The UI does not show those labels. `citations` are approved lines. `echo` = stands apart (good Sound seed). `answer` is empty when there are lines; on `need_focus` it asks for a tighter motif and the cards stay.
+
+**Provide context** (`POST /scriblerus/context`): language reader signs each line; Agent 4 adds **couplet pairs** (two lines before and two after per span) while mean MiniLM relevance to the seed (and a little to the Ask) does not fall. The first signed couplet-pair is the baseline. A **drop** in that span score cuts the window — the dropped pair is not kept. Then the note is composed and **both** must sign it (language: window lines still signed; validator: note cosine to the cut window ≥ 0.18). Scene hint is stripped if validator refuses. No Ollama. No NLTK POS.
+
+**Explore sound** (`POST /scriblerus/search-by-sound`, `from_line=true`): CMU rhyme / stress / onsets / phone shape (`poetic=True`). That score is **not** MiniLM cosine — Augustan lines share meter and rhyme, so raw Sound % looks inflated next to Sense. The UI does not print a Sound percentage. Seed line excluded. No global Sound-edge dropdown.
+
+### How to refine
+
+All knobs and nodes are in `research_graph.py` unless noted. Restart the API after Python edits (`_COMPILED_GRAPH` is cached).
+
+**Tune the cycle (no new models):**
+
+| Knob | Default | Effect |
+|---|---|---|
+| `TARGET_HITS` | 12 | “enough” is `min(target, 8)` approved lines |
+| `MAX_LOOPS` | 3 | extra **widen** passes only (bear_down is separate, once) |
+| `RESEARCH_RANGE_MIN` | 0.35 | first Sense floor |
+| `_sense_floor` | −0.03 per widen loop, min 0.22 | later pebbles can still surface |
+| `RESEARCH_ON_TARGET_MEAN` | 0.60 | below this, a fat pass is “scatter” → `need_focus` |
+| `_reassess` order | thin→widen, then bear_down, then scatter wait | change this function if the last step feels wrong |
+| `_PREVIEW` | one label per node | spinner copy; `_preview_for` picks search vs search_wide vs search_hit |
+| `_next_sense_query` | last-hit texts, then `_lexical_synonym_queries` (MiniLM vocab) | next widen pebble |
+| `_bear_down_seed` | unused approved line, echo then cosine | the “test what we have” query |
+| `_circle_out` | couplet=2, max_each=8 | language signs lines; Agent 4 cuts on the first span-score drop |
+
+**Add a node:** write a function that takes/returns `ResearchState`, wrap with `_lg_node`, `g.add_node(...)`, wire edges in `build_langgraph()`. Internal log = `_note`; user-facing = `_append`. Do not wait except at `_guide` / `_narrow`/`need_focus`. Always `return dict(...)` (or a new dict from `_lg_node`).
+
+**Improve retrieve without swapping MiniLM:** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. Optional later: fine-tune **the same** MiniLM on Ask↔line pairs from this dump — do not re-embed on a historical MLM.
+
+**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking.
+
+**Do not:** regex → Club-work tables, out-of-corpus phrase lists, wiki surveys, NLTK POS on context, pinning `sources` in `_narrow`.
+
+### Test
+
+```bash
+python3 -m py_compile research_graph.py
+python3 -c "from research_graph import status, new_state; print(status()['pipeline']); print(new_state({'question':'fairyland'})['phase'])"
+
+python3 - << 'PY'
+from research_graph import step_research, _threads
+_threads.clear()
+d = step_research(None, {"question": "fairyland", "limit": 8})
+print(d["phase"], d["awaiting_user"], d["verdict"], d["stats"])
+print("cites", len(d.get("citations") or []), "preview", d.get("preview"))
+PY
+
+curl -s http://127.0.0.1:8000/scriblerus/ask/status | python3 -m json.tool
+curl -s -X POST http://127.0.0.1:8000/scriblerus/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"fairyland"}' | python3 -m json.tool
+```
+
+A healthy research Ask returns `phase: guide` or `need_focus`, `awaiting_user: true`, and **citations**. `stats.loop` counts widen passes only.
+
+Ollama is only for greetings / “how does this work.” LangSmith is never required. Chroma / `ingest_chroma.py` is unused.
+
+Sense and Ask use **Postgres MiniLM FLOAT[]** + PyTorch cosine. Hugging Face here is that MiniLM already on disk. Nothing is billed.
+
+`postgres_vectors.embedded` should be tens of thousands if the dump/backfill ran. If it is 0, restore the dump or run `python backfill_embeddings.py`.

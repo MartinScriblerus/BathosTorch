@@ -1,0 +1,275 @@
+"""Sound search used by the API and by Agent 3 (corpus close-reader)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import literary_works
+import prosody_analyzer
+import scriblerus_search
+from sqlalchemy import text as sql_text
+
+
+def run_sound_search(db, req) -> dict[str, Any]:
+    """Phonetic search over the Scriblerus tables. `req` is attribute-shaped (Pydantic or SimpleNamespace)."""
+    import literary_works
+    import prosody_analyzer
+    from sqlalchemy import text as sql_text
+
+    from_line = bool(getattr(req, "from_line", False))
+    query_units = scriblerus_search.sound_query_units(req.query) or [req.query]
+    unit_analyses = [
+        prosody_analyzer.analyze_prosody(unit, include_phoneme_sequence=True)
+        for unit in query_units
+    ]
+    query_analysis = unit_analyses[0]
+    exclude_key = None
+    if getattr(req, "exclude_id", None) is not None:
+        exclude_key = (getattr(req, "exclude_table", None), int(req.exclude_id))
+    named_query = False if from_line else scriblerus_search.query_has_distinctive_names(req.query)
+    verse_like = len((req.query or "").split()) <= 30
+    allow_windows = named_query and not verse_like
+    cascade_query = any(a.get("repeated_word_counts") for a in unit_analyses)
+    # Default: keep candidates near a single verse line, not a pasted couplet.
+    unit_syls = [int(a.get("syllable_count") or 0) for a in unit_analyses]
+    q_syl = sorted(unit_syls)[len(unit_syls) // 2] if unit_syls else 0
+    max_syllables = req.max_syllables if req.max_syllables is not None else (q_syl + 2 if q_syl else None)
+    min_syllables = req.min_syllables if req.min_syllables is not None else (
+        max(1, q_syl - 2) if q_syl >= 4 else None
+    )
+    # Repeated-word queries are long; matching cascades are often shorter.
+    if cascade_query and req.min_syllables is None:
+        min_syllables = 6
+    candidate_pool = max(req.limit * 10, 200)
+    # Hard cap scoring work — full-corpus phonetic re-analysis overheats 8GB machines.
+    MAX_SCORE = 2500
+
+    scored_results = []
+    seen_keys = set()
+    BATCH = 512
+    scored_count = 0
+
+    def _score_candidate(text_content, row_map, table_name):
+        stress = row_map.get('stress_notation') if hasattr(row_map, 'get') else row_map['stress_notation']
+        syllables = row_map.get('syllable_count') if hasattr(row_map, 'get') else row_map['syllable_count']
+        meter = row_map.get('meter') if hasattr(row_map, 'get') else row_map['meter']
+        phonetics = []
+        match_span = text_content
+        best_ph = -1.0
+        for analysis in unit_analyses:
+            phonetic, span = prosody_analyzer.windowed_phonetic_match(
+                analysis,
+                text_content,
+                candidate_stress_notation=stress,
+                candidate_syllables=syllables,
+                candidate_meter=meter,
+                allow_windows=allow_windows,
+                poetic=from_line,
+            )
+            phonetics.append(phonetic)
+            if phonetic > best_ph:
+                best_ph = phonetic
+                match_span = span
+        phonetic = max(phonetics) if from_line else (
+            sum(phonetics) / len(phonetics) if phonetics else 0.0
+        )
+        lexical = scriblerus_search.lexical_match_score(req.query, text_content)
+        name_echo = prosody_analyzer.name_echo_score(req.query, text_content)
+        if from_line:
+            # Exploring from a known line: poetic sound only — not Queen/fairies word overlap.
+            score = phonetic
+        else:
+            score = scriblerus_search.blend_sound_score(phonetic, lexical, name_echo)
+        return score, phonetic, lexical, name_echo, match_span
+
+    # Verse first. Paragraph tables only for named queries that need a window.
+    tables = [
+        ('poem_nodes', 'line'),
+        ('play_nodes', 'line'),
+        ('short_general_nodes', 'text'),
+    ]
+    if not verse_like:
+        tables.append(('chapter_prose_nodes', 'text'))
+    if not from_line:
+        for hit in scriblerus_search.fetch_lexical_hits(
+            db, req.query, req.sources, req.works, req.categories
+        ):
+            score, phonetic, lexical, name_echo, match_span = _score_candidate(hit['text'], hit, hit['table'])
+            if lexical < 0.5 and name_echo < 0.55:
+                continue
+            key = (hit['table'], hit['id'])
+            if key in seen_keys or key == exclude_key:
+                continue
+            seen_keys.add(key)
+            scored_count += 1
+            scored_results.append({
+                'table': hit['table'],
+                'id': hit['id'],
+                'source': hit['source'],
+                'category': hit['category'],
+                'text': hit['text'],
+                'match_text': match_span,
+                'similarity': score,
+                'meter': hit.get('meter'),
+                'syllable_count': hit.get('syllable_count'),
+                'stress_notation': hit['stress_notation'],
+                '_phonetic': phonetic,
+                '_lexical': lexical,
+                '_name_echo': name_echo,
+            })
+
+    for table_name, text_field in tables:
+        if scored_count >= MAX_SCORE:
+            break
+
+        filters = [f"{text_field} IS NOT NULL"]
+        params: dict = {}
+
+        scope_clause, scope_params = literary_works.build_scope_filter(req.sources, req.works)
+        if scope_clause:
+            filters.append(scope_clause)
+            params.update(scope_params)
+        elif req.categories:
+            filters.append("category = ANY(:categories)")
+            params["categories"] = req.categories
+        if req.meter_filter:
+            filters.append("meter = :meter")
+            params["meter"] = req.meter_filter
+        if min_syllables:
+            filters.append("(syllable_count IS NULL OR syllable_count >= :min_syl)")
+            params["min_syl"] = min_syllables
+        if max_syllables:
+            filters.append("(syllable_count IS NULL OR syllable_count <= :max_syl)")
+            params["max_syl"] = max_syllables
+
+        where_clause = " AND ".join(filters)
+        offset = 0
+
+        while scored_count < MAX_SCORE:
+            batch_params = {**params, "lim": BATCH, "off": offset}
+            query_sql = f"""
+                SELECT id, source, category, {text_field} AS text,
+                       meter, syllable_count, stress_notation
+                FROM {table_name}
+                WHERE {where_clause}
+                ORDER BY id
+                LIMIT :lim OFFSET :off
+            """
+            rows = db.execute(sql_text(query_sql), batch_params).fetchall()
+            if not rows:
+                break
+
+            for row in rows:
+                if scored_count >= MAX_SCORE:
+                    break
+                row_map = row._mapping
+                category = row_map['category'] or ""
+                if scriblerus_search.is_excluded_sound_category(category):
+                    continue
+
+                text_content = scriblerus_search.clean_display_text(row_map['text'] or "")
+                if not scriblerus_search.is_searchable_sound_text(text_content):
+                    continue
+
+                key = (table_name, row_map['id'])
+                if key in seen_keys or key == exclude_key:
+                    continue
+                if from_line and scriblerus_search.text_overlap_ratio(req.query, text_content) >= 0.75:
+                    continue
+                score, phonetic, lexical, name_echo, match_span = _score_candidate(text_content, row_map, table_name)
+                phonetic_floor = 0.52 if from_line else (0.50 if cascade_query else 0.55)
+                if from_line:
+                    if phonetic < phonetic_floor:
+                        continue
+                elif phonetic < phonetic_floor and lexical < 0.5 and name_echo < 0.55:
+                    continue
+                seen_keys.add(key)
+                scored_count += 1
+                scored_results.append({
+                    'table': table_name,
+                    'id': row_map['id'],
+                    'source': row_map['source'],
+                    'category': row_map['category'],
+                    'text': text_content,
+                    'match_text': match_span,
+                    'similarity': score,
+                    'meter': row_map['meter'],
+                    'syllable_count': row_map['syllable_count'],
+                    'stress_notation': row_map['stress_notation'],
+                    '_phonetic': phonetic,
+                    '_lexical': lexical,
+                    '_name_echo': name_echo,
+                })
+
+            offset += len(rows)
+            if len(rows) < BATCH:
+                break
+
+        if len(scored_results) > candidate_pool * 4:
+            scored_results = scriblerus_search.rank_by_relation(
+                scored_results, (req.relation or "similar").lower(), candidate_pool * 2
+            )
+
+    total_candidates = len(scored_results)
+    relation = (req.relation or "similar").lower()
+    has_name_hits = any((r.get("_lexical") or 0) >= 0.5 for r in scored_results)
+    phonetic_floor = 0.52 if from_line else (0.50 if cascade_query else 0.55)
+    if from_line:
+        scored_results = [
+            r for r in scored_results
+            if (r.get("_phonetic") or 0) >= phonetic_floor
+            and (r.get("table"), r.get("id")) != exclude_key
+            and scriblerus_search.text_overlap_ratio(req.query, r.get("text") or "") < 0.75
+        ]
+    else:
+        scored_results = [
+            r for r in scored_results
+            if scriblerus_search.sound_hit_is_relevant(
+                r.get("_phonetic") or 0,
+                r.get("_lexical") or 0,
+                name_echo=r.get("_name_echo") or 0,
+                named_query=named_query,
+                has_name_hits=has_name_hits,
+                min_phonetic=phonetic_floor,
+            )
+        ]
+    ranked = scriblerus_search.rank_by_relation(scored_results, relation, candidate_pool)
+    if ranked and relation == "similar" and not from_line:
+        name_or_echo = [
+            r for r in ranked
+            if (r.get("_lexical") or 0) >= 0.5 or (r.get("_name_echo") or 0) >= 0.55
+        ]
+        others = [r for r in ranked if r not in name_or_echo]
+        if others:
+            best_other = others[0].get("similarity", 0) or 0
+            floor = max(phonetic_floor, best_other - 0.12)
+            others = [r for r in others if (r.get("similarity") or 0) >= floor]
+        ranked = name_or_echo + others
+        ranked.sort(key=lambda x: x.get("similarity", 0), reverse=True)
+    elif from_line:
+        ranked.sort(key=lambda x: x.get("_phonetic") or x.get("similarity") or 0, reverse=True)
+    for r in ranked:
+        r["channel"] = "sound"
+        r["role"] = "sound"
+        r.pop("_phonetic", None)
+        r.pop("_lexical", None)
+        r.pop("_name_echo", None)
+    clustered = scriblerus_search.dedupe_results(ranked)
+    if not from_line:
+        clustered = scriblerus_search.cluster_overlapping_results(clustered)
+    take = req.limit if not from_line else min(req.limit or 8, 8)
+    final_results = scriblerus_search.enrich_results_with_sentence_context(
+        db, clustered[:take]
+    )
+    
+    return {
+        "query": req.query,
+        "query_prosody": {
+            "meter": query_analysis['meter'],
+            "syllables": query_analysis['syllable_count'],
+            "stress": query_analysis['stress_notation'],
+        },
+        "results": final_results,
+        "count": len(final_results),
+        "total_candidates": total_candidates
+    }

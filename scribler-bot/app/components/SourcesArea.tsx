@@ -1,7 +1,25 @@
 "use client"
 import { useState } from "react";
 import { SourcesAreaProps } from "../constants";
-import { SOURCE_COLLECTIONS } from "../literaryWorks";
+import { SOURCE_COLLECTIONS, SourceCollection } from "../literaryWorks";
+
+function foldTitle(s: string): string {
+    return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/** Don't nest a work under a lump that is already that work ("Essay on Man" under "Essay on Man (1751)"). */
+function nestedWorks(collection: SourceCollection) {
+    const works = collection.works ?? [];
+    if (works.length === 0) return [];
+    if (works.length === 1) {
+        const parent = foldTitle(collection.title);
+        const child = foldTitle(works[0].title);
+        if (parent === child || parent.startsWith(child) || child.startsWith(parent)) {
+            return [];
+        }
+    }
+    return works;
+}
 
 export default function SourcesArea(props: SourcesAreaProps) {
     const {
@@ -25,7 +43,8 @@ export default function SourcesArea(props: SourcesAreaProps) {
         <div >
             {SOURCE_COLLECTIONS.map((collection) => {
                 const lumpChecked = availableSources?.get(collection.id) ?? false;
-                const hasWorks = Boolean(collection.works?.length);
+                const nested = nestedWorks(collection);
+                const hasWorks = nested.length > 0;
                 const isExpanded = expanded.has(collection.id);
 
                 return (
@@ -40,9 +59,9 @@ export default function SourcesArea(props: SourcesAreaProps) {
                                         const nextMap = new Map(availableSources ?? []);
                                         nextMap.set(collection.id, e.target.checked);
                                         updateAvailableSources(nextMap);
-                                        if (e.target.checked && collection.works?.length) {
+                                        if (e.target.checked && nested.length) {
                                             const nextWorks = new Map(selectedWorks);
-                                            for (const work of collection.works) {
+                                            for (const work of nested) {
                                                 nextWorks.delete(work.id);
                                             }
                                             updateSelectedWorks(nextWorks);
@@ -64,7 +83,7 @@ export default function SourcesArea(props: SourcesAreaProps) {
                         </div>
                         {hasWorks && isExpanded ? (
                             <div className="ml-4 border-l border-zinc-600/40 pl-2 mb-1">
-                                {collection.works!.map((work) => (
+                                {nested.map((work) => (
                                     <label
                                         key={work.id}
                                         className="flex items-start space-x-2 py-0.5"

@@ -389,7 +389,7 @@ def analyze_prosody(text: str, include_phoneme_sequence: bool = True) -> Dict:
     counts: Dict[str, int] = {}
     for w in content_words:
         counts[w] = counts.get(w, 0) + 1
-    repeated_words = [w for w, n in counts.items() if n >= 3]
+    repeated_word_counts = {w: n for w, n in counts.items() if n >= 3}
 
     vector = create_prosody_vector(text, include_phoneme_sequence)
     return {
@@ -404,7 +404,8 @@ def analyze_prosody(text: str, include_phoneme_sequence: bool = True) -> Dict:
         'onset_phones': content_onset_phones(text),
         'phone_bag': phone_bag(text),
         'phone_seq': content_phone_sequence(text),
-        'repeated_words': repeated_words,
+        'repeated_words': list(repeated_word_counts),
+        'repeated_word_counts': repeated_word_counts,
         'prosody_vector': vector.tolist(),
         'vector_dim': len(vector),
     }
@@ -548,6 +549,7 @@ def phonetic_similarity(
     candidate_stress_notation: Optional[str] = None,
     candidate_syllables: Optional[int] = None,
     candidate_meter: Optional[str] = None,
+    poetic: bool = False,
 ) -> float:
     """
     Composite sound similarity in [0, 1].
@@ -589,16 +591,18 @@ def phonetic_similarity(
     c_run = _max_run(c_onsets)
     q_dom = (max(q_onsets.count(o) for o in set(q_onsets)) / len(q_onsets)) if q_onsets else 0.0
     c_dom = (max(c_onsets.count(o) for o in set(c_onsets)) / len(c_onsets)) if c_onsets else 0.0
-    # Strong cascades only (stares×N). Two shared M's must not flip cascade mode.
     cascade_mode = q_run >= 3
+    cascade_hit = False
+    same_dom = 0.0
     if cascade_mode:
         cascade = min(c_run / max(q_run, 1), 1.0) if q_run else 0.0
         dom_match = min(c_dom / q_dom, 1.0) if q_dom else 0.0
-        same_dom = 0.0
-        if q_onsets and c_onsets:
-            q_top = max(set(q_onsets), key=q_onsets.count)
-            c_top = max(set(c_onsets), key=c_onsets.count)
-            same_dom = 1.0 if q_top == c_top else 0.0
+        q_top = max(set(q_onsets), key=q_onsets.count) if q_onsets else ""
+        c_top = max(set(c_onsets), key=c_onsets.count) if c_onsets else ""
+        same_dom = 1.0 if q_top and q_top == c_top else 0.0
+        q_top_count = c_onsets.count(q_top) if q_top else 0
+        # Real cascade: a run of 3, or at least 3 of the query's dominant onset.
+        cascade_hit = (c_run >= 3) or (q_top_count >= 3 and same_dom >= 1.0)
         onset_score = 0.35 * onset_score + 0.25 * cascade + 0.25 * dom_match + 0.15 * same_dom
 
     q_bag = query.get('phone_bag') or {}
@@ -635,17 +639,21 @@ def phonetic_similarity(
         rhyme_score = 1.0 if (q_rhyme and c_rhyme and q_rhyme == c_rhyme) else 0.0
 
     repeat_score = 0.0
-    q_repeated = query.get('repeated_words') or []
-    if q_repeated and c_content:
-        hits = 0
-        for qw in q_repeated:
+    q_repeat_counts = query.get('repeated_word_counts') or {}
+    if not q_repeat_counts and query.get('repeated_words'):
+        q_repeat_counts = {w: 3 for w in query.get('repeated_words') or []}
+    if q_repeat_counts and c_content:
+        best_repeat = 0.0
+        for qw, qn in q_repeat_counts.items():
             stem = qw[:4] if len(qw) >= 4 else qw
-            q_rh = get_rhyme_phones(qw)
+            echoes = 0
             for cw in c_content:
-                if cw == qw or cw.startswith(stem) or (q_rh and get_rhyme_phones(cw) == q_rh):
-                    hits += 1
-                    break
-        repeat_score = min(hits / len(q_repeated), 1.0)
+                if cw == qw or (stem and len(cw) >= 4 and (cw.startswith(stem) or stem.startswith(cw[:4]))):
+                    echoes += 1
+            # 3+ echoes saturates; a single rhyming word is not a cascade.
+            denom = max(3, min(int(qn), 6))
+            best_repeat = max(best_repeat, min(echoes / denom, 1.0))
+        repeat_score = best_repeat
 
     q_syl = query.get('syllable_count') or 0
     c_syl = candidate_syllables if candidate_syllables is not None else sum(
@@ -665,15 +673,30 @@ def phonetic_similarity(
 
     if cascade_mode:
         score = (
-            0.28 * onset_score +
-            0.18 * bigram_score +
-            0.16 * coverage +
-            0.14 * repeat_score +
-            0.10 * phone_score +
+            0.26 * onset_score +
+            0.22 * repeat_score +
+            0.16 * bigram_score +
+            0.12 * coverage +
+            0.08 * phone_score +
             0.06 * stress_score +
             0.04 * vowel_score +
-            0.03 * rhyme_score +
-            0.01 * syl_score
+            0.04 * rhyme_score +
+            0.02 * syl_score
+        )
+        if not cascade_hit and repeat_score < 0.5:
+            score *= 0.2
+        elif not cascade_hit:
+            score *= 0.45
+    elif poetic:
+        # Explore-from-line: rhyme, onsets, phone shape — not “same meter, same Queen”.
+        score = (
+            0.30 * bigram_score +
+            0.18 * coverage +
+            0.16 * onset_score +
+            0.16 * rhyme_score +
+            0.10 * phone_score +
+            0.06 * vowel_score +
+            0.04 * stress_score
         )
     else:
         score = (
@@ -690,14 +713,23 @@ def phonetic_similarity(
 
     # Demand real phonetic evidence — shared the/and/man inventory is not enough.
     evidence = max(bigram_score, coverage if rare_q else 0.0, onset_score if cascade_mode else onset_score * 0.35)
-    if not cascade_mode:
+    if cascade_mode:
+        if not cascade_hit and repeat_score < 0.5:
+            score *= 0.5
+    elif poetic:
+        distinctive = max(rhyme_score, bigram_score, onset_score, coverage if rare_q else 0.0)
+        if distinctive < 0.22:
+            score *= 0.35
+        if bigram_score < 0.10 and rhyme_score < 1.0:
+            score *= 0.55
+    else:
         if bigram_score < 0.12:
             score *= 0.45
         if evidence < 0.18:
             score *= 0.4
         if rare_q and coverage < 0.25:
             score *= 0.5
-    if rhyme_score >= 1.0:
+    if rhyme_score >= 1.0 and (not cascade_mode or cascade_hit):
         score = min(1.0, score + 0.08)
 
     return float(max(0.0, min(1.0, score)))
@@ -745,18 +777,12 @@ def name_units_from_query(query: str) -> List[str]:
     """
     try:
         import scriblerus_search
-        units = list(scriblerus_search.distinctive_query_tokens(query))
-        if units:
-            return units
+        return list(scriblerus_search.distinctive_query_tokens(query))
     except Exception:
         pass
+    # Import-fail fallback: same rule as scriblerus_search — hyphens only.
     chunks = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[a-z0-9]+", (query or "").lower())
-    if chunks and all(("-" in c or len(c) >= 5) and c not in _FUNCTION_WORDS for c in chunks):
-        parts: List[str] = []
-        for chunk in chunks:
-            parts.extend(p for p in chunk.split("-") if p)
-        return ["-".join(parts)]
-    return [c for c in chunks if "-" in c or (len(c) >= 5 and c not in _FUNCTION_WORDS)]
+    return [c for c in chunks if "-" in c]
 
 
 def _part_echoes(query_part: str, cand_part: str) -> bool:
@@ -857,6 +883,51 @@ def name_echo_score(query: str, candidate_text: str) -> float:
     return float(min(1.0, best))
 
 
+def windowed_phonetic_match(
+    query: Dict,
+    candidate_text: str,
+    candidate_stress_notation: Optional[str] = None,
+    candidate_syllables: Optional[int] = None,
+    candidate_meter: Optional[str] = None,
+    allow_windows: bool = False,
+    poetic: bool = False,
+) -> tuple[float, str]:
+    """
+    Score the whole candidate. Windowing is only for name-in-paragraph
+    queries; verse/cascade lines must not cherry-pick a lucky prose slice.
+    """
+    text = candidate_text or ""
+    whole = phonetic_similarity(
+        query,
+        text,
+        candidate_stress_notation=candidate_stress_notation,
+        candidate_syllables=candidate_syllables,
+        candidate_meter=candidate_meter,
+        poetic=poetic,
+    )
+    if not allow_windows:
+        return float(whole), text
+
+    matches = list(re.finditer(r"\b\w+\b", text))
+    q_words = max(2, int(query.get("syllable_count") or 4) // 2)
+    window = max(6, min(24, q_words * 4))
+    if len(matches) <= window + 2:
+        return float(whole), text
+
+    best = whole
+    best_span = text
+    step = max(2, window // 2)
+    for i in range(0, len(matches) - window + 1, step):
+        chunk = " ".join(m.group() for m in matches[i : i + window])
+        score = phonetic_similarity(query, chunk, poetic=poetic)
+        if score > best:
+            best = score
+            best_span = text[matches[i].start() : matches[i + window - 1].end()]
+        if best >= 0.98:
+            break
+    return float(best), best_span
+
+
 def windowed_phonetic_similarity(
     query: Dict,
     candidate_text: str,
@@ -864,31 +935,14 @@ def windowed_phonetic_similarity(
     candidate_syllables: Optional[int] = None,
     candidate_meter: Optional[str] = None,
 ) -> float:
-    """
-    Score the whole candidate, and if it is much longer than the query,
-    also score overlapping windows so a name inside a paragraph can match.
-    """
-    whole = phonetic_similarity(
+    score, _ = windowed_phonetic_match(
         query,
         candidate_text,
         candidate_stress_notation=candidate_stress_notation,
         candidate_syllables=candidate_syllables,
         candidate_meter=candidate_meter,
     )
-    words = re.findall(r"\b\w+\b", candidate_text or "")
-    q_words = max(2, int(query.get("syllable_count") or 4) // 2)
-    window = max(6, min(24, q_words * 4))
-    if len(words) <= window + 2:
-        return whole
-
-    best = whole
-    step = max(2, window // 2)
-    for i in range(0, len(words) - window + 1, step):
-        chunk = " ".join(words[i : i + window])
-        best = max(best, phonetic_similarity(query, chunk))
-        if best >= 0.98:
-            break
-    return float(best)
+    return score
 
 
 def find_rhymes(word: str, limit: int = 10) -> List[str]:

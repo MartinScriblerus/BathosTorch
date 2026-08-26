@@ -15,7 +15,8 @@ from typing import List, Optional, Dict, Any, TYPE_CHECKING
 import json
 import re
 
-from text_clean import clean_display_text, is_apparatus_line
+from text_clean import clean_display_text, is_apparatus_line, is_title_or_contents_line
+import literary_works
 
 if TYPE_CHECKING:
     import torch
@@ -27,7 +28,7 @@ _embedding_cache: dict[str, Any] = {}
 # Cap in-memory caches so repeated searches can't grow without bound.
 _MAX_EMBEDDING_CACHE = 512
 # Process DB vectors in chunks instead of materializing the whole corpus.
-_VECTOR_BATCH = 1024
+_VECTOR_BATCH = 2048
 
 TABLES_WITH_SYLLABLES = {
     "poem_nodes",
@@ -50,11 +51,19 @@ EXCLUDED_SENSE_CATEGORIES = (
     "elwin_intro",
     "_contents",
 )
+EXCLUDED_SOUND_CATEGORIES = EXCLUDED_SENSE_CATEGORIES + (
+    "_ftns",
+    "footnote",
+    "_notes",
+    "_index",
+)
 
 MIN_SENSE_WORDS = 5
 MIN_SENSE_CHARS = 40
 MIN_SOUND_WORDS = 2
 MIN_SOUND_CHARS = 4
+# Sound is line-shaped. Paragraphs win by lucky windows, not cadence.
+MAX_SOUND_WORDS = 36
 MIN_SENSE_SIMILARITY = 0.35
 # Result-result overlap: catches near-duplicate lines across editions/sources.
 TEXT_OVERLAP_THRESHOLD = 0.82
@@ -158,7 +167,8 @@ def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) ->
     return window.rstrip()
 
 
-_SENTENCE_END_RE = re.compile(r'[.!?…;]["\')\]]*\s*$')
+# Colon counts: Pope verse often ends a complete line with :
+_SENTENCE_END_RE = re.compile(r'[.!?…;:]["\')\]]*\s*$')
 
 
 TABLE_TEXT_FIELDS = {
@@ -173,6 +183,12 @@ def ends_with_sentence_punct(text: str) -> bool:
     return bool(_SENTENCE_END_RE.search((text or "").strip()))
 
 
+def _looks_like_display_line(text: str) -> bool:
+    """Skip mid-word / note crumbs so expansion does not become Break / Priscian."""
+    words = re.findall(r"[A-Za-z']+", text or "")
+    return len(words) >= 4 or len((text or "").strip()) >= 28
+
+
 def expand_to_period(
     db: Session,
     table: str,
@@ -180,14 +196,13 @@ def expand_to_period(
     source: str,
     category: Optional[str],
     seed_text: str,
-    max_extra_lines: int = 8,
+    max_extra_lines: int = 2,
     max_chars: int = 720,
 ) -> str:
     """
-    Grow a short verse/prose hit forward through following rows in the same
-    source (+ category) until the snippet ends on . ! ? … or ;
-    Caps extra lines and total length so OCR prose without periods cannot
-    dump a whole scene into the result card.
+    Grow a short hit forward through following rows in the same source
+    until the snippet ends on . ! ? … ; or :.
+    Do not swallow one-word enjambment crumbs as fake context.
     """
     seed = clean_display_text(seed_text)
     if not seed or ends_with_sentence_punct(seed):
@@ -224,12 +239,178 @@ def expand_to_period(
         nxt = clean_display_text(row._mapping["text"] or "")
         if not nxt:
             continue
+        if not _looks_like_display_line(nxt):
+            break
         parts.append(nxt)
         joined = "\n".join(parts)
         if ends_with_sentence_punct(nxt) or len(joined) >= max_chars:
             break
 
     return "\n".join(parts)
+
+
+def _passage_extra_select(table: str) -> str:
+    if table == "poem_nodes":
+        return ", book_number, line_number"
+    if table == "play_nodes":
+        return ", speaker, act_number, scene_number"
+    return ""
+
+
+def _row_to_passage_line(row_map: Dict[str, Any], text_content: str) -> Dict[str, Any]:
+    return {
+        "id": row_map.get("id"),
+        "text": text_content,
+        "book_number": row_map.get("book_number"),
+        "line_number": row_map.get("line_number"),
+        "speaker": row_map.get("speaker"),
+        "act_number": row_map.get("act_number"),
+        "scene_number": row_map.get("scene_number"),
+    }
+
+
+def fetch_adjacent_lines(
+    db: Session,
+    table: str,
+    row_id: int,
+    source: str,
+    category: Optional[str],
+    *,
+    before: int = 3,
+    after: int = 3,
+    max_chars_each: int = 420,
+) -> tuple[list[str], list[str]]:
+    """Preceding and following display lines in the same source (for situating, not the card)."""
+    packed = passage_neighbors_for_hit(
+        db,
+        {
+            "table": table,
+            "id": row_id,
+            "source": source,
+            "category": category,
+        },
+        before=before,
+        after=after,
+        max_chars_each=max_chars_each,
+    )
+    return (
+        [r["text"] for r in packed.get("before") or []],
+        [r["text"] for r in packed.get("after") or []],
+    )
+
+
+def passage_neighbors_for_hit(
+    db: Session,
+    hit: Dict[str, Any],
+    *,
+    before: int = 10,
+    after: int = 10,
+    max_chars_each: int = 2400,
+) -> Dict[str, Any]:
+    """Seed plus nearby rows (closest-first pools), with book/speaker when present."""
+    table = str(hit.get("table") or "")
+    text_field = TABLE_TEXT_FIELDS.get(table)
+    row_id = hit.get("id")
+    source = str(hit.get("source") or "")
+    seed_text = clean_display_text(hit.get("match_text") or hit.get("text") or "")
+    empty = {
+        "seed": {"id": row_id, "text": seed_text},
+        "before": [],
+        "after": [],
+    }
+    if not text_field or row_id is None or not source:
+        return empty
+
+    extra = _passage_extra_select(table)
+    params: Dict[str, Any] = {"source": source, "id": int(row_id)}
+    filters = ["source = :source", f"{text_field} IS NOT NULL"]
+    category = hit.get("category")
+    if category is not None:
+        filters.append("category = :category")
+        params["category"] = category
+    where = " AND ".join(filters)
+
+    seed = dict(empty["seed"])
+    try:
+        seed_row = db.execute(
+            text(
+                f"SELECT id, {text_field} AS text{extra} FROM {table} "
+                f"WHERE id = :id AND source = :source"
+            ),
+            {"id": int(row_id), "source": source},
+        ).fetchone()
+        if seed_row:
+            sm = seed_row._mapping
+            seed = _row_to_passage_line(
+                sm,
+                seed_text or clean_display_text(sm.get("text") or ""),
+            )
+    except Exception:
+        pass
+
+    def _side(direction: str, limit: int) -> list[Dict[str, Any]]:
+        side_params = {**params, "lim": limit}
+        side_filters = list(filters)
+        if direction == "before":
+            side_filters.append("id < :id")
+            order = "id DESC"
+        else:
+            side_filters.append("id > :id")
+            order = "id ASC"
+        sql = f"""
+            SELECT id, {text_field} AS text{extra}
+            FROM {table}
+            WHERE {' AND '.join(side_filters)}
+            ORDER BY {order}
+            LIMIT :lim
+        """
+        try:
+            rows = db.execute(text(sql), side_params).fetchall()
+        except Exception:
+            return []
+        out: list[Dict[str, Any]] = []
+        total = 0
+        for row in rows:
+            rm = row._mapping
+            nxt = clean_display_text(rm.get("text") or "")
+            if not nxt or not _looks_like_display_line(nxt):
+                continue
+            if is_apparatus_line(nxt) or is_title_or_contents_line(nxt):
+                continue
+            if total and total + len(nxt) > max_chars_each:
+                break
+            out.append(_row_to_passage_line(rm, nxt))
+            total += len(nxt)
+        return out
+
+    return {
+        "seed": seed,
+        "before": _side("before", before),
+        "after": _side("after", after),
+    }
+
+
+def neighbor_window_for_hit(
+    db: Session,
+    hit: Dict[str, Any],
+    *,
+    before: int = 3,
+    after: int = 3,
+) -> str:
+    """Marked line plus neighbors, labeled for a situating prompt."""
+    packed = passage_neighbors_for_hit(db, hit, before=before, after=after)
+    seed = (packed.get("seed") or {}).get("text") or ""
+    before_lines = [r["text"] for r in packed.get("before") or []]
+    after_lines = [r["text"] for r in packed.get("after") or []]
+    # before pool is closest-first; show in reading order.
+    before_lines = list(reversed(before_lines))
+    parts = []
+    if before_lines:
+        parts.append("BEFORE:\n" + "\n".join(before_lines))
+    parts.append("LINE:\n" + seed)
+    if after_lines:
+        parts.append("AFTER:\n" + "\n".join(after_lines))
+    return "\n\n".join(parts)
 
 
 def enrich_results_with_sentence_context(
@@ -241,7 +422,8 @@ def enrich_results_with_sentence_context(
     for result in results:
         item = dict(result)
         seed = item.get("text") or ""
-        item["match_text"] = seed
+        if not (item.get("match_text") or "").strip():
+            item["match_text"] = seed
         table = item.get("table") or ""
         row_id = item.get("id")
         source = item.get("source") or ""
@@ -260,7 +442,8 @@ def enrich_results_with_sentence_context(
         for variant in item.get("variants") or []:
             v = dict(variant)
             v_seed = v.get("text") or ""
-            v["match_text"] = v_seed
+            if not (v.get("match_text") or "").strip():
+                v["match_text"] = v_seed
             v_table = v.get("table") or table
             v_id = v.get("id")
             v_source = v.get("source") or source
@@ -277,6 +460,9 @@ def enrich_results_with_sentence_context(
                 v["full_text"] = v_expanded
             variants.append(v)
         item["variants"] = variants
+        literary_works.stamp_work_title(item)
+        for v in item["variants"]:
+            literary_works.stamp_work_title(v)
         enriched.append(item)
     return enriched
 
@@ -343,9 +529,16 @@ def is_excluded_sense_category(category: str) -> bool:
     return any(marker in cat for marker in EXCLUDED_SENSE_CATEGORIES)
 
 
+def is_excluded_sound_category(category: str) -> bool:
+    cat = (category or "").lower()
+    return any(marker in cat for marker in EXCLUDED_SOUND_CATEGORIES)
+
+
 def is_searchable_sense_text(text: str) -> bool:
     cleaned = clean_display_text(text)
     if is_apparatus_line(cleaned):
+        return False
+    if is_title_or_contents_line(cleaned):
         return False
     if len(cleaned) < MIN_SENSE_CHARS:
         return False
@@ -371,6 +564,8 @@ def is_searchable_sound_text(text: str) -> bool:
         return False
     if re.fullmatch(r"\[\d{1,4}\]", cleaned.strip()):
         return False
+    if len(words) > MAX_SOUND_WORDS:
+        return False
     return True
 
 
@@ -385,40 +580,87 @@ _LEXICAL_STOP = {
 }
 
 
+_CHUNK_RE = re.compile(
+    r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+|[A-Za-z0-9]+(?:['’][A-Za-z]+)*"
+)
+_VERSE_SPLIT_RE = re.compile(r"(?<=[,;:.!?])\s+(?=[A-Z“\"‘\(])")
+
+
+def _query_chunks_original(query: str) -> List[str]:
+    return _CHUNK_RE.findall(query or "")
+
+
 def _query_chunks(query: str) -> List[str]:
-    return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[a-z0-9]+", (query or "").lower())
+    return [c.lower() for c in _query_chunks_original(query)]
 
 
-def _token_is_name_like(token: str) -> bool:
-    if not token or token in _LEXICAL_STOP:
+def _token_is_name_like(token: str, *, first: bool = False, sole: bool = False) -> bool:
+    """
+    A name is hyphenated (Ebn-Hai) or capitalized (Scriblerus).
+    Ordinary lowercase English is not a name, even at 5+ letters.
+    Leading title-case in a longer line is sentence case, not a name.
+    """
+    if not token:
+        return False
+    if token.lower() in _LEXICAL_STOP:
         return False
     if "-" in token:
         return True
-    if len(token) >= 5:
-        return True
-    return False
+    if not any(c.isupper() for c in token):
+        return False
+    if first and not sole and token[0].isupper() and token[1:].islower():
+        return False
+    return True
 
 
 def name_spans_from_query(query: str) -> List[str]:
     """
     Name-boundary policy (we do not guess from phonetics alone):
 
-    1. If the typed query is short and every chunk is name-like, the whole
-       query is one name. Hyphen and space are the same, so
-       "Ebn-Hai Paw-Waw" == "Ebn-Hai-Paw-Waw".
-    2. Otherwise keep hyphenated compounds as spans, not "hai"/"paw" crumbs.
-    3. Quoted text (later) or corpus-attested forms can tighten this; until
-       then the typed line is the authority.
+    1. A short query where every chunk is name-like is one name
+       ("Ebn-Hai Paw-Waw", "Scriblerus").
+    2. In ordinary verse or mixed English, only hyphenated compounds
+       are names. Mid-line capitals (Watch'd, Streams) are not.
     """
-    chunks = _query_chunks(query)
+    chunks = _query_chunks_original(query)
     if not chunks:
         return []
-    if 1 <= len(chunks) <= 6 and all(_token_is_name_like(c) for c in chunks):
+    hyphenated = [
+        c.lower() for c in chunks
+        if "-" in c and c.lower() not in _LEXICAL_STOP
+    ]
+    sole = len(chunks) == 1
+    if sole and _token_is_name_like(chunks[0], first=True, sole=True):
+        return [chunks[0].lower()]
+    if 2 <= len(chunks) <= 6 and all(
+        _token_is_name_like(c, first=False, sole=False) for c in chunks
+    ):
         parts: List[str] = []
         for chunk in chunks:
-            parts.extend(p for p in chunk.split("-") if p)
+            parts.extend(p for p in chunk.lower().split("-") if p)
         return ["-".join(parts)]
-    return [c for c in chunks if "-" in c or (len(c) >= 5 and c not in _LEXICAL_STOP)]
+    return hyphenated
+
+
+def sound_query_units(query: str) -> List[str]:
+    """
+    Split a pasted couplet into verse lines so Sound compares pentameter
+    to pentameter instead of one 20-syllable blob.
+    """
+    text = (query or "").strip()
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    if not text:
+        return []
+    lines = [ln.strip("()[] ").strip() for ln in text.splitlines() if ln.strip()]
+    units: List[str] = []
+    for ln in lines:
+        parts = [p.strip("()[] ") for p in _VERSE_SPLIT_RE.split(ln) if p.strip()]
+        if len(parts) >= 2 and all(len(re.findall(r"[A-Za-z']+", p)) >= 4 for p in parts):
+            units.extend(parts)
+        else:
+            units.append(ln)
+    return units or [text]
 
 
 def distinctive_query_tokens(query: str) -> List[str]:
@@ -513,6 +755,7 @@ def sound_hit_is_relevant(
     name_echo: float = 0.0,
     named_query: bool = False,
     has_name_hits: bool = False,
+    min_phonetic: float = 0.55,
 ) -> bool:
     """
     Relevant if the line names the query, echoes its name-sound, or
@@ -525,7 +768,7 @@ def sound_hit_is_relevant(
         return True
     if named_query and has_name_hits:
         return False
-    return phonetic >= 0.55
+    return phonetic >= min_phonetic
 
 
 SOUND_TEXT_TABLES = [
@@ -617,6 +860,41 @@ def rank_by_relation(
     return results[:limit]
 
 
+EMBED_TABLES = (
+    "poem_nodes",
+    "poem_annotation_nodes",
+    "play_nodes",
+    "general_nodes",
+    "short_general_nodes",
+    "chapter_prose_nodes",
+    "misc_rows",
+)
+
+
+def embedding_coverage(db: Session) -> Dict[str, Any]:
+    """How many rows already have MiniLM FLOAT[] vectors in Postgres."""
+    tables = []
+    total = 0
+    embedded = 0
+    for table in EMBED_TABLES:
+        try:
+            row = db.execute(
+                text(f"SELECT COUNT(*) AS n, COUNT(embedding) AS e FROM {table}")
+            ).mappings().one()
+        except Exception:
+            continue
+        n, e = int(row["n"]), int(row["e"])
+        total += n
+        embedded += e
+        tables.append({"table": table, "rows": n, "embedded": e})
+    return {
+        "tables": tables,
+        "rows": total,
+        "embedded": embedded,
+        "ready": embedded > 0,
+    }
+
+
 def extract_text_from_row(row_dict: Dict) -> str:
     """Extract searchable text from a database row."""
     # Try common text fields
@@ -643,6 +921,8 @@ def search_literature(
     include_vectors: bool = False,
     relation: str = "similar",
     max_syllables: Optional[int] = None,
+    min_similarity: Optional[float] = None,
+    name_lock: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Semantic search across all Scriblerus literature tables.
@@ -657,6 +937,8 @@ def search_literature(
         include_vectors: Whether to include raw embedding vectors in results
         relation: similar | opposite | orthogonal
         max_syllables: optional explicit cap (sound-style); not inferred from query
+        min_similarity: floor for similar-relation cosine (default MIN_SENSE_SIMILARITY)
+        name_lock: if True, named queries keep lexical hits and drop embedding-only neighbors
     
     Returns:
         List of search results with similarity scores, ranked by relation
@@ -667,14 +949,13 @@ def search_literature(
     candidate_cap = max(limit * 4, CLUSTER_POOL)
     
     # Each table with its text column and whether it's JSONB
+    # Verse/prose the reader quotes. Skip annotation / general / misc — those
+    # tables are slow to scan and rarely the Sense hit we want.
     tables = [
         ('poem_nodes',            'line', False),
-        ('poem_annotation_nodes', 'text', False),
         ('play_nodes',            'line', False),
-        ('general_nodes',         'text', True),
         ('short_general_nodes',   'text', False),
         ('chapter_prose_nodes',   'text', False),
-        ('misc_rows',             'data', True),
     ]
     
     results = []
@@ -749,10 +1030,12 @@ def search_literature(
 
                 for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
                     similarity = float(sim_list[i])
-                    lexical = lexical_match_score(query, text_content)
-                    if lexical >= 0.5:
-                        similarity = max(similarity, 0.5 + 0.5 * lexical)
-                    if (relation or "similar").lower() == "similar" and similarity < MIN_SENSE_SIMILARITY:
+                    if name_lock:
+                        lexical = lexical_match_score(query, text_content)
+                        if lexical >= 0.5:
+                            similarity = max(similarity, 0.5 + 0.5 * lexical)
+                    floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
+                    if (relation or "similar").lower() == "similar" and similarity < floor:
                         continue
 
                     result = {
@@ -779,7 +1062,8 @@ def search_literature(
             results = rank_by_relation(results, relation, candidate_cap * 2)
 
     # Names and rare tokens (Ebn-Hai Paw-Waw) often miss MiniLM; inject those rows.
-    if (relation or "similar").lower() == "similar":
+    # Ask/research passes set name_lock=False so ranking stays torch cosine.
+    if name_lock and (relation or "similar").lower() == "similar":
         seen = {(r.get("table"), r.get("id")) for r in results}
         for hit in fetch_lexical_hits(db, query, sources, works, categories):
             lex = lexical_match_score(query, hit["text"])
