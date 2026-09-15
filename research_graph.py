@@ -325,6 +325,7 @@ _GREETING_ONLY = re.compile(
 def classify_intent(message: str) -> tuple[IntentKind, str]:
     """Greetings and 'how does this work' are chat. Everything else is a corpus search."""
     msg = (message or "").strip()
+    print("message is... ", message)
     if not msg:
         return "direct", ""
     if _GREETING_ONLY.match(msg) or _META_QUESTION.search(msg):
@@ -560,11 +561,18 @@ def _sense_floor(state: ResearchState) -> float:
     loops = int(state.get("loop_count") or 0)
     return max(0.22, RESEARCH_RANGE_MIN - 0.03 * loops)
 
+def _goodness(sim: float, relation: str) -> float:
+    if relation == "opposite":
+        return -sim
+    if relation == "orthogonal":
+        return -abs(sim)
+    return sim
 
 def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[str, Any]]:
     if not (query or "").strip():
         return []
-    floor = _sense_floor(state)
+    relation = (state.get("relation") or "similar").lower()
+    floor = _sense_floor(state) if relation == "similar" else None
     raw_limit = max(limit, 16)
     hits: list[dict[str, Any]] = []
     neighbors: list[dict[str, Any]] = []
@@ -574,13 +582,14 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         sources=state.get("sources") or None,
         works=state.get("works") or None,
         limit=raw_limit,
-        relation=state.get("relation") or "similar",
+        # relation=state.get("relation") or "similar",
+        relation=relation,
         min_similarity=floor,
         name_lock=False,
     ):
         item = _sense_item(hit, channel="sense", role="node")
         neighbors.append(item)
-        if _keep_sense(item, min_sim=floor):
+        if _keep_sense(item, min_sim=(floor or 0.0)):
             hits.append(item)
     nearby = _queries_from_vector_hits(neighbors, query)
     prev = list(state.get("_nearby_queries") or [])
@@ -669,17 +678,27 @@ def archive_graph_search(state: ResearchState) -> tuple[list[dict[str, Any]], li
     return nodes, sound_hits, umbrella
 
 
-def _unique_high_matches(hits: list[dict[str, Any]], *, min_sim: float = 0.60, gap: float = 0.07) -> list[dict[str, Any]]:
+DISTINCTIVE_MIN = {"similar": 0.60, "opposite": 0.10, "orthogonal": 0.05}
+ON_TARGET_GOODNESS = {"similar": 0.60, "opposite": 0.10, "orthogonal": 0.05}
+
+def _unique_high_matches(
+    hits: list[dict[str, Any]], *, relation: str = "similar", gap: float = 0.07
+) -> list[dict[str, Any]]:
     """Hits whose similarity stands apart — possible quotation, parody, or formula."""
-    ranked = sorted(hits, key=lambda h: float(h.get("similarity") or 0), reverse=True)
+    # ranked = sorted(hits, key=lambda h: float(h.get("similarity") or 0), reverse=True)
+    min_sim = DISTINCTIVE_MIN.get(relation, DISTINCTIVE_MIN["similar"])
+    score = lambda h: _goodness(float(h.get("similarity") or 0), relation)
+    ranked = sorted(hits, key=score, reverse=True)
     if not ranked:
         return []
     out: list[dict[str, Any]] = []
     for i, h in enumerate(ranked):
-        sim = float(h.get("similarity") or 0)
+        # sim = float(h.get("similarity") or 0)
+        sim = score(h)
         if sim < min_sim:
             continue
-        nxt = float(ranked[i + 1].get("similarity") or 0) if i + 1 < len(ranked) else 0.0
+        # nxt = float(ranked[i + 1].get("similarity") or 0) if i + 1 < len(ranked) else 0.0
+        nxt = score(ranked[i + 1]) if i + 1 < len(ranked) else 0.0
         if i == 0 or (sim - nxt) >= gap or sim >= min_sim + 0.08:
             tagged = dict(h)
             tagged["role"] = tagged.get("role") or "echo"
@@ -827,10 +846,12 @@ def _intent(state: ResearchState) -> ResearchState:
     _log_user(state)
     kind, interest = classify_intent(msg)
     state["intent_kind"] = kind
+    print("question kind: ", kind)
     if kind == "direct":
         raw = _chat(INTENT, msg, json_mode=True)
         data = _parse_json(raw)
         parsed_kind = str(data.get("kind") or "").strip().lower()
+        print("current state check: ", state)
         if parsed_kind == "research":
             kind = "research"
             interest = str(data.get("interest") or interest or msg).strip()
@@ -845,6 +866,7 @@ def _intent(state: ResearchState) -> ResearchState:
             _append(state, "framer", answer or DIRECT_FALLBACK)
             return state
     interest = _interest_label(interest or msg)
+    print("research interest: ", interest)
     state["research_interest"] = interest
     if not state.get("focus"):
         state["focus"] = interest
@@ -902,6 +924,7 @@ def _search(state: ResearchState) -> ResearchState:
 def _language(state: ResearchState) -> ResearchState:
     """Language reader: sign off on legibility before Agent 4 may approve."""
     hits = list(state.get("hits") or [])
+    print("state in legibility: ", state)
     note = _apply_language(hits, interest=str(state.get("research_interest") or ""))
     state["hits"] = hits
     state["language_note"] = note
@@ -915,6 +938,7 @@ def _language(state: ResearchState) -> ResearchState:
 def _topic(state: ResearchState) -> ResearchState:
     """Agent 2: heuristic textual validity; no global topical summary."""
     hits = list(state.get("hits") or [])
+    print("state in topic: ", state)
     if not hits or not any(h.get("legible") for h in hits):
         for h in hits:
             h["valid"] = False
@@ -950,13 +974,14 @@ def _echo(state: ResearchState) -> ResearchState:
         h for h in (state.get("hits") or [])
         if h.get("channel") != "sound" and h.get("legible") and h.get("valid")
     ]
+    print("state check in echo: ", state)
     if not sense_hits:
         state["echo_note"] = "No dual-signed Sense lines."
         state["phase"] = "reassess"
         state["awaiting_user"] = False
         _note(state, "echo", state["echo_note"])
         return state
-    echoes = _unique_high_matches(sense_hits)
+    echoes = _unique_high_matches(sense_hits, relation=(state.get("relation") or "similar").lower())
     echo_ids = {_hit_key(h) for h in echoes}
     for h in sense_hits:
         if _hit_key(h) in echo_ids:
@@ -1003,11 +1028,12 @@ def _bear_down_seed(state: ResearchState) -> str:
     approved = list(state.get("approved_hits") or [])
     if not approved:
         return ""
+    relation = (state.get("relation") or "similar").lower()
     ranked = sorted(
         approved,
         key=lambda h: (
             1 if h.get("role") == "echo" else 0,
-            float(h.get("similarity") or 0),
+            _goodness(float(h.get("similarity") or 0), relation),
         ),
         reverse=True,
     )
@@ -1020,26 +1046,29 @@ def _hit_work(hit: dict[str, Any]) -> str:
     return str(hit.get("work_title") or "").strip() or _work_label(hit) or "Untitled"
 
 
-def _work_clusters(hits: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]], float]]:
+def _work_clusters(
+    hits: list[dict[str, Any]], *, relation: str = "similar"
+) -> list[tuple[str, list[dict[str, Any]], float]]:
     by: dict[str, list[dict[str, Any]]] = {}
     for h in hits:
         by.setdefault(_hit_work(h), []).append(h)
     out: list[tuple[str, list[dict[str, Any]], float]] = []
     for work, group in by.items():
-        mean = sum(float(x.get("similarity") or 0) for x in group) / len(group)
+        # mean = sum(float(x.get("similarity") or 0) for x in group) / len(group)
+        mean = sum(_goodness(float(x.get("similarity") or 0), relation) for x in group) / len(group)
         out.append((work, group, mean))
     out.sort(key=lambda row: (row[2], len(row[1])), reverse=True)
     return out
 
 
-def _focus_move(hits: list[dict[str, Any]], *, ask: str = "") -> str:
+def _focus_move(hits: list[dict[str, Any]], *, ask: str = "", relation: str = "similar") -> str:
     """Next narrowing taken from the retrieve: strongest work, and a line already on the list."""
-    clusters = _work_clusters(hits)
+    clusters = _work_clusters(hits, relation=relation)
     if not clusters:
         return ""
     multi = [c for c in clusters if len(c[1]) >= 2]
     work, group, _mean = (multi[0] if multi and multi[0][2] >= clusters[0][2] - 0.04 else clusters[0])
-    best = max(group, key=lambda h: float(h.get("similarity") or 0))
+    best = max(group, key=lambda h: _goodness(float(h.get("similarity") or 0), relation))
     line = _seed_line(best)
     ask_n = re.sub(r"\s+", " ", ask or "").strip().lower()
     line_n = re.sub(r"\s+", " ", line).strip().lower()
@@ -1055,23 +1084,33 @@ def _focus_move(hits: list[dict[str, Any]], *, ask: str = "") -> str:
     if speaker:
         return f"Narrow to {work}, or {speaker}."
     if usable_line and alt:
-        return f"Narrow to {work}, or {alt} — closest: “{line}”."
+        return f"Narrow to {work}, or {alt} — closest: \u201c{line}\u201d."
     if usable_line:
-        return f"Narrow to {work} — closest: “{line}”."
+        return f"Narrow to {work} — closest: \u201c{line}\u201d."
     if alt:
         return f"Narrow to {work}, or {alt}."
     return f"Narrow to {work}."
 
 
-def _quality_note(hits: list[dict[str, Any]], *, ask: str = "") -> str:
+def _quality_note(hits: list[dict[str, Any]], *, ask: str = "", relation: str = "similar") -> str:
     """Free quality verdict plus a next move mined from the hits. No LLM."""
     n = len(hits)
     if not n:
         return "No close lines."
-    sims = [float(h.get("similarity") or 0) for h in hits]
-    mean = sum(sims) / n
-    hi = max(sims)
-    clusters = _work_clusters(hits)
+    # sims = [float(h.get("similarity") or 0) for h in hits]
+    # mean = sum(sims) / n
+    # hi = max(sims)
+    # clusters = _work_clusters(hits)
+    # ranked = [c[0] for c in clusters]
+    # top_work, top_group, _ = clusters[0]
+    # share = len(top_group) / n
+    raw_sims = [float(h.get("similarity") or 0) for h in hits]
+    goodness = [_goodness(s, relation) for s in raw_sims]
+    mean_goodness = sum(goodness) / n
+    best_i = max(range(n), key=lambda i: goodness[i])
+    hi = raw_sims[best_i]
+    mean = sum(raw_sims) / n
+    clusters = _work_clusters(hits, relation=relation)
     ranked = [c[0] for c in clusters]
     top_work, top_group, _ = clusters[0]
     share = len(top_group) / n
@@ -1080,7 +1119,9 @@ def _quality_note(hits: list[dict[str, Any]], *, ask: str = "") -> str:
     else:
         works = _join_names(ranked)
     mean_s, hi_s = f"{mean:.0%}", f"{hi:.0%}"
-    weak = mean < RESEARCH_ON_TARGET_MEAN
+    on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
+    weak = mean_goodness < on_target
+    # weak = mean < RESEARCH_ON_TARGET_MEAN
     split = len(ranked) >= 3 or (len(ranked) >= 2 and share < 0.6)
     if n < 3:
         where = ranked[0] if len(ranked) == 1 else works
@@ -1094,7 +1135,7 @@ def _quality_note(hits: list[dict[str, Any]], *, ask: str = "") -> str:
     else:
         head = f"Held across {works}: {n} hits, mean {mean_s}, top {hi_s}."
     if weak or n < 3 or split:
-        move = _focus_move(hits, ask=ask)
+        move = _focus_move(hits, ask=ask, relation=relation)
         if move:
             return f"{head} {move}"
     elif len(ranked) >= 2:
@@ -1105,10 +1146,15 @@ def _quality_note(hits: list[dict[str, Any]], *, ask: str = "") -> str:
 def _reassess(state: ResearchState) -> ResearchState:
     """Approve this pass. Widen, wait for a tighter focus, or bear down on a good line."""
     hits = list(state.get("hits") or [])
+    relation = (state.get("relation") or "similar").lower()
     this_pass = _eligible_hits(hits)
     this_n = len(this_pass)
-    this_mean = (
-        sum(float(h.get("similarity") or 0) for h in this_pass) / this_n if this_n else 0.0
+    # this_mean = (
+    #     sum(float(h.get("similarity") or 0) for h in this_pass) / this_n if this_n else 0.0
+    # )
+    this_mean_goodness = (
+        sum(_goodness(float(h.get("similarity") or 0), relation) for h in this_pass) / this_n
+        if this_n else 0.0
     )
     target = int(state.get("target_n") or TARGET_HITS)
     if this_pass:
@@ -1125,7 +1171,9 @@ def _reassess(state: ResearchState) -> ResearchState:
     state["stats"]["loop"] = loops
     nxt = _next_sense_query(state)
     enough = len(approved) >= min(target, 8)
-    scatter = this_n >= 6 and this_mean < RESEARCH_ON_TARGET_MEAN
+    on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
+    # scatter = this_n >= 6 and this_mean < RESEARCH_ON_TARGET_MEAN
+    scatter = this_n >= 6 and this_mean_goodness < on_target
     seed = _bear_down_seed(state) if approved else ""
 
     if (not enough) and nxt and loops < MAX_LOOPS:
@@ -1153,6 +1201,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         note = _quality_note(
             approved or this_pass,
             ask=str(state.get("research_interest") or state.get("sense_query") or ""),
+            relation=relation
         )
         state["qualitative"] = note
         _append(state, "framer", note)
@@ -1190,6 +1239,7 @@ def _narrow(state: ResearchState) -> ResearchState:
         _quality_note(
             list(state.get("approved_hits") or state.get("hits") or []),
             ask=str(state.get("research_interest") or state.get("sense_query") or ""),
+            relation=(state.get("relation") or "similar").lower(),
         ),
     )
     return state
@@ -1704,6 +1754,7 @@ def _guide(state: ResearchState) -> ResearchState:
     note = _quality_note(
         hits,
         ask=str(state.get("research_interest") or state.get("sense_query") or ""),
+        relation=(state.get("relation") or "similar").lower(),
     )
     state["qualitative"] = note
     _append(state, "framer", note)

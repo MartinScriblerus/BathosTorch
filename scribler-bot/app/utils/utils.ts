@@ -71,6 +71,8 @@ export const fetchData = async(endpoint: string, method: string, args?: any) => 
         }
     }
 
+    console.log("what is URL? ", url);
+
     try {
         const response = await fetch(url.toString(), options);
         

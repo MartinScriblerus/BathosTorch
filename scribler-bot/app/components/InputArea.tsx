@@ -29,33 +29,33 @@ export default function InputArea(props: InputAreaProps) {
         : askResult?.awaiting_user && askResult.intent_kind === "direct"
           ? "Name a motif to search, or ask another question"
           : needFocus
-            ? "A line from the results, a speaker, or a tighter motif"
+            ? "Refine results..."
             : askResult?.awaiting_user
-              ? "Your reply — a line, motif, or Club name to search next"
-              : "A question, line, or motif — Sense starts here";
+              ? "Where should we take this next?"
+              : "What interests you?";
     const askBlurb = showSpinner
         ? (searchPreview ? `${searchPreview}. This box is cleared for your next reply.` : "Searching the corpus. This box is cleared for your next reply.")
         : awaitingFollowup && askResult?.intent_kind === "direct"
           ? "That was a question. Type here to search, or ask something else."
           : needFocus
-            ? "The last pass scattered. Send a tighter focus; the lines stay on the left."
+            ? "Step back for a moment. On what should we be focusing, exactly?"
             : awaitingFollowup
-              ? "Waiting on you. This box is empty so you can answer without editing the last Ask."
-              : "Ask the corpus. After each round the box clears so you can reply.";
+              ? "Waiting on you. Respond here."
+              : "What are the broader stakes here?";
     const askLabel = showSpinner
         ? (searchPreview || "Searching")
         : needFocus
-          ? "Bear down"
+          ? "Bearing down"
           : awaitingFollowup
-            ? "Your reply"
+            ? "Reply in the box"
             : "Ask";
     const askButton = showSpinner
         ? (searchPreview || "Searching…")
         : needFocus
-          ? "Bear down"
+          ? "Update"
           : awaitingFollowup
             ? "Send reply"
-            : "Ask the corpus";
+            : "Start Research";
 
     const prevAwaiting = useRef(false);
 
@@ -73,11 +73,13 @@ export default function InputArea(props: InputAreaProps) {
     }, [askResult?.awaiting_user, askResult?.thread_id, showSpinner, handleAskText]);
 
     const focusTextarea = () => {
+        console.log("HERE?? ", textRef.current);
         textRef.current?.focus();
     };
 
     const runAsk = () => {
         const question = currentAskText.trim();
+        console.log("ANY ? ? ? QUESTION: ", question, "SHOW SPINNER: ", showSpinner )
         if (!question || showSpinner) return;
         startSpinner();
         handleAskText("");
@@ -94,7 +96,7 @@ export default function InputArea(props: InputAreaProps) {
 
     return (
         <div
-            className="flex flex-col w-full shrink-0"
+            className="flex flex-col w-full shrink-0 p-4"
             onMouseDown={(e) => {
                 const tag = (e.target as HTMLElement).tagName;
                 if (
@@ -109,12 +111,12 @@ export default function InputArea(props: InputAreaProps) {
                 requestAnimationFrame(focusTextarea);
             }}
         >
-            <p className="text-xs opacity-70 mt-2">
+            {/* <p className="text-xs opacity-70 mt-2">
                 {askBlurb}
             </p>
             <label htmlFor="ask-box" className="text-xs mt-2 font-medium opacity-80">
                 {askLabel}
-            </label>
+            </label> */}
             <label className="flex items-center gap-2 text-xs mt-2">
                 <span>Compare</span>
                 <select
@@ -122,13 +124,51 @@ export default function InputArea(props: InputAreaProps) {
                     value={relation}
                     onChange={(e) => setRelation(e.target.value as RelationMode)}
                 >
-                    <option value="similar">Similar</option>
-                    <option value="opposite">Opposite</option>
-                    <option value="orthogonal">Orthogonal</option>
+                    <option value="similar">Semantic Similarity (for example, lines on topic of "Art")</option>
+                    <option value="opposite">Opposition / Semiotic Contrariety (e.g. "lines focused on Nature")</option>
+                    <option value="orthogonal">Orthogonal / Contradictory ("Not-Art" & "Not-Nature")</option>
+
+                    <option value="phonetic" disabled={true}>Phonetic (forthcoming)</option>
                 </select>
             </label>
 
-            <textarea
+            <input 
+                type="text"
+                disabled={showSpinner}
+                value={currentAskText}
+                onChange={(e) => handleAskText(e.target.value)}
+                onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        runAsk();
+                    }
+                }}
+                placeholder={askPlaceholder}
+                className="
+                    w-full
+                    h-16
+                    rounded-2xl
+                    border border-gray-300
+                    bg-white
+                    px-4
+                    py-4
+                    my-4
+                    text-base text-gray-900
+                    placeholder:text-gray-400
+                    caret-gray-900
+                    focus:outline-none
+                    focus:ring-2
+                    focus:ring-blue-500
+                    focus:border-transparent
+                    dark:bg-gray-800
+                    dark:border-gray-700
+                    dark:text-gray-100
+                    dark:placeholder:text-gray-500
+                    dark:caret-gray-100
+                "
+            />
+
+            {/* <textarea
                 id="ask-box"
                 ref={textRef}
                 className="min-h-[128px] mt-2"
@@ -137,13 +177,18 @@ export default function InputArea(props: InputAreaProps) {
                 value={currentAskText}
                 disabled={showSpinner}
                 onChange={(e) => handleAskText(e.target.value)}
+                onFocus={(e) => {
+                    e.preventDefault(); 
+                    // handleAskText("")
+                    textRef.current?.click(); 
+                }}
                 onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
                         runAsk();
                     }
                 }}
-            ></textarea>
+            ></textarea> */}
             <button
                 type="button"
                 className="px-2 min-h-[32px] mb-2 mt-2"
