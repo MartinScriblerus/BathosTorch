@@ -8,14 +8,15 @@ import PreviewArea from "./PreviewArea";
 import PostsArea from "./PostsArea";
 import SourcesArea from "./SourcesArea";
 import SimilarsArea from "./SimilarsArea";
+import ScansionDesk from "./ScansionDesk";
 
 export default function UIContainer() {
 
     const [currentUser, setCurrentUser] = useState<User | undefined>(undefined);
     const [users, setUsers] = useState<User[]>([]);
-    const [posts, setPosts] = useState<Post[]>([]);
-    
+    const [posts, setPosts] = useState<Post[]>([]);    
     const [sources,setSources] = useState<string[]>([]);
+    const [isTraining, setIsTraining] = useState<boolean>(false);
     
 
     const [currentText, setCurrentText] = useState<string>("");
@@ -45,6 +46,7 @@ export default function UIContainer() {
     }, []);
 
     const handleAskText = useCallback((text: string) => {
+        console.log("TEXT??? ", text);
         setCurrentAskText(text);
     }, []);
 
@@ -80,7 +82,6 @@ export default function UIContainer() {
     }, []);
 
     useEffect(() => {
-
         if (hasFetched.current) return;
         hasFetched.current = true; // set this synchronously, immediately, before any await
 
@@ -96,11 +97,8 @@ export default function UIContainer() {
                     setUsers([newUser]);
                 } else {
                     console.log("OOF!! ", Object.keys(usersFetch).length > 1, usersFetch)
-
                     const random = Math.round(rand);
-                    console.log("EEEESG ", random);
                     setCurrentUser(usersFetch[random]);
-
                     setUsers(usersFetch);
                 }
                 console.log("CURR USER IS???? ", rand, currentUser);
@@ -113,6 +111,7 @@ export default function UIContainer() {
 
     const getStory = async(prompt: string) => {
         const promptExpanded = 'Convert the following statement into a heroic couplet in the style of Alexander Pope: """' + prompt + '""" '
+        console.log("Are we using getStory at all?")
         try {
             const result = await fetchData(GENERATE_STORY, POST, {prompt: promptExpanded});
             setCurrentStory(result?.result?.choices[0]?.message?.content || currentStory);
@@ -120,16 +119,11 @@ export default function UIContainer() {
             console.error("error message: ", e);
         }
     }
+
+    const toggleIsTraining = () => {
+        setIsTraining(!isTraining);
+    }
     
-    const handleUpdatePosts = async (newPost: Post) => {
-        try {
-            const res = await fetchData(POSTS, POST, {author_id: currentUser?.id, text: newPost.text, likes: 0});
-            setPosts((x) => [...x, res]);
-        } catch (e) {
-
-        }
-    };
-
     const updateAvailableSources = (sourcesMap: Map<string, boolean>) => {
         setAvailableSources(sourcesMap);
     }
@@ -209,8 +203,6 @@ export default function UIContainer() {
         return acc;
     }, {} as Record<string, string>);
 
-
-    
     return (
         <div
             className="flex flex-col"
@@ -220,12 +212,10 @@ export default function UIContainer() {
                 background: "rgba(12, 7, 32, 0.92)"
             }}
         >
-            <main className="flex flex-col-reverse flex-1 w-full min-h-0 justify-between py-2 px-2 bg-white dark:bg-black">
-                <div className="grid w-full h-full min-h-0 grid-cols-5 gap-2">
-                    <div className="flex col-span-3 min-h-0 overflow-hidden">
-                        <SimilarsArea 
-                        results={searchHits.results} query={searchHits.query} showSpinner={showSpinner} searchPreview={searchPreview} askResult={askResult} soundScope={buildSearchScope(availableSources, selectedWorks)} />
-                    </div>
+            <main className="flex flex-col flex-1 w-full min-h-0 justify-between py-2 px-2 bg-white dark:bg-black">
+                {!isTraining ?
+                <div className="grid w-full h-full min-h-0 grid-cols-4 gap-2">
+                    <button onClick={toggleIsTraining}>TRAIN</button>
                     <div className="flex flex-col col-span-2 min-h-0 overflow-y-auto">
                         <InputArea
                             currentSoundText={currentSoundText}
@@ -244,34 +234,20 @@ export default function UIContainer() {
                             searchPreview={searchPreview}
                             askResult={askResult}
                         />
-                        <SourcesArea
-                            availableSources={availableSources}
-                            selectedWorks={selectedWorks}
-                            updateAvailableSources={updateAvailableSources}
-                            updateSelectedWorks={updateSelectedWorks}
-                        />
+                    </div>
+                    <SourcesArea
+                        availableSources={availableSources}
+                        selectedWorks={selectedWorks}
+                        updateAvailableSources={updateAvailableSources}
+                        updateSelectedWorks={updateSelectedWorks}
+                    />
+                    <div className="flex col-span-3 min-h-0 overflow-hidden">
+                        <SimilarsArea 
+                        results={searchHits.results} query={searchHits.query} showSpinner={showSpinner} searchPreview={searchPreview} askResult={askResult} soundScope={buildSearchScope(availableSources, selectedWorks)} />
                     </div>
                 </div>
-                {/* <div className="grid grid-cols-10">
-                    <InputArea
-                        currentText={currentText}
-                        currentSenseText={currentSenseText}
-                        currentSoundText={currentSoundText}
-                        availableSources={availableSources}
-                        handleText={handleText} 
-                        getStory={getStory} 
-                        getBySense={getBySense}
-                        getBySound={getBySound}  
-                        updateAvailableSources={updateAvailableSources}  
-                    />
-                    <PreviewArea
-                        currentUser={currentUser}
-                        currentStory={currentStory}
-                        currentSense={currentSense}
-                        currentSound={currentSound}
-                        postsLength={posts.map(i=>i.id).length}
-                        updatePosts={handleUpdatePosts} />
-                </div> */}
+                :
+                <ScansionDesk />}
             </main>
         </div>
     )

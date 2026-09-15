@@ -65,6 +65,7 @@ MIN_SOUND_CHARS = 4
 # Sound is line-shaped. Paragraphs win by lucky windows, not cadence.
 MAX_SOUND_WORDS = 36
 MIN_SENSE_SIMILARITY = 0.35
+# MIN_SENSE_SIMILARITY = 0.25
 # Result-result overlap: catches near-duplicate lines across editions/sources.
 TEXT_OVERLAP_THRESHOLD = 0.82
 # Cluster only a ranked pool so we never do O(n²) on the full corpus.
@@ -852,6 +853,7 @@ def rank_by_relation(
     """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0)."""
     rel = (relation or "similar").lower()
     if rel == "opposite":
+        print("handling in opposite: ", [i[score_key] for i in results])
         results.sort(key=lambda x: x[score_key])
     elif rel == "orthogonal":
         results.sort(key=lambda x: abs(x[score_key]))
@@ -959,7 +961,7 @@ def search_literature(
     ]
     
     results = []
-    
+    print(f"[search_literature] relation received = {relation!r}")
     for table, text_col, is_jsonb in tables:
         filters = ["embedding IS NOT NULL"]
         params: dict = {}
@@ -1032,10 +1034,13 @@ def search_literature(
                     similarity = float(sim_list[i])
                     if name_lock:
                         lexical = lexical_match_score(query, text_content)
+                        # print("lexical score 1 ", lexical)
                         if lexical >= 0.5:
                             similarity = max(similarity, 0.5 + 0.5 * lexical)
                     floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
+                    # print("FLOOR!? ", floor)
                     if (relation or "similar").lower() == "similar" and similarity < floor:
+                        print("ARE WE RETURNING EARLY?")
                         continue
 
                     result = {
@@ -1060,6 +1065,9 @@ def search_literature(
         # Trim early so results don't grow to the full corpus.
         if len(results) > candidate_cap * 3:
             results = rank_by_relation(results, relation, candidate_cap * 2)
+        # print("oy vey 1 : ", [i for i in results])
+    
+    print(f"[search_literature] after per-table loop: {len(results)} results, relation={relation!r}")
 
     # Names and rare tokens (Ebn-Hai Paw-Waw) often miss MiniLM; inject those rows.
     # Ask/research passes set name_lock=False so ranking stays torch cosine.
@@ -1097,11 +1105,23 @@ def search_literature(
                 r for r in results
                 if lexical_match_score(query, r.get("text") or "") >= 0.5
             ]
-    
+    deduped = dedupe_results(results)
+    print(f"[##search_literature] after dedupe_results: {len(deduped)}")
+
     ranked = rank_by_relation(dedupe_results(results), relation, max(limit * 4, CLUSTER_POOL))
+    print(f"[##search_literature] after rank_by_relation: {len(ranked)}, sample scores: {[r['similarity'] for r in ranked[:5]]}")
+
     clustered = cluster_overlapping_results(ranked)
+    print(f"[##search_literature] after cluster_overlapping_results: {len(clustered)}")
+
     enriched = enrich_results_with_sentence_context(db, clustered[:limit])
-    return finalize_results(enriched, include_vectors=include_vectors)
+    print(f"[##search_literature] after enrich: {len(enriched)}")
+
+    # print("enriched results in search: ", enriched)
+    # return finalize_results(enriched, include_vectors=include_vectors)
+    final = finalize_results(enriched, include_vectors=include_vectors)
+    print(f"[##search_literature] final: {len(final)}")
+    return final
 
 
 def get_by_source_category(
