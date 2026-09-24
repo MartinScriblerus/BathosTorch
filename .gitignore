@@ -38,8 +38,10 @@ html_sources/pope_iliad.html
 html_sources/tale_of_a_tub.html
 html_sources/three_hours.html
 
-# Local Chroma RAG index (rebuild with python ingest_chroma.py)
-chroma_db/
+# Local training rounds (JSONL ingest from Fine tune UI)
+training/data/
+training/out/
+
 
 # Next.js and React specific
 node_modules/
@@ -47,3 +49,4 @@ node_modules/
 out/
 build/
 .turbo/
+data/chicago_rhyme/

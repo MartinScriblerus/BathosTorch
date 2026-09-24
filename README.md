@@ -200,8 +200,7 @@ followup          After guide: new motif, reset approved. After need_focus: keep
 
 LangGraph’s dict schema drops a node that returns `None` or the same object. Every node is `_lg_node`-wrapped and must return a **new** dict. `_lg_node` stamps `state["preview"]` from `_PREVIEW`: one short label per graph node (search is `Sense retrieve` / `Sense, wider` / `Sense a hit` depending on how that node was entered). `POST /scriblerus/ask` with `Accept: text/event-stream` streams those labels (`type=preview`) then a `type=done` snapshot; the UI reads that stream through `/api/scriblerus/ask` so the spinner tracks the live pass. Curl without the Accept header still gets one JSON body from `step_research()`.
 
-**Wait** (`awaiting_user`) is at `intent` (chat), `guide` (round done), or `need_focus` (scatter). The UI does not ask “reply yes to retrieve.”
-
+**Wait** (`awaiting_user`) is at `intent` (chat), `guide` (round done), or `need_focus` (scatter). Widen / Bear down never wait — they loop on rules. The UI does not ask “reply yes to retrieve.”
 Draw it:
 
 ```bash
@@ -223,7 +222,7 @@ python3 -c "from research_graph import build_langgraph; print(build_langgraph().
 
 JSON still has `channel`, `role`, `approved` for the pipeline. The UI does not show those labels. `citations` are approved lines. `echo` = stands apart (good Sound seed). `answer` is empty when there are lines; on `need_focus` it asks for a tighter motif and the cards stay.
 
-**Provide context** (`POST /scriblerus/context`): language reader signs each line; Agent 4 adds **couplet pairs** (two lines before and two after per span) while mean MiniLM relevance to the seed (and a little to the Ask) does not fall. The first signed couplet-pair is the baseline. A **drop** in that span score cuts the window — the dropped pair is not kept. Then the note is composed and **both** must sign it (language: window lines still signed; validator: note cosine to the cut window ≥ 0.18). Scene hint is stripped if validator refuses. No Ollama. No NLTK POS.
+**Provide context** (`POST /scriblerus/context`): language reader signs each line; Agent 4 adds **couplet pairs** (two lines before and two after per span) while mean MiniLM relevance to the seed (and a little to the Ask) does not fall. The first signed couplet-pair is the baseline. A **drop** in that span score cuts the window — the dropped pair is not kept. Then the note is composed and **both** must sign it (language: window lines still signed; validator: note cosine to the cut window ≥ 0.18). Scene hint is stripped if validator refuses. No Ollama. No NLTK POS. Card verse display (`expand_verse_rhyme_unit`) stops on a closed rhyme cell ending in `.!?…` **or** `;:` — it only grows toward a fuller sentence when the cell has no stop (so `gore;` / `shore;` stays a couplet, not a stolen third line).
 
 **Explore sound** (`POST /scriblerus/search-by-sound`, `from_line=true`): CMU rhyme / stress / onsets / phone shape (`poetic=True`). That score is **not** MiniLM cosine — Augustan lines share meter and rhyme, so raw Sound % looks inflated next to Sense. The UI does not print a Sound percentage. Seed line excluded. No global Sound-edge dropdown.
 
@@ -240,7 +239,8 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 | `RESEARCH_RANGE_MIN` | 0.35 | first Sense floor |
 | `_sense_floor` | −0.03 per widen loop, min 0.22 | later pebbles can still surface |
 | `RESEARCH_ON_TARGET_MEAN` | 0.60 | below this, a fat pass is “scatter” → `need_focus` |
-| `_reassess` order | thin→widen, then bear_down, then scatter wait | change this function if the last step feels wrong |
+| `_reassess` order | thin→widen, then multi-path bear_down on peer tops, then scatter wait | peer band `BEAR_DOWN_PEER_BAND` (0.05); elite merge `MERGE_SCORE_BAND` |
+| Exact lexical hits | always held | if they exceed `target_n` / limit, `target_n` expands to fit them |
 | `_PREVIEW` | one label per node | spinner copy; `_preview_for` picks search vs search_wide vs search_hit |
 | `_next_sense_query` | last-hit texts, then `_lexical_synonym_queries` (MiniLM vocab) | next widen pebble |
 | `_bear_down_seed` | unused approved line, echo then cosine | the “test what we have” query |
@@ -281,3 +281,38 @@ Ollama is only for greetings / “how does this work.” LangSmith is never requ
 Sense and Ask use **Postgres MiniLM FLOAT[]** + PyTorch cosine. Hugging Face here is that MiniLM already on disk. Nothing is billed.
 
 `postgres_vectors.embedded` should be tens of thousands if the dump/backfill ran. If it is 0, restore the dump or run `python backfill_embeddings.py`.
+
+
+<!-- EARLY METHODS IDEAS
+
+1. Object
+A fixed multi-work corpus (Pope, Swift, Gay, and related pieces), stored as verse lines and prose passages with embeddings.
+
+2. Sense
+all-MiniLM-L6-v2 cosine retrieval over Postgres vectors. Rank modes: similar / contrary / orthogonal. Scope = collection lumps and optional nested works. No generative paraphrase of hits.
+
+3. Sound
+Symbolic prosody (CMU + stress/meter features; ScansionDesk links). Ranking blends rhyme, partial phone identity, and meter. Unit of attention = the poetic line / rhyme-period cell where possible—not document chunks and not ASR phone streams.
+
+4. Composition (non-negotiable)
+Sense and Sound stay separate. Hops are attributed (sense hit → sound neighbors), not collapsed into one embedding. That separation is the design claim.
+
+5. Human supervision
+Create Dataset: hand-marked prosodic structure and links. Calibrate Sound: reweight rhyme / partial / meter from those pairs—not neural fine-tuning of MiniLM, not “training an LLM.” Holdout Sound@k reports MRR / Recall@10 / MAP (poem-held-out when possible); Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate; Sense-gold fusion lift needs Ask↔line `sense_pairs`.
+
+**Sense vector smoke (assurance):** long Asks are compressed to a short motif before MiniLM embed (Ollama if up, else a content-word heuristic). To verify vectors are live and ranked correctly:
+
+```bash
+python -m training.eval_sense --skip-probes   # fast: coverage + live↔stored cosine
+python -m training.eval_sense                 # + motif probes + long-Ask (slower)
+python -m training.eval_sense --json
+curl -s -X POST localhost:8000/scriblerus/ask/smoke -H 'content-type: application/json' -d '{}'
+```
+
+Self-consistency compares live MiniLM to Postgres FLOAT[] (should be ~1.0). Motif probes run full corpus Sense searches. Sound remains `POST /scriblerus/train/test` + `training/eval_sound.py`.
+
+6. What this is not
+Not a substitute for critical editions; not a claim of SOTA retrieval; not an evaluation bake-off against nonexistent poetry-prosody baselines. Success = whether the instrument supports interpretive moves a concordance or chat interface discourages.
+
+7. Status
+Early public demo. Corpus and UI will change; method commitments above are the stable core. -->

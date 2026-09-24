@@ -395,6 +395,10 @@ export default function ScansionDesk() {
   const footSize = FOOT_SIZE_FOR_METER[dominantMeter] || 2;
 
   const [poemId, setPoemId] = useState<string>("");
+  /** Optional Sense motif for this poem — exports Ask↔line stubs (channel:sense), not Sound links. */
+  const [senseMotif, setSenseMotif] = useState<string>("");
+  const [authorTag, setAuthorTag] = useState<string>("");
+  const [corpusScope, setCorpusScope] = useState<"primary" | "external">("external");
   const [lines, setLines] = useState<any>([]);
   const [links, setLinks] = useState<any>([]);
   const [mode, setMode] = useState<any>("stress");
@@ -689,11 +693,13 @@ export default function ScansionDesk() {
     });
   }
 
-  function overrideFoot(lineId:any, footIndex:any, currentFootType:any) {
+  // dir: +1 forward, -1 back — long cycle is costly if you can only go one way
+  function overrideFoot(lineId:any, footIndex:any, currentFootType:any, dir: 1 | -1 = 1) {
     if (currentFootType === "removed") return; // use the dedicated remove/restore toggle instead
     updateLine(lineId, (line:any) => {
       const cur = FOOT_CYCLE_ORDER.indexOf(currentFootType);
-      const next = FOOT_CYCLE_ORDER[(cur + 1) % FOOT_CYCLE_ORDER.length];
+      const start = cur < 0 ? 0 : cur;
+      const next = FOOT_CYCLE_ORDER[(start + dir + FOOT_CYCLE_ORDER.length) % FOOT_CYCLE_ORDER.length];
       line.footOverrides[footIndex] = next;
       // repaint immediately so a freshly-chosen label never sits on top of stale
       // marks — this is what was missing before: a label change never touched the
@@ -735,12 +741,16 @@ export default function ScansionDesk() {
     });
   }
 
-  function cycleSyntheticFoot(lineId:any, id:any) {
+  function cycleSyntheticFoot(lineId:any, id:any, dir: 1 | -1 = 1) {
     updateLine(lineId, (line:any) => {
       line.syntheticFeet = (line.syntheticFeet || []).map((sf:any) => {
         if (sf.id !== id) return sf;
         const cur = NAMED_FOOT_ORDER.indexOf(sf.footType);
-        return { ...sf, footType: NAMED_FOOT_ORDER[(cur + 1) % NAMED_FOOT_ORDER.length] };
+        const start = cur < 0 ? 0 : cur;
+        return {
+          ...sf,
+          footType: NAMED_FOOT_ORDER[(start + dir + NAMED_FOOT_ORDER.length) % NAMED_FOOT_ORDER.length],
+        };
       });
     });
   }
@@ -910,10 +920,41 @@ export default function ScansionDesk() {
       spans: f.spans,
       distance_lines: f.distance_lines,
     }));
+    // Sense gold stubs — separate channel from Sound links; human motif only.
+    const motif = (senseMotif || "").trim();
+    if (motif) {
+      lines.forEach((line: any) => {
+        const text = (line.text || "").trim();
+        if (!text) return;
+        out.push({
+          record_type: "sense_pair",
+          pair_type: "positive",
+          channel: "sense",
+          relation: "similar",
+          motif,
+          line_text: text,
+          poem_id: line.poemId || poemId,
+          line_id: line.id,
+          author: (authorTag || "").trim() || null,
+          corpus: corpusScope,
+          work: poemId || null,
+        });
+      });
+    }
     return out;
   }
 
   function downloadJsonl(objects:any, filename:any) {
+    // =========================================================================
+    // TRAINING PIPELINE — Step 0 output (Create Dataset)
+    // Next:
+    //   1. python annotate_prosody.py <this>.jsonl <this>.annotated.jsonl
+    //   2. python -m training.pipeline build <this>.annotated.jsonl --out training/out/
+    //   3. Train → Calibrate Sound → upload JSONL → active_round Sound weights
+    // Do NOT run Ollama over this file to invent motifs/tags — gold labels only.
+    // Ollama belongs in the research HUD (Not-followed suggestions), not here.
+    // Full map: training/pipeline.py module docstring.
+    // =========================================================================
     const text = objects.map((r:any) => JSON.stringify(r)).join("\n");
     const blob = new Blob([text], { type: "application/jsonl" });
     const url = URL.createObjectURL(blob);
@@ -1260,6 +1301,45 @@ export default function ScansionDesk() {
           <button style={styles.button} onClick={loadPoem}>Load poem</button>
           <span style={styles.status}>{loadStatus}</span>
         </div>
+        <div style={{ ...styles.row, marginTop: 10 }}>
+          <div style={styles.field}>
+            <label style={styles.label}>Sense motif (optional)</label>
+            <input
+              style={styles.input}
+              type="text"
+              value={senseMotif}
+              onChange={(e) => setSenseMotif(e.target.value)}
+              placeholder="e.g. pride — tags every line as Sense gold on export"
+            />
+          </div>
+          <div style={styles.field}>
+            <label style={styles.label}>Author tag</label>
+            <input
+              style={styles.input}
+              type="text"
+              value={authorTag}
+              onChange={(e) => setAuthorTag(e.target.value)}
+              placeholder="e.g. Pope"
+            />
+          </div>
+          <div style={styles.field}>
+            <label style={styles.label}>Sense corpus scope</label>
+            <select
+              style={styles.input}
+              value={corpusScope}
+              onChange={(e) =>
+                setCorpusScope(e.target.value === "primary" ? "primary" : "external")
+              }
+            >
+              <option value="external">external (not in Ask dump)</option>
+              <option value="primary">primary (searchable corpus)</option>
+            </select>
+          </div>
+        </div>
+        <p style={styles.modeHint}>
+          Sense motifs export as channel:sense pairs — separate from Sound rhyme/echo links.
+          Prefer primary only when lines exist in the Research Postgres dump.
+        </p>
       </div>
 
       <div style={styles.panel}>
@@ -1484,12 +1564,20 @@ export default function ScansionDesk() {
                     title={
                       f.labelMismatch ? "the marks under this foot don't actually match this label anymore — use ▶mark or ◀label to resync" :
                       f.removed ? "excluded from foot count — use the restore button to bring it back" :
-                      f.hypermetric ? "extrametrical syllable(s), excluded from foot count — click to cycle" :
-                      f.catalectic ? "truncated foot, still counts toward meter length — click to cycle" :
+                      f.hypermetric ? "extrametrical — click forward · shift/right-click back" :
+                      f.catalectic ? "truncated foot — click forward · shift/right-click back" :
                       f.partial ? "short of a full foot — click to mark catalectic or hypermetric, or leave irregular" :
-                      f.reviewed ? "click to cycle: iamb → trochee → spondee → pyrrhic → anapest → dactyl → …" : "still a guess — click a syllable above to review"
+                      f.reviewed
+                        ? "click → next foot · shift-click / right-click → previous (no full wrap penalty)"
+                        : "still a guess — click a syllable above to review"
                     }
-                    onClick={() => overrideFoot(line.id, f.index, f.footType)}
+                    onClick={(e) =>
+                      overrideFoot(line.id, f.index, f.footType, e.shiftKey ? -1 : 1)
+                    }
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      overrideFoot(line.id, f.index, f.footType, -1);
+                    }}
                   >
                     {f.labelMismatch ? "⚠ " : ""}{f.footType}
                   </span>
@@ -1521,8 +1609,20 @@ export default function ScansionDesk() {
                 </span>
               ))}
               {(line.syntheticFeet || []).map((sf:any) => (
-                <span key={sf.id} style={styles.footChipSynthetic} title="synthetic foot (no text of its own) — click to change type">
-                  <span onClick={() => cycleSyntheticFoot(line.id, sf.id)}>+ {sf.footType}</span>
+                <span
+                  key={sf.id}
+                  style={styles.footChipSynthetic}
+                  title="synthetic foot — click → next · shift/right-click → previous"
+                >
+                  <span
+                    onClick={(e) => cycleSyntheticFoot(line.id, sf.id, e.shiftKey ? -1 : 1)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      cycleSyntheticFoot(line.id, sf.id, -1);
+                    }}
+                  >
+                    + {sf.footType}
+                  </span>
                   <button style={styles.chipX} onClick={(e) => { e.stopPropagation(); removeSyntheticFoot(line.id, sf.id); }}>✕</button>
                 </span>
               ))}
@@ -1647,25 +1747,56 @@ export default function ScansionDesk() {
 
       {lines.length > 0 && (
         <div style={styles.footerPanel}>
-          <button style={styles.button} onClick={exportLoaded}>Export loaded lines</button>
-          <button style={styles.buttonSecondary} onClick={saveToBrowser}>Save to browser</button>
-          <select style={styles.savedSelect} value={selectedSaved} onChange={(e) => setSelectedSaved(e.target.value)}>
-            <option value="">— saved poems —</option>
-            {savedKeys.map((k:any) => (
-              <option key={k} value={k}>{k.replace("poem:", "")}</option>
-            ))}
-          </select>
-          <button style={styles.buttonSecondary} onClick={loadSaved}>Load saved</button>
-          <span style={styles.status}>{saveStatus}</span>
+          <p style={styles.panelTitle}>This poem (session)</p>
+          <p style={styles.modeHint}>
+            Mark stress, feet, caesura, and sound links above. Download JSONL, then open
+            Train → Calibrate Sound → upload the file → Run calibration (API runs annotate +
+            pair build + Sound blend). Smoke-test Sound there before you rely on Explore sound.
+          </p>
+          <div style={styles.btnRow}>
+            <button
+              style={styles.button}
+              onClick={exportLoaded}
+              title="Downloads a .jsonl file to your Downloads folder"
+            >
+              Download this poem as JSONL
+            </button>
+            <button style={styles.buttonSecondary} onClick={saveToBrowser}>
+              Stash in this browser
+            </button>
+            <select style={styles.savedSelect} value={selectedSaved} onChange={(e) => setSelectedSaved(e.target.value)}>
+              <option value="">— stashed poems —</option>
+              {savedKeys.map((k:any) => (
+                <option key={k} value={k}>{k.replace("poem:", "")}</option>
+              ))}
+            </select>
+            <button style={styles.buttonSecondary} onClick={loadSaved}>Reload stash</button>
+            <span style={styles.status}>{saveStatus}</span>
+          </div>
         </div>
       )}
 
       <div style={styles.footerPanel}>
-        <button style={styles.button} onClick={addToCorpus}>Add loaded lines to corpus</button>
-        <button style={styles.buttonSecondary} onClick={exportCorpus}>Export full corpus</button>
-      <span style={styles.status}>
-        {corpusStatus ? `${corpusStatus} · ` : ""}{corpusPoemCount} poem(s) · {corpusRecordCount} record(s) in corpus
-      </span>
+        <p style={styles.panelTitle}>Corpus bag (many poems → one file)</p>
+        <p style={styles.modeHint}>
+          Add several poems, download one corpus.jsonl, then feed that file in Calibrate
+          Sound (not a separate CLI step unless you prefer the command line).
+        </p>
+        <div style={styles.btnRow}>
+          <button style={styles.button} onClick={addToCorpus}>
+            Add loaded poem to corpus bag
+          </button>
+          <button
+            style={styles.buttonSecondary}
+            onClick={exportCorpus}
+            title="Downloads corpus.jsonl to your Downloads folder"
+          >
+            Download corpus.jsonl
+          </button>
+          <span style={styles.status}>
+            {corpusStatus ? `${corpusStatus} · ` : ""}{corpusPoemCount} poem(s) · {corpusRecordCount} record(s) in bag
+          </span>
+        </div>
       </div>
     </div>
   );
@@ -1719,7 +1850,7 @@ const CSS_VARS = `
 `;
 
 const styles:any = {
-  wrap: { overflow: "auto", maxWidth: 760, margin: "0 auto", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#2B2620", padding: "32px 20px 80px", background: "#F1ECDE" },
+  wrap: { overflow: "visible", maxWidth: 760, margin: "0 auto", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#2B2620", padding: "24px 20px 80px", background: "#F1ECDE" },
   h1: { fontFamily: "'Lora', serif", fontWeight: 600, fontSize: 26, margin: "0 0 4px" },
   subhead: { color: "#6B6455", fontSize: 13, margin: "0 0 28px", maxWidth: "62ch" },
   panel: { border: "1px solid #E6DFCB", borderTop: "2px solid #2B2620", padding: "18px 20px", marginBottom: 20, background: "rgba(255,255,255,0.25)" },

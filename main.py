@@ -2,7 +2,7 @@ import datetime
 
 import json
 
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 import models, schemas
@@ -276,6 +276,10 @@ class SoundSearchRequest(BaseModel):
     from_line: bool = False
     exclude_table: str | None = None
     exclude_id: int | None = None
+    exclude_source: str | None = None
+    # Optional override; otherwise active training round weights are used.
+    # Explore-from-line ignores active_round unless this is set (Train smoke-test).
+    sound_weights: dict[str, float] | None = None
 
 
 @app.post("/scriblerus/search-by-sound")
@@ -307,6 +311,12 @@ class AskRequest(BaseModel):
     limit: int = 12
 
 
+class MotifSuggestRequest(BaseModel):
+    ask: str = ""
+    glances: list[str] = []
+    limit: int = 4
+
+
 @app.get("/scriblerus/ask/status")
 def ask_status(db: Session = Depends(get_db)):
     """Postgres MiniLM coverage, research-graph health, optional Ollama."""
@@ -325,6 +335,31 @@ def ask_status(db: Session = Depends(get_db)):
         pass
     payload["postgres_vectors"] = coverage
     return payload
+
+
+class SenseSmokeRequest(BaseModel):
+    probes: list[str] | None = None
+    self_n: int = 6
+    skip_probes: bool = False
+
+
+@app.post("/scriblerus/ask/smoke")
+def ask_sense_smoke(req: SenseSmokeRequest, db: Session = Depends(get_db)):
+    """
+    Sense vector health: embedding coverage, live↔stored cosine,
+    optional motif probes + long-Ask. Same as `python -m training.eval_sense`.
+    """
+    from training import eval_sense
+
+    try:
+        return eval_sense.run_sense_smoke(
+            db,
+            probes=req.probes,
+            self_n=max(2, min(req.self_n or 6, 16)),
+            skip_probes=bool(req.skip_probes),
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Sense smoke failed: {e}") from e
 
 
 @app.post("/scriblerus/ask/retrieve")
@@ -385,12 +420,344 @@ def _sse(obj: dict) -> str:
     return f"data: {json.dumps(obj, default=str)}\n\n"
 
 
+class EchoLensRequest(BaseModel):
+    seed_text: str
+    ask: str = ""
+    neighbors: list[dict] = []
+    # similar · opposite (contrary) · orthogonal (non-echo) · irony
+    axes: list[str] | None = None
+
+
+class SoundSenseBridgeRequest(BaseModel):
+    ask: str
+    hits: list[dict] = []
+    relation: str = "orthogonal"
+    sound_min: float | None = None
+
+
+@app.post("/scriblerus/echo-lens")
+def echo_lens(req: EchoLensRequest):
+    """
+    After a Sound fan-out: score hops on similar / contrary / orthogonal bands
+    (Sense-to-Ask cosine × Sound score). Non-echo = strong Sound without Sense re-entry.
+    """
+    from training import dual_space
+    return dual_space.score_echo_fanout(
+        seed_text=req.seed_text or "",
+        ask=req.ask or "",
+        neighbors=req.neighbors or [],
+        axes=req.axes,
+    )
+
+
+@app.post("/scriblerus/sound-sense-bridges")
+def sound_sense_bridges(req: SoundSenseBridgeRequest):
+    """
+    Among orthogonal/contrary Sense hits, keep those whose Sound still locks
+    to the Ask motif — thing / not-thing in nearly the same cadence.
+    """
+    from training import dual_space
+
+    kwargs = {
+        "ask": req.ask or "",
+        "hits": req.hits or [],
+        "relation": req.relation or "orthogonal",
+    }
+    if req.sound_min is not None:
+        kwargs["sound_min"] = req.sound_min
+    return dual_space.score_sound_sense_bridges(**kwargs)
+
+
+class TrainTestRequest(BaseModel):
+    query: str | None = None
+
+
+class TrainWeightsRequest(BaseModel):
+    rhyme: float = 55
+    partial_phone: float = 25
+    meter: float = 20
+
+
+@app.post("/scriblerus/train/weights")
+def train_set_weights(req: TrainWeightsRequest):
+    """
+    Update active_round Sound blend from Calibrate Sound sliders.
+    Explore sound / Echo pick up the new mix on the next search.
+    """
+    from training import round as train_round
+    import json as _json
+    from pathlib import Path
+
+    active = train_round.load_active_round()
+    if not active:
+        raise HTTPException(400, "No active round — run a training ingest first.")
+    w = {
+        "rhyme": int(req.rhyme),
+        "partial_phone": int(req.partial_phone),
+        "meter": int(req.meter),
+    }
+    total = sum(w.values()) or 1
+    w = {k: int(round(100 * v / total)) for k, v in w.items()}
+    feel = (
+        "Explore sound / Echo / Sound bridges use this blend "
+        f"(rhyme {w['rhyme']}, partial {w['partial_phone']}, meter {w['meter']}). "
+        "Updated from Calibrate Sound. Plain Sense Ask is still MiniLM."
+    )
+    active["sound_weights"] = w
+    active["how_searches_feel"] = feel
+    train_round.ACTIVE_PATH.write_text(_json.dumps(active, indent=2), encoding="utf-8")
+    out_dir = active.get("out_dir")
+    if out_dir:
+        try:
+            (Path(out_dir) / "sound_weights.json").write_text(
+                _json.dumps(w, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "sound_weights": w,
+        "round_id": active.get("round_id"),
+        "how_searches_feel": feel,
+    }
+
+
+@app.get("/scriblerus/train/status")
+def train_status():
+    """Active prosody calibration round (after Calibrate Sound ingest)."""
+    from training import round as train_round
+
+    active = train_round.load_active_round()
+    if not active:
+        return {"active": False, "message": "No round yet — upload corpus.jsonl in Calibrate Sound."}
+    return {"active": True, **active}
+
+
+@app.post("/scriblerus/train/ingest")
+async def train_ingest(request: Request, file: UploadFile = File(...)):
+    """
+    Feed ScansionDesk JSONL into a training round.
+    Runs annotate_prosody (when available) + pipeline build + Sound weight calibrate.
+    Writes training/out/active_round.json — Explore sound / Echo / bridges use these weights.
+
+    Send Accept: text/event-stream for live step events (save → annotate → pairs → calibrate → done).
+    """
+    from training import round as train_round
+
+    name = file.filename or "corpus.jsonl"
+    if not name.lower().endswith(".jsonl") and not name.lower().endswith(".json"):
+        raise HTTPException(400, "Upload a .jsonl from Create Dataset (Download corpus.jsonl).")
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    accept = ""
+    if request is not None:
+        accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept:
+        def gen():
+            try:
+                for ev in train_round.iter_ingest_round(jsonl_bytes=raw, filename=name):
+                    yield _sse(ev)
+            except Exception as e:
+                yield _sse({"type": "error", "preview": f"Training failed: {e}", "error": str(e)})
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    try:
+        return train_round.ingest_round(jsonl_bytes=raw, filename=name)
+    except Exception as e:
+        raise HTTPException(500, f"Ingest failed: {e}") from e
+
+
+@app.post("/scriblerus/train/test")
+def train_test(req: TrainTestRequest, db: Session = Depends(get_db)):
+    """
+    Smoke-test Sound retrieve with a line from the active round
+    (same endpoint Explore sound uses). Optional query overrides the seed.
+    """
+    from training import round as train_round
+    import scriblerus_sound
+
+    prep = train_round.prepare_smoke_test(query_text=req.query)
+    if not prep.get("ok"):
+        raise HTTPException(400, prep.get("error") or "Test not ready.")
+
+    sound_req = SoundSearchRequest(query=prep["seed"], limit=8)
+    result = scriblerus_sound.run_sound_search(db, sound_req)
+    hits = []
+    if isinstance(result, dict):
+        hits = result.get("results") or result.get("matches") or result.get("hits") or []
+    preview = []
+    for h in (hits or [])[:6]:
+        if isinstance(h, dict):
+            preview.append(
+                {
+                    "text": h.get("match_text") or h.get("text") or h.get("full_text"),
+                    "score": h.get("similarity") or h.get("score"),
+                    "work_title": h.get("work_title"),
+                }
+            )
+    return {
+        **prep,
+        "hit_count": len(hits) if isinstance(hits, list) else 0,
+        "hits": preview,
+        "sound_weights_applied": result.get("sound_weights") if isinstance(result, dict) else None,
+        "sound_weights_source": result.get("sound_weights_source") if isinstance(result, dict) else None,
+        "script": "training.round.prepare_smoke_test → scriblerus_sound.run_sound_search (active_round weights)",
+    }
+
+
+@app.get("/scriblerus/train/eval")
+def train_eval():
+    """
+    Sound IR holdout + Sense×Sound cross-check for the active round.
+
+    Sound@k: MRR, MAP, Recall@k, nDCG@k under defaults / Chicago prior / calibrated.
+    Cross: Sense@k on Sound gold (separability); optional Sense-gold fusion lift
+    when sense_pairs.jsonl has Ask↔line rows.
+    """
+    from training import round as train_round
+    import json as _json
+    from pathlib import Path
+
+    active = train_round.load_active_round()
+    if not active:
+        return {"ok": False, "message": "No active round — run Calibrate Sound ingest first."}
+
+    def _load(key: str, filename: str):
+        report = active.get(key)
+        if report:
+            return report
+        out_dir = active.get("out_dir")
+        if out_dir:
+            p = Path(out_dir) / filename
+            if p.exists():
+                return _json.loads(p.read_text(encoding="utf-8"))
+        return None
+
+    sound = _load("eval_sound", "eval_sound.json")
+    cross = _load("eval_cross", "eval_cross.json")
+    if not sound and not cross:
+        return {
+            "ok": False,
+            "message": "No eval yet — re-run ingest (needs ≥1 Sound link in JSONL).",
+            "round_id": active.get("round_id"),
+        }
+    return {
+        "ok": True,
+        "round_id": active.get("round_id"),
+        "split": active.get("split"),
+        "sound_weights": active.get("sound_weights"),
+        "eval": sound,
+        "cross": cross,
+        "judge": (
+            "Primary pool: same_poem (fair couplet). Also report corpus-wide. "
+            "Headline: MRR + Recall@1/@3/@5; Recall@10 kept for false-positive audit. "
+            "MRR and Recall@k both use the ranked list — MRR cares where the first "
+            "gold sits; Recall@k cares how much gold is inside the window. "
+            "Sense strata + Chicago expected/rare rhyme classes are diagnostic slices. "
+            "Cross: Sense MRR on Sound gold should stay low if channels are separate."
+        ),
+    }
+
+
+@app.post("/scriblerus/motifs/suggest")
+def motifs_suggest(req: MotifSuggestRequest):
+    """
+    Optional Ollama HUD: motif chips from Not-followed glances.
+    Never persists labels — research helper only.
+    """
+    import research_graph
+    return research_graph.suggest_motifs_from_glances(
+        ask=req.ask or "",
+        glances=req.glances or [],
+        limit=req.limit or 4,
+    )
+
+
+class SenseFeedbackRequest(BaseModel):
+    """Dismiss (negative), keep as Sense gold (positive), or rank preference."""
+
+    label: str = "negative"  # negative | positive | rank_too_high | rank_too_low
+    ask: str | None = None
+    table: str | None = None
+    id: int | None = None
+    source: str | None = None
+    work_title: str | None = None
+    text: str | None = None
+    similarity: float | None = None
+    channel: str | None = "sense"
+    rank: int | None = None
+    list_size: int | None = None
+    neighbor_table: str | None = None
+    neighbor_id: int | None = None
+    neighbor_text: str | None = None
+    neighbor_rank: int | None = None
+    mode: str | None = "local"  # local | user | public — store tag for exploration
+    corpus: str | None = "primary"  # primary | external
+    author: str | None = None
+    work: str | None = None
+    relation: str | None = "similar"
+
+
+@app.post("/scriblerus/feedback/sense")
+def sense_feedback(req: SenseFeedbackRequest):
+    """
+    User feedback on a Sense match: dismiss, keep as gold, or rank prefs.
+    Append-only JSONL — app layer now; DB/cache later. Does not retrain MiniLM.
+    """
+    from training import sense_feedback as fb
+
+    if req.id is None and not (req.text or "").strip():
+        raise HTTPException(400, "Need hit id or text to record feedback.")
+    try:
+        return fb.record_sense_feedback(req.model_dump())
+    except Exception as e:
+        raise HTTPException(500, f"Feedback failed: {e}") from e
+
+
+@app.post("/scriblerus/feedback/sense/export-pairs")
+def sense_feedback_export_pairs(corpus: str | None = None):
+    """Write training/out/sense_pairs.jsonl from Keep / Not a match feedback."""
+    from training import sense_feedback as fb
+
+    try:
+        return fb.export_sense_pairs(corpus=corpus)
+    except Exception as e:
+        raise HTTPException(500, f"Export failed: {e}") from e
+
+
+@app.get("/scriblerus/feedback/sense")
+def sense_feedback_stats(
+    view: str | None = None,
+    ask: str | None = None,
+    mode: str | None = None,
+):
+    """
+    Sense feedback aggregates.
+    view=chart → chart-ready series for Figures / tuning exploration.
+    Default → compact counts.
+    """
+    from training import sense_feedback as fb
+
+    if (view or "").strip().lower() == "chart":
+        return fb.feedback_chart(ask=ask, mode=mode)
+    return fb.feedback_stats()
+
+
 @app.post("/scriblerus/ask")
 def ask_corpus(req: AskRequest, request: Request):
     """
     Sense retrieve over Postgres MiniLM, then heuristic sign-off.
-    Send Accept: text/event-stream to get preview phrases as the graph runs,
-    then a type=done snapshot. Without that header, one JSON snapshot.
+    Send Accept: text/event-stream for live progress (preview/motive/scope),
+    partial citations as lines are approved, then a type=done snapshot.
+    Without that header, one JSON snapshot.
     """
     import research_graph
     if not (req.question or "").strip():

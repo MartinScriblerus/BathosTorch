@@ -1,6 +1,10 @@
 # pip install cmudict g2p_en --break-system-packages
 # python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng')"
 # python3 annotate_prosody.py prosody_seed.jsonl prosody_seed.annotated.jsonl
+#
+# TRAINING PIPELINE — Step 1 (after ScansionDesk Create Dataset export).
+# Next: python -m training.pipeline build <annotated>.jsonl --out training/out/
+# Full map: training/pipeline.py module docstring.
 
 """
 Runs a jsonl of line/link prosody records through CMUdict (with a g2p_en

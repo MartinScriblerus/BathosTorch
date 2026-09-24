@@ -1,25 +1,7 @@
 "use client"
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { SourcesAreaProps } from "../constants";
-import { SOURCE_COLLECTIONS, SourceCollection } from "../literaryWorks";
-
-function foldTitle(s: string): string {
-    return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-}
-
-/** Don't nest a work under a lump that is already that work ("Essay on Man" under "Essay on Man (1751)"). */
-function nestedWorks(collection: SourceCollection) {
-    const works = collection.works ?? [];
-    if (works.length === 0) return [];
-    if (works.length === 1) {
-        const parent = foldTitle(collection.title);
-        const child = foldTitle(works[0].title);
-        if (parent === child || parent.startsWith(child) || child.startsWith(parent)) {
-            return [];
-        }
-    }
-    return works;
-}
+import { nestedWorksInCollection, SOURCE_COLLECTIONS } from "../literaryWorks";
 
 export default function SourcesArea(props: SourcesAreaProps) {
     const {
@@ -28,7 +10,42 @@ export default function SourcesArea(props: SourcesAreaProps) {
         updateAvailableSources,
         updateSelectedWorks,
     } = props;
+    const [panelOpen, setPanelOpen] = useState(false);
     const [expanded, setExpanded] = useState<Set<string>>(new Set());
+
+    const { lumpCount, workCount, excludeCount } = useMemo(() => {
+        let lumps = 0;
+        let works = 0;
+        let excluded = 0;
+        for (const c of SOURCE_COLLECTIONS) {
+            const lumpOn = availableSources?.get(c.id) ?? false;
+            const nested = nestedWorksInCollection(c);
+            if (lumpOn) {
+                lumps += 1;
+                for (const w of nested) {
+                    if (selectedWorks.get(w.id) === false) excluded += 1;
+                }
+            } else {
+                for (const w of nested) {
+                    if (selectedWorks.get(w.id)) works += 1;
+                }
+            }
+        }
+        return { lumpCount: lumps, workCount: works, excludeCount: excluded };
+    }, [availableSources, selectedWorks]);
+
+    const scopeSummary =
+        lumpCount === 0 && workCount === 0
+            ? "Whole corpus"
+            : [
+                  lumpCount > 0 ? `${lumpCount} collection${lumpCount === 1 ? "" : "s"}` : null,
+                  workCount > 0 ? `${workCount} work${workCount === 1 ? "" : "s"}` : null,
+                  excludeCount > 0
+                      ? `−${excludeCount} excluded`
+                      : null,
+              ]
+                  .filter(Boolean)
+                  .join(" · ");
 
     const toggleExpand = (collectionId: string) => {
         setExpanded((prev) => {
@@ -40,73 +57,162 @@ export default function SourcesArea(props: SourcesAreaProps) {
     };
 
     return (
-        <div >
-            {SOURCE_COLLECTIONS.map((collection) => {
-                const lumpChecked = availableSources?.get(collection.id) ?? false;
-                const nested = nestedWorks(collection);
-                const hasWorks = nested.length > 0;
-                const isExpanded = expanded.has(collection.id);
+        <div className="sources-area">
+            <button
+                type="button"
+                className="sources-panel-toggle"
+                aria-expanded={panelOpen}
+                onClick={() => setPanelOpen((o) => !o)}
+            >
+                <span className="sources-panel-title">Works to search</span>
+                <span className="sources-panel-summary">{scopeSummary}</span>
+                <span className="sources-panel-chevron" aria-hidden>
+                    {panelOpen ? "▴" : "▾"}
+                </span>
+            </button>
 
-                return (
-                    <div key={collection.id} >
-                        <div className="flex items-start gap-1 py-0.5">
-                            <label className="flex items-start space-x-2 flex-1">
-                                <input
-                                    type="checkbox"
-                                    id={collection.id}
-                                    checked={lumpChecked}
-                                    onChange={(e) => {
-                                        const nextMap = new Map(availableSources ?? []);
-                                        nextMap.set(collection.id, e.target.checked);
-                                        updateAvailableSources(nextMap);
-                                        if (e.target.checked && nested.length) {
-                                            const nextWorks = new Map(selectedWorks);
-                                            for (const work of nested) {
-                                                nextWorks.delete(work.id);
-                                            }
-                                            updateSelectedWorks(nextWorks);
-                                        }
-                                    }}
-                                />
-                                <span className="text-xs">{collection.title}</span>
-                            </label>
-                            {hasWorks ? (
-                                <button
-                                    type="button"
-                                    className="text-xs px-1 opacity-70 hover:opacity-100"
-                                    aria-expanded={isExpanded}
-                                    onClick={() => toggleExpand(collection.id)}
-                                >
-                                    {isExpanded ? "−" : "+"}
-                                </button>
-                            ) : null}
-                        </div>
-                        {hasWorks && isExpanded ? (
-                            <div className="ml-4 border-l border-zinc-600/40 pl-2 mb-1">
-                                {nested.map((work) => (
-                                    <label
-                                        key={work.id}
-                                        className="flex items-start space-x-2 py-0.5"
-                                    >
+            {panelOpen ? (
+                <div className="sources-panel-body">
+                    {/* <p className="sources-panel-hint">
+                        Leave unchecked for the whole corpus. Checks combine with OR.
+                        Under a checked collection, uncheck a work to leave it out.
+                    </p> */}
+                    {SOURCE_COLLECTIONS.map((collection) => {
+                        const lumpChecked = availableSources?.get(collection.id) ?? false;
+                        const nested = nestedWorksInCollection(collection);
+                        const hasWorks = nested.length > 0;
+                        const isExpanded = expanded.has(collection.id);
+                        const nestedOn = nested.filter((w) =>
+                            lumpChecked
+                                ? selectedWorks.get(w.id) !== false
+                                : Boolean(selectedWorks.get(w.id))
+                        ).length;
+                        const nestedExcluded = lumpChecked
+                            ? nested.length - nestedOn
+                            : 0;
+
+                        return (
+                            <div key={collection.id} className="sources-row">
+                                <div className="flex items-center gap-1.5 py-0.5">
+                                    <label className="flex items-center space-x-2 flex-1 min-w-0">
                                         <input
                                             type="checkbox"
-                                            id={work.id}
-                                            checked={lumpChecked || (selectedWorks.get(work.id) ?? false)}
-                                            disabled={lumpChecked}
+                                            id={collection.id}
+                                            checked={lumpChecked}
                                             onChange={(e) => {
-                                                const nextWorks = new Map(selectedWorks);
-                                                nextWorks.set(work.id, e.target.checked);
-                                                updateSelectedWorks(nextWorks);
+                                                const on = e.target.checked;
+                                                const nextMap = new Map(availableSources ?? []);
+                                                nextMap.set(collection.id, on);
+                                                updateAvailableSources(nextMap);
+                                                if (nested.length) {
+                                                    const nextWorks = new Map(selectedWorks);
+                                                    if (on) {
+                                                        for (const work of nested) {
+                                                            nextWorks.set(work.id, true);
+                                                        }
+                                                    } else {
+                                                        for (const work of nested) {
+                                                            nextWorks.delete(work.id);
+                                                        }
+                                                    }
+                                                    updateSelectedWorks(nextWorks);
+                                                }
                                             }}
                                         />
-                                        <span className="text-xs opacity-90">{work.title}</span>
+                                        <span className="text-xs leading-snug">{collection.title}</span>
                                     </label>
-                                ))}
+                                    {hasWorks ? (
+                                        <button
+                                            type="button"
+                                            className="sources-expand"
+                                            aria-expanded={isExpanded}
+                                            aria-label={
+                                                isExpanded
+                                                    ? `Hide ${nested.length} works in ${collection.title}`
+                                                    : `Show ${nested.length} works in ${collection.title}`
+                                            }
+                                            onClick={() => toggleExpand(collection.id)}
+                                        >
+                                            <span className="sources-expand-label">
+                                                {isExpanded ? "Works ▾" : "Works ▸"}
+                                            </span>
+                                            <span className="sources-expand-count">
+                                                {lumpChecked && nestedExcluded > 0
+                                                    ? `${nestedOn}/${nested.length}`
+                                                    : nestedOn > 0 && !lumpChecked
+                                                      ? `${nestedOn}/${nested.length}`
+                                                      : nested.length}
+                                            </span>
+                                        </button>
+                                    ) : null}
+                                </div>
+                                {hasWorks && isExpanded ? (
+                                    <div className="sources-nested ml-4 border-l border-zinc-600/40 pl-2 mb-1">
+                                        {nested.map((work) => {
+                                            const workOn = lumpChecked
+                                                ? selectedWorks.get(work.id) !== false
+                                                : Boolean(selectedWorks.get(work.id));
+                                            return (
+                                                <label
+                                                    key={work.id}
+                                                    className="flex items-start space-x-2 py-0.5"
+                                                >
+                                                    <input
+                                                        type="checkbox"
+                                                        id={work.id}
+                                                        checked={workOn}
+                                                        onChange={(e) => {
+                                                            const nextWorks = new Map(selectedWorks);
+                                                            if (lumpChecked) {
+                                                                if (e.target.checked) {
+                                                                    nextWorks.set(work.id, true);
+                                                                    updateSelectedWorks(nextWorks);
+                                                                } else {
+                                                                    nextWorks.set(work.id, false);
+                                                                    const stillOn = nested.some(
+                                                                        (w) =>
+                                                                            w.id !== work.id &&
+                                                                            nextWorks.get(w.id) !== false
+                                                                    );
+                                                                    if (!stillOn) {
+                                                                        const nextMap = new Map(
+                                                                            availableSources ?? []
+                                                                        );
+                                                                        nextMap.set(
+                                                                            collection.id,
+                                                                            false
+                                                                        );
+                                                                        for (const w of nested) {
+                                                                            nextWorks.delete(w.id);
+                                                                        }
+                                                                        updateAvailableSources(nextMap);
+                                                                        updateSelectedWorks(nextWorks);
+                                                                    } else {
+                                                                        updateSelectedWorks(nextWorks);
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                nextWorks.set(
+                                                                    work.id,
+                                                                    e.target.checked
+                                                                );
+                                                                updateSelectedWorks(nextWorks);
+                                                            }
+                                                        }}
+                                                    />
+                                                    <span className="text-xs opacity-90 leading-snug">
+                                                        {work.title}
+                                                    </span>
+                                                </label>
+                                            );
+                                        })}
+                                    </div>
+                                ) : null}
                             </div>
-                        ) : null}
-                    </div>
-                );
-            })}
+                        );
+                    })}
+                </div>
+            ) : null}
         </div>
     );
 }

@@ -368,9 +368,12 @@ async def scraper_tale_of_a_tub(divs, sent_tokenize):
         text = re.sub(r"\s+", " ", text).strip()
         if len(text) < 8:
             continue
-        scriblerus_data[current].append(nodes.GeneralNode(
-            title="tale_of_a_tub",
-            identifier=f"{current}_{node_id}",
+        # ChapterProseNode lands in chapter_prose_nodes — Sense searches that table.
+        # (GeneralNode → general_nodes is invisible to Ask/Sense.)
+        scriblerus_data[current].append(nodes.ChapterProseNode(
+            id=node_id,
+            chapter_number=node_id,
+            subtitle=current.replace("_", " "),
             text=text,
         ))
         node_id += 1
@@ -1880,9 +1883,11 @@ async def scraper_miscellanies(divs, sent_tokenize):
             continue
         chunks = _article_chunks(article, headed, current)
         for key, text in chunks:
-            data.setdefault(key, []).append(nodes.GeneralNode(
-                title=key,
-                identifier=f"{key}_{node_id}",
+            # ChapterProseNode → Sense-searchable. GeneralNode was invisible to Ask.
+            data.setdefault(key, []).append(nodes.ChapterProseNode(
+                id=node_id,
+                chapter_number=node_id,
+                subtitle=key.replace("_", " "),
                 text=text,
             ))
             node_id += 1
@@ -2711,6 +2716,323 @@ async def scraper_warburton_eom(divs, sent_tokenize):
 
 
 # ---------------------------------------------------------------------------
+# Wikisource additions: Hermit, Trivia, Shepherd's Week, Mechanical Operation,
+# Battle of the Books (body only)
+# ---------------------------------------------------------------------------
+
+_WS_BASE = "https://en.wikisource.org"
+
+
+def _ws_soup(url: str):
+    html = _fetch_wikisource_html(url)
+    soup = BeautifulSoup(html, "html.parser")
+    out = soup.select_one("div.mw-parser-output")
+    if not out:
+        return None
+    for bad in out.select(
+        ".ws-noexport, .noprint, .mw-editsection, .sister-projects, "
+        "table.wikitable, .wst-header, .ws-header"
+    ):
+        bad.decompose()
+    return out
+
+
+def _squash_drop_initials(root) -> None:
+    """Fold Wikisource drop-caps into following text in-place."""
+    if root is None:
+        return
+    for img in root.select(
+        ".dropinitial-initial img, .dropinitial img, "
+        "span.wst-largeinitial img, .ws-poem-hi .dropinitial img"
+    ):
+        letter = (img.get("alt") or "").strip()
+        if letter:
+            img.replace_with(letter)
+    for span in root.select("span.wst-largeinitial, span.dropinitial-initial"):
+        letter = span.get_text(strip=True)
+        span.replace_with(letter)
+
+
+def _clean_verse_line(text: str) -> str:
+    text = text.replace("\u00ad", "")  # soft hyphen
+    text = re.sub(r"(\w)-\s+(\w)", r"\1\2", text)  # line-break hyphenation
+    text = re.sub(r"\[\s*\d+[a-z]?\s*\]", "", text)
+    text = re.sub(r"\s+\d{1,3}$", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    # Drop-cap leftovers after wst-largeinitial / image alt:
+    #   "W hoever" → "Whoever"
+    #   "T HY younglings" → "THY younglings"
+    #   "I T is" → "It is"
+    #   "L O," → "LO,"
+    m = re.match(r"^([A-Za-z])\s+(.+)$", text)
+    if m:
+        letter, rest = m.group(1), m.group(2)
+        if rest[:1].isalpha():
+            if rest[0].islower():
+                text = letter + rest
+            elif len(rest) >= 2 and rest[0].isupper() and (
+                rest[1].isupper() or rest[1] in ",;:!.—"
+            ):
+                text = letter + rest
+            else:
+                text = letter + rest[0].lower() + rest[1:]
+    return text
+
+
+def _merge_drop_initials(lines: list[str]) -> list[str]:
+    """Rejoin split drop-caps: 'T'+'hrough' → 'Through'; 'Far'+'in a…' → 'Far in…'."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if nxt and len(ln) <= 4 and nxt[:1].islower() and not ln.endswith((".", ";", ":", "!", "?")):
+            if len(ln) == 1:
+                out.append(ln + nxt)
+            else:
+                out.append(f"{ln} {nxt}")
+            i += 2
+            continue
+        out.append(ln)
+        i += 1
+    return out
+
+
+def _line_from_ws_poem_el(el) -> str:
+    clone = BeautifulSoup(str(el), "html.parser")
+    node = clone
+    for bad in node.select("sup.reference, span.wst-pline, span.ws-poem-break, style, link"):
+        bad.decompose()
+    _squash_drop_initials(node)
+    return _clean_verse_line(node.get_text(" ", strip=True))
+
+
+def _wikisource_verse_lines(url: str) -> list[str]:
+    out = _ws_soup(url)
+    if not out:
+        return []
+    lines: list[str] = []
+
+    # Modern Wikisource poem markup (Shepherd's Week, etc.)
+    ws_lines = out.select("span.ws-poem-line, div.ws-poem-line")
+    if ws_lines:
+        for el in ws_lines:
+            ln = _line_from_ws_poem_el(el)
+            if ln:
+                lines.append(ln)
+    else:
+        # Classic div.poem / br lines (Parnell Hermit, Trivia)
+        poems = out.select("div.poem")
+        containers = poems if poems else [out]
+        for box in containers:
+            _squash_drop_initials(box)
+            for bad in box.select("sup.reference, span.wst-pline, style, link"):
+                bad.decompose()
+            for br in box.find_all("br"):
+                br.replace_with("\n")
+            # Empty separator so inline spans (largeinitial + smallcaps) join
+            text = box.get_text("")
+            for ln in text.splitlines():
+                ln = _clean_verse_line(ln)
+                if ln:
+                    lines.append(ln)
+        lines = _merge_drop_initials(lines)
+
+    # Drop page chrome / running titles
+    skip_exact = {
+        "THE HERMIT.", "THE HERMIT", "TRIVIA.", "TRIVIA",
+        "BOOK I", "BOOK II", "BOOK III",
+        "PROLOGUE", "PROLOGUE.",
+        "MONDAY", "MONDAY;", "TUESDAY", "TUESDAY;",
+        "WEDNESDAY", "WEDNESDAY;", "THURSDAY", "THURSDAY;",
+        "FRIDAY", "FRIDAY;", "SATURDAY", "SATURDAY;",
+    }
+    cleaned: list[str] = []
+    for ln in lines:
+        if ln in skip_exact:
+            continue
+        if ln.isupper() and len(ln) < 48 and not re.search(r"[;,:]", ln):
+            # keep speaker labels (LOBBIN CLOUT / CUDDY.)
+            if len(ln.split()) <= 3:
+                cleaned.append(ln)
+            continue
+        if re.fullmatch(r"\d+", ln) or re.fullmatch(r"Line\s+\d+\.?", ln, re.I):
+            continue
+        if re.match(r"^(OR, THE|DIRGE\.?)$", ln, re.I):
+            continue
+        cleaned.append(ln)
+
+    out_lines: list[str] = []
+    for ln in cleaned:
+        if out_lines and out_lines[-1] == ln:
+            continue
+        if len(ln) < 2:
+            continue
+        out_lines.append(ln)
+    return out_lines
+
+
+def _wikisource_prose_paragraphs(url: str, *, min_len: int = 40) -> list[str]:
+    out = _ws_soup(url)
+    if not out:
+        return []
+    _squash_drop_initials(out)
+    for bad in out.select("sup.reference, style, link"):
+        bad.decompose()
+    paras: list[str] = []
+    for p in out.find_all("p"):
+        text = _clean_verse_line(p.get_text(" ", strip=True))
+        if len(text) < min_len:
+            continue
+        if re.search(r"Retrieved from|Hidden categories|Jump to content", text, re.I):
+            continue
+        paras.append(text)
+    if len(paras) < 3:
+        for br in out.find_all("br"):
+            br.replace_with("\n")
+        blob = out.get_text("\n")
+        for chunk in re.split(r"\n\s*\n+", blob):
+            text = _clean_verse_line(chunk)
+            if len(text) >= min_len:
+                paras.append(text)
+    return paras
+
+
+def _poem_nodes_from_lines(lines: list[str], *, book: int = 1) -> list:
+    nodes_out = []
+    n = 0
+    for ln in lines:
+        if len(ln) < 8 and not re.search(r"[a-zA-Z]{3,}", ln):
+            continue
+        n += 1
+        nodes_out.append(nodes.PoemNode(book_number=book, line_number=n, line=ln))
+    return nodes_out
+
+
+async def scraper_parnell_hermit(divs, sent_tokenize):
+    url = f"{_WS_BASE}/wiki/The_Poetical_Works_of_Thomas_Parnell/Poem_23"
+    print("in parnell hermit -> scrape")
+    lines = _wikisource_verse_lines(url)
+    body = [ln for ln in lines if not ln.upper().startswith("THE HERMIT")]
+    data = {"hermit": _poem_nodes_from_lines(body, book=1)}
+    print(f"  hermit: {len(data['hermit'])} lines")
+    return data
+
+
+async def scraper_gay_trivia(divs, sent_tokenize):
+    print("in gay trivia -> scrape")
+    parts = {
+        "trivia_1": f"{_WS_BASE}/wiki/Trivia_(Gay)/Part_1",
+        "trivia_2": f"{_WS_BASE}/wiki/Trivia_(Gay)/Part_2",
+        "trivia_3": f"{_WS_BASE}/wiki/Trivia_(Gay)/Part_3",
+    }
+    data = {}
+    for i, (key, url) in enumerate(parts.items(), start=1):
+        lines = _wikisource_verse_lines(url)
+        lines = [
+            ln for ln in lines
+            if not re.match(r"^(TRIVIA\.?|BOOK\s+[IVX]+|OF THE IMPLEMENTS)", ln, re.I)
+            and not re.match(r"^AND SIGNS OF THE WEATHER", ln, re.I)
+            and not re.match(r"^!?\s*goddess, leave these low", ln, re.I)
+        ]
+        data[key] = _poem_nodes_from_lines(lines, book=i)
+        print(f"  {key}: {len(data[key])} lines")
+    return data
+
+
+async def scraper_gay_shepherds_week(divs, sent_tokenize):
+    print("in gay shepherd's week -> scrape")
+    parts = [
+        ("shepherds_prologue", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/Prologue", 0),
+        ("shepherds_monday", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/First_Pastoral", 1),
+        ("shepherds_tuesday", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/Second_Pastoral", 2),
+        ("shepherds_wednesday", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/Third_Pastoral", 3),
+        ("shepherds_thursday", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/Fourth_Pastoral", 4),
+        ("shepherds_friday", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/Fifth_Pastoral", 5),
+        ("shepherds_saturday", f"{_WS_BASE}/wiki/The_Shepherd%27s_Week/Sixth_Pastoral", 6),
+    ]
+    data = {}
+    for key, url, book in parts:
+        lines = _wikisource_verse_lines(url)
+        data[key] = _poem_nodes_from_lines(lines, book=max(book, 1))
+        print(f"  {key}: {len(data[key])} lines")
+    return data
+
+
+async def scraper_mechanical_operation(divs, sent_tokenize):
+    url = (
+        f"{_WS_BASE}/wiki/The_Works_of_the_Rev._Jonathan_Swift/Volume_2/"
+        "A_Discourse_concerning_the_Mechanical_Operation_of_the_Spirit"
+    )
+    print("in mechanical operation -> scrape")
+    paras = _wikisource_prose_paragraphs(url, min_len=50)
+    body = []
+    started = False
+    for p in paras:
+        if not started:
+            # Skip bookseller letter / dedicatory address until the treatise proper
+            if re.search(
+                r"BOOKSELLER|came into my hands perfect|For\s+T\.\s*H\.|"
+                r"Academy of the Beaux|SECTION\s+I|It is a great abuse",
+                p,
+                re.I,
+            ):
+                if re.search(r"It is a great abuse|SECTION\s+I\b.*Mechanical|THE MECHANICAL", p, re.I):
+                    started = True
+                    body.append(p)
+                continue
+            # If we never see the marker, start once past short headers
+            if len(p) > 120 and not re.match(r"^(A DISCOURSE|SECTION)", p, re.I):
+                started = True
+                body.append(p)
+            continue
+        if re.match(r"^(SECTION|A DISCOURSE)\b", p, re.I) and len(p) < 90:
+            continue
+        body.append(p)
+    data = {
+        "mech_op_discourse": [
+            nodes.ChapterProseNode(
+                id=i,
+                chapter_number=1,
+                subtitle="Mechanical Operation of the Spirit",
+                text=p,
+            )
+            for i, p in enumerate(body)
+        ]
+    }
+    print(f"  discourse: {len(data['mech_op_discourse'])} paragraphs")
+    return data
+
+
+async def scraper_battle_of_the_books(divs, sent_tokenize):
+    """Body only — skips Bookseller to the Reader and Author's Preface."""
+    url = (
+        f"{_WS_BASE}/wiki/The_Works_of_the_Rev._Jonathan_Swift/Volume_2/"
+        "The_Battle_of_the_Books/A_full_and_true_Account_of_the_Battle,_%26c."
+    )
+    print("in battle of the books -> scrape (body only)")
+    paras = _wikisource_prose_paragraphs(url, min_len=45)
+    body = []
+    for p in paras:
+        if re.match(r"^A FULL AND TRUE ACCOUNT", p, re.I):
+            continue
+        body.append(p)
+    data = {
+        "battle_account": [
+            nodes.ChapterProseNode(
+                id=i,
+                chapter_number=1,
+                subtitle="Battle of the Books",
+                text=p,
+            )
+            for i, p in enumerate(body)
+        ]
+    }
+    print(f"  battle: {len(data['battle_account'])} paragraphs")
+    return data
+
+
+# ---------------------------------------------------------------------------
 # Dispatch table -- convenience for calling any scraper by name
 # ---------------------------------------------------------------------------
 
@@ -2734,4 +3056,9 @@ SCRAPERS = {
     'dunciad_1743_paratext': scraper_dunciad_1743_paratext,
     'essay_on_man_1751': scraper_essay_on_man_1751,
     'pope_iliad': scraper_pope_iliad,
+    'parnell_hermit': scraper_parnell_hermit,
+    'gay_trivia': scraper_gay_trivia,
+    'gay_shepherds_week': scraper_gay_shepherds_week,
+    'mechanical_operation': scraper_mechanical_operation,
+    'battle_of_the_books': scraper_battle_of_the_books,
 }

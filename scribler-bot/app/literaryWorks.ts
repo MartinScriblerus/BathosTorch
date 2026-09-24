@@ -15,7 +15,7 @@ export type LiteraryWorkDef = {
 export const SOURCE_COLLECTIONS: SourceCollection[] = [
     {
         id: "elwin_popeworks",
-        title: "Pope Early Poems",
+        title: "Pope: Early Poems",
         works: [
             { id: "rape_of_the_lock", title: "The Rape of the Lock" },
             { id: "eloisa", title: "Eloisa to Abelard" },
@@ -25,7 +25,7 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
     },
     {
         id: "volume_one",
-        title: "Pope Volume One",
+        title: "Pope: Pastorals & Georgics",
         works: [
             { id: "pastorals", title: "Pastorals" },
             { id: "windsor_forest", title: "Windsor Forest" },
@@ -34,26 +34,80 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
         ],
     },
     { id: "essay_on_man_1751", title: "Essay on Man" },
-    { id: "moral_essays", title: "Pope Moral Poetry" },
+    {
+        id: "moral_essays",
+        title: "Pope: Moral Epistles & Imitations",
+        works: [
+            { id: "epistle_to_cobham", title: "Epistle to Cobham" },
+            { id: "epistle_to_a_lady", title: "Epistle to a Lady" },
+            { id: "epistle_to_bathurst", title: "Epistle to Bathurst" },
+            { id: "epistle_to_burlington", title: "Epistle to Burlington" },
+            { id: "epistle_to_addison", title: "Epistle to Addison" },
+            { id: "epistle_to_arbuthnot", title: "Epistle to Dr Arbuthnot" },
+            { id: "epistle_to_fortescue", title: "To Fortescue" },
+            { id: "epistle_to_bethel", title: "To Bethel" },
+            { id: "epistle_to_bolingbroke", title: "To Bolingbroke" },
+            { id: "epistle_to_murray", title: "To Murray" },
+            { id: "epistle_to_augustus", title: "To Augustus" },
+            { id: "second_horatian_epistle", title: "Horace, Epistle II" },
+            { id: "epilogue_to_the_satires", title: "Epilogue to the Satires" },
+            { id: "donne_imitations", title: "Imitations of Donne" },
+        ],
+    },
     {
         id: "pope_iliad",
-        title: "Pope's Iliad",
+        title: "Pope: Iliad translation",
         works: [
             { id: "iliad", title: "The Iliad" },
             { id: "iliad_preface", title: "Pope's Preface" },
         ],
     },
-    { id: "dunciad", title: "Dunciad" },
-    { id: "gulliver", title: "Gulliver's Travels" },
-    { id: "peri_bathous", title: "Peri Bathous" },
-    { id: "memoirs_scriblerus", title: "Scriblerus's Memoirs" },
-    { id: "pope_letters", title: "Pope's Letters" },
-    { id: "miscellanies", title: "Miscellanies" },
-    { id: "beggars_opera", title: "Beggar's Opera" },
-    { id: "three_hours", title: "Three Hours After Marriage" },
+    { id: "dunciad", title: "Pope: Dunciad" },
+    { id: "gulliver", title: "Swift: Gulliver's Travels" },
+    { id: "tale_of_a_tub", title: "Swift: A Tale of a Tub" },
+    { id: "battle_of_the_books", title: "Swift: Battle of the Books" },
+    { id: "mechanical_operation", title: "Swift: Mechanical Operation of the Spirit" },
+    { id: "parnell_hermit", title: "Parnell: The Hermit" },
+    { id: "gay_trivia", title: "Gay: Trivia" },
+    { id: "gay_shepherds_week", title: "Gay: The Shepherd's Week" },
+    { id: "peri_bathous", title: "Pope: Peri Bathous" },
+    { id: "memoirs_scriblerus", title: "Pope et. al.: Scriblerus's Memoirs" },
+    { id: "pope_letters", title: "Pope: Letters" },
+    {
+        id: "miscellanies",
+        title: "Miscellanies",
+        works: [
+            { id: "cannot_rain", title: "Arbuthnot: It Cannot Rain but It Pours" },
+            { id: "modest_proposal", title: "Swift: A Modest Proposal" },
+            { id: "origin_of_sciences", title: "Pope et. al.: Origin of Sciences" },
+        ],
+    },
+    { id: "beggars_opera", title: "Gay: Beggar's Opera" },
+    { id: "three_hours", title: "Pope, Gay, Arbuthnot: Three Hours After Marriage" },
 ];
 
 export const DEFAULT_COLLECTION_IDS = SOURCE_COLLECTIONS.map((c) => c.id);
+
+function foldTitle(s: string): string {
+    return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/**
+ * Nested works shown under a collection checkbox.
+ * Hide a lone child that is the same title as the parent lump.
+ */
+export function nestedWorksInCollection(collection: SourceCollection): LiteraryWorkDef[] {
+    const works = collection.works ?? [];
+    if (works.length === 0) return [];
+    if (works.length === 1) {
+        const parent = foldTitle(collection.title);
+        const child = foldTitle(works[0].title);
+        if (parent === child || parent.startsWith(child) || child.startsWith(parent)) {
+            return [];
+        }
+    }
+    return works;
+}
 
 export const collectionTitle = (id: string): string =>
     SOURCE_COLLECTIONS.find((c) => c.id === id)?.title ??
@@ -97,6 +151,22 @@ const CATEGORY_TITLES: Record<string, string> = {
     donne_satire_two: "Imitation of Donne, Satire II",
     donne_satire_four: "Imitation of Donne, Satire IV",
     horatian_satires_advertisement: "Horace imitations",
+    cannot_rain: "It Cannot Rain but It Pours",
+    modest_proposal: "A Modest Proposal",
+    origin_of_sciences: "Origin of Sciences",
+    hermit: "The Hermit",
+    trivia_1: "Trivia, Book I",
+    trivia_2: "Trivia, Book II",
+    trivia_3: "Trivia, Book III",
+    shepherds_prologue: "Shepherd's Week — Prologue",
+    shepherds_monday: "Shepherd's Week — Monday",
+    shepherds_tuesday: "Shepherd's Week — Tuesday",
+    shepherds_wednesday: "Shepherd's Week — Wednesday",
+    shepherds_thursday: "Shepherd's Week — Thursday",
+    shepherds_friday: "Shepherd's Week — Friday",
+    shepherds_saturday: "Shepherd's Week — Saturday",
+    mech_op_discourse: "Mechanical Operation of the Spirit",
+    battle_account: "Battle of the Books",
 };
 
 const CATEGORY_PREFIXES: { source: string; prefix: string; title: string }[] = [
