@@ -228,6 +228,52 @@ SOURCES = {
         "min_items": 15000,
         "must_contain": ["Achilles"],
     },
+    # Wikisource verse/prose — scrapers fetch their own pages; cache is for run_one gating.
+    "parnell_hermit": {
+        "cache": "parnell_hermit.html",
+        "urls": [
+            "https://en.wikisource.org/wiki/The_Poetical_Works_of_Thomas_Parnell/Poem_23",
+        ],
+        "selectors": ["div.mw-parser-output", "div.poem"],
+        "min_items": 200,
+        "must_contain": ["Far in a wild", "seraph"],
+    },
+    "gay_trivia": {
+        "cache": "gay_trivia.html",
+        "urls": ["https://en.wikisource.org/wiki/Trivia_(Gay)/Part_1"],
+        "selectors": ["div.mw-parser-output", "div.poem"],
+        "min_items": 500,
+        "must_contain": ["Through winter streets", "Trivia"],
+    },
+    "gay_shepherds_week": {
+        "cache": "gay_shepherds_week.html",
+        "urls": [
+            "https://en.wikisource.org/wiki/The_Shepherd%27s_Week/Prologue",
+        ],
+        "selectors": ["div.mw-parser-output", "div.poem", "span.ws-poem-line"],
+        "min_items": 400,
+        "must_contain": ["Lobbin", "Blouzelinda"],
+    },
+    "mechanical_operation": {
+        "cache": "mechanical_operation.html",
+        "urls": [
+            "https://en.wikisource.org/wiki/The_Works_of_the_Rev._Jonathan_Swift/Volume_2/"
+            "A_Discourse_concerning_the_Mechanical_Operation_of_the_Spirit",
+        ],
+        "selectors": ["div.mw-parser-output p", "div.mw-parser-output"],
+        "min_items": 15,
+        "must_contain": ["Enthusiast", "spirit"],
+    },
+    "battle_of_the_books": {
+        "cache": "battle_of_the_books.html",
+        "urls": [
+            "https://en.wikisource.org/wiki/The_Works_of_the_Rev._Jonathan_Swift/Volume_2/"
+            "The_Battle_of_the_Books/A_full_and_true_Account_of_the_Battle,_%26c.",
+        ],
+        "selectors": ["div.mw-parser-output p", "div.mw-parser-output"],
+        "min_items": 15,
+        "must_contain": ["Whoever", "Ancient", "Modern"],
+    },
 }
 
 

@@ -2,12 +2,70 @@
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+from typing import Any, Mapping, Optional
 
 import literary_works
 import prosody_analyzer
 import scriblerus_search
 from sqlalchemy import text as sql_text
+
+
+def _resolve_sound_weights(req) -> tuple[Optional[dict[str, float]], Optional[str]]:
+    """
+    Prefer explicit req.sound_weights; else active training round; else defaults.
+
+    Explore-from-line (from_line=True) does NOT auto-apply active_round weights —
+    that path keeps the legacy poetic scorer unless the client passes an explicit
+    sound_weights override (Train smoke-test). Auto-apply was collapsing Explore
+    into rhyme/meter dumps from one early work.
+    """
+    override = getattr(req, "sound_weights", None)
+    if isinstance(override, Mapping) and override:
+        return prosody_analyzer.normalize_sound_weights(override), None
+    from_line = bool(getattr(req, "from_line", False))
+    if from_line:
+        return None, None
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+    except Exception:
+        active = None
+    if active and isinstance(active.get("sound_weights"), Mapping):
+        weights = prosody_analyzer.normalize_sound_weights(active["sound_weights"])
+        if max(weights.values()) >= 0.90:
+            return prosody_analyzer.normalize_sound_weights(None), None
+        return (
+            weights,
+            str(active.get("round_id") or "") or None,
+        )
+    return prosody_analyzer.normalize_sound_weights(None), None
+
+
+def _resolve_rhyme_prior(req) -> Optional[dict]:
+    """Chicago expected/rare rhyme-class table from active round or disk."""
+    override = getattr(req, "rhyme_prior", None)
+    if isinstance(override, Mapping) and override.get("class_rarity"):
+        return dict(override)
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+        prior = (active or {}).get("rhyme_prior")
+        if isinstance(prior, Mapping) and prior.get("class_rarity"):
+            return dict(prior)
+    except Exception:
+        pass
+    try:
+        from training.chicago_rhyme import load_saved_rhyme_prior
+
+        prior = load_saved_rhyme_prior()
+        if prior.get("class_rarity"):
+            return prior
+    except Exception:
+        pass
+    return None
 
 
 def run_sound_search(db, req) -> dict[str, Any]:
@@ -44,6 +102,14 @@ def run_sound_search(db, req) -> dict[str, Any]:
     # Hard cap scoring work — full-corpus phonetic re-analysis overheats 8GB machines.
     MAX_SCORE = 2500
 
+    sound_weights, weights_round_id = _resolve_sound_weights(req)
+    rhyme_prior = _resolve_rhyme_prior(req)
+    # Display ints ~100 for the UI (fractions → percents).
+    display_weights = sound_weights or prosody_analyzer.normalize_sound_weights(None)
+    weights_display = {
+        k: int(round(100 * v)) for k, v in display_weights.items()
+    }
+
     scored_results = []
     seen_keys = set()
     BATCH = 512
@@ -65,6 +131,8 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 candidate_meter=meter,
                 allow_windows=allow_windows,
                 poetic=from_line,
+                sound_weights=sound_weights,
+                rhyme_prior=rhyme_prior,
             )
             phonetics.append(phonetic)
             if phonetic > best_ph:
@@ -83,12 +151,15 @@ def run_sound_search(db, req) -> dict[str, Any]:
         return score, phonetic, lexical, name_echo, match_span
 
     # Verse first. Paragraph tables only for named queries that need a window.
+    # Explore-from-line: poem + play lines only — short_general essays were
+    # flooding "sound" matches with prose that cleared a weak floor.
     tables = [
         ('poem_nodes', 'line'),
         ('play_nodes', 'line'),
-        ('short_general_nodes', 'text'),
     ]
-    if not verse_like:
+    if not from_line:
+        tables.append(('short_general_nodes', 'text'))
+    if not verse_like and not from_line:
         tables.append(('chapter_prose_nodes', 'text'))
     if not from_line:
         for hit in scriblerus_search.fetch_lexical_hits(
@@ -144,15 +215,22 @@ def run_sound_search(db, req) -> dict[str, Any]:
 
         where_clause = " AND ".join(filters)
         offset = 0
+        # Explore-from-line: do not walk ORDER BY id (always early works first).
+        sample_salt = hashlib.md5((req.query or "").encode("utf-8")).hexdigest()[:16]
 
         while scored_count < MAX_SCORE:
             batch_params = {**params, "lim": BATCH, "off": offset}
+            if from_line:
+                batch_params["salt"] = sample_salt
+                order_sql = "ORDER BY md5(id::text || :salt)"
+            else:
+                order_sql = "ORDER BY id"
             query_sql = f"""
                 SELECT id, source, category, {text_field} AS text,
                        meter, syllable_count, stress_notation
                 FROM {table_name}
                 WHERE {where_clause}
-                ORDER BY id
+                {order_sql}
                 LIMIT :lim OFFSET :off
             """
             rows = db.execute(sql_text(query_sql), batch_params).fetchall()
@@ -248,6 +326,32 @@ def run_sound_search(db, req) -> dict[str, Any]:
         ranked.sort(key=lambda x: x.get("similarity", 0), reverse=True)
     elif from_line:
         ranked.sort(key=lambda x: x.get("_phonetic") or x.get("similarity") or 0, reverse=True)
+        # Diversify: Explore-from-line should not dump one work's meter clones.
+        seed_source = getattr(req, "exclude_source", None) or None
+        diversified: list[dict[str, Any]] = []
+        per_source: dict[str, int] = {}
+        for r in ranked:
+            src = str(r.get("source") or "")
+            if seed_source and src == seed_source:
+                continue
+            n = per_source.get(src, 0)
+            if n >= 2:
+                continue
+            per_source[src] = n + 1
+            diversified.append(r)
+        if len(diversified) < min(4, req.limit or 8):
+            for r in ranked:
+                if r in diversified:
+                    continue
+                src = str(r.get("source") or "")
+                n = per_source.get(src, 0)
+                if n >= 2:
+                    continue
+                per_source[src] = n + 1
+                diversified.append(r)
+                if len(diversified) >= (req.limit or 8):
+                    break
+        ranked = diversified
     for r in ranked:
         r["channel"] = "sound"
         r["role"] = "sound"
@@ -259,7 +363,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         clustered = scriblerus_search.cluster_overlapping_results(clustered)
     take = req.limit if not from_line else min(req.limit or 8, 8)
     final_results = scriblerus_search.enrich_results_with_sentence_context(
-        db, clustered[:take]
+        db, clustered[:take], query=req.query
     )
     
     return {
@@ -271,5 +375,14 @@ def run_sound_search(db, req) -> dict[str, Any]:
         },
         "results": final_results,
         "count": len(final_results),
-        "total_candidates": total_candidates
+        "total_candidates": total_candidates,
+        "sound_weights": weights_display if sound_weights is not None else None,
+        "sound_weights_round_id": weights_round_id,
+        "sound_weights_source": (
+            "active_round" if weights_round_id else (
+                "request" if getattr(req, "sound_weights", None) else (
+                    "legacy_poetic" if from_line else "defaults"
+                )
+            )
+        ),
     }

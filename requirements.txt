@@ -18,6 +18,7 @@ defusedxml==0.7.1
 distro==1.9.0
 durationpy==0.10
 fastapi==0.141.1
+python-multipart==0.0.32
 filelock==3.32.2
 flatbuffers==25.12.19
 frozenlist==1.8.0

@@ -11,24 +11,90 @@ export type Post = {
   likes: number;
 }
 
-export type InputAreaProps = {
-    // currentText: string;
-    currentSoundText: string;
-    currentAskText: string;
-    availableSources: Map<string, boolean> | undefined;
-    selectedWorks: Map<string, boolean>;
-    handleSoundText: (text: string) => void;
-    handleAskText: (text: string) => void;
-    getStory: (text: string) => void;
-    getBySound: (data: SoundQuery) => void;
-    getByAsk: (data: AskQuery) => void;
-    updateAvailableSources: (nextMap: Map<string, boolean>) => void;
-    startSpinner: () => void;
-    stopSpinner: () => void;
-    showSpinner?: boolean;
-    searchPreview?: string;
-    askResult?: AskResult | null;
-}
+export type SearchGlance = {
+    text: string;
+    work?: string;
+    similarity?: number;
+    /** false = Sense retrieved it but the graph did not hold it */
+    followed?: boolean;
+    table?: string;
+    id?: number;
+    /** aside = dropped · scoring = still under consideration · held = match */
+    stage?: "aside" | "scoring" | "held" | string;
+    /** not_held | below_floor | illegible | unsigned | scoring */
+    reason?: string;
+};
+
+/** Aside chatter while Explore sound is running (sidebar feed). */
+export type SoundDeskActivity = {
+    phase: "start" | "done" | "error";
+    message: string;
+    glances?: SearchGlance[];
+};
+
+export type RetrievalStats = {
+    floor?: number | null;
+    on_target?: number;
+    claim_sim?: number;
+    mean_sim?: number;
+    best_sim?: number;
+    held_n?: number;
+    above_floor_n?: number;
+    above_floor_share?: number | null;
+};
+
+export type SearchWorkCount = {
+    title: string;
+    n: number;
+};
+
+export type SearchLogEntry = {
+    preview: string;
+    phase?: string;
+    motive?: string;
+    note?: string;
+    sense_query?: string;
+    step?: string | number;
+};
+
+export type SearchDecision = {
+    i: number;
+    loop?: number;
+    decision: string;
+    why: string;
+    sense_query?: string;
+    next_query?: string;
+    held_n?: number;
+    aside_n?: number;
+    mean_sim?: number;
+    best_sim?: number;
+    works?: string[];
+    phase?: string;
+};
+
+export type SearchProgress = {
+    preview: string;
+    phase?: string;
+    motive?: string;
+    scope?: string;
+    sense_query?: string;
+    research_interest?: string;
+    approved_n?: number;
+    pass_n?: number;
+    note?: string;
+    loop?: number;
+    tried_queries?: string[];
+    looking_at?: SearchWorkCount[];
+    glances?: SearchGlance[];
+    /** Mid-search pool edges — not yet Not-Followed. */
+    scoring?: SearchGlance[];
+    scoring_n?: number;
+    held_preview?: SearchGlance[];
+    retrieval?: RetrievalStats;
+    log?: SearchLogEntry[];
+    unfollowed_n?: number;
+    decision_trail?: SearchDecision[];
+};
 
 export type PreviewAreaProps = {
     currentStory: string;
@@ -54,6 +120,17 @@ export type SourcesAreaProps = {
     updateSelectedWorks: (nextMap: Map<string, boolean>) => void;
 }
 
+export type HitDisplayUnit = {
+    display_kind?: string;
+    speaker?: string;
+    rhyme_unit?: number | null;
+    rhyme_scheme?: string | null;
+    has_sentence?: boolean;
+    line_count?: number;
+    act_number?: number | null;
+    scene_number?: number | null;
+};
+
 export type SearchHitVariant = {
     id: number;
     table?: string;
@@ -66,6 +143,8 @@ export type SearchHitVariant = {
     channel?: "sense" | "sound";
     context?: string;
     work_title?: string;
+    speaker?: string;
+    display_unit?: HitDisplayUnit;
 }
 
 export type SearchHit = {
@@ -88,36 +167,100 @@ export type SearchHit = {
     variants?: SearchHitVariant[];
     sound_echoes?: SearchHitVariant[];
     work_title?: string;
-}
+    /** Play cue when the held span is a speech unit. */
+    speaker?: string;
+    display_unit?: HitDisplayUnit;
+};
+
+/** One step on the Research hop stack (Ask → Sound → Sense bridge). */
+export type HopKind = "ask" | "sound" | "bridge";
+
+export type HopFrame = {
+    kind: HopKind;
+    /** Breadcrumb label */
+    label: string;
+    /** Motif / Ask text for this frame */
+    askText: string;
+    relation?: "similar" | "opposite" | "orthogonal";
+    /** Seed line A (sound) or Z (bridge) */
+    seedLine?: string;
+    seedHit?: SearchHit;
+    results: SearchHit[];
+    unfollowed?: SearchGlance[];
+    echoVerdict?: string;
+};
+
+export type InputAreaProps = {
+    currentSoundText: string;
+    currentAskText: string;
+    availableSources: Map<string, boolean> | undefined;
+    selectedWorks: Map<string, boolean>;
+    handleSoundText: (text: string) => void;
+    handleAskText: (text: string) => void;
+    getStory: (text: string) => void;
+    getBySound: (data: SoundQuery) => void;
+    getByAsk: (data: AskQuery) => void;
+    updateAvailableSources: (nextMap: Map<string, boolean>) => void;
+    startSpinner: () => void;
+    stopSpinner: () => void;
+    showSpinner?: boolean;
+    searchPreview?: string;
+    searchProgress?: SearchProgress | null;
+    updateSelectedWorks: (nextMap: Map<string, boolean>) => void;
+    askResult?: AskResult | null;
+    liveResults?: SearchHit[];
+    onOpenFigures?: (figure?: "held" | "dual" | "paths" | "prefs") => void;
+    onDismissHit?: (hit: SearchHit) => void;
+    onRankFeedback?: (
+        hit: SearchHit,
+        label: "rank_too_high" | "rank_too_low",
+        rank: number,
+        listSize: number
+    ) => void;
+    onSoundEchoes?: (hit: SearchHit, echoes: SearchHit[]) => void;
+    onBridgeSense?: (
+        neighbor: SearchHit,
+        relation: "similar" | "opposite" | "orthogonal",
+        seed?: SearchHit
+    ) => void;
+    hopStack?: HopFrame[];
+    hopIndex?: number;
+    onHopSelect?: (index: number) => void;
+};
 
 export type SimilarsProps = {
     results: SearchHit[];
     query?: string;
     showSpinner: boolean;
     searchPreview?: string;
+    searchProgress?: SearchProgress | null;
     askResult?: AskResult | null;
     soundScope?: {
         sources?: string[];
         works?: string[];
     };
-}
+    onTuneAsk?: (text: string) => void;
+};
 
 export type LiteraryDeviceHit = {
     name: string;
     evidence: string;
-}
+};
 
 export type AskAnalysis = {
     themes?: string[];
     motifs?: string[];
     devices?: LiteraryDeviceHit[];
     question_focus?: string;
-}
+};
 
 export type AskResult = {
     answer: string;
     analysis?: AskAnalysis;
     citations?: SearchHit[];
+    /** Sense retrieved these; the graph did not hold them — retune bait. */
+    unfollowed?: SearchGlance[];
+    retrieval?: RetrievalStats;
     thread_id?: string;
     error?: string;
     phase?: string;
@@ -126,6 +269,13 @@ export type AskResult = {
     verdict?: string;
     intent_kind?: string;
     research_interest?: string;
+    /** Ask axis used for this run — drives Sound-bridge panel. */
+    relation?: "similar" | "opposite" | "orthogonal";
+    decision_trail?: SearchDecision[];
+    tried_queries?: string[];
+    /** Works that showed up in asides / last pass — kept after Search settles. */
+    looking_at?: SearchWorkCount[];
+    sense_query?: string;
     stats?: {
         count?: number;
         target?: number;
@@ -133,14 +283,17 @@ export type AskResult = {
         source_n?: number;
         channels?: string[];
         approved?: number;
+        unfollowed?: number;
         backend?: string;
         nearby_queries?: number;
     };
-}
+};
 
 export type AskQuery = {
     question: string;
     thread_id?: string;
+    /** When true, continue guide/need_focus reply. Default: new Search from scratch. */
+    continue_thread?: boolean;
     sense_query?: string;
     sound_query?: string;
     sources?: string[];
@@ -149,13 +302,13 @@ export type AskQuery = {
     min_syllables?: number;
     max_syllables?: number;
     limit?: number;
-}
+};
 
 export type Story = {
     content: string;
     reasoning: string;
     role: string;
-}
+};
 
 export type SenseQuery = {
     query: string;
@@ -164,7 +317,7 @@ export type SenseQuery = {
     limit?: number;
     relation?: "similar" | "opposite" | "orthogonal";
     max_syllables?: number;
-}
+};
 
 export type SoundQuery = {
     query: string;
@@ -178,17 +331,16 @@ export type SoundQuery = {
     from_line?: boolean;
     exclude_table?: string;
     exclude_id?: number;
-}
+    exclude_source?: string;
+};
 
-
-
-export const API_BASE_URL = "/api-backend/"
+export const API_BASE_URL = "/api-backend/";
 
 export const GENERATE_STORY = "generate";
 export const USERS = "users";
 export const POSTS = "posts";
 export const SIMILAR = "similar";
-export const SCRB_SRCS = "scriblerus/sources"
+export const SCRB_SRCS = "scriblerus/sources";
 
 export const DEFAULT_WORKS = [
     "beggars_opera",
@@ -205,7 +357,6 @@ export const DEFAULT_WORKS = [
     "three_hours",
     "volume_one",
 ] as const;
-
 
 export const GET = "GET";
 export const POST = "POST";

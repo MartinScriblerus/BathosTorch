@@ -1,6 +1,15 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  images: {
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "www.researchgate.net",
+        pathname: "/**",
+      },
+    ],
+  },
   experimental: {
     // Default rewrite proxy timeout is 30s; sound search can exceed that
     // while the backend is scoring candidates.

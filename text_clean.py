@@ -8,46 +8,58 @@ from __future__ import annotations
 
 import re
 
+# Conservative repairs only: literal newline-as-`n` after punctuation / before a capital.
+# Aggressive mid-word glues (inthe → it the, innocent → in ocent) destroyed real English
+# in Pope's letters and similar prose.
 _NEWLINE_AS_N_AFTER_PUNCT = re.compile(
     r"(?<=[.!?;:,…\"'”’)\]])n(?=[A-Za-z“\"'‘])"
 )
-_NEWLINE_AS_N_BEFORE_CAP = re.compile(r"(?<=[a-z])n(?=[A-Z])")
+_NEWLINE_AS_N_BEFORE_CAP = re.compile(r"(?<=[a-z,.!?;:\"'”’)])n(?=[A-Z])")
 _NEWLINE_AS_N_LEADING = re.compile(r"(?:(?<=\s)|^)n\s*(?=[A-Z“\"'])")
-_NEWLINE_AS_N_BEFORE_WORD = re.compile(
-    r"(?<=[a-z]{3})n(?=(?:"
-    r"without|through|between|before|because|another|against|"
-    r"within|whether|whereas|whatever|themselves|something|"
-    r"which|where|there|these|those|their|them|then|than|that|"
-    r"with|from|have|into|upon|your|were|what|when|whom|"
-    r"and|the|for|not|but|his|her|him|has|had|was|are|you|our|"
-    r"all|any|can|each|even|ever|more|most|much|only|over|some|such|very|yet|of"
+# Memoirs-style glued starts: "nfirst hint…" / "nFaithfully…"
+_NEWLINE_AS_N_LEADING_LOWER = re.compile(
+    r"(?:(?<=\s)|^)n(?=("
+    r"first|then|than|that|this|with|from|for|the|and|but|not|when|where|"
+    r"which|their|there|these|those|upon|into|without|within|through|"
+    r"between|before|because|faithfully|constantly|accompany|all|its"
     r")\b)",
     re.IGNORECASE,
 )
-_NEWLINE_AS_N_TO = re.compile(r"(?<=[a-z]{3})(?<!i)n(?=to\b)", re.IGNORECASE)
-_NEWLINE_AS_N_SHORT_LEFT = re.compile(
-    r"\b(then|that|this|with|when|from|are|was|the|and|but|for|not|"
-    r"his|her|had|has|of|to|in|on|or|as|at|an|by|if|is|it|no|so|up|"
-    r"he|me|my|we|us)n(?=[a-z]{3,})",
+# Long glued tokens only (avoid short rights like "the"/"in" that eat real final-n words).
+_NEWLINE_AS_N_BEFORE_LONG = re.compile(
+    r"(?<=[a-z]{3})n(?=(?:"
+    r"without|through|between|before|because|another|against|"
+    r"within|whether|whereas|whatever|themselves|something|"
+    r"faithfully|constantly|accompany|alterations"
+    r")\b)",
     re.IGNORECASE,
 )
-_NEWLINE_AS_N_BEFORE_SPACED_CAP = re.compile(r"(?<=[a-z])n(?=\s+[A-Z])")
-_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{5,})n([a-z]{3,}\b)")
-_NEWLINE_AS_N_SPACE_WORD = re.compile(r"(?<=\s)n(?=[a-z]{5,})")
+# "wouldnfaithfully" / "couldnconstantly" — modal + glued adverb (Memoirs).
+_NEWLINE_AS_N_MODAL = re.compile(
+    r"\b(would|could|should|shall|might|must|had|has)n(?=("
+    r"faithfully|constantly|accompany|without|through|between|before|"
+    r"because|another|against|within|first|then|that|this|with|from"
+    r")\b)",
+    re.IGNORECASE,
+)
+# "Portraitsnby" — proper noun glued to a short preposition.
+_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{4,})n(by|in|of|to|at|on)\b")
 
 
 def repair_newline_as_n(text: str) -> str:
-    """Turn scrapers' literal 'n' stand-ins for newlines back into spaces."""
+    """Turn scrapers' literal 'n' stand-ins for newlines back into spaces.
+
+    Kept narrow on purpose: broader glues deleted real letters (in/on/an/men)
+    from Pope letters and other prose.
+    """
     t = text
     t = _NEWLINE_AS_N_AFTER_PUNCT.sub(" ", t)
     t = _NEWLINE_AS_N_BEFORE_CAP.sub(" ", t)
     t = _NEWLINE_AS_N_LEADING.sub("", t)
-    t = _NEWLINE_AS_N_BEFORE_WORD.sub(" ", t)
-    t = _NEWLINE_AS_N_TO.sub(" ", t)
-    t = _NEWLINE_AS_N_SHORT_LEFT.sub(r"\1 ", t)
-    t = _NEWLINE_AS_N_BEFORE_SPACED_CAP.sub(" ", t)
+    t = _NEWLINE_AS_N_LEADING_LOWER.sub("", t)
+    t = _NEWLINE_AS_N_BEFORE_LONG.sub(" ", t)
+    t = _NEWLINE_AS_N_MODAL.sub(r"\1 ", t)
     t = _NEWLINE_AS_N_AFTER_PROPER.sub(r"\1 \2", t)
-    t = _NEWLINE_AS_N_SPACE_WORD.sub(" ", t)
     return t
 
 
@@ -114,8 +126,7 @@ def clean_display_text(text: str) -> str:
     cleaned = re.sub(r"(\w)∣(\w)", r"\1\2", cleaned)
 
     cleaned = repair_newline_as_n(cleaned)
-    cleaned = re.sub(r"(?:(?<=\s)|^)(?:n\s+){1,}(?=[A-Za-z“\"'])", "", cleaned)
-    cleaned = re.sub(r"\s+n(?:\s+n)+\s+", " ", cleaned)
+    cleaned = re.sub(r"(?:(?<=\s)|^)(?:n\s+){1,}(?=[A-Z“\"'])", "", cleaned)
 
     cleaned = re.sub(r"\s*\[\d{1,4}\]\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\[\d{1,4}\]", "", cleaned)

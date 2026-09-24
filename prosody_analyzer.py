@@ -7,12 +7,59 @@ import pronouncing
 import pyphen
 import re
 from functools import lru_cache
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any, Mapping
 import numpy as np
 
 
 # Initialize pyphen for syllable detection
 dic = pyphen.Pyphen(lang='en_US')
+
+
+# Default Sound blend when no training round is active (rhyme / partial / meter).
+DEFAULT_SOUND_WEIGHTS: Dict[str, float] = {
+    "rhyme": 55.0,
+    "partial_phone": 25.0,
+    "meter": 20.0,
+}
+
+
+def normalize_sound_weights(
+    weights: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, float]:
+    """
+    Turn {rhyme, partial_phone, meter} (ints or floats, any scale) into
+    fractions that sum to 1.0. Missing keys fall back to defaults.
+    """
+    src = weights or {}
+    raw = {
+        "rhyme": float(src.get("rhyme", DEFAULT_SOUND_WEIGHTS["rhyme"])),
+        "partial_phone": float(
+            src.get("partial_phone", DEFAULT_SOUND_WEIGHTS["partial_phone"])
+        ),
+        "meter": float(src.get("meter", DEFAULT_SOUND_WEIGHTS["meter"])),
+    }
+    for k, v in list(raw.items()):
+        if v < 0 or v != v:  # NaN
+            raw[k] = DEFAULT_SOUND_WEIGHTS[k]
+    total = sum(raw.values()) or 1.0
+    return {k: v / total for k, v in raw.items()}
+
+
+def _blend_with_weights(
+    *,
+    rhyme: float,
+    partial: float,
+    meter: float,
+    weights: Optional[Mapping[str, Any]] = None,
+) -> float:
+    """Weighted sum of the three Sound feature families from a training round."""
+    w = normalize_sound_weights(weights)
+    score = (
+        w["rhyme"] * float(rhyme)
+        + w["partial_phone"] * float(partial)
+        + w["meter"] * float(meter)
+    )
+    return float(max(0.0, min(1.0, score)))
 
 
 def count_syllables(word: str) -> int:
@@ -550,6 +597,8 @@ def phonetic_similarity(
     candidate_syllables: Optional[int] = None,
     candidate_meter: Optional[str] = None,
     poetic: bool = False,
+    sound_weights: Optional[Mapping[str, Any]] = None,
+    rhyme_prior: Optional[Mapping[str, Any]] = None,
 ) -> float:
     """
     Composite sound similarity in [0, 1].
@@ -557,6 +606,13 @@ def phonetic_similarity(
     Prefers distinctive phoneme structure (weighted bags + bigrams), onset
     cascades, rhyme, and real stress-length agreement — not shared the/and/man
     inventory that made every Pope line score ~0.6.
+
+    When `sound_weights` is set (active training round), the three feature
+    families rhyme / partial_phone / meter are blended by those weights.
+
+    When `rhyme_prior` is set (Chicago expected-rhyme table), matching rhyme
+    classes are scaled by rarity: common “expected” chimes count less than
+    rare / anomalous rhyme locks (EoC-aware).
     """
     cand_stress = _parse_stress_notation(candidate_stress_notation)
     if not cand_stress:
@@ -671,44 +727,71 @@ def phonetic_similarity(
         and query.get('meter') != 'irregular'
     ) else (0.5 if candidate_meter and candidate_meter == query.get('meter') else 0.0)
 
+    # Three families the training round can rebalance (rhyme / partial / meter).
+    rhyme_family = float(rhyme_score)
+    rhyme_rarity = 1.0
+    if rhyme_score >= 1.0 and q_rhyme:
+        prior = rhyme_prior or {}
+        rarity_map = prior.get("class_rarity") or {}
+        if rarity_map:
+            rhyme_rarity = float(rarity_map.get(q_rhyme, 0.75))
+            # Expected couplet chime: still a hit, but softer than a marked rhyme.
+            # Rare/anomalous: fuller credit (Pope mocks empty expected rhymes in EoC).
+            rhyme_family = float(rhyme_score) * (0.52 + 0.48 * rhyme_rarity)
+    partial_family = float(
+        0.32 * bigram_score
+        + 0.22 * coverage
+        + 0.18 * onset_score
+        + 0.14 * phone_score
+        + 0.08 * vowel_score
+        + 0.06 * repeat_score
+    )
+    meter_family = float(
+        0.55 * stress_score + 0.30 * syl_score + 0.15 * meter_score
+    )
+
     if cascade_mode:
-        score = (
-            0.26 * onset_score +
-            0.22 * repeat_score +
-            0.16 * bigram_score +
-            0.12 * coverage +
-            0.08 * phone_score +
-            0.06 * stress_score +
-            0.04 * vowel_score +
-            0.04 * rhyme_score +
-            0.02 * syl_score
+        score = _blend_with_weights(
+            rhyme=rhyme_family,
+            partial=float(
+                0.40 * onset_score
+                + 0.30 * repeat_score
+                + 0.18 * bigram_score
+                + 0.12 * coverage
+            ),
+            meter=meter_family,
+            weights=sound_weights,
         )
         if not cascade_hit and repeat_score < 0.5:
             score *= 0.2
         elif not cascade_hit:
             score *= 0.45
     elif poetic:
-        # Explore-from-line: rhyme, onsets, phone shape — not “same meter, same Queen”.
-        score = (
-            0.30 * bigram_score +
-            0.18 * coverage +
-            0.16 * onset_score +
-            0.16 * rhyme_score +
-            0.10 * phone_score +
-            0.06 * vowel_score +
-            0.04 * stress_score
-        )
+        # Explore-from-line: prefer the proven phone-shape formula. Only the
+        # Train smoke-test path passes sound_weights to rebalance families.
+        if sound_weights is not None:
+            score = _blend_with_weights(
+                rhyme=rhyme_family,
+                partial=partial_family,
+                meter=float(0.70 * stress_score + 0.30 * vowel_score),
+                weights=sound_weights,
+            )
+        else:
+            score = (
+                0.30 * bigram_score
+                + 0.18 * coverage
+                + 0.16 * onset_score
+                + 0.16 * rhyme_score
+                + 0.10 * phone_score
+                + 0.06 * vowel_score
+                + 0.04 * stress_score
+            )
     else:
-        score = (
-            0.28 * bigram_score +
-            0.20 * coverage +
-            0.12 * phone_score +
-            0.12 * onset_score +
-            0.10 * stress_score +
-            0.08 * vowel_score +
-            0.06 * rhyme_score +
-            0.03 * syl_score +
-            0.01 * meter_score
+        score = _blend_with_weights(
+            rhyme=rhyme_family,
+            partial=partial_family,
+            meter=meter_family,
+            weights=sound_weights,
         )
 
     # Demand real phonetic evidence — shared the/and/man inventory is not enough.
@@ -730,7 +813,9 @@ def phonetic_similarity(
         if rare_q and coverage < 0.25:
             score *= 0.5
     if rhyme_score >= 1.0 and (not cascade_mode or cascade_hit):
-        score = min(1.0, score + 0.08)
+        # Expected chime: small bump; rare anomaly: larger bump.
+        bump = 0.04 + 0.08 * float(rhyme_rarity)
+        score = min(1.0, score + bump)
 
     return float(max(0.0, min(1.0, score)))
 
@@ -891,6 +976,8 @@ def windowed_phonetic_match(
     candidate_meter: Optional[str] = None,
     allow_windows: bool = False,
     poetic: bool = False,
+    sound_weights: Optional[Mapping[str, Any]] = None,
+    rhyme_prior: Optional[Mapping[str, Any]] = None,
 ) -> tuple[float, str]:
     """
     Score the whole candidate. Windowing is only for name-in-paragraph
@@ -904,6 +991,8 @@ def windowed_phonetic_match(
         candidate_syllables=candidate_syllables,
         candidate_meter=candidate_meter,
         poetic=poetic,
+        sound_weights=sound_weights,
+        rhyme_prior=rhyme_prior,
     )
     if not allow_windows:
         return float(whole), text
@@ -919,7 +1008,13 @@ def windowed_phonetic_match(
     step = max(2, window // 2)
     for i in range(0, len(matches) - window + 1, step):
         chunk = " ".join(m.group() for m in matches[i : i + window])
-        score = phonetic_similarity(query, chunk, poetic=poetic)
+        score = phonetic_similarity(
+            query,
+            chunk,
+            poetic=poetic,
+            sound_weights=sound_weights,
+            rhyme_prior=rhyme_prior,
+        )
         if score > best:
             best = score
             best_span = text[matches[i].start() : matches[i + window - 1].end()]
@@ -934,6 +1029,7 @@ def windowed_phonetic_similarity(
     candidate_stress_notation: Optional[str] = None,
     candidate_syllables: Optional[int] = None,
     candidate_meter: Optional[str] = None,
+    sound_weights: Optional[Mapping[str, Any]] = None,
 ) -> float:
     score, _ = windowed_phonetic_match(
         query,
@@ -941,6 +1037,7 @@ def windowed_phonetic_similarity(
         candidate_stress_notation=candidate_stress_notation,
         candidate_syllables=candidate_syllables,
         candidate_meter=candidate_meter,
+        sound_weights=sound_weights,
     )
     return score
 

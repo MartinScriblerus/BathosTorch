@@ -1,14 +1,20 @@
 "use client"
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Post, User, GENERATE_STORY, POST, USERS, GET, POSTS, API_BASE_URL, SIMILAR, SoundQuery, AskQuery, AskResult, SCRB_SRCS } from "../constants";
+import Image from "next/image";
+import { Post, User, GENERATE_STORY, POST, USERS, GET, POSTS, API_BASE_URL, SIMILAR, SoundQuery, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame } from "../constants";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
-import {fetchData, streamAsk, buildSearchScope} from "../utils/utils";
+import {fetchData, streamAsk, AskProgressEvent} from "../utils/utils";
 import InputArea from "./InputArea";
 import PreviewArea from "./PreviewArea";
 import PostsArea from "./PostsArea";
-import SourcesArea from "./SourcesArea";
-import SimilarsArea from "./SimilarsArea";
 import ScansionDesk from "./ScansionDesk";
+import TrainFineTune from "./TrainFineTune";
+import ResearchFigures from "./ResearchFigures";
+import "../../app/globals.css";
+
+type AppMode = "research" | "dataset" | "finetune";
+
+const HERO_IMAGE = "/research/st-james-palace.jpg";
 
 export default function UIContainer() {
 
@@ -16,7 +22,7 @@ export default function UIContainer() {
     const [users, setUsers] = useState<User[]>([]);
     const [posts, setPosts] = useState<Post[]>([]);    
     const [sources,setSources] = useState<string[]>([]);
-    const [isTraining, setIsTraining] = useState<boolean>(false);
+    const [appMode, setAppMode] = useState<AppMode>("research");
     
 
     const [currentText, setCurrentText] = useState<string>("");
@@ -40,27 +46,126 @@ export default function UIContainer() {
     const [selectedWorks, setSelectedWorks] = useState<Map<string, boolean>>(new Map());
     const [showSpinner, setShowSpinner] = useState(false);
     const [searchPreview, setSearchPreview] = useState("");
+    const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
+    const [figuresOpen, setFiguresOpen] = useState(false);
+    const [figuresInitial, setFiguresInitial] = useState<
+        "held" | "dual" | "paths" | "prefs" | null
+    >(null);
+    const [feedbackEpoch, setFeedbackEpoch] = useState(0);
+    const [hopStack, setHopStack] = useState<HopFrame[]>([]);
+    const [hopIndex, setHopIndex] = useState(0);
+    const askAbortRef = useRef<AbortController | null>(null);
 
     const handleSoundText = useCallback((text: string) => {
         setCurrentSoundText(text);
     }, []);
 
     const handleAskText = useCallback((text: string) => {
-        console.log("TEXT??? ", text);
         setCurrentAskText(text);
     }, []);
 
     const hasFetched = useRef(false);
 
     const startSpinner = () => {
-        if (showSpinner) return;
-        setSearchPreview("Parsing intent");
+        setSearchPreview("");
+        setSearchProgress({ preview: "", phase: "intent", log: [], glances: [] });
         setShowSpinner(true);
     }
     const stopSpinner = () => {
         setShowSpinner(false);
         setSearchPreview("");
+        setSearchProgress(null);
     }
+
+    const applyAskProgress = (ev: AskProgressEvent) => {
+        const preview = (ev.preview || "").trim();
+        if (preview) setSearchPreview(preview);
+        setSearchProgress((prev) => {
+            const nextLog = [...(prev?.log || [])];
+            const logPreview = (preview || prev?.preview || "").trim();
+            const last = nextLog[nextLog.length - 1];
+            const stepChanged =
+                ev.step != null && String(ev.step) !== String(last?.step ?? "");
+            const boringPreview =
+                !logPreview ||
+                /^(parsing intent|reading your ask|working|…|\.\.\.)$/i.test(logPreview) ||
+                /^sense retrieve\b/i.test(logPreview) ||
+                /^(opening|scanning)\b/i.test(logPreview);
+            if (
+                logPreview &&
+                !boringPreview &&
+                (!last ||
+                    stepChanged ||
+                    last.preview !== logPreview ||
+                    last.note !== (ev.note || last.note) ||
+                    last.phase !== (ev.phase || last.phase) ||
+                    last.sense_query !== (ev.sense_query || last.sense_query))
+            ) {
+                nextLog.push({
+                    preview: logPreview,
+                    phase: ev.phase,
+                    motive: ev.motive,
+                    note: ev.note,
+                    sense_query: ev.sense_query,
+                    step: ev.step,
+                });
+                if (nextLog.length > 48) nextLog.splice(0, nextLog.length - 48);
+            }
+            return {
+                preview: preview || prev?.preview || "Working",
+                phase: ev.phase ?? prev?.phase,
+                motive: ev.motive ?? prev?.motive,
+                scope: ev.scope ?? prev?.scope,
+                sense_query: ev.sense_query ?? prev?.sense_query,
+                research_interest: ev.research_interest ?? prev?.research_interest,
+                approved_n: ev.approved_n ?? prev?.approved_n,
+                pass_n: ev.pass_n ?? prev?.pass_n,
+                unfollowed_n: ev.unfollowed_n ?? prev?.unfollowed_n,
+                scoring_n: ev.scoring_n ?? prev?.scoring_n,
+                note: ev.note ?? prev?.note,
+                loop: ev.loop ?? prev?.loop,
+                tried_queries: ev.tried_queries ?? prev?.tried_queries,
+                looking_at: ev.looking_at ?? prev?.looking_at,
+                retrieval: ev.retrieval ?? prev?.retrieval,
+                glances: (() => {
+                    const incoming = Array.isArray(ev.glances) ? ev.glances : [];
+                    // True asides only. Never wipe on heartbeats that still have none.
+                    if (incoming.length) return incoming.slice(-48);
+                    if (typeof ev.unfollowed_n === "number" && ev.unfollowed_n === 0) {
+                        return prev?.glances;
+                    }
+                    return prev?.glances;
+                })(),
+                scoring: (() => {
+                    if (Array.isArray(ev.scoring)) return ev.scoring.slice(-32);
+                    return prev?.scoring;
+                })(),
+                held_preview: (() => {
+                    if (Array.isArray(ev.held_preview) && ev.held_preview.length) {
+                        return ev.held_preview;
+                    }
+                    return prev?.held_preview;
+                })(),
+                log: nextLog,
+                decision_trail: Array.isArray(ev.decision_trail)
+                    ? ev.decision_trail
+                    : prev?.decision_trail,
+            };
+        });
+        if (
+            (ev.type === "partial" || ev.type === "preview") &&
+            Array.isArray(ev.citations) &&
+            ev.citations.length
+        ) {
+            const ranked = [...(ev.citations as any[])].sort(
+                (a, b) => (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
+            );
+            setSearchHits((prev) => ({
+                query: ev.research_interest || ev.sense_query || prev.query,
+                results: ranked,
+            }));
+        }
+    };
 
     useEffect(() => {
         (async() => {
@@ -120,10 +225,6 @@ export default function UIContainer() {
         }
     }
 
-    const toggleIsTraining = () => {
-        setIsTraining(!isTraining);
-    }
-    
     const updateAvailableSources = (sourcesMap: Map<string, boolean>) => {
         setAvailableSources(sourcesMap);
     }
@@ -131,6 +232,303 @@ export default function UIContainer() {
     const updateSelectedWorks = (worksMap: Map<string, boolean>) => {
         setSelectedWorks(worksMap);
     }
+
+    const dismissHit = useCallback(
+        async (hit: any) => {
+            const key = `${hit?.table ?? "hit"}-${hit?.id}`;
+            setSearchHits((prev) => ({
+                ...prev,
+                results: (prev.results || []).filter(
+                    (h: any) => `${h?.table ?? "hit"}-${h?.id}` !== key
+                ),
+            }));
+            setAskResult((prev) => {
+                if (!prev?.citations?.length) return prev;
+                return {
+                    ...prev,
+                    citations: prev.citations.filter(
+                        (h: any) => `${h?.table ?? "hit"}-${h?.id}` !== key
+                    ),
+                };
+            });
+            try {
+                await fetchData("scriblerus/feedback/sense", POST, {
+                    label: "negative",
+                    ask: searchHits.query || askResult?.research_interest || currentAskText || "",
+                    table: hit?.table,
+                    id: hit?.id,
+                    source: hit?.source,
+                    work_title: hit?.work_title,
+                    text: hit?.match_text || hit?.text || "",
+                    similarity: hit?.similarity,
+                    channel: hit?.channel || "sense",
+                    mode: "local",
+                });
+            } catch (e) {
+                console.error("sense feedback failed", e);
+            } finally {
+                setFeedbackEpoch((n) => n + 1);
+            }
+        },
+        [searchHits.query, askResult?.research_interest, currentAskText]
+    );
+
+    /** Swap adjacent ranks + record preference for a future re-ranker. */
+    const rankFeedback = useCallback(
+        async (
+            hit: SearchHit,
+            label: "rank_too_high" | "rank_too_low",
+            rank: number,
+            listSize: number
+        ) => {
+            const key = `${hit?.table ?? "hit"}-${hit?.id}`;
+            const sourceList: SearchHit[] =
+                (searchHits.results?.length
+                    ? searchHits.results
+                    : (askResult?.citations as SearchHit[] | undefined)) || [];
+            const i = sourceList.findIndex(
+                (h) => `${h?.table ?? "hit"}-${h?.id}` === key
+            );
+            const j = label === "rank_too_low" ? i - 1 : i + 1;
+            const neighbor =
+                i >= 0 && j >= 0 && j < sourceList.length ? sourceList[j] : null;
+
+            const swapAt = (list: SearchHit[]) => {
+                if (i < 0 || j < 0 || j >= list.length) return list;
+                const at = list.findIndex(
+                    (h) => `${h?.table ?? "hit"}-${h?.id}` === key
+                );
+                if (at < 0) return list;
+                const swapWith = label === "rank_too_low" ? at - 1 : at + 1;
+                if (swapWith < 0 || swapWith >= list.length) return list;
+                const next = [...list];
+                [next[at], next[swapWith]] = [next[swapWith], next[at]];
+                return next;
+            };
+
+            setSearchHits((prev) => ({
+                ...prev,
+                results: swapAt(prev.results || []),
+            }));
+            setAskResult((prev) => {
+                if (!prev?.citations?.length) return prev;
+                return { ...prev, citations: swapAt(prev.citations as SearchHit[]) };
+            });
+
+            try {
+                await fetchData("scriblerus/feedback/sense", POST, {
+                    label,
+                    ask: searchHits.query || askResult?.research_interest || currentAskText || "",
+                    table: hit?.table,
+                    id: hit?.id,
+                    source: hit?.source,
+                    work_title: hit?.work_title,
+                    text: hit?.match_text || hit?.text || "",
+                    similarity: hit?.similarity,
+                    channel: hit?.channel || "sense",
+                    rank,
+                    list_size: listSize,
+                    neighbor_table: neighbor?.table,
+                    neighbor_id: neighbor?.id,
+                    neighbor_text: neighbor?.match_text || neighbor?.text || "",
+                    neighbor_rank: neighbor
+                        ? label === "rank_too_low"
+                            ? rank - 1
+                            : rank + 1
+                        : undefined,
+                    mode: "local",
+                });
+            } catch (e) {
+                console.error("sense rank feedback failed", e);
+            } finally {
+                setFeedbackEpoch((n) => n + 1);
+            }
+        },
+        [
+            searchHits.results,
+            searchHits.query,
+            askResult?.citations,
+            askResult?.research_interest,
+            currentAskText,
+        ]
+    );
+
+    /** Attach Sound neighbors from Explore so Figures → dual nearness can plot ♪. */
+    const attachSoundEchoes = useCallback((hit: SearchHit, echoes: SearchHit[]) => {
+        const key = `${hit?.table ?? "hit"}-${hit?.id}`;
+        const sound_echoes = echoes.map((e) => ({
+            id: e.id,
+            table: e.table,
+            source: e.source,
+            category: e.category,
+            text: e.text,
+            full_text: e.full_text,
+            match_text: e.match_text,
+            similarity: Number(e.similarity) || 0,
+            channel: "sound" as const,
+            work_title: e.work_title,
+            speaker: e.speaker,
+            display_unit: e.display_unit,
+        }));
+        const patch = (h: SearchHit) =>
+            `${h?.table ?? "hit"}-${h?.id}` === key ? { ...h, sound_echoes } : h;
+        setSearchHits((prev) => ({
+            ...prev,
+            results: (prev.results || []).map(patch),
+        }));
+        setAskResult((prev) => {
+            if (!prev?.citations?.length) return prev;
+            return { ...prev, citations: prev.citations.map(patch) };
+        });
+        // Keep Ask frame snapshot fresh if a bridge trail already exists.
+        setHopStack((prev) => {
+            if (prev.length < 2) return prev;
+            return prev.map((f) =>
+                f.kind === "ask"
+                    ? {
+                          ...f,
+                          results: (searchHits.results || []).map(patch),
+                      }
+                    : f.kind === "sound" &&
+                        `${f.seedHit?.table}-${f.seedHit?.id}` === key
+                      ? { ...f, results: echoes.map((e) => ({ ...e, channel: "sound" as const })) }
+                      : f
+            );
+        });
+    }, [searchHits.results]);
+
+    const snapshotAskFrame = useCallback((): HopFrame => {
+        const askText =
+            askResult?.research_interest ||
+            searchHits.query ||
+            currentAskText ||
+            "Ask";
+        const results =
+            searchHits.results.length
+                ? searchHits.results
+                : ((askResult?.citations as SearchHit[]) || []);
+        return {
+            kind: "ask",
+            label: "Ask",
+            askText,
+            relation: askResult?.relation || "similar",
+            results: [...results],
+            unfollowed: askResult?.unfollowed ? [...askResult.unfollowed] : [],
+        };
+    }, [
+        askResult?.research_interest,
+        askResult?.relation,
+        askResult?.citations,
+        askResult?.unfollowed,
+        searchHits.query,
+        searchHits.results,
+        currentAskText,
+    ]);
+
+    /**
+     * Bridge only: Sense retrieve from a Sound neighbor.
+     * Does not touch widen/bear-down. Ask frame stays intact underneath.
+     */
+    const bridgeSense = useCallback(
+        async (
+            neighbor: SearchHit,
+            relation: "similar" | "opposite" | "orthogonal",
+            seed?: SearchHit
+        ) => {
+            const zLine = (neighbor.match_text || neighbor.text || "")
+                .split("\n")[0]
+                .trim();
+            if (!zLine) return;
+            const scopeSources = Array.from(availableSources || [])
+                .filter(([, on]) => on)
+                .map(([name]) => name);
+            const scopeWorks = Array.from(selectedWorks || [])
+                .filter(([, on]) => on)
+                .map(([name]) => name);
+            try {
+                setShowSpinner(true);
+                const res = await fetchData("scriblerus/search", POST, {
+                    query: zLine,
+                    relation,
+                    limit: 12,
+                    ...(scopeSources.length ? { sources: scopeSources } : {}),
+                    ...(scopeWorks.length ? { works: scopeWorks } : {}),
+                });
+                const rows = (res?.results || []) as SearchHit[];
+                const ask = snapshotAskFrame();
+                const soundEchoes =
+                    seed?.sound_echoes?.length
+                        ? (seed.sound_echoes as SearchHit[])
+                        : [];
+                const sound: HopFrame | null = seed
+                    ? {
+                          kind: "sound",
+                          label: "Sound of A",
+                          askText: ask.askText,
+                          relation: ask.relation,
+                          seedLine: (seed.match_text || seed.text || "")
+                              .split("\n")[0]
+                              .trim(),
+                          seedHit: seed,
+                          results: soundEchoes.length
+                              ? soundEchoes
+                              : [{ ...neighbor, channel: "sound" as const }],
+                      }
+                    : null;
+                const bridge: HopFrame = {
+                    kind: "bridge",
+                    label: `Sense · ${relation}`,
+                    askText: ask.askText,
+                    relation,
+                    seedLine: zLine,
+                    seedHit: neighbor,
+                    results: rows,
+                };
+                const next = sound ? [ask, sound, bridge] : [ask, bridge];
+                setHopStack(next);
+                setHopIndex(next.length - 1);
+                setSearchHits({
+                    query: zLine,
+                    results: rows,
+                });
+            } catch (e) {
+                console.error("bridge Sense failed", e);
+            } finally {
+                setShowSpinner(false);
+            }
+        },
+        [availableSources, selectedWorks, snapshotAskFrame]
+    );
+
+    const selectHop = useCallback((i: number) => {
+        setHopStack((stack) => {
+            const frame = stack[i];
+            if (!frame) return stack;
+            setHopIndex(i);
+            if (frame.kind === "ask") {
+                setSearchHits({
+                    query: frame.askText,
+                    results: frame.results,
+                });
+                setAskResult((prev) =>
+                    prev
+                        ? {
+                              ...prev,
+                              citations: frame.results,
+                              unfollowed: frame.unfollowed || prev.unfollowed,
+                              research_interest: frame.askText,
+                          }
+                        : prev
+                );
+            } else {
+                setSearchHits({
+                    query: frame.seedLine || frame.askText,
+                    results: frame.results,
+                });
+            }
+            return stack;
+        });
+    }, []);
 
     const getBySound = async (data: SoundQuery) => {
         try {
@@ -147,27 +545,48 @@ export default function UIContainer() {
     }
 
     const getByAsk = async (data: AskQuery) => {
-        setCurrentAskText("");
+        askAbortRef.current?.abort();
+        const ac = new AbortController();
+        askAbortRef.current = ac;
+        const continueThread = Boolean(data.continue_thread && askThreadId);
+        // Fresh Search: wipe prior Ask so old holds / trails / graphs cannot linger.
+        setHopStack([]);
+        setHopIndex(0);
+        setAskResult(null);
+        setSearchHits({ query: data.question, results: [] });
+        if (!continueThread) {
+            setAskThreadId(undefined);
+        }
+        startSpinner();
         try {
             const result = await streamAsk({
                 question: data.question,
-                thread_id: askThreadId,
+                ...(continueThread && askThreadId ? { thread_id: askThreadId } : {}),
                 sense_query: data.sense_query,
                 sound_query: data.sound_query,
-                sources: data.sources,
-                works: data.works,
+                sources: data.sources ?? [],
+                works: data.works ?? [],
                 relation: data.relation,
                 min_syllables: data.min_syllables,
                 max_syllables: data.max_syllables,
                 limit: data.limit,
-            }, (preview) => {
-                setSearchPreview(preview);
-            });
-            setAskThreadId(result?.thread_id || askThreadId);
+            }, applyAskProgress, ac.signal);
+            if (ac.signal.aborted) return;
+            setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
+            const rankedCitations = [...(result?.citations || [])].sort(
+                (a: any, b: any) =>
+                    (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
+            );
+            const askText =
+                result?.research_interest ||
+                result?.sense_query ||
+                data.question;
             setAskResult({
                 answer: result?.answer || "",
                 analysis: result?.analysis,
-                citations: result?.citations || [],
+                citations: rankedCitations,
+                unfollowed: Array.isArray(result?.unfollowed) ? result.unfollowed : [],
+                retrieval: result?.retrieval,
                 thread_id: result?.thread_id,
                 phase: result?.phase,
                 agent: result?.agent,
@@ -176,13 +595,27 @@ export default function UIContainer() {
                 stats: result?.stats,
                 intent_kind: result?.intent_kind,
                 research_interest: result?.research_interest,
+                relation: data.relation || "similar",
+                decision_trail: Array.isArray(result?.decision_trail)
+                    ? result.decision_trail
+                    : [],
+                tried_queries: result?.tried_queries,
+                looking_at: Array.isArray(result?.looking_at)
+                    ? result.looking_at
+                    : searchProgress?.looking_at,
+                sense_query: result?.sense_query,
             });
             setSearchHits({
-                query: result?.research_interest || result?.sense_query || data.question,
-                results: result?.citations ?? [],
+                query: askText,
+                results: rankedCitations,
             });
+            setHopStack([]);
+            setHopIndex(0);
             return result;
         } catch (e: any) {
+            if (e?.name === "AbortError" || ac.signal.aborted) {
+                return;
+            }
             console.error("ask failed:", e);
             setAskResult({
                 answer: "",
@@ -190,7 +623,10 @@ export default function UIContainer() {
             });
             setSearchHits({ query: data.question, results: [] });
         } finally {
-            stopSpinner();
+            if (askAbortRef.current === ac) {
+                askAbortRef.current = null;
+                stopSpinner();
+            }
         }
     }
 
@@ -205,18 +641,85 @@ export default function UIContainer() {
 
     return (
         <div
-            className="flex flex-col"
-            style={{
-                height: "100vh",
-                width: "100vw",
-                background: "rgba(12, 7, 32, 0.92)"
-            }}
+            className={
+                appMode === "research"
+                    ? "research-shell flex flex-col"
+                    : "flex flex-col ml-8"
+            }
+            id="title-container"
         >
-            <main className="flex flex-col flex-1 w-full min-h-0 justify-between py-2 px-2 bg-white dark:bg-black">
-                {!isTraining ?
-                <div className="grid w-full h-full min-h-0 grid-cols-4 gap-2">
-                    <button onClick={toggleIsTraining}>TRAIN</button>
-                    <div className="flex flex-col col-span-2 min-h-0 overflow-y-auto">
+            {appMode === "research" ? (
+                <header className="research-hero">
+                    <div className="research-hero-media" aria-hidden>
+                        <Image
+                            src={HERO_IMAGE}
+                            alt=""
+                            fill
+                            priority
+                            sizes="100vw"
+                            className="research-hero-img"
+                        />
+                        <div className="research-hero-veil" />
+                    </div>
+                    <div className="research-hero-copy">
+                        <p className="research-hero-kicker">Pope · Swift · Gay · Scriblerus Club</p>
+                        <h1 className="research-brand">Echo to the Sense</h1>
+                        <p className="research-brand-sub">
+                            A Semantic and Prosodic Concordance to Writings by the Scriblerus Club.
+                            {/* // Motif and prosodic neighbors search for literary scholars, applied AI research, and satire readers. */}
+                        </p>
+                        <nav className="workspace-nav research-hero-nav" aria-label="Workspace">
+                            <button
+                                type="button"
+                                id="create-data-button"
+                                className="workspace-nav-link"
+                                onClick={() => setAppMode("dataset")}
+                            >
+                                Create Data
+                            </button>
+                            <button
+                                type="button"
+                                id="fine-tune-button"
+                                className="workspace-nav-link"
+                                onClick={() => setAppMode("finetune")}
+                            >
+                                Calibrate Sound
+                            </button>
+                            <button
+                                type="button"
+                                id="figures-link"
+                                className="workspace-nav-link"
+                                onClick={() => {
+                                    setFiguresInitial(null);
+                                    setFiguresOpen(true);
+                                }}
+                            >
+                                Figures
+                            </button>
+                        </nav>
+                    </div>
+                </header>
+            ) : (
+                <div className="flex items-start justify-between gap-4 ml-6 mr-4 mt-1">
+                    <p className="min-w-0">
+                        Echo to the Sense: <br />
+                        <span id="site-subtitle">
+                        A Semantic and Prosodic Concordance to Writings by the Scriblerus Club.
+                        </span>
+                    </p>
+                </div>
+            )}
+
+            <main
+                className={
+                    appMode === "research"
+                        ? "research-main flex flex-col flex-1 w-full min-h-0"
+                        : "flex flex-col flex-1 w-full min-h-0 justify-between py-2 px-2 bg-white dark:bg-[#0b1020]"
+                }
+            >
+                {appMode === "research" ? (
+                <div className="flex flex-col w-full h-full min-h-0 gap-2">
+                    <div className="flex flex-col min-h-0 overflow-y-auto">
                         <InputArea
                             currentSoundText={currentSoundText}
                             currentAskText={currentAskText}
@@ -232,22 +735,99 @@ export default function UIContainer() {
                             stopSpinner={stopSpinner}
                             showSpinner={showSpinner}
                             searchPreview={searchPreview}
+                            updateSelectedWorks={updateSelectedWorks}
+                            searchProgress={searchProgress}
                             askResult={askResult}
+                            liveResults={searchHits.results}
+                            onOpenFigures={(figure) => {
+                                setFiguresInitial(figure ?? "held");
+                                setFiguresOpen(true);
+                            }}
+                            onDismissHit={dismissHit}
+                            onRankFeedback={rankFeedback}
+                            onSoundEchoes={attachSoundEchoes}
+                            onBridgeSense={bridgeSense}
+                            hopStack={hopStack}
+                            hopIndex={hopIndex}
+                            onHopSelect={selectHop}
                         />
                     </div>
-                    <SourcesArea
-                        availableSources={availableSources}
-                        selectedWorks={selectedWorks}
-                        updateAvailableSources={updateAvailableSources}
-                        updateSelectedWorks={updateSelectedWorks}
+                    <ResearchFigures
+                        open={figuresOpen}
+                        onClose={() => {
+                            setFiguresOpen(false);
+                            setFiguresInitial(null);
+                        }}
+                        initialFigure={figuresInitial}
+                        feedbackEpoch={feedbackEpoch}
+                        hits={
+                            searchHits.results.length
+                                ? searchHits.results
+                                : (askResult?.citations as any[]) || []
+                        }
+                        unfollowed={askResult?.unfollowed || []}
+                        trail={
+                            searchProgress?.decision_trail?.length
+                                ? searchProgress.decision_trail
+                                : askResult?.decision_trail || []
+                        }
+                        triedQueries={
+                            searchProgress?.tried_queries?.length
+                                ? searchProgress.tried_queries
+                                : askResult?.tried_queries || []
+                        }
+                        onTuneAsk={handleAskText}
+                        query={
+                            searchHits.query ||
+                            askResult?.research_interest ||
+                            currentAskText ||
+                            ""
+                        }
                     />
-                    <div className="flex col-span-3 min-h-0 overflow-hidden">
-                        <SimilarsArea 
-                        results={searchHits.results} query={searchHits.query} showSpinner={showSpinner} searchPreview={searchPreview} askResult={askResult} soundScope={buildSearchScope(availableSources, selectedWorks)} />
-                    </div>
                 </div>
-                :
-                <ScansionDesk />}
+                ) : appMode === "dataset" ? (
+                    <div
+                        className="flex flex-col h-full min-h-0"
+                        style={{ background: "#F1ECDE", color: "#2B2620" }}
+                    >
+                        <div
+                            className="shrink-0 flex items-center px-5 py-2"
+                            style={{
+                                borderBottom: "1px solid #E6DFCB",
+                                fontFamily: "'IBM Plex Mono', monospace",
+                                fontSize: 12,
+                            }}
+                        >
+                            <button
+                                type="button"
+                                onClick={() => setAppMode("research")}
+                                style={{
+                                    background: "none",
+                                    border: "none",
+                                    color: "#6B6455",
+                                    cursor: "pointer",
+                                    padding: 0,
+                                    textDecoration: "underline",
+                                    textUnderlineOffset: 3,
+                                }}
+                            >
+                                ← Research
+                            </button>
+                        </div>
+                        <div className="flex-1 min-h-0 overflow-y-auto">
+                            <ScansionDesk />
+                        </div>
+                    </div>
+                ) : (
+                    <TrainFineTune
+                        onBack={() => setAppMode("research")}
+                        onTryInResearch={(seed) => {
+                            setCurrentSoundText(seed);
+                            setCurrentAskText(seed);
+                            setAppMode("research");
+                        }}
+                    />
+                )}
             </main>
         </div>
     )

@@ -26,6 +26,11 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1")
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 TARGET_HITS = 12
 MAX_LOOPS = 3  # extra Sense passes when the first retrieve is thin or scattershot
+# Comparable top hits (e.g. ribald → Chaucer + Tibbalds): Sense each path, then
+# keep the elite score band across paths. 0.05 ≈ “within .02 or a bit higher.”
+BEAR_DOWN_PEER_BAND = 0.05
+MERGE_SCORE_BAND = 0.05
+MAX_BEAR_DOWN_PATHS = 3
 
 Phase = Literal[
     "intent", "search", "language", "topic", "echo", "reassess",
@@ -59,6 +64,12 @@ class ResearchState(TypedDict, total=False):
     sound_hits: list[dict[str, Any]]
     hits: list[dict[str, Any]]
     approved_hits: list[dict[str, Any]]
+    # Sense retrieve this pass — kept so we can show lines considered but not held.
+    _pass_hits: list[dict[str, Any]]
+    # Broader Sense neighbors this pass (over-fetch) — source of Not Followed asides.
+    _sense_pool: list[dict[str, Any]]
+    # Accumulated across widen loops: retrieved, not approved (retune bait).
+    _unfollowed: list[dict[str, Any]]
     stats: dict[str, Any]
     topic_note: str
     language_note: str
@@ -71,11 +82,17 @@ class ResearchState(TypedDict, total=False):
     target_n: int
     tried_queries: list[str]
     emphasize: list[str]
+    # Inspectable fork points: widen / bear_down / need_focus / brief
+    decision_trail: list[dict[str, Any]]
     _user_logged: bool
     _nearby_queries: list[str]
     _vector_backend: str
     _next_query: str
     _bore_down: bool
+    # Remaining bear-down Sense seeds (comparable top hits); empty when done.
+    _bear_down_queue: list[str]
+    # How many bear-down paths we launched this Ask (for elite merge).
+    _bear_down_paths: int
     preview: str
     _preview_i: int
 
@@ -294,6 +311,82 @@ NEIGHBOR_PROBE_MIN = 0.12  # still MiniLM/torch; too weak to keep, used to seed 
 FAN_NODE = 12
 FAN_EDGE = 4
 
+# Period / Scriblerian motif expansions when exact token is scarce in the archive.
+# MiniLM WordPiece nearby-words often fail on rare lemmas like "automaton".
+_MOTIF_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "automaton": (
+        "automata",
+        "clock-work",
+        "clockwork",
+        "engine",
+        "engines",
+        "machine",
+        "machines",
+        "puppet",
+        "puppets",
+        "mechanism",
+    ),
+    "automata": (
+        "automaton",
+        "clock-work",
+        "clockwork",
+        "engine",
+        "machine",
+        "puppet",
+        "mechanism",
+    ),
+    # British/American + near-period doubt lexicon — NOT religious antonyms like "faith".
+    "skepticism": (
+        "scepticism",
+        "sceptical",
+        "skeptical",
+        "sceptic",
+        "skeptic",
+        "doubt",
+        "doubting",
+        "incredulity",
+        "unbelief",
+    ),
+    "scepticism": (
+        "skepticism",
+        "sceptical",
+        "skeptical",
+        "sceptic",
+        "skeptic",
+        "doubt",
+        "doubting",
+        "incredulity",
+        "unbelief",
+    ),
+    "skeptical": ("sceptical", "skepticism", "scepticism", "doubt", "sceptic", "skeptic"),
+    "sceptical": ("skeptical", "skepticism", "scepticism", "doubt", "sceptic", "skeptic"),
+}
+
+# Single-token widen bait that too easily becomes a keyword dump in this corpus.
+_WIDEN_BLOCKLIST = {
+    "faith", "god", "gods", "lord", "christ", "heaven", "hell", "soul", "souls",
+    "love", "man", "men", "nature", "world", "life", "death", "time", "truth",
+    "power", "king", "queen", "heart", "mind", "good", "evil", "sin", "grace",
+}
+
+
+def _motif_synonym_queries(query: str) -> list[str]:
+    """Hand period near-synonyms for short motif Asks (not WordNet)."""
+    q = _interest_label(query).strip().lower()
+    if not q:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for span in re.findall(r"[a-z]+(?:-[a-z]+)?", q):
+        for syn in _MOTIF_SYNONYMS.get(span, ()):
+            low = syn.lower()
+            if low == q or low in seen:
+                continue
+            seen.add(low)
+            out.append(syn)
+    return out
+
+
 _STOP_EMPHASIS = {
     "that", "this", "with", "from", "have", "were", "been", "their", "them",
     "which", "when", "what", "your", "into", "then", "than", "some", "upon",
@@ -304,6 +397,124 @@ _INTEREST_LEAD = re.compile(
     r"i want to (?:know|read|explore|find)|tell me about|what(?:'s| is) (?:about )?|"
     r"can you (?:find|search|show)|looking for)\s+"
 )
+
+# Long pastes (headlines, sentences) dilute MiniLM against line embeddings.
+_LONG_ASK_CHARS = 72
+_LONG_ASK_CONTENT_WORDS = 8
+_MOTIF_MAX_WORDS = 4
+
+_MOTIF_COMPRESS = (
+    "You extract a Sense search motif for an 18th-century Scriblerus Club archive "
+    "(Pope, Swift, Gay, and related satire). "
+    "Given a long Ask or news-like paste, return ONE short motif: 1–4 words, "
+    "concrete nouns preferred (pride, dulness, famine, vanity, war, court, wit). "
+    "No full sentence. No commentary. JSON only: {\"motif\":\"...\"}"
+)
+
+_NEWSY_STOP = {
+    "says", "said", "amid", "after", "before", "during", "today", "yesterday",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "june", "july", "august", "september",
+    "october", "november", "december", "breaking", "update", "report", "reports",
+    "officials", "government", "president", "minister", "police", "according",
+    "could", "would", "should", "about", "against", "between", "through",
+    "people", "years", "year", "week", "weeks", "month", "months", "new",
+    "first", "last", "next", "also", "still", "just", "over", "under", "into",
+    "global", "leaders", "leader", "conflict", "diplomacy", "diplomatic",
+    "rising", "warn", "warns", "warning", "fail", "fails", "failed", "failure",
+    "official", "nation", "nations", "world", "international", "crisis",
+}
+
+# Prefer these when they appear in a long paste (Sense motifs that fit the archive).
+_LITERARY_BOOST = {
+    "pride", "vanity", "dulness", "dullness", "famine", "wit", "court", "war",
+    "ambition", "folly", "vice", "virtue", "satire", "dunce", "dunciad",
+    "spleen", "rage", "avarice", "luxury", "corruption", "hypocrisy",
+    "affectation", "pedant", "pedantry", "dull", "knave", "coxcomb",
+    "beau", "belle", "toilet", "lock", "sylph", "gulliver", "yahoo",
+    "houyhnhnm", "laputa", "lagado", "struldbrug", "beggar", "opera",
+}
+
+
+def _ask_is_long(text: str) -> bool:
+    msg = (text or "").strip()
+    if not msg:
+        return False
+    if len(msg) >= _LONG_ASK_CHARS:
+        return True
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", msg)
+    content = [
+        w
+        for w in words
+        if w.lower() not in _CAP_STOP
+        and w.lower() not in _STOP_EMPHASIS
+        and w.lower() not in _NEWSY_STOP
+        and len(w) >= 3
+    ]
+    return len(content) >= _LONG_ASK_CONTENT_WORDS
+
+
+def _motif_heuristic(text: str) -> str:
+    """
+    Offline fallback when Ollama is down: pick a few contentful tokens.
+    Prefer literary / period nouns over news filler.
+    """
+    msg = (text or "").strip()
+    segment = re.split(r"[.!?;:\n|/]+", msg, maxsplit=1)[0].strip() or msg
+    tokens = re.findall(r"[A-Za-z][A-Za-z'-]{2,}", segment)
+    scored: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for i, tok in enumerate(tokens):
+        low = tok.lower()
+        if low in seen:
+            continue
+        if low in _CAP_STOP or low in _STOP_EMPHASIS or low in _NEWSY_STOP:
+            continue
+        if low in _COMMON_NOUNS and len(low) < 5 and low not in _LITERARY_BOOST:
+            continue
+        seen.add(low)
+        score = len(low) * 1.1 - i * 0.2
+        if low in _LITERARY_BOOST or low in _MOTIF_SYNONYMS:
+            score += 8.0
+        if tok[:1].isupper() and i < 6 and low in _LITERARY_BOOST:
+            score += 1.0
+        scored.append((score, low))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    literary = [w for s, w in scored if s >= 8.0]
+    if literary:
+        return " ".join(literary[:2])
+    picks = [w for _, w in scored[:_MOTIF_MAX_WORDS]]
+    if not picks:
+        for tok in tokens:
+            low = tok.lower()
+            if low in _CAP_STOP or low in _STOP_EMPHASIS or low in _NEWSY_STOP:
+                continue
+            picks.append(low)
+            if len(picks) >= 2:
+                break
+    return " ".join(picks[:_MOTIF_MAX_WORDS]).strip()
+
+
+def _compress_to_sense_motif(text: str) -> tuple[str, str]:
+    """
+    Return (motif, how) where how is 'as-is' | 'ollama' | 'heuristic'.
+    Short Asks pass through; long pastes compress before MiniLM embed.
+    """
+    label = _interest_label(text)
+    if not label:
+        return "", "as-is"
+    if not _ask_is_long(label):
+        return label, "as-is"
+    if _ollama_ok():
+        raw = _chat(_MOTIF_COMPRESS, label, json_mode=True, timeout=20.0)
+        data = _parse_json(raw)
+        motif = re.sub(r"\s+", " ", str(data.get("motif") or "")).strip().strip("\"'")
+        words = motif.split()
+        if 1 <= len(words) <= 6 and len(motif) <= 64:
+            return motif, "ollama"
+    heuristic = _motif_heuristic(label)
+    return (heuristic or label.split()[0]), "heuristic"
+
 
 _META_QUESTION = re.compile(
     r"(?i)\b("
@@ -402,8 +613,11 @@ def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
         return None, None
 
 
-def _hf_nearby_words(query: str, k: int = 8) -> list[str]:
-    """Nearest vocab tokens to the query in all-MiniLM-L6-v2 space."""
+def _hf_nearby_words(query: str, k: int = 8, *, min_sim: float = 0.42) -> list[str]:
+    """Nearest vocab tokens to the query in all-MiniLM-L6-v2 space.
+
+    min_sim drops antonym / topic-drift neighbors (e.g. skepticism → faith).
+    """
     q = (query or "").strip()
     if not q:
         return []
@@ -416,13 +630,17 @@ def _hf_nearby_words(query: str, k: int = 8) -> list[str]:
             return []
         qv = ml.embed([q])[0].detach().cpu()
         sims = torch.nn.functional.cosine_similarity(qv.unsqueeze(0), vecs)
-        take = min(k + 16, len(words))
-        idx = torch.topk(sims, take).indices.tolist()
-        skip = {w.lower() for w in _content_words(q)} | _STOP_EMPHASIS
+        take = min(k + 24, len(words))
+        vals, idx = torch.topk(sims, take)
+        skip = {w.lower() for w in _content_words(q)} | _STOP_EMPHASIS | _WIDEN_BLOCKLIST
         out: list[str] = []
-        for i in idx:
+        for score, i in zip(vals.tolist(), idx.tolist()):
+            if float(score) < min_sim:
+                break
             w = words[i]
             if w.lower() in skip:
+                continue
+            if not _widen_query_ok(q, w):
                 continue
             out.append(w)
             if len(out) >= k:
@@ -432,13 +650,52 @@ def _hf_nearby_words(query: str, k: int = 8) -> list[str]:
         return []
 
 
+def _stem_bucket(word: str) -> str:
+    """Crude stem so skepticism / sceptical / skeptic collide; faith does not."""
+    w = re.sub(r"[^a-z]", "", (word or "").lower())
+    w = w.replace("scept", "skept")
+    for suf in (
+        "icism", "ical", "ism", "ist", "ive", "ion", "ing", "ness", "ment",
+        "ous", "ied", "ies", "ed", "es", "s",
+    ):
+        if len(w) > len(suf) + 3 and w.endswith(suf):
+            w = w[: -len(suf)]
+            break
+    return w[:7] if len(w) >= 7 else w
+
+
+def _widen_query_ok(original: str, candidate: str) -> bool:
+    """True when a widen query is still about the Ask — not a keyword dump to another topic."""
+    orig = _interest_label(original).strip()
+    cand = " ".join((candidate or "").split())
+    if not orig or not cand:
+        return False
+    if cand.lower() == orig.lower():
+        return False
+    # Full verse lines as Sense queries are how "faith…" latches from a weak neighbor.
+    if len(cand.split()) > 5 or len(cand) > 48:
+        return False
+    tokens = [t.lower() for t in re.findall(r"[a-z]+(?:-[a-z]+)?", cand.lower())]
+    if len(tokens) == 1 and tokens[0] in _WIDEN_BLOCKLIST:
+        return False
+    o_stems = {_stem_bucket(t) for t in _content_words(orig)}
+    c_stems = {_stem_bucket(t) for t in _content_words(cand)}
+    if o_stems & c_stems:
+        return True
+    # Curated motif expansions are trusted.
+    for span in re.findall(r"[a-z]+(?:-[a-z]+)?", orig.lower()):
+        if cand.lower() in {s.lower() for s in _MOTIF_SYNONYMS.get(span, ())}:
+            return True
+    return False
+
+
 def _lexical_synonym_queries(query: str) -> list[str]:
     """Sense queries from MiniLM nearby words — not WordNet/NLTK."""
     q = _interest_label(query)
     terms = _content_words(q)
     nearby: list[str] = []
     seen: set[str] = set()
-    for w in _hf_nearby_words(q, k=8):
+    for w in _hf_nearby_words(q, k=8, min_sim=0.45):
         low = w.lower()
         if low not in seen:
             seen.add(low)
@@ -449,6 +706,8 @@ def _lexical_synonym_queries(query: str) -> list[str]:
     def push(text: str) -> None:
         t = " ".join((text or "").split())
         if not t or t.lower() == q.lower() or t.lower() in used:
+            return
+        if not _widen_query_ok(q, t):
             return
         used.add(t.lower())
         out.append(t)
@@ -489,22 +748,30 @@ def _parse_json(raw: str) -> dict[str, Any]:
     return {}
 
 
+def _first_line(hit: dict[str, Any]) -> str:
+    """Full first line — identity for Matches vs Not Followed."""
+    t = (hit.get("match_text") or hit.get("text") or hit.get("full_text") or "").strip()
+    return t.split("\n")[0].strip()
+
+
 def _seed_line(hit: dict[str, Any]) -> str:
-    t = (hit.get("match_text") or hit.get("text") or "").strip()
-    line = t.split("\n")[0].strip()
-    return " ".join(line.split()[:18])
+    """Short display seed (Ask chip / focus move)."""
+    return " ".join(_first_line(hit).split()[:18])
 
 
 def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, Any]:
-    text = hit.get("match_text") or hit.get("text") or ""
-    return {
+    seed = hit.get("match_text") or ""
+    display = hit.get("full_text") or hit.get("text") or seed
+    if not seed:
+        seed = (hit.get("text") or "").split("\n")[0]
+    item = {
         "table": hit.get("table") or "",
         "id": hit.get("id"),
         "source": hit.get("source") or "",
         "category": hit.get("category") or "",
-        "text": text,
-        "full_text": hit.get("full_text") or hit.get("text") or "",
-        "match_text": text,
+        "text": display,
+        "full_text": display,
+        "match_text": seed or display,
         "similarity": float(hit.get("similarity") or 0.0),
         "channel": channel,
         "role": role,
@@ -512,10 +779,13 @@ def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, An
         "context": hit.get("context") or "",
         "work_title": literary_works.stamp_work_title(hit),
     }
+    if hit.get("display_unit"):
+        item["display_unit"] = hit["display_unit"]
+    return item
 
 
 def _queries_from_vector_hits(hits: list[dict[str, Any]], original: str) -> list[str]:
-    """Next Sense pebbles from actual MiniLM neighbors (lines + words in those lines)."""
+    """Next widen queries from strong MiniLM neighbors only — not 0.12 probe ghosts."""
     orig = _interest_label(original)
     orig_low = orig.lower()
     terms = _content_words(orig)
@@ -526,19 +796,27 @@ def _queries_from_vector_hits(hits: list[dict[str, Any]], original: str) -> list
         t = " ".join((text or "").split())
         if not t or t.lower() == orig_low or t.lower() in seen:
             return
+        if not _widen_query_ok(orig, t):
+            return
         seen.add(t.lower())
         out.append(t)
 
-    for h in hits[:8]:
-        push(_seed_line(h))
+    # Ignore weak probe rows — they are how skepticism latched onto "faith".
+    strong = [
+        h
+        for h in hits
+        if float(h.get("similarity") or 0) >= RESEARCH_RANGE_MIN
+    ][:8]
+    for h in strong:
+        # Prefer short motif words from the line, not the whole verse as a Sense query.
         span = h.get("text") or h.get("full_text") or ""
         for w in _content_words(span)[:6]:
             if w.lower() in orig_low:
                 continue
-            if len(w) < 6 and not w[:1].isupper():
+            if len(w) < 5:
                 continue
             push(w)
-            for nb in _hf_nearby_words(w, k=2):
+            for nb in _hf_nearby_words(w, k=2, min_sim=0.48):
                 push(nb)
                 for term in terms:
                     if term.lower() == nb.lower():
@@ -556,6 +834,79 @@ def _keep_sense(item: dict[str, Any], *, min_sim: float = 0.0) -> bool:
     return scriblerus_search.is_searchable_sense_text(item.get("full_text") or item.get("text") or "")
 
 
+def _exact_sense_hit(query: str, hit: dict[str, Any]) -> bool:
+    """True when the Ask’s lexical anchor is present in the line (exact token hit)."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    text = hit.get("match_text") or hit.get("full_text") or hit.get("text") or ""
+    try:
+        return scriblerus_search.lexical_match_score(q, str(text)) >= 1.0
+    except Exception:
+        return False
+
+
+def _shortlist_with_exacts(
+    candidates: list[dict[str, Any]],
+    query: str,
+    limit: int,
+    relation: str,
+) -> list[dict[str, Any]]:
+    """
+    Desk shortlist by Sense fitness, with source fairness.
+
+    Exact lexical hits still expand past ``limit`` (every true ``dog`` line can
+    be held), but the overflow is diversified the same way — Iliad stays in,
+    it does not dump 30 rows ahead of Dunciad / Essay on Man.
+    """
+    if not candidates:
+        return []
+    for h in candidates:
+        if not h.get("exact_match") and _exact_sense_hit(query, h):
+            h["exact_match"] = True
+    ranked = _rank_hits_by_sense(candidates, relation=relation)
+    exacts = [h for h in ranked if h.get("exact_match")]
+    # Primary desk: fair slice of the ranked pool.
+    desk_n = max(int(limit), 1)
+    desk = scriblerus_search.diversify_by_source(
+        ranked,
+        desk_n,
+        max_share=0.30,
+        min_cap=2,
+    )
+    picked: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    for h in desk:
+        key = _hit_key(h)
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(h)
+    # Overflow exacts: keep all, but interleave sources (not Iliad-id order).
+    if exacts:
+        overflow_cap = max(desk_n * 3, len(exacts))
+        fair_exacts = scriblerus_search.diversify_by_source(
+            exacts,
+            overflow_cap,
+            max_share=0.40,
+            min_cap=2,
+        )
+        for h in fair_exacts:
+            key = _hit_key(h)
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(h)
+        # Any exact still missing (tiny sources after overflow_cap) — append last.
+        for h in exacts:
+            key = _hit_key(h)
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(h)
+    return _rank_hits_by_sense(picked, relation=relation)
+
+
 def _sense_floor(state: ResearchState) -> float:
     """Later synonym passes accept slightly weaker MiniLM neighbors."""
     loops = int(state.get("loop_count") or 0)
@@ -570,32 +921,103 @@ def _goodness(sim: float, relation: str) -> float:
 
 def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[str, Any]]:
     if not (query or "").strip():
+        state["_sense_pool"] = []
         return []
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
-    raw_limit = max(limit, 16)
-    hits: list[dict[str, Any]] = []
+    known_keys = _known_hit_keys(state)
+    known_texts = _known_text_fingerprints(state)
+    # Always over-fetch so Not Followed has real edges (not only the held shortlist).
+    raw_limit = max(limit * 4, 32)
+    candidates: list[dict[str, Any]] = []
     neighbors: list[dict[str, Any]] = []
+    seen_this: set[str] = set()
+
+    def on_progress(info: dict[str, Any]) -> None:
+        msg = str(info.get("message") or "").strip()
+        if not msg:
+            return
+        if neighbors:
+            state["_sense_pool"] = neighbors[:48]
+            short = _shortlist_with_exacts(candidates, query, limit, relation)
+            if short:
+                state["_pass_hits"] = list(short)
+        state["preview"] = msg
+        state["phase"] = "search"
+        _emit_custom_progress(
+            state,
+            step=info.get("step"),
+            partial=bool(state.get("_pass_hits")),
+        )
+
     for hit in scriblerus_search.search_literature(
         db,
         query=query.strip(),
         sources=state.get("sources") or None,
         works=state.get("works") or None,
         limit=raw_limit,
-        # relation=state.get("relation") or "similar",
         relation=relation,
         min_similarity=floor,
         name_lock=False,
+        on_progress=on_progress,
     ):
         item = _sense_item(hit, channel="sense", role="node")
         neighbors.append(item)
+        if _is_known_hit(item, known_keys, known_texts):
+            continue
+        fp = _text_fingerprint(item)
+        if fp and fp in seen_this:
+            continue
+        if fp:
+            seen_this.add(fp)
         if _keep_sense(item, min_sim=(floor or 0.0)):
-            hits.append(item)
-    nearby = _queries_from_vector_hits(neighbors, query)
+            if _exact_sense_hit(query, item):
+                item["exact_match"] = True
+            candidates.append(item)
+        # Do not break early — finish the over-fetch so Not Followed has real asides.
+
+    # Keyword miss: do not hold cosine ghosts, but motif/HF synonyms + weak
+    # probes seed the widen fan-out (clock-work, engine, puppet, …).
+    # Only on the opening pass — later widens must not re-seed from 0.12 ghosts.
+    seed_q: list[str] = []
+    if (
+        not candidates
+        and relation == "similar"
+        and int(state.get("loop_count") or 0) == 0
+        and scriblerus_search.query_is_lexical_anchor(query)
+    ):
+        seed_q = _motif_synonym_queries(query) + _lexical_synonym_queries(query)
+        for hit in scriblerus_search.search_literature(
+            db,
+            query=query.strip(),
+            sources=state.get("sources") or None,
+            works=state.get("works") or None,
+            limit=raw_limit,
+            relation=relation,
+            min_similarity=NEIGHBOR_PROBE_MIN,
+            name_lock=False,
+            lexical_strict=False,
+        ):
+            item = _sense_item(hit, channel="sense", role="probe")
+            if _is_known_hit(item, known_keys, known_texts):
+                continue
+            neighbors.append(item)
+
+    nearby = seed_q + _queries_from_vector_hits(neighbors, query)
     prev = list(state.get("_nearby_queries") or [])
     state["_nearby_queries"] = _unused_queries(state, prev + nearby)
     state["_vector_backend"] = "postgres-minilm-torch"
-    return hits[:limit]
+    state["_sense_pool"] = neighbors[:48]
+    hits = _shortlist_with_exacts(candidates, query, limit, relation)
+    exact_n = sum(1 for h in hits if h.get("exact_match"))
+    if exact_n > limit:
+        state["target_n"] = max(int(state.get("target_n") or limit), exact_n)
+        _note(
+            state,
+            "validator",
+            f"Exact lexical hits ({exact_n}) exceed limit {limit} — holding all of them.",
+        )
+    return hits
 
 
 def _run_sound(db, query: str, state: ResearchState, limit: int) -> list[dict[str, Any]]:
@@ -788,11 +1210,49 @@ def _hit_key(hit: dict[str, Any]) -> tuple[Any, Any]:
     return (hit.get("table"), hit.get("id"))
 
 
+def _text_fingerprint(hit: dict[str, Any]) -> str:
+    """Normalize line text so near-duplicate rows (same verse, different id) collide."""
+    t = (hit.get("match_text") or hit.get("text") or hit.get("full_text") or "").strip().lower()
+    t = re.sub(r"\s+", " ", t)
+    return t[:180]
+
+
+def _known_hit_keys(state: ResearchState) -> set[tuple[Any, Any]]:
+    """Already held or already left aside — do not Sense them again on widen."""
+    keys: set[tuple[Any, Any]] = set()
+    for h in state.get("approved_hits") or []:
+        keys.add(_hit_key(h))
+    for h in state.get("_unfollowed") or []:
+        keys.add(_hit_key(h))
+    return keys
+
+
+def _known_text_fingerprints(state: ResearchState) -> set[str]:
+    fps: set[str] = set()
+    for h in state.get("approved_hits") or []:
+        fp = _text_fingerprint(h)
+        if fp:
+            fps.add(fp)
+    for h in state.get("_unfollowed") or []:
+        fp = _text_fingerprint(h)
+        if fp:
+            fps.add(fp)
+    return fps
+
+
+def _is_known_hit(hit: dict[str, Any], keys: set[tuple[Any, Any]], texts: set[str]) -> bool:
+    if _hit_key(hit) in keys:
+        return True
+    fp = _text_fingerprint(hit)
+    return bool(fp) and fp in texts
+
+
 def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Agent 4 stamp — only dual-signed lines."""
+    """Agent 4 stamp — only dual-signed lines. Keep list ordered by Sense fitness."""
     approved = list(state.get("approved_hits") or [])
     seen = {_hit_key(h) for h in approved}
     fresh: list[dict[str, Any]] = []
+    relation = (state.get("relation") or "similar").lower()
     for h in hits:
         if not (h.get("legible") and h.get("valid")):
             continue
@@ -805,13 +1265,72 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
                 if _hit_key(existing) == key:
                     existing["approvals"] = int(existing.get("approvals") or 1) + 1
                     existing["approved"] = True
+                    if float(tagged.get("similarity") or 0) > float(existing.get("similarity") or 0):
+                        existing["similarity"] = tagged.get("similarity")
+                    if tagged.get("exact_match"):
+                        existing["exact_match"] = True
                     break
             continue
         seen.add(key)
         approved.append(tagged)
         fresh.append(tagged)
-    state["approved_hits"] = approved
+    state["approved_hits"] = _rank_hits_by_sense(approved, relation=relation)
     return fresh
+
+
+def _admit_exact_matches(state: ResearchState, query: str) -> int:
+    """
+    Promote exact lexical hits from the Sense pool into approved even when they
+    fell outside the usual target_n shortlist. Returns how many were newly held.
+    """
+    q = (query or "").strip()
+    if not q:
+        return 0
+    pool = list(state.get("_sense_pool") or []) + list(state.get("_pass_hits") or [])
+    exacts = [
+        h
+        for h in pool
+        if (h.get("exact_match") or _exact_sense_hit(q, h))
+        and scriblerus_search.is_searchable_sense_text(
+            h.get("full_text") or h.get("text") or ""
+        )
+    ]
+    if not exacts:
+        return 0
+    for h in exacts:
+        h["exact_match"] = True
+        # Exact lines that never ran language/topic still need dual-sign stamps
+        # to clear _approve_hits — treat as signed when the token is exact.
+        if h.get("legible") is None:
+            h["legible"] = True
+        if h.get("valid") is None:
+            h["valid"] = True
+    before = len([h for h in (state.get("approved_hits") or []) if h.get("approved")])
+    _approve_hits(state, exacts)
+    after = len([h for h in (state.get("approved_hits") or []) if h.get("approved")])
+    added = max(0, after - before)
+    if added:
+        _note(
+            state,
+            "validator",
+            f"Admitted {added} exact lexical hit(s) beyond the usual shortlist.",
+        )
+    return added
+
+
+def _rank_hits_by_sense(
+    hits: list[dict[str, Any]], *, relation: str = "similar"
+) -> list[dict[str, Any]]:
+    """Global fitness order — not table/author scan order, not widen-pass order."""
+    rel = (relation or "similar").lower()
+    return sorted(
+        hits,
+        key=lambda h: (
+            _goodness(float(h.get("similarity") or 0), rel),
+            float(h.get("similarity") or 0),
+        ),
+        reverse=True,
+    )
 
 
 def _stats(hits: list[dict[str, Any]], target_n: int) -> dict[str, Any]:
@@ -867,10 +1386,21 @@ def _intent(state: ResearchState) -> ResearchState:
             return state
     interest = _interest_label(interest or msg)
     print("research interest: ", interest)
-    state["research_interest"] = interest
+    incoming = (state.get("sense_query") or "").strip()
+    # Prefer an explicit short sense_query from the client; else compress long pastes.
+    raw_for_motif = incoming or interest or msg
+    motif, how = _compress_to_sense_motif(raw_for_motif)
+    if how != "as-is" and motif:
+        print(f"sense motif compressed ({how}): {motif!r} ← {raw_for_motif[:80]!r}")
+        _note(
+            state,
+            "framer",
+            f"Long Ask compressed to motif {motif!r} ({how}).",
+        )
+    state["research_interest"] = motif or interest
     if not state.get("focus"):
-        state["focus"] = interest
-    state["sense_query"] = _node_from_ask((state.get("sense_query") or "").strip() or interest or msg)
+        state["focus"] = state["research_interest"]
+    state["sense_query"] = motif or _node_from_ask(raw_for_motif)
     if not (state.get("sense_query") or "").strip():
         state["phase"] = "brief"
         state["awaiting_user"] = False
@@ -881,14 +1411,60 @@ def _intent(state: ResearchState) -> ResearchState:
 
 
 def _node_from_ask(text: str) -> str:
-    """Sense query is the Ask motif itself — not a mapped Club handle."""
-    return _interest_label(text)
+    """Sense query is a short motif — long pastes are compressed first."""
+    motif, _how = _compress_to_sense_motif(text)
+    return motif
 
 
 def _sense_node(state: ResearchState, msg: str) -> str:
     box = (state.get("sense_query") or "").strip()
     interest = (state.get("research_interest") or msg or "").strip()
     return _node_from_ask(box or interest)
+
+
+def _emit_custom_progress(
+    state: ResearchState,
+    *,
+    step: Any = None,
+    partial: bool = False,
+) -> None:
+    """Push a live SSE tick from inside a long node (search batches, etc.).
+
+    When ``partial`` is True (or held shortlist grew), also attach ``citations``
+    so the desk can paint matches before reassess finishes.
+    """
+    try:
+        from langgraph.config import get_stream_writer
+
+        writer = get_stream_writer()
+    except Exception:
+        return
+    if writer is None:
+        return
+    if step is not None:
+        state["_progress_step"] = step
+    ev = _status_event(state)
+    relation = (state.get("relation") or "similar").lower()
+    held = _rank_hits_by_sense(
+        [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+        or list(state.get("_pass_hits") or state.get("hits") or []),
+        relation=relation,
+    )
+    want_partial = partial or bool(held)
+    payload = {
+        **ev,
+        "type": "partial" if want_partial and held else "preview",
+        "step": step if step is not None else state.get("_progress_step"),
+    }
+    if want_partial and held:
+        payload["citations"] = held
+        payload["approved_n"] = len(
+            [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+        ) or len(held)
+    try:
+        writer(payload)
+    except Exception:
+        pass
 
 
 def _search(state: ResearchState) -> ResearchState:
@@ -901,6 +1477,10 @@ def _search(state: ResearchState) -> ResearchState:
         tried.append(node_q)
         state["tried_queries"] = tried
     limit_n = min(FAN_NODE, int(state.get("target_n") or TARGET_HITS))
+    state["phase"] = "search"
+    state["preview"] = _preview_for("search", state)
+    # Emit tried_queries immediately so the desk can block duplicate retunes.
+    _emit_custom_progress(state, step="search-start")
     nodes: list[dict[str, Any]] = []
     db = SessionLocal()
     try:
@@ -910,6 +1490,7 @@ def _search(state: ResearchState) -> ResearchState:
     state["sense_hits"] = nodes
     state["sound_hits"] = []
     state["hits"] = list(nodes)
+    state["_pass_hits"] = list(nodes)
     state["phase"] = "language"
     state["awaiting_user"] = False
     _note(
@@ -918,6 +1499,13 @@ def _search(state: ResearchState) -> ResearchState:
         f"Sense MiniLM/torch for {node_q!r}: {len(nodes)} lines at floor {_sense_floor(state):.2f} "
         f"({len(state.get('_nearby_queries') or [])} vector-neighbor queries cached).",
     )
+    scoring_n = len(_under_consideration(state))
+    state["preview"] = (
+        f"{len(nodes)} on shortlist · {scoring_n} still scoring"
+        if scoring_n
+        else f"{len(nodes)} candidate lines"
+    )
+    _emit_custom_progress(state, step="search-done", partial=True)
     return state
 
 
@@ -927,11 +1515,18 @@ def _language(state: ResearchState) -> ResearchState:
     print("state in legibility: ", state)
     note = _apply_language(hits, interest=str(state.get("research_interest") or ""))
     state["hits"] = hits
+    state["_pass_hits"] = list(hits)
     state["language_note"] = note
     state["phase"] = "topic"
     state["awaiting_user"] = False
     n_ok = sum(1 for h in hits if h.get("legible"))
+    n_drop = len(hits) - n_ok
     _note(state, "language", note or f"Language reader: {n_ok}/{len(hits)} legible.")
+    state["preview"] = (
+        f"{n_ok} legible"
+        + (f" · {n_drop} dropped as illegible" if n_drop else "")
+    )
+    _emit_custom_progress(state, step="language-done", partial=True)
     return state
 
 
@@ -948,6 +1543,8 @@ def _topic(state: ResearchState) -> ResearchState:
         state["phase"] = "echo"
         state["awaiting_user"] = False
         _note(state, "topic", state["topic_note"])
+        state["preview"] = state["topic_note"]
+        _emit_custom_progress(state, step="topic-empty")
         return state
     readable = [h for h in hits if h.get("legible")]
     for h in hits:
@@ -960,11 +1557,14 @@ def _topic(state: ResearchState) -> ResearchState:
     state["quote_setup"] = ""
     state["topic_note"] = note
     state["hits"] = hits
+    state["_pass_hits"] = list(hits)
     state["sense_hits"] = [h for h in hits if h.get("channel") == "sense"]
     state["sound_hits"] = [h for h in hits if h.get("channel") == "sound"]
     state["phase"] = "echo"
     state["awaiting_user"] = False
     _note(state, "topic", note)
+    state["preview"] = note
+    _emit_custom_progress(state, step="topic-done", partial=True)
     return state
 
 
@@ -980,6 +1580,8 @@ def _echo(state: ResearchState) -> ResearchState:
         state["phase"] = "reassess"
         state["awaiting_user"] = False
         _note(state, "echo", state["echo_note"])
+        state["preview"] = state["echo_note"]
+        _emit_custom_progress(state, step="echo-empty")
         return state
     echoes = _unique_high_matches(sense_hits, relation=(state.get("relation") or "similar").lower())
     echo_ids = {_hit_key(h) for h in echoes}
@@ -988,12 +1590,15 @@ def _echo(state: ResearchState) -> ResearchState:
             h["role"] = "echo"
     state["emphasize"] = _emphasize_words(sense_hits, list(state.get("emphasize") or []))
     state["hits"] = sense_hits
+    state["_pass_hits"] = list(sense_hits)
     state["sense_hits"] = sense_hits
     state["sound_hits"] = []
     state["echo_note"] = f"{len(echoes)} distinctive line(s) tagged as Sound seeds."
     state["phase"] = "reassess"
     state["awaiting_user"] = False
     _note(state, "echo", state["echo_note"])
+    state["preview"] = state["echo_note"]
+    _emit_custom_progress(state, step="echo-done", partial=True)
     return state
 
 
@@ -1014,20 +1619,49 @@ def _unused_queries(state: ResearchState, candidates: list[str]) -> list[str]:
 
 
 def _next_sense_query(state: ResearchState) -> str:
-    """Sequential next pebble: unused lines/words from the last retrieve, then lexical neighbors of the original interest."""
-    from_hits = _unused_queries(state, list(state.get("_nearby_queries") or []))
-    if from_hits:
-        return from_hits[0]
+    """Next Sense query: curated motif synonyms first, then related retrieve drift.
+
+    Never latch onto an unrelated keyword dump (skepticism → faith).
+    """
     orig = (state.get("research_interest") or state.get("focus") or "").strip()
-    lexical = _unused_queries(state, _lexical_synonym_queries(orig))
-    return lexical[0] if lexical else ""
+    curated = _unused_queries(
+        state,
+        [
+            q
+            for q in (_motif_synonym_queries(orig) + _lexical_synonym_queries(orig))
+            if _widen_query_ok(orig, q)
+        ],
+    )
+    if curated:
+        return curated[0]
+    from_hits = _unused_queries(
+        state,
+        [q for q in (state.get("_nearby_queries") or []) if _widen_query_ok(orig, q)],
+    )
+    return from_hits[0] if from_hits else ""
 
 
 def _bear_down_seed(state: ResearchState) -> str:
     """Best unused approved line — Sense that verse to hunt a higher cosine."""
-    approved = list(state.get("approved_hits") or [])
+    seeds = _comparable_bear_down_seeds(state, limit=1)
+    return seeds[0] if seeds else ""
+
+
+def _comparable_bear_down_seeds(
+    state: ResearchState,
+    *,
+    band: float = BEAR_DOWN_PEER_BAND,
+    limit: int = MAX_BEAR_DOWN_PATHS,
+) -> list[str]:
+    """
+    Top held lines within ``band`` of the best score (echo preferred).
+
+    When two exact/strong hits are peers (ribald → Chaucer + Tibbalds), return
+    both so reassess can Sense each path instead of latching onto one work.
+    """
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
     if not approved:
-        return ""
+        return []
     relation = (state.get("relation") or "similar").lower()
     ranked = sorted(
         approved,
@@ -1037,9 +1671,66 @@ def _bear_down_seed(state: ResearchState) -> str:
         ),
         reverse=True,
     )
-    cands = [_seed_line(h) for h in ranked]
-    unused = _unused_queries(state, [c for c in cands if c])
-    return unused[0] if unused else ""
+    best_g = _goodness(float(ranked[0].get("similarity") or 0), relation)
+    peers: list[str] = []
+    seen_work: set[str] = set()
+    for h in ranked:
+        g = _goodness(float(h.get("similarity") or 0), relation)
+        if best_g - g > band:
+            break
+        line = _seed_line(h)
+        if not line:
+            continue
+        work = _hit_work(h).lower()
+        # Prefer one seed per work so peer paths actually diverge.
+        if work and work in seen_work and len(peers) >= 1:
+            continue
+        if work:
+            seen_work.add(work)
+        peers.append(line)
+        if len(peers) >= limit:
+            break
+    return _unused_queries(state, peers)
+
+
+def _elite_merge_hits(
+    hits: list[dict[str, Any]],
+    *,
+    relation: str = "similar",
+    band: float = MERGE_SCORE_BAND,
+    floor_n: int = 6,
+) -> list[dict[str, Any]]:
+    """Keep the top score cluster across paths; always keep exact lexical hits."""
+    if not hits:
+        return []
+    ranked = _rank_hits_by_sense(hits, relation=relation)
+    best = _goodness(float(ranked[0].get("similarity") or 0), relation)
+    elite = [
+        h
+        for h in ranked
+        if best - _goodness(float(h.get("similarity") or 0), relation) <= band
+        or h.get("exact_match")
+    ]
+    # Dedup while preserving fitness order.
+    seen: set[tuple[Any, Any]] = set()
+    out: list[dict[str, Any]] = []
+    for h in _rank_hits_by_sense(elite, relation=relation):
+        key = _hit_key(h)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+    if len(out) >= floor_n:
+        return out
+    for h in ranked:
+        key = _hit_key(h)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+        if len(out) >= max(floor_n, min(len(ranked), TARGET_HITS)):
+            break
+    return out
 
 
 def _hit_work(hit: dict[str, Any]) -> str:
@@ -1118,22 +1809,22 @@ def _quality_note(hits: list[dict[str, Any]], *, ask: str = "", relation: str = 
         works = f"{_join_names(ranked[:3])}, and {len(ranked) - 3} more"
     else:
         works = _join_names(ranked)
-    mean_s, hi_s = f"{mean:.0%}", f"{hi:.0%}"
     on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
     weak = mean_goodness < on_target
     # weak = mean < RESEARCH_ON_TARGET_MEAN
     split = len(ranked) >= 3 or (len(ranked) >= 2 and share < 0.6)
+    # Qualitative only — raw MiniLM % is ranking glue, not a claim to defend.
     if n < 3:
         where = ranked[0] if len(ranked) == 1 else works
-        head = f"Thin: {n} hits in {where}, mean {mean_s}."
+        head = f"Thin: {n} hits in {where}."
     elif weak and split:
-        head = f"Scatter across {works}: {n} hits, mean {mean_s}, top {hi_s}."
+        head = f"Scatter across {works} ({n} hits)."
     elif weak:
-        head = f"Unfocused in {top_work}: {n} hits, mean {mean_s}, top {hi_s}."
+        head = f"Unfocused in {top_work} ({n} hits)."
     elif len(ranked) == 1:
-        head = f"Held in {top_work}: {n} hits, mean {mean_s}, top {hi_s}."
+        head = f"Held in {top_work} ({n} hits)."
     else:
-        head = f"Held across {works}: {n} hits, mean {mean_s}, top {hi_s}."
+        head = f"Held across {works} ({n} hits)."
     if weak or n < 3 or split:
         move = _focus_move(hits, ask=ask, relation=relation)
         if move:
@@ -1149,9 +1840,6 @@ def _reassess(state: ResearchState) -> ResearchState:
     relation = (state.get("relation") or "similar").lower()
     this_pass = _eligible_hits(hits)
     this_n = len(this_pass)
-    # this_mean = (
-    #     sum(float(h.get("similarity") or 0) for h in this_pass) / this_n if this_n else 0.0
-    # )
     this_mean_goodness = (
         sum(_goodness(float(h.get("similarity") or 0), relation) for h in this_pass) / this_n
         if this_n else 0.0
@@ -1159,23 +1847,89 @@ def _reassess(state: ResearchState) -> ResearchState:
     target = int(state.get("target_n") or TARGET_HITS)
     if this_pass:
         _approve_hits(state, this_pass)
+    # Exact lexical hits that sat outside the usual shortlist still get held —
+    # and expand target_n so “enough” / desk size match that reality.
+    ask_q = str(state.get("sense_query") or state.get("research_interest") or "")
+    exact_extra = _admit_exact_matches(state, ask_q)
     approved = list(state.get("approved_hits") or [])
+    if exact_extra:
+        target = max(target, len(approved))
+        state["target_n"] = target
+    # Lines Sense scored this pass but Agent 4 did not hold — retune bait.
+    # Prefer the over-fetch pool; the shortlist alone is almost always all approved.
+    approved_keys = {_hit_key(h) for h in approved}
+    approved_texts = {_text_fingerprint(h) for h in approved if _text_fingerprint(h)}
+    approved_lines = {_first_line(h).lower() for h in approved if _first_line(h)}
+    pass_pool = list(
+        state.get("_sense_pool") or state.get("_pass_hits") or hits
+    )
+    skipped = []
+    for h in pass_pool:
+        if _hit_key(h) in approved_keys:
+            continue
+        fp = _text_fingerprint(h)
+        if fp and fp in approved_texts:
+            continue
+        line = _first_line(h).lower()
+        if line and line in approved_lines:
+            continue
+        tagged = dict(h)
+        if h.get("legible") is False:
+            tagged["aside_reason"] = "illegible"
+        elif h.get("valid") is False:
+            tagged["aside_reason"] = "unsigned"
+        elif float(h.get("similarity") or 0) < _sense_floor(state):
+            tagged["aside_reason"] = "below_floor"
+        else:
+            tagged["aside_reason"] = "not_held"
+        skipped.append(tagged)
+    prior = list(state.get("_unfollowed") or [])
+    seen_skip = {_hit_key(h) for h in prior}
+    seen_skip_text = {_text_fingerprint(h) for h in prior if _text_fingerprint(h)}
+    for h in skipped:
+        key = _hit_key(h)
+        fp = _text_fingerprint(h)
+        if key in seen_skip or (fp and fp in seen_skip_text):
+            continue
+        seen_skip.add(key)
+        if fp:
+            seen_skip_text.add(fp)
+        tagged = dict(h)
+        tagged["followed"] = False
+        prior.append(tagged)
+    state["_unfollowed"] = prior[-40:]
+    # Push asides to the live desk as soon as this pass decides.
+    state["preview"] = (
+        f"{len(approved)} matches · {len(state['_unfollowed'])} not followed"
+        if state["_unfollowed"]
+        else f"{len(approved)} matches"
+    )
+    _emit_custom_progress(state, step="reassess-asides", partial=True)
     loops = int(state.get("loop_count") or 0)
     state["hits"] = approved
     state["sense_hits"] = [h for h in approved if h.get("channel") == "sense"]
     state["sound_hits"] = [h for h in approved if h.get("channel") == "sound"]
     state["stats"] = _stats(approved, target)
     state["stats"]["approved"] = len(approved)
+    state["stats"]["unfollowed"] = len(state["_unfollowed"])
     state["stats"]["backend"] = state.get("_vector_backend") or "postgres-minilm-torch"
     state["stats"]["nearby_queries"] = len(state.get("_nearby_queries") or [])
     state["stats"]["loop"] = loops
     nxt = _next_sense_query(state)
     enough = len(approved) >= min(target, 8)
     on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
-    # scatter = this_n >= 6 and this_mean < RESEARCH_ON_TARGET_MEAN
     scatter = this_n >= 6 and this_mean_goodness < on_target
-    seed = _bear_down_seed(state) if approved else ""
+    # Multi-path bear-down: peer top hits each get a Sense pass; merge later.
+    queue = list(state.get("_bear_down_queue") or [])
+    if not queue and not state.get("_bore_down") and approved:
+        peers = _comparable_bear_down_seeds(state)
+        if peers:
+            queue = list(peers)
+            state["_bear_down_queue"] = queue
+            state["_bear_down_paths"] = len(peers)
 
+    # Original rules: thin → widen (auto), then bear_down (auto), then
+    # need_focus only on scatter. Never wait on widen / bear_down themselves.
     if (not enough) and nxt and loops < MAX_LOOPS:
         state["_next_query"] = nxt
         state["loop_count"] = loops + 1
@@ -1184,16 +1938,68 @@ def _reassess(state: ResearchState) -> ResearchState:
         state["awaiting_user"] = False
         state["qualitative"] = f"{len(approved)} lines."
         _note(state, "validator", state["qualitative"])
+        _record_decision(
+            state,
+            decision="widen",
+            why=(
+                f"Only {len(approved)} held (want ~{min(target, 8)}); "
+                f"try unused neighbor query before giving up."
+            ),
+            next_query=nxt,
+        )
         return state
-    if seed and not state.get("_bore_down"):
+    if queue:
+        seed = queue.pop(0)
+        state["_bear_down_queue"] = queue
         state["_next_query"] = seed
-        state["_bore_down"] = True
+        if not queue:
+            state["_bore_down"] = True
         state["verdict"] = "bear_down"
         state["phase"] = "bear_down"
         state["awaiting_user"] = False
-        state["qualitative"] = f"{len(approved)} lines; bear down on a hit."
+        n_paths = int(state.get("_bear_down_paths") or 1)
+        left = len(queue)
+        state["qualitative"] = (
+            f"{len(approved)} lines; bear down on a hit"
+            + (f" (path {n_paths - left}/{n_paths})" if n_paths > 1 else "")
+            + "."
+        )
         _note(state, "validator", state["qualitative"])
+        _record_decision(
+            state,
+            decision="bear_down",
+            why=(
+                "Re-Sense a strong held line to hunt a tighter cosine match."
+                if n_paths <= 1
+                else (
+                    f"Peer top hits — Sense path {n_paths - left} of {n_paths} "
+                    f"(scores within {BEAR_DOWN_PEER_BAND:.2f}); merge elite band after."
+                )
+            ),
+            next_query=seed,
+        )
         return state
+    # After multi-path bear-down, keep the elite score cluster across paths.
+    if int(state.get("_bear_down_paths") or 0) > 1 and approved:
+        merged = _elite_merge_hits(
+            approved, relation=relation, band=MERGE_SCORE_BAND
+        )
+        if merged and len(merged) < len(approved):
+            dropped = len(approved) - len(merged)
+            state["approved_hits"] = merged
+            approved = merged
+            state["hits"] = merged
+            _note(
+                state,
+                "validator",
+                (
+                    f"Elite merge across {state.get('_bear_down_paths')} bear-down paths: "
+                    f"kept {len(merged)} within {MERGE_SCORE_BAND:.2f} of best "
+                    f"({dropped} lower ranks set aside)."
+                ),
+            )
+            state["stats"] = _stats(approved, target)
+            state["stats"]["approved"] = len(approved)
     if scatter:
         state["verdict"] = "need_focus"
         state["phase"] = "need_focus"
@@ -1201,18 +2007,65 @@ def _reassess(state: ResearchState) -> ResearchState:
         note = _quality_note(
             approved or this_pass,
             ask=str(state.get("research_interest") or state.get("sense_query") or ""),
-            relation=relation
+            relation=relation,
         )
         state["qualitative"] = note
         _append(state, "framer", note)
         _note(state, "validator", note)
+        _record_decision(
+            state,
+            decision="need_focus",
+            why=(
+                f"Scatter: {this_n} this pass with mean fitness "
+                f"{this_mean_goodness:.2f} below on-target {on_target:.2f}."
+            ),
+        )
         return state
     state["verdict"] = "bear_down" if approved else "off_target"
     state["phase"] = "brief"
     state["qualitative"] = f"{len(approved)} lines."
     state["awaiting_user"] = False
     _note(state, "validator", state["qualitative"])
+    _record_decision(
+        state,
+        decision="brief" if approved else "off_target",
+        why=(
+            f"Stop searching — {len(approved)} held."
+            if approved
+            else "No dual-signed lines after available loops."
+        ),
+    )
     return state
+
+
+def _record_decision(
+    state: ResearchState,
+    *,
+    decision: str,
+    why: str,
+    next_query: str = "",
+) -> None:
+    """Append one fork-point the reader can step through after the Ask."""
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    sims = [float(h.get("similarity") or 0) for h in approved]
+    works = _work_breakdown(approved, limit=4)
+    entry = {
+        "i": len(state.get("decision_trail") or []) + 1,
+        "loop": int(state.get("loop_count") or 0),
+        "decision": decision,
+        "why": why,
+        "sense_query": str(state.get("sense_query") or "").strip(),
+        "next_query": (next_query or "").strip(),
+        "held_n": len(approved),
+        "aside_n": len(state.get("_unfollowed") or []),
+        "mean_sim": round(sum(sims) / len(sims), 3) if sims else 0.0,
+        "best_sim": round(max(sims), 3) if sims else 0.0,
+        "works": [w.get("title") for w in works],
+        "phase": str(state.get("phase") or ""),
+    }
+    trail = list(state.get("decision_trail") or [])
+    trail.append(entry)
+    state["decision_trail"] = trail[-24:]
 
 
 def _widen(state: ResearchState) -> ResearchState:
@@ -1222,7 +2075,11 @@ def _widen(state: ResearchState) -> ResearchState:
     nxt = (state.get("_next_query") or "").strip()
     if nxt:
         state["sense_query"] = nxt
-    _note(state, "validator", f"Widen loop {state.get('loop_count')}: Sense {state.get('sense_query')!r}.")
+    _note(
+        state,
+        "validator",
+        f"Widen loop {state.get('loop_count')}: Sense {state.get('sense_query')!r}.",
+    )
     state["phase"] = "search"
     state["awaiting_user"] = False
     return state
@@ -1324,13 +2181,25 @@ def _circle_out(
     min_each: int = 2,
     max_each: int = 8,
     ask: str = "",
+    unit: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Language-signed couplets; Agent 4 keeps adding spans until relevance drops, then cuts."""
-    couplet = 2
+    """Language-signed rhyme units; Agent 4 keeps adding spans until relevance drops, then cuts."""
+    import scriblerus_search as ss
+
     before_ok = [r for r in before_pool if _language_ok(r.get("text") or "")][:max_each]
     after_ok = [r for r in after_pool if _language_ok(r.get("text") or "")][:max_each]
     if not before_ok and not after_ok:
         return [], []
+
+    if unit is None:
+        neighborhood = (
+            [str(r.get("text") or "") for r in reversed(before_ok)]
+            + [seed_text or ""]
+            + [str(r.get("text") or "") for r in after_ok]
+        )
+        period, _scheme = ss.infer_rhyme_unit(neighborhood)
+        unit = period
+    unit = max(2, min(int(unit), max_each))
 
     candidates = before_ok + after_ok
     try:
@@ -1342,7 +2211,7 @@ def _circle_out(
         vec_of = {id(row): vecs[1 + i] for i, row in enumerate(candidates)}
         ask_vec = vecs[-1] if ask.strip() else None
     except Exception:
-        n = max(min_each, couplet)
+        n = max(min_each, unit)
         return before_ok[:n], after_ok[:n]
 
     def span_rel(rows: list[dict[str, Any]]) -> float:
@@ -1358,13 +2227,13 @@ def _circle_out(
     bi = ai = 0
 
     while bi < len(before_ok) or ai < len(after_ok):
-        cb = before_ok[bi:bi + couplet]
-        ca = after_ok[ai:ai + couplet]
+        cb = before_ok[bi : bi + unit]
+        ca = after_ok[ai : ai + unit]
         if not cb and not ca:
             break
         proposed = cb + ca
         rel = span_rel(proposed)
-        # First language-signed couplet-pair is the baseline span.
+        # First language-signed unit-pair is the baseline span.
         # Further spans must not drop relevance, or Agent 4 cuts.
         if last_rel is not None and rel < last_rel:
             break
@@ -1376,7 +2245,7 @@ def _circle_out(
         if len(taken_b) >= max_each and len(taken_a) >= max_each:
             break
     if not taken_b and not taken_a:
-        n = max(min_each, couplet)
+        n = max(min_each, unit)
         return before_ok[:n], after_ok[:n]
     return taken_b, taken_a
 
@@ -1510,22 +2379,27 @@ def _name_relation(passage: str, figures: list[tuple[str, str]]) -> tuple[str, f
     return "", 0.0
 
 
-def _figure_sentence(figures: list[tuple[str, str]], speaker: str) -> str:
+def _figure_headnote(figures: list[tuple[str, str]], speaker: str) -> str:
+    """Compact scholarly headnote — names and places, no padded prose."""
     people = [n for n, k in figures if k in {"person", "god"}]
     places = [n for n, k in figures if k == "place"]
     bits: list[str] = []
     if speaker:
-        bits.append(f"{speaker} is speaking")
+        bits.append(speaker)
         people = [n for n in people if n.lower() != speaker.lower()]
     if people:
-        who = _join_names(people)
-        bits.append(f"{who} {'are' if (' and ' in who or ',' in who) else 'is'} named")
+        bits.append(_join_names(people))
     if places:
-        bits.append(f"set at {_join_names(places)}")
-    if not bits:
+        bits.append(_join_names(places))
+    return " · ".join(b for b in bits if b)
+
+
+def _figure_sentence(figures: list[tuple[str, str]], speaker: str) -> str:
+    """Legacy sentence form; prefer `_figure_headnote` for reader-facing notes."""
+    head = _figure_headnote(figures, speaker)
+    if not head:
         return ""
-    body = "; ".join(bits)
-    return body[0].upper() + body[1:] + "."
+    return head + "."
 
 
 def _scene_sentence(passage: str, figures: list[tuple[str, str]]) -> str:
@@ -1536,7 +2410,7 @@ def _scene_sentence(passage: str, figures: list[tuple[str, str]]) -> str:
     if rel:
         picks.append((rel_s, rel))
     if shape:
-        picks.append((shape_s, f"This reads as {shape}."))
+        picks.append((shape_s, shape))
     if not picks:
         return ""
     return max(picks, key=lambda x: x[0])[1]
@@ -1612,6 +2486,14 @@ def _evidence_lines(
     return "\n".join(shown)
 
 
+def _note_has_verse_evidence(note: str) -> bool:
+    """Refuse title-only / paratext stubs: a usable note carries neighboring verse quotes."""
+    raw = (note or "").strip()
+    if not raw:
+        return False
+    return bool(re.search(r"[“\"][^”\"]{12,}[”\"]", raw))
+
+
 def _compose_situation(
     hit: dict[str, Any],
     seed: dict[str, Any],
@@ -1621,10 +2503,10 @@ def _compose_situation(
     ask: str = "",
     with_figures: bool = True,
 ) -> str:
-    """Work title plus neighboring lines. Both. No scene gloss."""
+    """Work label, optional compact headnote, then neighboring evidence — no padded prose."""
     del ask
     where = _work_label(hit, seed)
-    bits = [where]
+    bits: list[str] = [where]
     if with_figures:
         ordered = [r["text"] for r in reversed(before)] + [seed.get("text") or ""] + [r["text"] for r in after]
         passage = " ".join(t for t in ordered if t)
@@ -1632,9 +2514,13 @@ def _compose_situation(
         category = str(hit.get("category") or "")
         speaker = _speaker_nearby(seed, before)
         figures = _known_figures(_extract_mentions(passage, source, category))
-        fig = _figure_sentence(figures, speaker)
-        if fig:
-            bits.append(fig)
+        head = _figure_headnote(figures, speaker)
+        if head:
+            bits.append(head)
+        else:
+            scene = _scene_sentence(passage, figures)
+            if scene:
+                bits.append(scene)
     evidence = _evidence_lines(seed, before, after)
     if evidence:
         bits.append(evidence)
@@ -1647,8 +2533,8 @@ def _language_signs_context(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
 ) -> bool:
-    """Language reader: refuse a note unless every window line already passed the language stamp."""
-    if not (note or "").strip():
+    """Language reader: refuse unless the note has verse evidence and window lines are legible."""
+    if not _note_has_verse_evidence(note):
         return False
     neighbors = [r for r in list(before) + list(after) if str(r.get("text") or "").strip()]
     if neighbors:
@@ -1662,8 +2548,8 @@ def _validator_signs_context(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
 ) -> bool:
-    """Agent 4: the submitted note must still sit on the cut window."""
-    if not (note or "").strip():
+    """Agent 4: note must carry verse evidence and still sit on the cut window."""
+    if not _note_has_verse_evidence(note):
         return False
     seed_text = str(seed.get("text") or "").strip() or " "
     window = [seed_text] + [str(r.get("text") or "") for r in reversed(before)] + [
@@ -1685,7 +2571,7 @@ def _submit_context(
     *,
     ask: str = "",
 ) -> str:
-    """Final context only after language + Agent 4 both sign."""
+    """Final context only after language + Agent 4 both sign (work + verse evidence)."""
     note = _compose_situation(hit, seed, before, after, ask=ask, with_figures=True)
     if note and _language_signs_context(note, seed, before, after) and _validator_signs_context(
         note, seed, before, after
@@ -1696,9 +2582,6 @@ def _submit_context(
         note, seed, before, after
     ):
         return note
-    where = _work_label(hit, seed)
-    if _language_signs_context(where, seed, before, after):
-        return where
     return ""
 
 
@@ -1716,13 +2599,24 @@ def _situate_hits(hits: list[dict[str, Any]], *, ask: str = "") -> None:
                 "text": (h.get("match_text") or h.get("text") or "").strip()
             }
             seed_text = str(seed.get("text") or "").strip()
+            work_unit = None
+            try:
+                work_unit, _lab = scriblerus_search.rhyme_unit_for_work(
+                    db,
+                    str(h.get("table") or ""),
+                    str(h.get("source") or ""),
+                    h.get("category"),
+                )
+            except Exception:
+                work_unit = None
             taken_b, taken_a = _circle_out(
                 seed_text,
                 list(packed.get("before") or []),
                 list(packed.get("after") or []),
                 min_each=2,
-                max_each=8,
+                max_each=max(8, work_unit or 8),
                 ask=ask,
+                unit=work_unit,
             )
             h["context"] = _submit_context(h, seed, taken_b, taken_a, ask=ask)
     finally:
@@ -1757,7 +2651,9 @@ def _guide(state: ResearchState) -> ResearchState:
         relation=(state.get("relation") or "similar").lower(),
     )
     state["qualitative"] = note
-    _append(state, "framer", note)
+    # Ranked Matches already carry the story — keep the prose off the reply.
+    _note(state, "framer", note)
+    state["reply"] = ""
     return state
 
 
@@ -1781,16 +2677,31 @@ def _followup(state: ResearchState) -> ResearchState:
         state["research_interest"] = label
         state["focus"] = label
     if focusing:
+        # Still a new Sense pass — never keep prior held cards / scores.
+        # (Keeping them contaminated the desk with stale 1.00 ranks from the last Ask.)
         state["loop_count"] = 0
         state["_bore_down"] = False
+        state["approved_hits"] = []
         state["tried_queries"] = []
         state["_nearby_queries"] = []
+        state["_pass_hits"] = []
+        state["_sense_pool"] = []
+        state["_unfollowed"] = []
+        state["decision_trail"] = []
+        state["_bear_down_queue"] = []
+        state["_bear_down_paths"] = 0
     else:
         state["loop_count"] = 0
         state["approved_hits"] = []
         state["tried_queries"] = []
         state["_bore_down"] = False
         state["_nearby_queries"] = []
+        state["_pass_hits"] = []
+        state["_sense_pool"] = []
+        state["_unfollowed"] = []
+        state["decision_trail"] = []
+        state["_bear_down_queue"] = []
+        state["_bear_down_paths"] = 0
     state["phase"] = "search"
     state["awaiting_user"] = False
     return state
@@ -1804,11 +2715,12 @@ def _run_until_wait(state: ResearchState) -> ResearchState:
 
 # Spinner copy is the live graph node, not a metaphor. Search has three entries
 # because that node is reused: first retrieve, after widen, after bear_down.
+# Intent / plain Sense scan have no chant — Ask is already on screen.
 _PREVIEW: dict[str, str] = {
-    "intent": "Parsing intent",
-    "search": "Sense retrieve",
-    "search_wide": "Sense, wider",
-    "search_hit": "Sense a hit",
+    "intent": "",
+    "search": "",
+    "search_wide": "Wider",
+    "search_hit": "Tightening",
     "language": "Language pass",
     "topic": "Signing lines",
     "echo": "Echo pass",
@@ -1823,15 +2735,100 @@ _PREVIEW: dict[str, str] = {
 }
 
 
+def _scope_label(state: ResearchState) -> str:
+    """Human label for the active works/sources filter."""
+    names: list[str] = []
+    for wid in state.get("works") or []:
+        work = literary_works.LITERARY_WORKS.get(str(wid)) or {}
+        title = str(work.get("title") or "").strip()
+        if title:
+            names.append(title)
+        else:
+            names.append(str(wid).replace("_", " "))
+    for sid in state.get("sources") or []:
+        title = literary_works.SOURCE_TITLES.get(str(sid)) or str(sid).replace("_", " ").title()
+        if title and title not in names:
+            names.append(title)
+    if not names:
+        return ""
+    if len(names) <= 3:
+        return _join_names(names)
+    return f"{_join_names(names[:3])} (+{len(names) - 3})"
+
+
+def _latest_specialist_note(state: ResearchState) -> str:
+    for msg in reversed(list(state.get("messages") or [])):
+        if msg.get("role") != "assistant":
+            continue
+        agent = str(msg.get("agent") or "")
+        if agent in {"archivist", "language", "topic", "echo", "validator"}:
+            text = str(msg.get("text") or "").strip()
+            if text:
+                return text
+    return str(state.get("qualitative") or "").strip()
+
+
+def _motive_for(node: str, state: ResearchState) -> str:
+    """Why this step is running — prioritization / expectation for the UI."""
+    name = (node or "").lstrip("_") or str(state.get("phase") or "")
+    q = str(state.get("sense_query") or "").strip()
+    interest = str(state.get("research_interest") or "").strip()
+    scope = _scope_label(state)
+    approved_n = len(state.get("approved_hits") or [])
+    loops = int(state.get("loop_count") or 0)
+    if name == "intent":
+        return "Classify whether this is a research Ask or a direct question."
+    if name == "search":
+        if state.get("_bore_down"):
+            return f"Re-Sense a strong hit line to tighten the match{f' within {scope}' if scope else ''}."
+        if loops > 0:
+            return (
+                f"Widen with unused neighbor {q!r} "
+                f"(loop {loops}; keep reader scope{f' — {scope}' if scope else ''})."
+            )
+        return (
+            f"Retrieve lines for {q or interest or 'the Ask'!r}"
+            f"{f' limited to {scope}' if scope else ''}."
+        )
+    if name == "language":
+        return "Drop illegible / non-verse noise before topical sign-off."
+    if name == "topic":
+        return "Sign lines that still look on-motif after the language pass."
+    if name == "echo":
+        return "Tag distinctive lines as Sound seeds."
+    if name == "reassess":
+        return f"Judge whether {approved_n} approved line(s) are enough, or widen / bear down."
+    if name == "widen":
+        nxt = str(state.get("_next_query") or q or "").strip()
+        return f"Try unused neighbor query {nxt!r} without leaving the selected works."
+    if name == "bear_down":
+        return f"One more Sense pass on a promising line{f' in {scope}' if scope else ''}."
+    if name in {"need_focus", "narrow"}:
+        return "Ask the reader for a tighter motif; results are scattershot."
+    if name in {"brief", "guide"}:
+        return "Package the approved list for the reader."
+    if name == "followup":
+        return "Incorporate the reader's reply into the next Sense pass."
+    return ""
+
+
 def _preview_for(node: str, state: ResearchState) -> str:
     name = (node or "").lstrip("_")
     if name == "search":
         if state.get("_bore_down"):
-            return _PREVIEW["search_hit"]
-        if int(state.get("loop_count") or 0) > 0:
-            return _PREVIEW["search_wide"]
-        return _PREVIEW["search"]
-    return _PREVIEW.get(name) or _PREVIEW.get(str(state.get("phase") or ""), "Working")
+            base = _PREVIEW["search_hit"]
+        elif int(state.get("loop_count") or 0) > 0:
+            base = _PREVIEW["search_wide"]
+        else:
+            base = _PREVIEW["search"]
+    else:
+        base = _PREVIEW.get(name) or _PREVIEW.get(str(state.get("phase") or ""), "Working")
+    q = str(state.get("sense_query") or "").strip()
+    if name == "search" and q:
+        short = q if len(q) <= 42 else q[:39] + "…"
+        # Prefer the motif itself over "Sense retrieve: …" theatre.
+        return f"{base}: {short!r}" if base else short
+    return base
 
 
 def _preview_bank(node: str, state: ResearchState) -> tuple[str, ...]:
@@ -1843,6 +2840,162 @@ def _stamp_preview(state: ResearchState, node: str) -> ResearchState:
         return state
     state["preview"] = _preview_for(node, state)
     return state
+
+
+def _aside_pool(st: dict[str, Any]) -> list[dict[str, Any]]:
+    """True drops only (reassess stamped). Never the mid-search scoring pool."""
+    return list(st.get("_unfollowed") or [])
+
+
+def _under_consideration(st: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Sense neighbors scored this pass that are not on the shortlist yet.
+    These are *not* Not-Followed — they are still in flight until reassess.
+    """
+    phase = str(st.get("phase") or "")
+    if phase not in {"search", "language", "topic", "echo", "widen", "bear_down"}:
+        return []
+    shortlist = list(st.get("_pass_hits") or st.get("hits") or [])
+    held = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
+    skip_keys = {_hit_key(h) for h in shortlist + held}
+    skip_fps = {
+        _text_fingerprint(h)
+        for h in shortlist + held
+        if _text_fingerprint(h)
+    }
+    out: list[dict[str, Any]] = []
+    for h in st.get("_sense_pool") or []:
+        if _hit_key(h) in skip_keys:
+            continue
+        fp = _text_fingerprint(h)
+        if fp and fp in skip_fps:
+            continue
+        tagged = dict(h)
+        tagged.setdefault("aside_reason", "scoring")
+        tagged["followed"] = False
+        out.append(tagged)
+    return out
+
+
+def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
+    """Live cutoffs + held fitness — not gold Precision (no Ask labels)."""
+    relation = (st.get("relation") or "similar").lower()
+    floor = _sense_floor(st) if relation == "similar" else None
+    on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
+    held = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
+    if not held:
+        held = list(st.get("_pass_hits") or st.get("hits") or [])
+    sims = [float(h.get("similarity") or 0) for h in held]
+    mean = sum(sims) / len(sims) if sims else 0.0
+    best = max(sims) if sims else 0.0
+    above_floor = (
+        sum(1 for s in sims if floor is None or s >= floor) if sims else 0
+    )
+    return {
+        "floor": round(floor, 3) if floor is not None else None,
+        "on_target": on_target,
+        "claim_sim": RESEARCH_MIN_SIM,
+        "mean_sim": round(mean, 3),
+        "best_sim": round(best, 3),
+        "held_n": len(held),
+        "above_floor_n": above_floor,
+        # Fraction of held ≥ floor — a coverage proxy, not Precision@k.
+        "above_floor_share": round(above_floor / len(sims), 3) if sims else None,
+    }
+
+
+def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, Any]:
+    """Rich progress payload for SSE (preview + semantic observability)."""
+    phase = str(st.get("phase") or fallback_phase or "")
+    preview = str(st.get("preview") or _preview_for(phase, st) or "").strip()
+    approved = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
+    pass_hits = list(st.get("_pass_hits") or st.get("hits") or [])
+    asides = _aside_pool(st)
+    scoring = _under_consideration(st)
+    looking_pool = pass_hits or approved or scoring
+    # Newest first for the ticker — true drops only in glances.
+    glance_src = list(reversed(asides[-32:])) if asides else []
+    scoring_src = list(reversed(scoring[-24:])) if scoring else []
+    held_src = approved or pass_hits
+    return {
+        "type": "status",
+        "preview": preview,
+        "phase": phase,
+        "loop": int(st.get("loop_count") or 0),
+        "sense_query": str(st.get("sense_query") or ""),
+        "research_interest": str(st.get("research_interest") or ""),
+        "motive": _motive_for(phase, st),  # type: ignore[arg-type]
+        "scope": _scope_label(st),  # type: ignore[arg-type]
+        "sources": list(st.get("sources") or []),
+        "works": list(st.get("works") or []),
+        "approved_n": len(approved),
+        "pass_n": len(pass_hits),
+        "unfollowed_n": len(asides),
+        "scoring_n": len(scoring),
+        "note": _latest_specialist_note(st),  # type: ignore[arg-type]
+        "tried_queries": list(st.get("tried_queries") or [])[-8:],
+        "looking_at": _work_breakdown(looking_pool),
+        "glances": _glance_lines(glance_src, limit=24, followed=False, stage="aside"),
+        "scoring": _glance_lines(scoring_src, limit=16, followed=False, stage="scoring"),
+        "held_preview": _glance_lines(held_src, limit=8, followed=True, stage="held"),
+        "retrieval": _retrieval_snapshot(st),
+        "decision_trail": list(st.get("decision_trail") or []),
+    }
+
+
+def _work_breakdown(hits: list[dict[str, Any]], *, limit: int = 8) -> list[dict[str, Any]]:
+    counts: dict[str, int] = {}
+    for h in hits:
+        title = str(h.get("work_title") or "").strip() or _work_label(h) or "Untitled"
+        counts[title] = counts.get(title, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [{"title": t, "n": n} for t, n in ranked]
+
+
+def _glance_lines(
+    hits: list[dict[str, Any]],
+    *,
+    limit: int = 6,
+    followed: bool | None = None,
+    stage: str | None = None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for h in hits:
+        line = _first_line(h)
+        if not line:
+            continue
+        key = line.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        reason = str(h.get("aside_reason") or "").strip() or None
+        if not reason and stage == "aside":
+            if h.get("legible") is False:
+                reason = "illegible"
+            elif h.get("valid") is False:
+                reason = "unsigned"
+            else:
+                reason = "not_held"
+        row: dict[str, Any] = {
+            "text": line,
+            "work": str(h.get("work_title") or "").strip() or _work_label(h) or "",
+            "similarity": round(float(h.get("similarity") or 0), 3),
+            "table": h.get("table"),
+            "id": h.get("id"),
+        }
+        if followed is not None:
+            row["followed"] = followed
+        elif "followed" in h:
+            row["followed"] = bool(h.get("followed"))
+        if stage:
+            row["stage"] = stage
+        if reason:
+            row["reason"] = reason
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def new_state(payload: dict[str, Any]) -> ResearchState:
@@ -1870,6 +3023,9 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         sound_hits=[],
         hits=[],
         approved_hits=[],
+        _pass_hits=[],
+        _sense_pool=[],
+        _unfollowed=[],
         stats={},
         qualitative="",
         verdict="",
@@ -1881,7 +3037,10 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         loop_count=0,
         tried_queries=[],
         target_n=int(payload.get("limit") or TARGET_HITS),
+        decision_trail=[],
         _bore_down=False,
+        _bear_down_queue=[],
+        _bear_down_paths=0,
         preview="",
         _preview_i=0,
     )
@@ -1923,7 +3082,12 @@ def _prepare_turn(thread_id: Optional[str], payload: dict[str, Any]) -> tuple[st
 
 
 def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
-    hits = [h for h in (state.get("approved_hits") or state.get("hits") or []) if h.get("approved")]
+    relation = (state.get("relation") or "similar").lower()
+    hits = _rank_hits_by_sense(
+        [h for h in (state.get("approved_hits") or state.get("hits") or []) if h.get("approved")],
+        relation=relation,
+    )
+    asides = _aside_pool(state)
     return {
         "thread_id": tid,
         "phase": state.get("phase") or "",
@@ -1943,9 +3107,18 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
             "question_focus": "",
         },
         "citations": hits,
+        # Paths Sense opened but did not hold — why the reader should scan the desk.
+        "unfollowed": _glance_lines(asides, limit=24, followed=False, stage="aside"),
         "sense_query": state.get("sense_query") or "",
         "sound_query": state.get("sound_query") or "",
+        "relation": relation,
         "messages": state.get("messages") or [],
+        "tried_queries": list(state.get("tried_queries") or []),
+        "loop_count": int(state.get("loop_count") or 0),
+        "decision_trail": list(state.get("decision_trail") or []),
+        "retrieval": _retrieval_snapshot(state),
+        # Works that contributed asides (or held, if nothing was dropped) — survives after SSE ends.
+        "looking_at": _work_breakdown(asides or hits),
     }
 
 
@@ -1958,37 +3131,84 @@ def step_research(thread_id: Optional[str], payload: dict[str, Any]) -> dict[str
 
 
 def iter_research(thread_id: Optional[str], payload: dict[str, Any]):
-    """Yield preview events, then a final snapshot (`type=done`)."""
+    """Yield status/preview/partial events, then a final snapshot (`type=done`)."""
     tid, state = _prepare_turn(thread_id, payload)
     last: dict[str, Any] = dict(state)
-    seen = ""
+    seen_key = ""
+    seen_approved = 0
+    tick = 0
 
-    def emit(st: dict[str, Any], fallback_phase: str = ""):
-        nonlocal seen
-        phase = str(st.get("phase") or fallback_phase or "")
-        preview = str(st.get("preview") or _preview_for(phase, st) or "").strip()
-        if not preview or preview == seen:
+    def emit_status(st: dict[str, Any], fallback_phase: str = "", *, force: bool = False):
+        nonlocal seen_key, tick
+        ev = _status_event(st, fallback_phase=fallback_phase)
+        preview = str(ev.get("preview") or "").strip()
+        looking = ev.get("looking_at") or []
+        glance0 = (ev.get("glances") or [{}])[0].get("text") if ev.get("glances") else ""
+        tick += 1
+        # Include tick when force (custom mid-search heartbeats) so each batch lands.
+        key = "|".join(
+            [
+                preview,
+                str(ev.get("phase") or ""),
+                str(ev.get("approved_n") or 0),
+                str(ev.get("pass_n") or 0),
+                str(ev.get("unfollowed_n") or 0),
+                str(ev.get("scoring_n") or 0),
+                str((ev.get("retrieval") or {}).get("mean_sim") or ""),
+                str(ev.get("sense_query") or ""),
+                str(ev.get("note") or ""),
+                ",".join(f"{w.get('title')}:{w.get('n')}" for w in looking[:5]),
+                str(glance0 or ""),
+                str(st.get("_progress_step") or ""),
+                str(tick) if force else "",
+            ]
+        )
+        if not preview or (not force and key == seen_key):
             return None
-        seen = preview
-        return {
-            "type": "preview",
-            "preview": preview,
-            "phase": phase,
-            "loop": st.get("loop_count") or 0,
-        }
+        seen_key = key
+        return {**ev, "type": "preview", "step": st.get("_progress_step") or tick}
 
-    opener = emit(
+    opener = emit_status(
         {**last, "preview": _preview_for("intent", last), "phase": last.get("phase") or "intent"},
         "intent",
+        force=True,
     )
     if opener:
         yield opener
-    for values in _compiled_graph().stream(dict(state), {"recursion_limit": 48}, stream_mode="values"):
-        last = values if values else last
+
+    stream = _compiled_graph().stream(
+        dict(state),
+        {"recursion_limit": 48},
+        stream_mode=["values", "custom"],
+    )
+    for item in stream:
+        if isinstance(item, tuple) and len(item) == 2:
+            mode, chunk = item
+        else:
+            mode, chunk = "values", item
+        if mode == "custom":
+            if isinstance(chunk, dict) and chunk.get("preview"):
+                # Mid-node heartbeats from get_stream_writer (search batches).
+                yield {**chunk, "type": chunk.get("type") or "preview"}
+            continue
+        last = chunk if chunk else last
         _threads[tid] = last  # type: ignore[assignment]
-        ev = emit(last)  # type: ignore[arg-type]
+        ev = emit_status(last)  # type: ignore[arg-type]
         if ev:
             yield ev
+        approved = _rank_hits_by_sense(
+            [h for h in (last.get("approved_hits") or []) if h.get("approved")],
+            relation=(last.get("relation") or "similar").lower(),
+        )
+        if len(approved) > seen_approved:
+            seen_approved = len(approved)
+            status = _status_event(last)  # type: ignore[arg-type]
+            yield {
+                **status,
+                "type": "partial",
+                "citations": approved,
+                "approved_n": seen_approved,
+            }
         if last.get("awaiting_user"):
             break
     _threads[tid] = last  # type: ignore[assignment]
@@ -2122,6 +3342,45 @@ def build_langgraph():
     return g.compile()
 
 
+def suggest_motifs_from_glances(
+    *,
+    ask: str = "",
+    glances: list[str] | None = None,
+    limit: int = 4,
+) -> dict[str, Any]:
+    """
+    Ollama as a no-pollution HUD helper only.
+
+    Input: Ask + Not-followed glance lines currently flitting past.
+    Output: short motif chips the reader may click into Ask.
+    Never writes to JSONL, Postgres, or training pairs.
+    """
+    if not _ollama_ok():
+        return {"motifs": [], "ollama": False}
+    lines = [re.sub(r"\s+", " ", str(g or "")).strip() for g in (glances or [])]
+    lines = [g for g in lines if g][:10]
+    if not lines and not (ask or "").strip():
+        return {"motifs": [], "ollama": True}
+    blob = "\n".join(f"- {g}" for g in lines) or "(no glances yet)"
+    system = (
+        "You help a Scriblerus Club researcher. From nearby verse lines that were "
+        "retrieved but not followed, suggest short Sense motifs to try next. "
+        "JSON only: {\"motifs\":[\"...\", \"...\"]}. "
+        "Each motif is 2–5 words, Augustan-friendly, no quotes, no commentary."
+    )
+    user = f"Ask: {(ask or '').strip() or '(none)'}\nNot followed:\n{blob}"
+    raw = _chat(system, user, json_mode=True, timeout=20.0)
+    data = _parse_json(raw)
+    motifs: list[str] = []
+    for m in data.get("motifs") or []:
+        t = re.sub(r"\s+", " ", str(m or "")).strip().strip("\"'")
+        if 2 <= len(t.split()) <= 6 and t.lower() not in {x.lower() for x in motifs}:
+            motifs.append(t)
+        if len(motifs) >= max(1, min(limit, 6)):
+            break
+    return {"motifs": motifs, "ollama": True}
+
+
 def status() -> dict[str, Any]:
     return {
         "ollama": _ollama_ok(),
@@ -2130,4 +3389,5 @@ def status() -> dict[str, Any]:
         "search_backend": "postgres-minilm (sound on demand)",
         "survey": [],
         "langsmith": os.environ.get("LANGCHAIN_TRACING_V2", "false").lower() == "true",
+        "training": "training/pipeline.py — JSONL → pairs; Ollama motifs are HUD-only",
     }

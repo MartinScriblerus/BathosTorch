@@ -1,0 +1,395 @@
+"""
+JSONL → training pipeline (local, free).
+
+==========================================================================
+STEP MAP — keep this order; each step is a separate script or UI action.
+==========================================================================
+
+0. CREATE DATASET  (UI: Train → Create Dataset → ScansionDesk)
+   Export human-reviewed prosody as JSONL (lines + links + figures).
+   Fields that matter for Sound:
+     - line.text, words[].syllables, contour, feet, meter
+     - phenomena (caesura, assonance, consonance, …)
+     - link records: rhyme / echo / assonance / consonance / enjambment
+   Sense pairs are NOT invented here. Sense training comes from Ask↔held
+   line logs later (or hand-curated motif↔line JSONL). Do not ask an LLM
+   to label this file — that contaminates gold prosody.
+
+1. ANNOTATE PHONES  (CLI)
+   python annotate_prosody.py corpus.jsonl corpus.annotated.jsonl
+   Adds computed_phonemes / oov_words. Never overwrites hand feet/phonemes.
+
+2. BUILD TRAINING PAIRS  (this module)
+   python -m training.pipeline build corpus.annotated.jsonl --out training/out/
+   Writes:
+     sound_pairs.jsonl   — positive/negative phonetic pairs from links
+     sense_pairs.jsonl   — empty stub unless you pass --sense-asks
+     axes.json           — semiotic-square axis definitions for the UI
+
+3. CALIBRATE SOUND  (UI: Train → Calibrate Sound; local)
+   Reweight rhyme / partial_phone / meter from labeled pairs → active_round.json.
+   Optional later: fit a tiny ranker on sound_pairs — still calibration, not MiniLM FT.
+   Sense Ask stays stock MiniLM unless you add human Ask↔line pairs offline.
+
+4. EXPOSE IN RESEARCH UI
+    Active round weights are read on Train smoke-tests. Research Explore sound
+    keeps the legacy poetic scorer unless the request passes sound_weights.
+   Manual sliders on Calibrate Sound can push a blend into active_round.
+
+5. OLLAMA (optional, zero pollution)
+   Used ONLY as a live HUD on Not-followed glances: suggest motifs to try.
+   Suggestions never write into JSONL, pairs, or Postgres labels.
+
+Optional later — audio ML as a *soft* Sound layer:
+   Speech/ASR phone embeddings (e.g. from public spoken corpora) can sit
+   beside CMU + ScansionDesk gold. Treat as an opt-in axis
+   (`sound_audio_soft`), never as the primary label source — Augustan
+   scansion is symbolic; raw audio distributions are a different domain.
+
+==========================================================================
+Semiotic square (Greimas) as training axes — quantified, not mystical
+==========================================================================
+
+For a motif M (e.g. "Art"):
+  S1   similar      — lines near M          (relation=similar)
+  S2   contrary     — lines near opposite   (relation=opposite)
+  ~S1  contradictory — orthogonal / neither (relation=orthogonal)
+  ~S2  complementary — optional later
+
+Sound links supply a *second* square on the phonetic plane:
+  rhyme ≈ identity of ending phones
+  assonance / consonance ≈ partial phone identity
+  meter match ≈ rhythmic homology without phone identity
+
+Higher-dimensional correlation = combine Sense axis × Sound axis
+(e.g. contrary sense + identical rhyme) as a tunable research mode.
+
+Conceptual map of operators / pathfinding:
+  training/dual_space.py  — MiniLM × CMU composition policy (do not fuse early).
+
+==========================================================================
+TWO FINE-TUNE SPECIALTIES (separate heads / runs — do not joint-opt by default)
+==========================================================================
+
+  A. Prosody generalist — ScansionDesk sound_pairs; windows inside couplets.
+  B. Comparative matcher — author / oeuvre / *work* affinity & distance.
+
+     Comparative pairs may be cross-author (Pope↔Donne, Pope↔Milton,
+     Pope↔Addison) *or* intra-author work slices (Pope work A ≷ Pope work B,
+     e.g. Rape of the Lock vs Essay on Criticism). Same contrastive recipe:
+     graded likeness + hard negatives. Do not bake this into the prosody
+     generalist loss.
+
+Inference stays gated (researcher axes / named comparative mode). Product
+also keeps a *plain search* path: open site → type an Ask → browse hits
+without opening Train or Echo lens toggles.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Iterable
+
+
+# Axis ids shared by dual_space / research helper (Sense relations live on Ask).
+SEMIOTIC_AXES = [
+    {
+        "id": "s1_similar",
+        "label": "S1 · Similar",
+        "channel": "sense",
+        "relation": "similar",
+        "note": "Lines near the motif in MiniLM space.",
+    },
+    {
+        "id": "s2_contrary",
+        "label": "S2 · Contrary",
+        "channel": "sense",
+        "relation": "opposite",
+        "note": "Lines near the semiotic opposite of the motif.",
+    },
+    {
+        "id": "not_s1_orthogonal",
+        "label": "~S1 · Contradictory / orthogonal",
+        "channel": "sense",
+        "relation": "orthogonal",
+        "note": "Neither M nor ¬M — the square's fourth corner.",
+    },
+    {
+        "id": "sound_rhyme",
+        "label": "Sound · Rhyme / echo",
+        "channel": "sound",
+        "feature": "rhyme",
+        "note": "From ScansionDesk link records (rhyme, internal_rhyme, echo).",
+    },
+    {
+        "id": "sound_partial",
+        "label": "Sound · Assonance / consonance",
+        "channel": "sound",
+        "feature": "partial_phone",
+        "note": "Partial phone identity — not full rhyme.",
+    },
+    {
+        "id": "sound_meter",
+        "label": "Sound · Meter / stress homology",
+        "channel": "sound",
+        "feature": "meter",
+        "note": "Shared feet/contour without requiring phone match.",
+    },
+    {
+        "id": "sound_audio_soft",
+        "label": "Sound · Audio soft layer (optional)",
+        "channel": "sound",
+        "feature": "audio_embedding",
+        "note": (
+            "Supplementary only: phone/speech embeddings from audio ML corpora. "
+            "Never replace ScansionDesk gold; default off to avoid diluting verse labels."
+        ),
+    },
+]
+
+
+SOUND_LINK_TYPES_RHYME = {
+    "rhyme",
+    "internal_rhyme",
+    "echo",
+    "end_rhyme",
+    "slant_rhyme",
+}
+SOUND_LINK_TYPES_PARTIAL = {
+    "assonance",
+    "consonance",
+    "alliteration",
+}
+
+
+def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
+    with path.open(encoding="utf-8") as f:
+        for raw in f:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                yield json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+
+def _index_lines(records: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for r in records:
+        if r.get("record_type") != "line":
+            continue
+        lid = str(r.get("id") or "")
+        if lid:
+            out[lid] = r
+    return out
+
+
+def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Step 2a — Sound pairs from human link gold.
+
+    Positive: two lines joined by a sound link.
+    Hard negative: same poem, similar meter, no sound link (when available).
+    """
+    lines = _index_lines(records)
+    by_poem: dict[str, list[str]] = defaultdict(list)
+    for lid, row in lines.items():
+        by_poem[str(row.get("poem_id") or "untitled")].append(lid)
+
+    linked: set[tuple[str, str]] = set()
+    pairs: list[dict[str, Any]] = []
+
+    for r in records:
+        if r.get("record_type") != "link":
+            continue
+        spans = r.get("spans") or []
+        if len(spans) < 2:
+            continue
+        a = str((spans[0] or {}).get("line_id") or "")
+        b = str((spans[1] or {}).get("line_id") or "")
+        if not a or not b or a not in lines or b not in lines:
+            continue
+        key = tuple(sorted((a, b)))
+        linked.add(key)
+        ltype = str(r.get("type") or "").lower()
+        if ltype in SOUND_LINK_TYPES_RHYME:
+            feature = "rhyme"
+        elif ltype in SOUND_LINK_TYPES_PARTIAL:
+            feature = "partial_phone"
+        elif "enjamb" in ltype:
+            continue  # syntactic, not phonetic training
+        else:
+            feature = "rhyme"
+        pairs.append(
+            {
+                "pair_type": "positive",
+                "channel": "sound",
+                "feature": feature,
+                "link_type": ltype,
+                "a": {"id": a, "text": lines[a].get("text"), "meter": lines[a].get("meter")},
+                "b": {"id": b, "text": lines[b].get("text"), "meter": lines[b].get("meter")},
+                "axis": "sound_rhyme" if feature == "rhyme" else "sound_partial",
+            }
+        )
+
+    # Hard negatives: same poem, not linked, prefer matching meter.
+    for poem_id, ids in by_poem.items():
+        for i, a in enumerate(ids):
+            for b in ids[i + 1 : i + 4]:
+                key = tuple(sorted((a, b)))
+                if key in linked:
+                    continue
+                ma = str(lines[a].get("meter") or "")
+                mb = str(lines[b].get("meter") or "")
+                pairs.append(
+                    {
+                        "pair_type": "hard_negative",
+                        "channel": "sound",
+                        "feature": "meter" if ma and ma == mb else "unrelated",
+                        "poem_id": poem_id,
+                        "a": {"id": a, "text": lines[a].get("text"), "meter": ma},
+                        "b": {"id": b, "text": lines[b].get("text"), "meter": mb},
+                        "axis": "sound_meter",
+                    }
+                )
+    return pairs
+
+
+def build_sense_pairs_from_asks(path: Path | None) -> list[dict[str, Any]]:
+    """
+    Step 2b — Sense pairs from Ask logs (optional).
+
+    Expected JSONL rows:
+      {"motif": "...", "line_text": "...", "relation": "similar"|"opposite"|"orthogonal",
+       "corpus": "primary"|"external", "work": "...", "author": "..."}
+    Do NOT generate these with Ollama. Human Ask sessions or hand curation only.
+    """
+    if not path or not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for r in _iter_jsonl(path):
+        motif = str(r.get("motif") or r.get("ask") or "").strip()
+        line = str(r.get("line_text") or r.get("text") or "").strip()
+        relation = str(r.get("relation") or "similar").lower()
+        if not motif or not line:
+            continue
+        axis = {
+            "similar": "s1_similar",
+            "opposite": "s2_contrary",
+            "orthogonal": "not_s1_orthogonal",
+        }.get(relation, "s1_similar")
+        pair_type = str(r.get("pair_type") or "positive").lower()
+        if pair_type not in {"positive", "negative"}:
+            pair_type = "positive"
+        out.append(
+            {
+                "pair_type": pair_type,
+                "channel": "sense",
+                "relation": relation,
+                "axis": axis,
+                "motif": motif,
+                "line_text": line,
+                "work": r.get("work") or r.get("work_title"),
+                "author": r.get("author"),
+                "corpus": str(r.get("corpus") or "primary").strip() or "primary",
+                "table": r.get("table"),
+                "id": r.get("id"),
+            }
+        )
+    return out
+
+
+def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def run_build(corpus: Path, out_dir: Path, sense_asks: Path | None = None) -> dict[str, Any]:
+    """CLI Step 2 — materialize pair files + axis catalog."""
+    records = list(_iter_jsonl(corpus))
+    sound = build_sound_pairs(records)
+    sense = build_sense_pairs_from_asks(sense_asks)
+    # Also pull Sense stubs embedded in ScansionDesk exports (record_type=sense_pair).
+    for r in records:
+        if str(r.get("record_type") or "") != "sense_pair":
+            continue
+        motif = str(r.get("motif") or r.get("ask") or "").strip()
+        line = str(r.get("line_text") or r.get("text") or "").strip()
+        if not motif or not line:
+            continue
+        relation = str(r.get("relation") or "similar").lower()
+        sense.append(
+            {
+                "pair_type": str(r.get("pair_type") or "positive"),
+                "channel": "sense",
+                "relation": relation,
+                "axis": {
+                    "similar": "s1_similar",
+                    "opposite": "s2_contrary",
+                    "orthogonal": "not_s1_orthogonal",
+                }.get(relation, "s1_similar"),
+                "motif": motif,
+                "line_text": line,
+                "work": r.get("work") or r.get("poem_id"),
+                "author": r.get("author"),
+                "corpus": str(r.get("corpus") or "external").strip() or "external",
+                "table": r.get("table"),
+                "id": r.get("id") or r.get("line_id"),
+            }
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_jsonl(out_dir / "sound_pairs.jsonl", sound)
+    write_jsonl(out_dir / "sense_pairs.jsonl", sense)
+    axes_path = out_dir / "axes.json"
+    axes_path.write_text(json.dumps(SEMIOTIC_AXES, indent=2), encoding="utf-8")
+    summary = {
+        "corpus": str(corpus),
+        "lines": sum(1 for r in records if r.get("record_type") == "line"),
+        "links": sum(1 for r in records if r.get("record_type") == "link"),
+        "sound_pairs": len(sound),
+        "sense_pairs": len(sense),
+        "out": str(out_dir),
+        "next": (
+            "Calibrate Sound weights on sound_pairs.jsonl, or fine-tune MiniLM "
+            "only if sense_pairs.jsonl is non-empty and human-curated."
+        ),
+    }
+    (out_dir / "build_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="ScriblerBot JSONL → training pairs")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("build", help="Step 2: build sound/sense pair JSONL + axes.json")
+    b.add_argument("corpus", type=Path, help="ScansionDesk export (.jsonl), ideally after annotate_prosody.py")
+    b.add_argument("--out", type=Path, default=Path("training/out"))
+    b.add_argument(
+        "--sense-asks",
+        type=Path,
+        default=None,
+        help="Optional human Ask↔line JSONL (never LLM-labeled)",
+    )
+
+    s = sub.add_parser("axes", help="Print semiotic / sound axis catalog as JSON")
+
+    args = p.parse_args(argv)
+    if args.cmd == "axes":
+        print(json.dumps(SEMIOTIC_AXES, indent=2))
+        return 0
+    if args.cmd == "build":
+        summary = run_build(args.corpus, args.out, args.sense_asks)
+        print(json.dumps(summary, indent=2))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

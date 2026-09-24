@@ -1,0 +1,378 @@
+"use client";
+
+import { useMemo } from "react";
+import { Group } from "@visx/group";
+import { Bar } from "@visx/shape";
+import { scaleBand, scaleLinear } from "@visx/scale";
+import { AxisBottom, AxisLeft } from "@visx/axis";
+import type { SearchGlance, SearchHit } from "../constants";
+import ChartFrame from "./ChartFrame";
+
+const ink = "#e8ecf4";
+const brass = "#d4af6e";
+const teal = "#3d9b8f";
+const amber = "#c4a574";
+const mute = "rgba(232,236,244,0.45)";
+
+function workLabel(hit: SearchHit | SearchGlance): string {
+    if ("work_title" in hit && hit.work_title) return String(hit.work_title);
+    if ("work" in hit && hit.work) return String(hit.work);
+    return "Untitled";
+}
+
+function WorksBars({
+    width,
+    height,
+    rows,
+}: {
+    width: number;
+    height: number;
+    /** id = full unique title; label = short axis tick (may collide if used as key). */
+    rows: { id: string; label: string; n: number }[];
+}) {
+    const margin = { top: 8, right: 12, bottom: 36, left: 100 };
+    const xMax = Math.max(0, width - margin.left - margin.right);
+    const yMax = Math.max(0, height - margin.top - margin.bottom);
+    const y = scaleBand({
+        domain: rows.map((r) => r.id),
+        range: [0, yMax],
+        padding: 0.28,
+    });
+    const x = scaleLinear({
+        domain: [0, Math.max(1, ...rows.map((r) => r.n))],
+        range: [0, xMax],
+        nice: true,
+    });
+    const labelOf = Object.fromEntries(rows.map((r) => [r.id, r.label]));
+
+    return (
+        <svg width={width} height={height} role="img" aria-label="Matched works">
+            <Group left={margin.left} top={margin.top}>
+                {rows.map((r) => (
+                    <Group key={r.id}>
+                        <Bar
+                            x={0}
+                            y={y(r.id)}
+                            width={x(r.n)}
+                            height={y.bandwidth()}
+                            fill={teal}
+                            fillOpacity={0.85}
+                        />
+                        <text
+                            x={x(r.n) + 6}
+                            y={(y(r.id) || 0) + y.bandwidth() / 2}
+                            dy="0.35em"
+                            fill={ink}
+                            fontSize={10}
+                            fontFamily="var(--font-inter), system-ui, sans-serif"
+                            opacity={0.75}
+                        >
+                            {r.n}
+                        </text>
+                    </Group>
+                ))}
+                <AxisLeft
+                    scale={y}
+                    stroke={mute}
+                    tickStroke={mute}
+                    tickFormat={(id) => labelOf[String(id)] || String(id)}
+                    tickLabelProps={() => ({
+                        fill: mute,
+                        fontSize: 10,
+                        textAnchor: "end" as const,
+                        dx: -4,
+                        dy: 3,
+                        fontFamily: "var(--font-inter), system-ui, sans-serif",
+                    })}
+                />
+                <AxisBottom
+                    top={yMax}
+                    scale={x}
+                    numTicks={4}
+                    stroke={mute}
+                    tickStroke={mute}
+                    tickLabelProps={() => ({
+                        fill: mute,
+                        fontSize: 10,
+                        textAnchor: "middle" as const,
+                        dy: 4,
+                        fontFamily: "var(--font-inter), system-ui, sans-serif",
+                    })}
+                    label="Matches from each work (count)"
+                    labelOffset={28}
+                    labelProps={{
+                        fill: mute,
+                        fontSize: 11,
+                        textAnchor: "middle",
+                        fontFamily: "var(--font-inter), system-ui, sans-serif",
+                    }}
+                />
+            </Group>
+        </svg>
+    );
+}
+
+function SenseHist({
+    width,
+    height,
+    bins,
+}: {
+    width: number;
+    height: number;
+    bins: { label: string; n: number }[];
+}) {
+    const margin = { top: 8, right: 12, bottom: 40, left: 40 };
+    const xMax = Math.max(0, width - margin.left - margin.right);
+    const yMax = Math.max(0, height - margin.top - margin.bottom);
+    const x = scaleBand({
+        domain: bins.map((b) => b.label),
+        range: [0, xMax],
+        padding: 0.2,
+    });
+    const y = scaleLinear({
+        domain: [0, Math.max(1, ...bins.map((b) => b.n))],
+        range: [yMax, 0],
+        nice: true,
+    });
+
+    return (
+        <svg width={width} height={height} role="img" aria-label="Sense similarity histogram">
+            <Group left={margin.left} top={margin.top}>
+                {bins.map((b) => (
+                    <Bar
+                        key={b.label}
+                        x={x(b.label)}
+                        y={y(b.n)}
+                        width={x.bandwidth()}
+                        height={yMax - y(b.n)}
+                        fill={brass}
+                        fillOpacity={0.9}
+                    />
+                ))}
+                <AxisLeft
+                    scale={y}
+                    numTicks={4}
+                    stroke={mute}
+                    tickStroke={mute}
+                    tickLabelProps={() => ({
+                        fill: mute,
+                        fontSize: 10,
+                        textAnchor: "end" as const,
+                        dx: -4,
+                        dy: 3,
+                        fontFamily: "var(--font-inter), system-ui, sans-serif",
+                    })}
+                />
+                <AxisBottom
+                    top={yMax}
+                    scale={x}
+                    stroke={mute}
+                    tickStroke={mute}
+                    tickLabelProps={() => ({
+                        fill: mute,
+                        fontSize: 9,
+                        textAnchor: "middle" as const,
+                        dy: 4,
+                        fontFamily: "var(--font-inter), system-ui, sans-serif",
+                    })}
+                    label="How close to your Ask"
+                    labelOffset={28}
+                    labelProps={{
+                        fill: mute,
+                        fontSize: 11,
+                        textAnchor: "middle",
+                        fontFamily: "var(--font-inter), system-ui, sans-serif",
+                    }}
+                />
+            </Group>
+        </svg>
+    );
+}
+
+function FollowedSplit({
+    width,
+    height,
+    held,
+    aside,
+}: {
+    width: number;
+    height: number;
+    held: number;
+    aside: number;
+}) {
+    const margin = { top: 12, right: 16, bottom: 36, left: 16 };
+    const innerW = Math.max(0, width - margin.left - margin.right);
+    const barH = Math.max(18, height - margin.top - margin.bottom);
+    const total = Math.max(1, held + aside);
+    const heldW = (held / total) * innerW;
+    const asideW = (aside / total) * innerW;
+
+    return (
+        <svg width={width} height={height} role="img" aria-label="Matches versus not followed">
+            <Group left={margin.left} top={margin.top}>
+                <Bar x={0} y={0} width={heldW} height={barH} fill={teal} />
+                <Bar x={heldW} y={0} width={asideW} height={barH} fill={amber} fillOpacity={0.75} />
+                <text
+                    x={4}
+                    y={barH / 2}
+                    dy="0.35em"
+                    fill="#0c1220"
+                    fontSize={11}
+                    fontFamily="var(--font-inter), system-ui, sans-serif"
+                    fontWeight={600}
+                >
+                    matches {held}
+                </text>
+                {asideW > 48 ? (
+                    <text
+                        x={heldW + 4}
+                        y={barH / 2}
+                        dy="0.35em"
+                        fill="#0c1220"
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        aside {aside}
+                    </text>
+                ) : null}
+                <text
+                    x={innerW / 2}
+                    y={barH + 22}
+                    textAnchor="middle"
+                    fill={mute}
+                    fontSize={11}
+                    fontFamily="var(--font-inter), system-ui, sans-serif"
+                >
+                    This Ask · kept as Matches vs left in Not followed
+                </text>
+            </Group>
+        </svg>
+    );
+}
+
+export default function HeldAskCharts({
+    hits,
+    unfollowed = [],
+    query = "",
+    compact = false,
+}: {
+    hits: SearchHit[];
+    unfollowed?: SearchGlance[];
+    query?: string;
+    /** Desk inset: charts only, no essay copy. */
+    compact?: boolean;
+}) {
+    const works = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const h of hits) {
+            const w = workLabel(h);
+            counts.set(w, (counts.get(w) || 0) + 1);
+        }
+        return [...counts.entries()]
+            .map(([full, n]) => ({
+                id: full,
+                label: full.length > 22 ? `${full.slice(0, 20)}…` : full,
+                n,
+            }))
+            .sort((a, b) => b.n - a.n)
+            .slice(0, 8);
+    }, [hits]);
+
+    const bins = useMemo(() => {
+        const edges = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01];
+        const labels = [".2–.3", ".3–.4", ".4–.5", ".5–.6", ".6–.7", ".7–.8", ".8+"];
+        const counts = labels.map((label) => ({ label, n: 0 }));
+        for (const h of hits) {
+            const s = Number(h.similarity) || 0;
+            for (let i = 0; i < edges.length - 1; i++) {
+                if (s >= edges[i] && s < edges[i + 1]) {
+                    counts[i].n += 1;
+                    break;
+                }
+            }
+        }
+        return counts;
+    }, [hits]);
+
+    if (!hits.length) {
+        return (
+            <p className="lab-panel-body" style={{ margin: 0 }}>
+                No matches in this Ask yet. Run Search on the Research desk — this figure
+                fills from Sense scores and works in the current result set.
+            </p>
+        );
+    }
+
+    if (compact) {
+        return (
+            <div className="ask-desk-charts">
+                <p className="research-ui-label" style={{ marginBottom: "0.25rem" }}>
+                    Kept vs left aside
+                </p>
+                <p
+                    className="research-aside-hint"
+                    style={{ margin: "0 0 0.35rem", fontSize: "0.68rem", opacity: 0.7 }}
+                >
+                    Left bar: lines on Matches. Right bar: scored but put in Not followed.
+                    Histogram: how close each Match is to your Ask (higher = nearer).
+                </p>
+                <div className="ask-desk-charts-grid">
+                    <ChartFrame height={100}>
+                        {({ width, height }) => (
+                            <FollowedSplit
+                                width={width}
+                                height={height}
+                                held={hits.length}
+                                aside={unfollowed.length}
+                            />
+                        )}
+                    </ChartFrame>
+                    <ChartFrame height={100}>
+                        {({ width, height }) => <SenseHist width={width} height={height} bins={bins} />}
+                    </ChartFrame>
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className="space-y-3">
+            <p className="lab-panel-body" style={{ marginBottom: 0 }}>
+                {hits.length} match{hits.length === 1 ? "" : "es"}
+                {unfollowed.length ? ` · ${unfollowed.length} glanced at and left aside` : ""}
+                {query ? ` · Ask “${query}”` : ""}
+            </p>
+            <p className="lab-panel-body" style={{ marginTop: 0, opacity: 0.7, fontSize: "0.78rem" }}>
+                Left: how many lines stayed on Matches vs went to Not followed. Right: how close
+                each Match is to your Ask. Below: how many Matches came from each work (bar length
+                = count of lines, not a quality score).
+            </p>
+            <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                <ChartFrame height={160}>
+                    {({ width, height }) => (
+                        <FollowedSplit
+                            width={width}
+                            height={height}
+                            held={hits.length}
+                            aside={unfollowed.length}
+                        />
+                    )}
+                </ChartFrame>
+                <ChartFrame height={160}>
+                    {({ width, height }) => <SenseHist width={width} height={height} bins={bins} />}
+                </ChartFrame>
+            </div>
+            {works.length > 0 ? (
+                <>
+                    <p className="lab-kicker" style={{ marginBottom: "0.35rem" }}>
+                        Matches from each work
+                    </p>
+                    <ChartFrame height={Math.min(260, 40 + works.length * 28)}>
+                        {({ width, height }) => <WorksBars width={width} height={height} rows={works} />}
+                    </ChartFrame>
+                </>
+            ) : null}
+        </div>
+    );
+}
