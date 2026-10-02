@@ -8,8 +8,8 @@ import { COUPLET_PRESSURE } from "./data";
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const brass = "#d4af6e";
-const teal = "#3d9b8f";
+const brass = "#233b74";
+const teal = "#1EB0B9";
 const mute = "rgba(232,236,244,0.45)";
 
 function Chart({ width, height }: { width: number; height: number }) {
@@ -35,7 +35,7 @@ function Chart({ width, height }: { width: number; height: number }) {
                         x2={x(t)}
                         y1={0}
                         y2={yMax}
-                        stroke="rgba(212,175,110,0.12)"
+                        stroke="rgba(30,176,185,0.12)"
                     />
                 ))}
                 {data.map((d) => {

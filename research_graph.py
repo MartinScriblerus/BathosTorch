@@ -82,6 +82,8 @@ class ResearchState(TypedDict, total=False):
     target_n: int
     tried_queries: list[str]
     emphasize: list[str]
+    # Explicit period Sense candidates when the Ask has no archive claim.
+    sense_forks: list[str]
     # Inspectable fork points: widen / bear_down / need_focus / brief
     decision_trail: list[dict[str, Any]]
     _user_logged: bool
@@ -360,6 +362,28 @@ _MOTIF_SYNONYMS: dict[str, tuple[str, ...]] = {
     ),
     "skeptical": ("sceptical", "skepticism", "scepticism", "doubt", "sceptic", "skeptic"),
     "sceptical": ("skeptical", "skepticism", "scepticism", "doubt", "sceptic", "skeptic"),
+    # Modern vulgar → period/archive surfaces (the word “fart” barely appears;
+    # MiniLM otherwise drifts to farthing / farce / fat).
+    "fart": (
+        "ordure",
+        "dung",
+        "stink",
+        "noisome",
+        "Fleet-ditch",
+        "urine",
+        "fundament",
+        "farts",
+    ),
+    "farts": (
+        "ordure",
+        "dung",
+        "stink",
+        "noisome",
+        "Fleet-ditch",
+        "urine",
+        "fundament",
+        "fart",
+    ),
 }
 
 # Single-token widen bait that too easily becomes a keyword dump in this corpus.
@@ -385,6 +409,52 @@ def _motif_synonym_queries(query: str) -> list[str]:
             seen.add(low)
             out.append(syn)
     return out
+
+
+_PERIOD_FORK_PROMPT = (
+    "You suggest Sense search motifs for an 18th-century Scriblerus Club archive "
+    "(Pope, Swift, Gay, Arbuthnot). The reader's Ask has no close archive match. "
+    "Return 2–4 short period words or phrases they might Sense instead — "
+    "concrete period nouns (automaton, machine, clock-work, dulness, vanity…). "
+    "No modern words. No commentary. JSON only: {\"forks\":[\"...\"]}"
+)
+
+
+def _llm_period_forks(ask: str) -> list[str]:
+    """Optional Ollama period motifs when the hand map has nothing for this Ask."""
+    q = _interest_label(ask).strip()
+    if not q or len(q) > 64:
+        return []
+    raw = _chat(_PERIOD_FORK_PROMPT, q, json_mode=True, timeout=20.0)
+    data = _parse_json(raw)
+    forks = data.get("forks") if isinstance(data, dict) else None
+    if not isinstance(forks, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    ask_l = q.lower()
+    for item in forks:
+        t = " ".join(str(item or "").split()).strip()
+        if not t or len(t) > 40:
+            continue
+        low = t.lower()
+        if low == ask_l or low in seen:
+            continue
+        if len(t.split()) > 4:
+            continue
+        seen.add(low)
+        out.append(t)
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _period_sense_forks(ask: str) -> list[str]:
+    """
+    Explicit period Sense candidates for the reader — not auto-widened, not a
+    per-Ask hard map. Ask Ollama for period motifs when the archive has no claim.
+    """
+    return _llm_period_forks(ask)
 
 
 _STOP_EMPHASIS = {
@@ -781,6 +851,15 @@ def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, An
     }
     if hit.get("display_unit"):
         item["display_unit"] = hit["display_unit"]
+    for key in (
+        "sound_to_ask",
+        "sound_role",
+        "sound_label",
+        "sound_bind",
+        "sound_bind_n",
+    ):
+        if hit.get(key) is not None:
+            item[key] = hit[key]
     return item
 
 
@@ -831,7 +910,117 @@ def _queries_from_vector_hits(hits: list[dict[str, Any]], original: str) -> list
 def _keep_sense(item: dict[str, Any], *, min_sim: float = 0.0) -> bool:
     if min_sim and float(item.get("similarity") or 0) < min_sim:
         return False
-    return scriblerus_search.is_searchable_sense_text(item.get("full_text") or item.get("text") or "")
+    text = item.get("full_text") or item.get("text") or ""
+    return scriblerus_search.is_searchable_sense_text(text)
+
+
+def _hit_claim_worthy(hit: dict[str, Any], *, floor: float = RESEARCH_MIN_SIM) -> bool:
+    """Exact lexical or at/above the claim bar — not mere collect-floor neighbors."""
+    if hit.get("exact_match"):
+        return True
+    return float(hit.get("similarity") or 0) >= floor
+
+
+def _has_sense_claim(hits: list[dict[str, Any]]) -> bool:
+    return any(_hit_claim_worthy(h) for h in hits)
+
+
+def _park_as_unfollowed(
+    state: ResearchState,
+    hits: list[dict[str, Any]],
+    *,
+    reason: str,
+) -> int:
+    """Send rows to Not followed without stamping them as Matches."""
+    if not hits:
+        return 0
+    prior = list(state.get("_unfollowed") or [])
+    seen = {_hit_key(h) for h in prior}
+    seen_fp = {_text_fingerprint(h) for h in prior if _text_fingerprint(h)}
+    for h in state.get("approved_hits") or []:
+        seen.add(_hit_key(h))
+        fp = _text_fingerprint(h)
+        if fp:
+            seen_fp.add(fp)
+    n = 0
+    for h in hits:
+        key = _hit_key(h)
+        fp = _text_fingerprint(h)
+        if key in seen or (fp and fp in seen_fp):
+            continue
+        seen.add(key)
+        if fp:
+            seen_fp.add(fp)
+        tagged = dict(h)
+        tagged["followed"] = False
+        tagged["aside_reason"] = reason
+        tagged.pop("approved", None)
+        prior.append(tagged)
+        n += 1
+    state["_unfollowed"] = prior[-40:]
+    return n
+
+
+def _relinquish_unclaimed_holds(state: ResearchState) -> int:
+    """Matches require a claim; collect-floor neighbors stay in Not followed."""
+    relation = (state.get("relation") or "similar").lower()
+    if relation != "similar":
+        return 0
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    if not approved:
+        return 0
+    keep = [h for h in approved if _hit_claim_worthy(h)]
+    drop = [h for h in approved if not _hit_claim_worthy(h)]
+    if not drop:
+        return 0
+    state["approved_hits"] = _rank_hits_by_sense(keep, relation=relation) if keep else []
+    return _park_as_unfollowed(state, drop, reason="below_claim")
+
+
+def _anchor_hits_to_ask(
+    hits: list[dict[str, Any]],
+    ask: str,
+    *,
+    probe_query: str = "",
+) -> None:
+    """
+    Re-score hits against the original Ask (research_interest).
+
+    Widen / bear-down retrieve with a *different* Sense query; their raw
+    cosine is to that probe, not the Ask. Ranking and elite-merge on probe
+    scores clobbers earlier Ask-relative holds and drops them without an aside.
+    """
+    ask_l = (ask or "").strip()
+    if not ask_l or not hits:
+        return
+    probe_l = (probe_query or "").strip()
+    if probe_l and probe_l.lower() == ask_l.lower():
+        return
+    texts = [
+        str(h.get("match_text") or h.get("text") or h.get("full_text") or "")[:480]
+        for h in hits
+    ]
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        model = scriblerus_search.load_model()
+        with torch.no_grad():
+            qv = model.encode([ask_l], convert_to_tensor=True)[0].detach().cpu()
+            tvs = model.encode(texts, convert_to_tensor=True).detach().cpu()
+        if tvs.ndim == 1:
+            tvs = tvs.unsqueeze(0)
+        sims = F.cosine_similarity(qv.unsqueeze(0), tvs)
+        for i, h in enumerate(hits):
+            old = float(h.get("similarity") or 0)
+            if h.get("probe_similarity") is None:
+                h["probe_similarity"] = old
+            if probe_l:
+                h["probe_query"] = probe_l
+            h["similarity"] = float(sims[i])
+    except Exception as exc:
+        print(f"[research_graph] ask re-score skipped: {type(exc).__name__}: {exc}")
+        return
 
 
 def _exact_sense_hit(query: str, hit: dict[str, Any]) -> bool:
@@ -925,6 +1114,11 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         return []
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
+    hold_floor = floor
+    # Weaker collect floor pads Not Followed; hold_floor still gates approval.
+    collect_floor = (
+        min(floor, NEIGHBOR_PROBE_MIN) if floor is not None else NEIGHBOR_PROBE_MIN
+    )
     known_keys = _known_hit_keys(state)
     known_texts = _known_text_fingerprints(state)
     # Always over-fetch so Not Followed has real edges (not only the held shortlist).
@@ -947,7 +1141,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         _emit_custom_progress(
             state,
             step=info.get("step"),
-            partial=bool(state.get("_pass_hits")),
+            # Preview-only during table scan — full citation partials melt the desk.
+            partial=False,
         )
 
     for hit in scriblerus_search.search_literature(
@@ -957,7 +1152,9 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         works=state.get("works") or None,
         limit=raw_limit,
         relation=relation,
-        min_similarity=floor,
+        # Collect below the hold floor so Not Followed has real edges; only
+        # in-floor rows become approval candidates.
+        min_similarity=collect_floor,
         name_lock=False,
         on_progress=on_progress,
     ):
@@ -970,23 +1167,33 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             continue
         if fp:
             seen_this.add(fp)
-        if _keep_sense(item, min_sim=(floor or 0.0)):
+        if _keep_sense(item, min_sim=(hold_floor if hold_floor is not None else 0.0)):
             if _exact_sense_hit(query, item):
                 item["exact_match"] = True
             candidates.append(item)
         # Do not break early — finish the over-fetch so Not Followed has real asides.
 
-    # Keyword miss: do not hold cosine ghosts, but motif/HF synonyms + weak
-    # probes seed the widen fan-out (clock-work, engine, puppet, …).
-    # Only on the opening pass — later widens must not re-seed from 0.12 ghosts.
     seed_q: list[str] = []
+    # Always cache motif synonyms for widen — not only when the first retrieve
+    # is empty (otherwise a mediocre MiniLM hit set never tries period cues).
+    if (
+        relation == "similar"
+        and int(state.get("loop_count") or 0) == 0
+        and scriblerus_search.query_is_lexical_anchor(
+            str(state.get("research_interest") or query)
+        )
+    ):
+        ask0 = str(state.get("research_interest") or query).strip()
+        seed_q = _motif_synonym_queries(ask0) + _lexical_synonym_queries(ask0)
+
     if (
         not candidates
         and relation == "similar"
         and int(state.get("loop_count") or 0) == 0
         and scriblerus_search.query_is_lexical_anchor(query)
     ):
-        seed_q = _motif_synonym_queries(query) + _lexical_synonym_queries(query)
+        if not seed_q:
+            seed_q = _motif_synonym_queries(query) + _lexical_synonym_queries(query)
         for hit in scriblerus_search.search_literature(
             db,
             query=query.strip(),
@@ -1003,12 +1210,57 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 continue
             neighbors.append(item)
 
-    nearby = seed_q + _queries_from_vector_hits(neighbors, query)
+    ask_for_nearby = str(state.get("research_interest") or state.get("focus") or query).strip()
+    # Ask-level synonyms always; hit-derived widen cues only when this retrieve
+    # already has a claim — otherwise floor neighbors write the next Sense query
+    # (sphere / faithful / scribbler from a sterile Ask).
+    if _has_sense_claim(candidates):
+        nearby = seed_q + _queries_from_vector_hits(neighbors, ask_for_nearby or query)
+    else:
+        nearby = list(seed_q)
     prev = list(state.get("_nearby_queries") or [])
     state["_nearby_queries"] = _unused_queries(state, prev + nearby)
     state["_vector_backend"] = "postgres-minilm-torch"
-    state["_sense_pool"] = neighbors[:48]
-    hits = _shortlist_with_exacts(candidates, query, limit, relation)
+
+    # Rank against the original Ask — not the widen/bear-down probe query.
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    if ask and ask.lower() != query.strip().lower():
+        _anchor_hits_to_ask(neighbors, ask, probe_query=query)
+        floor_ask = hold_floor if relation == "similar" else None
+        rescored: list[dict[str, Any]] = []
+        seen_r: set[str] = set()
+        for item in neighbors:
+            if _is_known_hit(item, known_keys, known_texts):
+                continue
+            fp = _text_fingerprint(item)
+            if fp and fp in seen_r:
+                continue
+            if fp:
+                seen_r.add(fp)
+            if _exact_sense_hit(ask, item):
+                item["exact_match"] = True
+            if _keep_sense(item, min_sim=(floor_ask or 0.0)):
+                rescored.append(item)
+        candidates = rescored
+        rank_q = ask
+    else:
+        rank_q = query
+
+    # Full neighbor list (incl. below hold floor) → Not Followed; shortlist → Matches.
+    hits = _shortlist_with_exacts(candidates, rank_q, limit, relation)
+    held_keys = {_hit_key(h) for h in hits}
+    leftovers = [h for h in neighbors if _hit_key(h) not in held_keys]
+    # When the retrieve is tiny, every row would become a Match and Not Followed
+    # goes blank — hold back the weaker tail as retune bait.
+    if len(leftovers) < 6 and len(hits) > 6:
+        spill = hits[6:]
+        hits = hits[:6]
+        for h in spill:
+            tagged = dict(h)
+            tagged.setdefault("aside_reason", "held_back")
+            leftovers.append(tagged)
+    state["_sense_pool"] = list(hits) + list(leftovers)
+    state["_pass_hits"] = list(hits)
     exact_n = sum(1 for h in hits if h.get("exact_match"))
     if exact_n > limit:
         state["target_n"] = max(int(state.get("target_n") or limit), exact_n)
@@ -1253,8 +1505,17 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
     seen = {_hit_key(h) for h in approved}
     fresh: list[dict[str, Any]] = []
     relation = (state.get("relation") or "similar").lower()
+    floor = _sense_floor(state) if relation == "similar" else None
     for h in hits:
         if not (h.get("legible") and h.get("valid")):
+            continue
+        sim = float(h.get("similarity") or 0)
+        # Never stamp below-floor widen leftovers as Matches (exact lexical excepted).
+        if (
+            floor is not None
+            and sim < floor
+            and not h.get("exact_match")
+        ):
             continue
         tagged = dict(h)
         tagged["approved"] = True
@@ -1265,7 +1526,7 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
                 if _hit_key(existing) == key:
                     existing["approvals"] = int(existing.get("approvals") or 1) + 1
                     existing["approved"] = True
-                    if float(tagged.get("similarity") or 0) > float(existing.get("similarity") or 0):
+                    if sim > float(existing.get("similarity") or 0):
                         existing["similarity"] = tagged.get("similarity")
                     if tagged.get("exact_match"):
                         existing["exact_match"] = True
@@ -1276,6 +1537,49 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
         fresh.append(tagged)
     state["approved_hits"] = _rank_hits_by_sense(approved, relation=relation)
     return fresh
+
+
+def _prune_below_floor_holds(state: ResearchState) -> int:
+    """
+    Drop accumulated Matches that sit below the Ask floor into Not Followed.
+
+    Widen / ask-rescoring can leave low ask-cosine rows stamped approved; they
+    drag mean_sim under the floor and look like Not Followed outliers on the desk.
+    """
+    relation = (state.get("relation") or "similar").lower()
+    if relation != "similar":
+        return 0
+    floor = _sense_floor(state)
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    keep: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for h in approved:
+        sim = float(h.get("similarity") or 0)
+        if h.get("exact_match") or sim >= floor:
+            keep.append(h)
+            continue
+        tagged = dict(h)
+        tagged["followed"] = False
+        tagged["aside_reason"] = "below_floor"
+        tagged.pop("approved", None)
+        dropped.append(tagged)
+    if not dropped:
+        return 0
+    state["approved_hits"] = _rank_hits_by_sense(keep, relation=relation)
+    prior = list(state.get("_unfollowed") or [])
+    seen = {_hit_key(h) for h in prior}
+    seen_fp = {_text_fingerprint(h) for h in prior if _text_fingerprint(h)}
+    for h in dropped:
+        key = _hit_key(h)
+        fp = _text_fingerprint(h)
+        if key in seen or (fp and fp in seen_fp):
+            continue
+        seen.add(key)
+        if fp:
+            seen_fp.add(fp)
+        prior.append(h)
+    state["_unfollowed"] = prior[-40:]
+    return len(dropped)
 
 
 def _admit_exact_matches(state: ResearchState, query: str) -> int:
@@ -1331,6 +1635,40 @@ def _rank_hits_by_sense(
         ),
         reverse=True,
     )
+
+
+def _with_sound_revision(
+    hits: list[dict[str, Any]],
+    state: ResearchState,
+    *,
+    score: bool = True,
+) -> list[dict[str, Any]]:
+    """Sense order first. Sound labels/groups for the desk — never blends rank."""
+    relation = (state.get("relation") or "similar").lower()
+    ranked = _rank_hits_by_sense(hits, relation=relation)
+    ask = (state.get("sense_query") or state.get("research_interest") or "").strip()
+    cache_key = (
+        ask,
+        relation,
+        bool(score),
+        tuple((h.get("table"), h.get("id")) for h in ranked[:32]),
+    )
+    if state.get("_sound_rev_key") == cache_key:
+        cached = state.get("_sound_rev_hits")
+        if isinstance(cached, list):
+            return cached
+    try:
+        from training.dual_space import annotate_sense_hits_with_sound
+
+        revised = annotate_sense_hits_with_sound(
+            ask, ranked, relation=relation, score=score
+        )
+    except Exception as exc:
+        print(f"sound revision skipped: {exc}")
+        revised = ranked
+    state["_sound_rev_key"] = cache_key
+    state["_sound_rev_hits"] = revised
+    return revised
 
 
 def _stats(hits: list[dict[str, Any]], target_n: int) -> dict[str, Any]:
@@ -1444,11 +1782,11 @@ def _emit_custom_progress(
     if step is not None:
         state["_progress_step"] = step
     ev = _status_event(state)
-    relation = (state.get("relation") or "similar").lower()
-    held = _rank_hits_by_sense(
+    held = _with_sound_revision(
         [h for h in (state.get("approved_hits") or []) if h.get("approved")]
         or list(state.get("_pass_hits") or state.get("hits") or []),
-        relation=relation,
+        state,
+        score=False,
     )
     want_partial = partial or bool(held)
     payload = {
@@ -1624,19 +1962,29 @@ def _next_sense_query(state: ResearchState) -> str:
     Never latch onto an unrelated keyword dump (skepticism → faith).
     """
     orig = (state.get("research_interest") or state.get("focus") or "").strip()
+    orig_forms = {
+        f.lower()
+        for span in re.findall(r"[a-z]+(?:-[a-z]+)?", orig.lower())
+        for f in scriblerus_search._english_inflection_variants(span)
+    }
+
+    def usable(q: str) -> bool:
+        if not _widen_query_ok(orig, q):
+            return False
+        # Don't burn a widen loop on fart ↔ farts (already covered lexically).
+        if q.strip().lower() in orig_forms:
+            return False
+        return True
+
     curated = _unused_queries(
         state,
-        [
-            q
-            for q in (_motif_synonym_queries(orig) + _lexical_synonym_queries(orig))
-            if _widen_query_ok(orig, q)
-        ],
+        [q for q in (_motif_synonym_queries(orig) + _lexical_synonym_queries(orig)) if usable(q)],
     )
     if curated:
         return curated[0]
     from_hits = _unused_queries(
         state,
-        [q for q in (state.get("_nearby_queries") or []) if _widen_query_ok(orig, q)],
+        [q for q in (state.get("_nearby_queries") or []) if usable(q)],
     )
     return from_hits[0] if from_hits else ""
 
@@ -1678,7 +2026,7 @@ def _comparable_bear_down_seeds(
         g = _goodness(float(h.get("similarity") or 0), relation)
         if best_g - g > band:
             break
-        line = _seed_line(h)
+        line = _bear_down_probe(h, ask=str(state.get("research_interest") or ""))
         if not line:
             continue
         work = _hit_work(h).lower()
@@ -1691,6 +2039,48 @@ def _comparable_bear_down_seeds(
         if len(peers) >= limit:
             break
     return _unused_queries(state, peers)
+
+
+def _bear_down_probe(hit: dict[str, Any], *, ask: str = "") -> str:
+    """Short Sense probe from a held line — never paste an 18-word verse dump.
+
+    Prefer a motif word from the line that is not already the Ask; fall back to
+    a tight phrase (≤6 words) only when that still looks like a search term.
+    """
+    ask_l = (ask or "").strip().lower()
+    ask_forms = {
+        f.lower()
+        for span in re.findall(r"[a-z]+(?:-[a-z]+)?", ask_l)
+        for f in scriblerus_search._english_inflection_variants(span)
+    }
+    span = " ".join(
+        str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
+        .split("\n")[0]
+        .split()
+    )
+    if not span:
+        return ""
+    # Short Ask that's already exact — do not dig with a paragraph.
+    if ask_l and len(ask_l.split()) <= 2 and len(ask_l) <= 16:
+        words = _content_words(span)
+        for w in words:
+            wl = w.lower()
+            if wl in ask_forms or len(wl) < 5:
+                continue
+            if scriblerus_search.query_is_lexical_anchor(w):
+                return w
+        return ""
+    # Longer Ask: keep a short phrase, not a whole clause.
+    words = span.split()
+    if len(words) <= 6 and len(span) <= 48:
+        return span
+    # Motif word from the line.
+    for w in _content_words(span)[:8]:
+        wl = w.lower()
+        if wl in ask_forms or len(wl) < 5:
+            continue
+        return w
+    return " ".join(words[:5]).strip()
 
 
 def _elite_merge_hits(
@@ -1845,12 +2235,33 @@ def _reassess(state: ResearchState) -> ResearchState:
         if this_n else 0.0
     )
     target = int(state.get("target_n") or TARGET_HITS)
-    if this_pass:
+    ask_q = str(state.get("research_interest") or state.get("sense_query") or "")
+    # Collect floor ≠ claim bar: Matches need exact lexical or ≥ RESEARCH_MIN_SIM.
+    claim_pass = _has_sense_claim(this_pass) if relation == "similar" else bool(this_pass)
+    if this_pass and (claim_pass or relation != "similar"):
         _approve_hits(state, this_pass)
+    elif this_pass and relation == "similar":
+        parked = _park_as_unfollowed(state, this_pass, reason="below_claim")
+        if parked:
+            best = max(float(h.get("similarity") or 0) for h in this_pass)
+            _note(
+                state,
+                "validator",
+                (
+                    f"Parked {parked} below-claim neighbor(s) in Not followed "
+                    f"(best {best:.2f} < {RESEARCH_MIN_SIM:.2f})."
+                ),
+            )
     # Exact lexical hits that sat outside the usual shortlist still get held —
     # and expand target_n so “enough” / desk size match that reality.
-    ask_q = str(state.get("sense_query") or state.get("research_interest") or "")
     exact_extra = _admit_exact_matches(state, ask_q)
+    pruned_n = _prune_below_floor_holds(state)
+    if pruned_n:
+        _note(
+            state,
+            "validator",
+            f"Moved {pruned_n} below-floor hold(s) into Not followed (Ask floor {_sense_floor(state):.2f}).",
+        )
     approved = list(state.get("approved_hits") or [])
     if exact_extra:
         target = max(target, len(approved))
@@ -1880,6 +2291,8 @@ def _reassess(state: ResearchState) -> ResearchState:
             tagged["aside_reason"] = "unsigned"
         elif float(h.get("similarity") or 0) < _sense_floor(state):
             tagged["aside_reason"] = "below_floor"
+        elif relation == "similar" and not _hit_claim_worthy(h):
+            tagged["aside_reason"] = "below_claim"
         else:
             tagged["aside_reason"] = "not_held"
         skipped.append(tagged)
@@ -1918,19 +2331,35 @@ def _reassess(state: ResearchState) -> ResearchState:
     nxt = _next_sense_query(state)
     enough = len(approved) >= min(target, 8)
     on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
+    approved_mean = (
+        sum(_goodness(float(h.get("similarity") or 0), relation) for h in approved) / len(approved)
+        if approved
+        else 0.0
+    )
+    has_claim = _has_sense_claim(approved) if relation == "similar" else bool(approved)
+    # Dig / chase only once something has cleared the claim bar.
+    chase_gold = bool(approved) and approved_mean < on_target and has_claim
     scatter = this_n >= 6 and this_mean_goodness < on_target
-    # Multi-path bear-down: peer top hits each get a Sense pass; merge later.
+    if (
+        relation == "similar"
+        and len(approved) >= 6
+        and approved_mean < on_target
+        and has_claim
+    ):
+        scatter = True
     queue = list(state.get("_bear_down_queue") or [])
-    if not queue and not state.get("_bore_down") and approved:
+    needs_dig = has_claim and ((not enough) or chase_gold)
+    if needs_dig and not queue and not state.get("_bore_down") and approved:
         peers = _comparable_bear_down_seeds(state)
         if peers:
             queue = list(peers)
             state["_bear_down_queue"] = queue
             state["_bear_down_paths"] = len(peers)
 
-    # Original rules: thin → widen (auto), then bear_down (auto), then
-    # need_focus only on scatter. Never wait on widen / bear_down themselves.
-    if (not enough) and nxt and loops < MAX_LOOPS:
+    # Not enough Matches → widen (modern prose included: farts → stink / ordure).
+    # Dig still needs a claim — you cannot bear down on an empty hold.
+    want_widen = not enough or chase_gold
+    if want_widen and nxt and loops < MAX_LOOPS:
         state["_next_query"] = nxt
         state["loop_count"] = loops + 1
         state["verdict"] = "widen"
@@ -1938,17 +2367,23 @@ def _reassess(state: ResearchState) -> ResearchState:
         state["awaiting_user"] = False
         state["qualitative"] = f"{len(approved)} lines."
         _note(state, "validator", state["qualitative"])
+        why = (
+            f"Only {len(approved)} held (want ~{min(target, 8)}); "
+            f"try unused neighbor query before giving up."
+            if not enough
+            else (
+                f"Held mean {approved_mean:.2f} is below on-target {on_target:.2f}; "
+                f"widen toward {nxt!r} before settling."
+            )
+        )
         _record_decision(
             state,
             decision="widen",
-            why=(
-                f"Only {len(approved)} held (want ~{min(target, 8)}); "
-                f"try unused neighbor query before giving up."
-            ),
+            why=why,
             next_query=nxt,
         )
         return state
-    if queue:
+    if needs_dig and queue:
         seed = queue.pop(0)
         state["_bear_down_queue"] = queue
         state["_next_query"] = seed
@@ -1979,12 +2414,35 @@ def _reassess(state: ResearchState) -> ResearchState:
             next_query=seed,
         )
         return state
-    # After multi-path bear-down, keep the elite score cluster across paths.
+    # Gold Ask: drop any leftover dig queue so we don't Sense verse dumps.
+    if queue and not needs_dig:
+        state["_bear_down_queue"] = []
+        state["_bore_down"] = True    # After multi-path bear-down, keep the elite score cluster across paths.
     if int(state.get("_bear_down_paths") or 0) > 1 and approved:
         merged = _elite_merge_hits(
             approved, relation=relation, band=MERGE_SCORE_BAND
         )
         if merged and len(merged) < len(approved):
+            kept_keys = {_hit_key(h) for h in merged}
+            prior = list(state.get("_unfollowed") or [])
+            seen_skip = {_hit_key(h) for h in prior}
+            seen_skip_text = {_text_fingerprint(h) for h in prior if _text_fingerprint(h)}
+            for h in approved:
+                if _hit_key(h) in kept_keys:
+                    continue
+                key = _hit_key(h)
+                fp = _text_fingerprint(h)
+                if key in seen_skip or (fp and fp in seen_skip_text):
+                    continue
+                seen_skip.add(key)
+                if fp:
+                    seen_skip_text.add(fp)
+                tagged = dict(h)
+                tagged["followed"] = False
+                tagged["aside_reason"] = "elite_merge"
+                tagged.pop("approved", None)
+                prior.append(tagged)
+            state["_unfollowed"] = prior[-40:]
             dropped = len(approved) - len(merged)
             state["approved_hits"] = merged
             approved = merged
@@ -1995,18 +2453,39 @@ def _reassess(state: ResearchState) -> ResearchState:
                 (
                     f"Elite merge across {state.get('_bear_down_paths')} bear-down paths: "
                     f"kept {len(merged)} within {MERGE_SCORE_BAND:.2f} of best "
-                    f"({dropped} lower ranks set aside)."
+                    f"({dropped} lower ranks → Not followed)."
                 ),
             )
             state["stats"] = _stats(approved, target)
             state["stats"]["approved"] = len(approved)
-    if scatter:
+            state["stats"]["unfollowed"] = len(state["_unfollowed"])
+            _emit_custom_progress(state, step="elite-merge-asides", partial=True)
+    # Settle: Matches require a claim; everything else stays Not followed.
+    if relation == "similar":
+        dropped_claim = _relinquish_unclaimed_holds(state)
+        approved = list(state.get("approved_hits") or [])
+        state["hits"] = approved
+        if dropped_claim:
+            _note(
+                state,
+                "validator",
+                (
+                    f"Relinquished {dropped_claim} below-claim hold(s) "
+                    f"(need exact or ≥{RESEARCH_MIN_SIM:.2f})."
+                ),
+            )
+            state["stats"] = _stats(approved, target)
+            state["stats"]["approved"] = len(approved)
+            state["stats"]["unfollowed"] = len(state.get("_unfollowed") or [])
+            _emit_custom_progress(state, step="claim-prune-asides", partial=True)
+        has_claim = _has_sense_claim(approved)
+    if scatter and has_claim:
         state["verdict"] = "need_focus"
         state["phase"] = "need_focus"
         state["awaiting_user"] = True
         note = _quality_note(
             approved or this_pass,
-            ask=str(state.get("research_interest") or state.get("sense_query") or ""),
+            ask=ask_q,
             relation=relation,
         )
         state["qualitative"] = note
@@ -2021,9 +2500,40 @@ def _reassess(state: ResearchState) -> ResearchState:
             ),
         )
         return state
+    if not has_claim and relation == "similar":
+        forks = _period_sense_forks(ask_q)
+        state["sense_forks"] = forks
+        if forks:
+            note = (
+                f"No close Sense for “{ask_q or 'this Ask'}” "
+                f"(need exact or ≥{RESEARCH_MIN_SIM:.2f}). "
+                f"Weak neighbors are in Not followed. "
+                f"Choose a period Sense below to search the archive on purpose."
+            )
+        else:
+            note = (
+                f"No close Sense for “{ask_q or 'this Ask'}” "
+                f"(need exact or ≥{RESEARCH_MIN_SIM:.2f}). "
+                f"Weak neighbors are in Not followed."
+            )
+        state["verdict"] = "off_target"
+        state["phase"] = "brief"
+        state["qualitative"] = note
+        state["reply"] = note
+        state["awaiting_user"] = bool(forks)
+        _append(state, "framer", note)
+        _note(state, "validator", note)
+        _record_decision(
+            state,
+            decision="off_target",
+            why=note,
+            next_query=", ".join(forks[:4]) if forks else "",
+        )
+        return state
     state["verdict"] = "bear_down" if approved else "off_target"
     state["phase"] = "brief"
     state["qualitative"] = f"{len(approved)} lines."
+    state["sense_forks"] = []
     state["awaiting_user"] = False
     _note(state, "validator", state["qualitative"])
     _record_decision(
@@ -2885,11 +3395,20 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
     held = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
     if not held:
         held = list(st.get("_pass_hits") or st.get("hits") or [])
-    sims = [float(h.get("similarity") or 0) for h in held]
+    # Mean is Matches only, and only scores that clear the floor — asides / below-floor
+    # outliers must not drag the desk headline under the cutoff.
+    sims_all = [float(h.get("similarity") or 0) for h in held]
+    sims = [
+        s
+        for s in sims_all
+        if s > 0 and (floor is None or s >= floor)
+    ]
+    if not sims:
+        sims = [s for s in sims_all if s > 0]
     mean = sum(sims) / len(sims) if sims else 0.0
-    best = max(sims) if sims else 0.0
+    best = max(sims_all) if sims_all else 0.0
     above_floor = (
-        sum(1 for s in sims if floor is None or s >= floor) if sims else 0
+        sum(1 for s in sims_all if floor is None or s >= floor) if sims_all else 0
     )
     return {
         "floor": round(floor, 3) if floor is not None else None,
@@ -2900,7 +3419,7 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
         "held_n": len(held),
         "above_floor_n": above_floor,
         # Fraction of held ≥ floor — a coverage proxy, not Precision@k.
-        "above_floor_share": round(above_floor / len(sims), 3) if sims else None,
+        "above_floor_share": round(above_floor / len(sims_all), 3) if sims_all else None,
     }
 
 
@@ -2912,7 +3431,7 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
     pass_hits = list(st.get("_pass_hits") or st.get("hits") or [])
     asides = _aside_pool(st)
     scoring = _under_consideration(st)
-    looking_pool = pass_hits or approved or scoring
+    # looking_at = still-scoring only (not Matches — those are approved / pass_hits).
     # Newest first for the ticker — true drops only in glances.
     glance_src = list(reversed(asides[-32:])) if asides else []
     scoring_src = list(reversed(scoring[-24:])) if scoring else []
@@ -2934,7 +3453,8 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
         "scoring_n": len(scoring),
         "note": _latest_specialist_note(st),  # type: ignore[arg-type]
         "tried_queries": list(st.get("tried_queries") or [])[-8:],
-        "looking_at": _work_breakdown(looking_pool),
+        "looking_at": _work_breakdown(scoring),
+        "aside_works": _work_breakdown(asides),
         "glances": _glance_lines(glance_src, limit=24, followed=False, stage="aside"),
         "scoring": _glance_lines(scoring_src, limit=16, followed=False, stage="scoring"),
         "held_preview": _glance_lines(held_src, limit=8, followed=True, stage="held"),
@@ -2946,7 +3466,9 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
 def _work_breakdown(hits: list[dict[str, Any]], *, limit: int = 8) -> list[dict[str, Any]]:
     counts: dict[str, int] = {}
     for h in hits:
-        title = str(h.get("work_title") or "").strip() or _work_label(h) or "Untitled"
+        # Lump by source collection so nested features (Modest Proposal, Tub
+        # sections, Essay epistles) are not counted beside their parent.
+        title = literary_works.lump_title_for_hit(h)
         counts[title] = counts.get(title, 0) + 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
     return [{"title": t, "n": n} for t, n in ranked]
@@ -3029,6 +3551,7 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         stats={},
         qualitative="",
         verdict="",
+        sense_forks=[],
         topic_note="",
         language_note="",
         echo_note="",
@@ -3036,8 +3559,13 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         topic="",
         loop_count=0,
         tried_queries=[],
+        emphasize=[],
         target_n=int(payload.get("limit") or TARGET_HITS),
         decision_trail=[],
+        _user_logged=False,
+        _nearby_queries=[],
+        _vector_backend="",
+        _next_query="",
         _bore_down=False,
         _bear_down_queue=[],
         _bear_down_paths=0,
@@ -3083,9 +3611,10 @@ def _prepare_turn(thread_id: Optional[str], payload: dict[str, Any]) -> tuple[st
 
 def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
     relation = (state.get("relation") or "similar").lower()
-    hits = _rank_hits_by_sense(
+    hits = _with_sound_revision(
         [h for h in (state.get("approved_hits") or state.get("hits") or []) if h.get("approved")],
-        relation=relation,
+        state,
+        score=True,
     )
     asides = _aside_pool(state)
     return {
@@ -3100,6 +3629,8 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         "stats": state.get("stats") or {},
         "preview": state.get("preview") or "",
         "survey": state.get("survey") or [],
+        "sense_forks": list(state.get("sense_forks") or []),
+        "qualitative": state.get("qualitative") or "",
         "analysis": {
             "themes": [],
             "motifs": [],
@@ -3117,8 +3648,9 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         "loop_count": int(state.get("loop_count") or 0),
         "decision_trail": list(state.get("decision_trail") or []),
         "retrieval": _retrieval_snapshot(state),
-        # Works that contributed asides (or held, if nothing was dropped) — survives after SSE ends.
-        "looking_at": _work_breakdown(asides or hits),
+        # Held Matches by work (not asides — those confused the desk as “Matches so far”).
+        "looking_at": _work_breakdown(hits),
+        "aside_works": _work_breakdown(asides),
     }
 
 
@@ -3196,9 +3728,10 @@ def iter_research(thread_id: Optional[str], payload: dict[str, Any]):
         ev = emit_status(last)  # type: ignore[arg-type]
         if ev:
             yield ev
-        approved = _rank_hits_by_sense(
+        approved = _with_sound_revision(
             [h for h in (last.get("approved_hits") or []) if h.get("approved")],
-            relation=(last.get("relation") or "similar").lower(),
+            last,  # type: ignore[arg-type]
+            score=False,
         )
         if len(approved) > seen_approved:
             seen_approved = len(approved)

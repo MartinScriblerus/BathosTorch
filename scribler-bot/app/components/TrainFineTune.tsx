@@ -1,21 +1,15 @@
 "use client";
 
 /**
- * Calibrate Sound
- *
- * Feed ScansionDesk corpus.jsonl → annotate + pairs + Sound weight blend →
- * active round for Train smoke-tests. Sense (MiniLM Ask) is untouched.
- * Research Explore sound keeps the legacy poetic scorer.
- *
- * Prefs key: localStorage `scribler:train:prefs`
+ * Calibrate Sound — upload JSONL, inspect, dry-run, write rhyme weights.
+ * Explore sound still uses the legacy scorer unless a round is activated.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CircularProgress } from "@mui/material";
 import { API_BASE_URL } from "../constants";
 import { streamTrainIngest, type TrainProgressEvent } from "../utils/utils";
-import TrainFlowNote from "./TrainFlowNote";
-import SoundMethodPriors from "./SoundMethodPriors";
+import { MarksBars, MixBars, mergeLinkTypes } from "./CalibrateCharts";
 
 export type TrainChannel = "sense" | "sound" | "both";
 
@@ -24,6 +18,7 @@ export type TrainPrefs = {
     axes: Record<string, boolean>;
     soundWeights: {
         rhyme: number;
+        internal_rhyme: number;
         partial_phone: number;
         meter: number;
     };
@@ -40,18 +35,10 @@ export const TRAIN_PREFS_KEY = "scribler:train:prefs";
 const DEFAULT_PREFS: TrainPrefs = {
     channel: "sound",
     axes: {},
-    soundWeights: { rhyme: 55, partial_phone: 25, meter: 20 },
+    soundWeights: { rhyme: 40, internal_rhyme: 25, partial_phone: 20, meter: 15 },
     exposeInResearch: true,
     ollamaMotifHud: true,
 };
-
-const TRAIN_PHASES = [
-    { id: "save", label: "Save upload" },
-    { id: "annotate", label: "Annotate phones" },
-    { id: "pairs", label: "Build pairs" },
-    { id: "calibrate", label: "Calibrate + eval" },
-    { id: "done", label: "Active" },
-] as const;
 
 export function loadTrainPrefs(): TrainPrefs {
     if (typeof window === "undefined") return DEFAULT_PREFS;
@@ -76,11 +63,47 @@ function saveTrainPrefs(prefs: TrainPrefs) {
     return next;
 }
 
+type QuizRow = {
+    policy?: string;
+    MRR?: number;
+    "Recall@1"?: number;
+    "Recall@3"?: number;
+    "Recall@5"?: number;
+    "Recall@10"?: number;
+};
+
+type PoemQuiz = {
+    poem_id?: string;
+    n_positives?: number;
+    n_rhyme?: number;
+    in_mix?: boolean;
+    n_queries?: number;
+    n_pool_mean?: number;
+    n_trivial_pool?: number;
+    n_hidden_gold?: number;
+    n_skipped_all_gold_hidden?: number;
+    "Recall@1"?: number;
+    "Recall@3"?: number;
+    tied?: boolean;
+    ranked_by_MRR?: QuizRow[];
+    chime_beats_nonrhyme?: number | null;
+    n_compared_to_nonrhyme?: number;
+    n_other_chimes_in_poem?: number;
+    this_couplet_first_among_chimes?: number | null;
+    n_only_one_chime_in_poem?: number;
+    n_hidden_partner_ids?: number;
+};
+
 type ActiveRound = {
     round_id?: string;
     created_at?: string;
     source_filename?: string;
-    sound_weights?: { rhyme?: number; partial_phone?: number; meter?: number };
+    sound_weights?: {
+        rhyme?: number;
+        internal_rhyme?: number;
+        partial_phone?: number;
+        meter?: number;
+    };
     positive_sound_pairs?: number;
     how_searches_feel?: string;
     annotate?: { annotated?: boolean; note?: string };
@@ -94,6 +117,9 @@ type ActiveRound = {
         n_test?: number;
         chicago_prior?: number;
         chicago_note?: string;
+        mix_from?: string[];
+        quiz_only?: string[];
+        primary_poem?: string;
     };
     eval_sound?: {
         headline?: {
@@ -112,7 +138,16 @@ type ActiveRound = {
         };
         corpus_headline?: { winner?: string };
         primary_pool?: string;
-        split?: { policy?: string; n_test_queries?: number };
+        split?: {
+            policy?: string;
+            n_test_queries?: number;
+            n_test_positives?: number;
+            n_test?: number;
+            mix_from?: string[];
+            quiz_only?: string[];
+            primary_poem?: string;
+        };
+        by_poem?: PoemQuiz[];
         policies?: Record<string, { metrics?: Record<string, number>; n_queries?: number }>;
         error?: string;
     };
@@ -137,45 +172,50 @@ type ActiveRound = {
     };
 };
 
-type SmokeResult = {
-    ok?: boolean;
-    seed?: string;
-    hit_count?: number;
-    hits?: { text?: string; score?: number; work_title?: string }[];
-    feel?: string;
-    endpoint?: string;
-    script?: string;
-    error?: string;
-    sound_weights?: Record<string, number>;
-    sound_weights_applied?: Record<string, number>;
-    sound_weights_source?: string;
-};
+const SOUND_LINK_TYPES = new Set([
+    "rhyme",
+    "end_rhyme",
+    "internal_rhyme",
+    "slant_rhyme",
+    "eye_rhyme",
+    "identical_rhyme",
+    "feminine_rhyme",
+    "semi_rhyme",
+    "echo",
+    "assonance",
+    "consonance",
+]);
 
-type TrainLogEntry = {
-    preview: string;
-    phase?: string;
-    detail?: string;
-    pct?: number;
-};
-
-type MergePart = {
-    key: string;
-    name: string;
+type GoldCounts = {
     lines: number;
     links: number;
+    sound: number;
+    enjambment: number;
+    caesura: number;
+    sense: number;
+    scanned: number;
+    substitutions: number;
     poems: string[];
+    types: Record<string, number>;
+};
+
+type MergePart = GoldCounts & {
+    key: string;
+    name: string;
     text: string;
 };
 
-function parseJsonlStats(text: string): {
-    lines: number;
-    links: number;
-    poems: string[];
-    normalized: string;
-} {
+function parseJsonlStats(text: string): GoldCounts & { normalized: string } {
     const poems = new Set<string>();
+    const types: Record<string, number> = {};
     let lines = 0;
     let links = 0;
+    let sound = 0;
+    let enjambment = 0;
+    let caesura = 0;
+    let sense = 0;
+    let scanned = 0;
+    let substitutions = 0;
     const out: string[] = [];
     for (const raw of text.split(/\r?\n/)) {
         const row = raw.trim();
@@ -186,8 +226,30 @@ function parseJsonlStats(text: string): {
             if (rt === "line") {
                 lines += 1;
                 if (obj.poem_id) poems.add(String(obj.poem_id));
+                const feet = Array.isArray(obj.feet) ? obj.feet : [];
+                const real = feet.filter(
+                    (f: { removed?: boolean; synthetic?: boolean }) =>
+                        !f?.removed && !f?.synthetic,
+                );
+                if (real.length) {
+                    scanned += 1;
+                    substitutions += real.filter(
+                        (f: { substitution?: boolean }) => f?.substitution,
+                    ).length;
+                }
+                for (const ph of obj.phenomena || []) {
+                    const pt = String(ph?.type || "").toLowerCase();
+                    if (pt.includes("caesura")) caesura += 1;
+                    if (pt === "feminine_ending") types[pt] = (types[pt] || 0) + 1;
+                }
             } else if (rt === "link") {
                 links += 1;
+                const t = String(obj?.type || "").toLowerCase();
+                types[t] = (types[t] || 0) + 1;
+                if (t.includes("enjamb")) enjambment += 1;
+                else if (SOUND_LINK_TYPES.has(t)) sound += 1;
+            } else if (rt === "sense_pair") {
+                sense += 1;
             }
             out.push(JSON.stringify(obj));
         } catch {
@@ -197,9 +259,477 @@ function parseJsonlStats(text: string): {
     return {
         lines,
         links,
+        sound,
+        enjambment,
+        caesura,
+        sense,
+        scanned,
+        substitutions,
         poems: [...poems],
+        types,
         normalized: out.length ? out.join("\n") + "\n" : "",
     };
+}
+
+const MIX_LABEL: Record<string, string> = {
+    defaults: "Built-in mix",
+    equal: "Equal split",
+    chicago_couplet_prior: "Couplet guess",
+    calibrated: "Fitted ranker",
+};
+
+function asPct(n: unknown): string {
+    if (typeof n !== "number" || Number.isNaN(n)) return "—";
+    return `${Math.round(n * 100)}%`;
+}
+
+function prettyPoem(id: string): string {
+    return id.replace(/_/g, " ");
+}
+
+function heldOutPoems(policy?: string): string[] {
+    if (!policy?.startsWith("poem_held_out:")) return [];
+    return policy
+        .slice("poem_held_out:".length)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+}
+
+function HoldoutNote({
+    policy,
+    nQueries,
+    nTest,
+}: {
+    policy?: string;
+    nQueries?: number;
+    nTest?: number;
+}) {
+    if (!policy) return null;
+    if (policy.startsWith("pair_holdout") || policy.startsWith("all_as_train")) {
+        return (
+            <p className="text-[0.72rem] leading-relaxed opacity-80">
+                One poem. The quiz can still find a couplet on the next line. Do not
+                read this as a real test.
+            </p>
+        );
+    }
+    const held = heldOutPoems(policy);
+    if (!held.length) return null;
+    const hid = held.map(prettyPoem).join(", ");
+    const n = nQueries ?? nTest;
+    return (
+        <p className="text-[0.72rem] leading-relaxed opacity-80">
+            Hid {hid}
+            {typeof n === "number" ? ` · ${n} quiz lines` : ""}. Mix learned from
+            the other poems.
+        </p>
+    );
+}
+
+function MixFromNote({
+    mixFrom,
+    quizOnly,
+}: {
+    mixFrom?: string[];
+    quizOnly?: string[];
+}) {
+    if (!mixFrom?.length) return null;
+    const names = mixFrom.map(prettyPoem).join(", ");
+    const skip = (quizOnly || []).map(prettyPoem);
+    return (
+        <p className="text-[0.72rem] leading-relaxed opacity-80">
+            The four bars count how your couplet-archive marks split (end-rhyme vs
+            internal vs shared phone vs unusual foot). Blank verse
+            {skip.length ? ` (${skip.join(", ")})` : ""} does not set those bars.
+            Couplet works in the mix: {names}.
+        </p>
+    );
+}
+
+function PoemQuizList({ poems }: { poems: PoemQuiz[] }) {
+    const couplet = poems.filter((p) => p.in_mix);
+    const check = poems.filter((p) => !p.in_mix);
+    return (
+        <div className="space-y-3">
+            {couplet.length ? (
+                <ul className="space-y-2">
+                    {couplet.map((p) => (
+                        <li key={p.poem_id || "poem"}>
+                            <p className="text-[0.72rem] leading-relaxed opacity-85">
+                                {prettyPoem(p.poem_id || "")}
+                                {": last-word chime beat a line that does not chime on "}
+                                {asPct(p.chime_beats_nonrhyme)}
+                                {typeof p.n_compared_to_nonrhyme === "number"
+                                    ? ` of ${p.n_compared_to_nonrhyme}`
+                                    : ""}
+                                {". Pool is every verse line in the poem"}
+                                {typeof p.n_pool_mean === "number"
+                                    ? ` (about ${p.n_pool_mean} other lines)`
+                                    : ""}
+                                {"."}
+                            </p>
+                            {p.n_hidden_partner_ids || p.n_hidden_gold ? (
+                                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                                    {p.n_hidden_partner_ids || p.n_hidden_gold} marked
+                                    partner(s) were not in this poem’s lines — not counted as
+                                    misses.
+                                </p>
+                            ) : null}
+                            {p.n_other_chimes_in_poem ? (
+                                <p className="text-[0.72rem] leading-relaxed opacity-80">
+                                    Another last-word chime sat in the poem (ants, not the
+                                    famous partner): this couplet first{" "}
+                                    {asPct(p.this_couplet_first_among_chimes)} of{" "}
+                                    {p.n_other_chimes_in_poem}. That is this pair, not Sense
+                                    and not “any rhyme.”
+                                </p>
+                            ) : null}
+                            {p.n_only_one_chime_in_poem ? (
+                                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                                    {p.n_only_one_chime_in_poem} seed(s) had only one chime
+                                    in the pool — partner-first there is the rhyme class, not
+                                    filling the famous second line.
+                                </p>
+                            ) : null}
+                            {p.n_trivial_pool ? (
+                                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                                    {p.n_trivial_pool} seed(s) had only the marked partner as
+                                    a candidate. 100% there is not a Sound exam.
+                                </p>
+                            ) : null}
+                            {p.tied ? (
+                                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                                    Changing the four bars did not change this ranking.
+                                </p>
+                            ) : p.ranked_by_MRR?.length ? (
+                                <QuizTable rows={p.ranked_by_MRR} nQueries={p.n_queries} />
+                            ) : null}
+                        </li>
+                    ))}
+                </ul>
+            ) : null}
+            {check.length ? (
+                <div className="space-y-1">
+                    <p className="train-panel-kicker">Blank-verse check — not the couplet exam</p>
+                    {check.map((p) => (
+                        <p
+                            key={p.poem_id || "check"}
+                            className="text-[0.72rem] leading-relaxed opacity-60"
+                        >
+                            {prettyPoem(p.poem_id || "")}: no end-rhyme gold. Do not read
+                            partner-among-lines {asPct(p["Recall@1"])}
+                            {typeof p.n_queries === "number" ? ` of ${p.n_queries}` : ""} as
+                            a Scriblerus couplet score.
+                        </p>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    );
+}
+
+function quizTied(rows: QuizRow[]): boolean {
+    const vals = rows.map((r) => Number(r["Recall@1"]) || 0);
+    if (vals.length < 2) return true;
+    return Math.max(...vals) - Math.min(...vals) < 0.051;
+}
+
+function QuizTable({
+    rows,
+    nQueries,
+}: {
+    rows: QuizRow[];
+    nQueries?: number;
+}) {
+    if (!rows.length) return null;
+    const cal = rows.find((r) => r.policy === "calibrated") || rows[0];
+    const slot = asPct(cal["Recall@1"]);
+    const top3 = asPct(cal["Recall@3"]);
+    const ofN = typeof nQueries === "number" ? ` of ${nQueries}` : "";
+    if (quizTied(rows)) {
+        const thin = typeof nQueries === "number" && nQueries < 10;
+        return (
+            <p className="text-[0.72rem] leading-relaxed opacity-80">
+                Marked couplet partner among other lines of the poem: {slot}
+                {ofN}. In the first three: {top3}. Changing the four bars did not
+                change this ranking
+                {thin ? " — too few lines to trust." : "."}
+            </p>
+        );
+    }
+    return (
+        <table className="w-full text-[0.72rem] opacity-85 max-w-sm">
+            <thead>
+                <tr className="opacity-50 text-left">
+                    <th className="py-0.5 font-normal">Mix</th>
+                    <th className="py-0.5 font-normal">Marked partner</th>
+                    <th className="py-0.5 font-normal">In first 3</th>
+                </tr>
+            </thead>
+            <tbody>
+                {rows.map((row) => (
+                    <tr key={row.policy || "row"}>
+                        <td className="py-0.5">{MIX_LABEL[row.policy || ""] || row.policy}</td>
+                        <td className="py-0.5">{asPct(row["Recall@1"])}</td>
+                        <td className="py-0.5">{asPct(row["Recall@3"])}</td>
+                    </tr>
+                ))}
+            </tbody>
+        </table>
+    );
+}
+
+function ScansionExam({ exam }: { exam?: Record<string, any> | null }) {
+    if (!exam?.available) return null;
+    const word = exam.word || {};
+    const line = exam.line || {};
+    const chime = exam.stressed_chime || {};
+    const features = exam.features || {};
+    const kin = exam.kinship || {};
+    const pos = Array.isArray(line.by_position) ? line.by_position : [];
+    const poems = Array.isArray(line.by_poem) ? line.by_poem : [];
+    const buckets = kin.buckets || {};
+    return (
+        <div className="space-y-2">
+            {word.available ? (
+                <>
+                    <p className="train-panel-kicker">Last-word rhyme — dictionary vs desk</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        CMU rhyming-part of the last word agreed on {asPct(word.agreement)} of{" "}
+                        {word.n_pairs ?? "—"} marked end-rhyme pairs. That is the word, not
+                        retrieval, and not filling the famous second line.
+                    </p>
+                </>
+            ) : null}
+            {line.available ? (
+                <>
+                    <p className="train-panel-kicker">Line scansion — expected meter, then words</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        Expected feet (the marked meter, all default):{" "}
+                        {asPct(line.always_default_accuracy)} of {line.n_gold_feet ?? "—"}{" "}
+                        positions. Dictionary-as-scanner: {asPct(line.cmu_accuracy)}.
+                        Live predictor (template, then a CMU disagreement only where
+                        the desk marked that foot):{" "}
+                        {asPct(line.live_accuracy ?? line.same_form_prior_accuracy)}
+                        {typeof line.substitution_recall_live === "number"
+                            ? ` · recovered ${asPct(line.substitution_recall_live)} of ${line.n_substitutions ?? "—"} desk substitutions`
+                            : typeof line.n_substitutions === "number"
+                              ? ` · ${line.n_substitutions} desk substitutions`
+                              : ""}
+                        . {line.n_scanned_lines ?? 0} scanned lines.
+                    </p>
+                    {typeof line.cmu_accuracy_spondee_as_iamb === "number" ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">
+                            If every CMU spondee is read as the iamb you balanced it
+                            toward: {asPct(line.cmu_accuracy_spondee_as_iamb)}. A spondee
+                            you marked is still a spondee — this only asks how often the
+                            dictionary’s spondee was one you did not keep.
+                        </p>
+                    ) : null}
+                    {Array.isArray(line.cmu_proposals) && line.cmu_proposals.length ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">
+                            When CMU proposed a substitution, the desk kept the meter vs
+                            followed:{" "}
+                            {line.cmu_proposals
+                                .slice(0, 6)
+                                .map(
+                                    (r: {
+                                        cmu_type?: string;
+                                        n?: number;
+                                        desk_followed?: number;
+                                        desk_kept_template?: number;
+                                    }) =>
+                                        `${r.cmu_type} n=${r.n} followed ${asPct(r.desk_followed)} · kept meter ${asPct(r.desk_kept_template)}`,
+                                )
+                                .join(" · ")}
+                        </p>
+                    ) : null}
+                    {line.verdict ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">{line.verdict}</p>
+                    ) : null}
+                    {pos.length ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">
+                            Substitution rate by foot:{" "}
+                            {pos
+                                .slice(0, 6)
+                                .map(
+                                    (p: { position?: number; substitution_rate?: number }) =>
+                                        `${p.position} ${asPct(p.substitution_rate)}`,
+                                )
+                                .join(" · ")}
+                        </p>
+                    ) : null}
+                    {poems.length ? (
+                        <ul className="space-y-1">
+                            {poems.map(
+                                (p: {
+                                    poem_id?: string;
+                                    form?: string;
+                                    cmu_accuracy?: number;
+                                    live_accuracy?: number;
+                                    n_feet?: number;
+                                }) => (
+                                    <li
+                                        key={p.poem_id || "poem"}
+                                        className="text-[0.72rem] leading-relaxed opacity-75"
+                                    >
+                                        {prettyPoem(p.poem_id || "")}
+                                        {p.form ? ` · ${p.form}` : ""}
+                                        {": live "}
+                                        {asPct(p.live_accuracy ?? p.cmu_accuracy)}
+                                        {" · dictionary "}
+                                        {asPct(p.cmu_accuracy)}
+                                        {typeof p.n_feet === "number" ? ` of ${p.n_feet} feet` : ""}
+                                    </li>
+                                ),
+                            )}
+                        </ul>
+                    ) : null}
+                </>
+            ) : null}
+            {chime.available ? (
+                <>
+                    <p className="train-panel-kicker">Stressed chime</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        {chime.n_links} assonance / consonance / internal-rhyme marks
+                        {typeof chime.share_on_stress === "number"
+                            ? ` · ${asPct(chime.share_on_stress)} stronger on stressed syllables`
+                            : ""}
+                        {typeof chime.share_with_substitution === "number"
+                            ? ` · ${asPct(chime.share_with_substitution)} sit with a foot variation`
+                            : ""}
+                        .
+                    </p>
+                    {chime.verdict ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">{chime.verdict}</p>
+                    ) : null}
+                </>
+            ) : null}
+            {features.available ? (
+                <>
+                    <p className="train-panel-kicker">Prosody features — can they rank a mark?</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        End-rhyme, in-line sound (assonance, consonance, internal rhyme
+                        equally), and desk meter vs treating every CMU spondee as a
+                        variation. Partner first of {features.n_queries ?? "—"} marked
+                        pairs (cap 40).
+                    </p>
+                    {features.by_policy ? (
+                        <ul className="text-[0.72rem] leading-relaxed opacity-75 space-y-0.5">
+                            {(
+                                [
+                                    ["end", "End-rhyme only"],
+                                    ["inline", "In-line sound only"],
+                                    ["meter_desk", "Desk meter (your spondees)"],
+                                    ["meter_cmu", "CMU meter (every spondee)"],
+                                    ["joint", "All three together"],
+                                ] as const
+                            ).map(([key, label]) => {
+                                const row = features.by_policy[key] || {};
+                                return (
+                                    <li key={key}>
+                                        {label}: {asPct(row.partner_first)}
+                                        {typeof row.on_inline_marks === "number"
+                                            ? ` · on in-line marks ${asPct(row.on_inline_marks)}`
+                                            : ""}
+                                        {typeof row.on_end_marks === "number"
+                                            ? ` · on end-rhyme marks ${asPct(row.on_end_marks)}`
+                                            : ""}
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    ) : null}
+                    {features.verdict ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">{features.verdict}</p>
+                    ) : null}
+                </>
+            ) : null}
+            {kin.available ? (
+                <>
+                    <p className="train-panel-kicker">Work kinship</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        Same work {asPct(buckets.same_work?.mean)}
+                        {typeof buckets.other_couplet_work?.mean === "number"
+                            ? ` · other couplet works ${asPct(buckets.other_couplet_work.mean)}`
+                            : ""}
+                        {typeof buckets.couplet_vs_blank?.mean === "number"
+                            ? ` · couplet vs blank ${asPct(buckets.couplet_vs_blank.mean)}`
+                            : ""}
+                        {typeof buckets.tangential_internal?.mean === "number"
+                            ? ` · internal across forms ${asPct(buckets.tangential_internal.mean)}`
+                            : ""}
+                        .
+                    </p>
+                    {kin.verdict ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">{kin.verdict}</p>
+                    ) : null}
+                </>
+            ) : null}
+        </div>
+    );
+}
+
+function UploadPlain({ report }: { report: Record<string, any> }) {
+    const inv = report.inventory || report;
+    const sound = inv.sound_links_used_for_calibration ?? 0;
+    const poems = inv.n_poems ?? Object.keys(inv.poems || {}).length;
+    const isDry = report.kind === "dry";
+    const quiz = report.sound_eval;
+    const scansion = report.scansion_eval;
+    const weights = quiz?.would_be_weights;
+    const nTest = quiz?.split?.n_test_positives ?? quiz?.split?.n_test;
+    const nQueries = quiz?.split?.n_test_queries;
+    const policy = quiz?.split?.policy;
+    const rows: QuizRow[] = quiz?.headline?.ranked_by_MRR || [];
+    const byPoem: PoemQuiz[] = quiz?.by_poem || [];
+    const kinds = inv.rhyme_kind_proposals;
+    const mixFrom = quiz?.split?.mix_from;
+    const quizOnly = quiz?.split?.quiz_only;
+
+    return (
+        <div className="space-y-2 pt-2 border-t border-[rgba(30,176,185,0.15)]">
+            <p className="train-panel-kicker">{isDry ? "Quiz — not saved" : "Count — not saved"}</p>
+            {kinds?.n ? (
+                <p className="text-[0.72rem] leading-relaxed opacity-80">
+                    CMU would rename {kinds.n} end-rhyme mark(s). Download proposed kinds
+                    writes a new file; this upload stays as marked.
+                </p>
+            ) : null}
+            {sound === 0 ? (
+                <p className="text-[0.72rem] leading-relaxed opacity-75">
+                    No sound pairs. Mark end-rhyme or internal rhyme in Create Data, then
+                    export again.
+                </p>
+            ) : null}
+            {isDry && weights ? <MixBars weights={weights} /> : null}
+            {isDry && byPoem.length ? (
+                <>
+                    <MixFromNote mixFrom={mixFrom} quizOnly={quizOnly} />
+                    <PoemQuizList poems={byPoem} />
+                </>
+            ) : isDry ? (
+                <>
+                    <HoldoutNote policy={policy} nQueries={nQueries} nTest={nTest} />
+                    {poems < 2 && sound > 0 && !policy ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-80">
+                            One poem. The quiz can still find a couplet on the next line. Add a
+                            second poem before you trust the score.
+                        </p>
+                    ) : null}
+                    {rows.length ? <QuizTable rows={rows} nQueries={nQueries} /> : null}
+                </>
+            ) : null}
+            {isDry && quiz?.error ? (
+                <p className="text-[0.72rem] text-red-300/90">{quiz.error}</p>
+            ) : null}
+            {isDry && scansion ? <ScansionExam exam={scansion} /> : null}
+            <p className="text-[0.65rem] opacity-50">
+                {isDry ? "Research still uses the last saved mix." : "Nothing written."}
+            </p>
+        </div>
+    );
 }
 
 function collidingPoemIds(parts: MergePart[]): string[] {
@@ -212,120 +742,35 @@ function collidingPoemIds(parts: MergePart[]): string[] {
     return [...seen.entries()].filter(([, n]) => n > 1).map(([id]) => id);
 }
 
-const HOW_TO = [
-    {
-        title: "1 · Mark & download",
-        body: "Create Dataset: scan a poem, add sound links (rhyme, echo, meter), then Download corpus.jsonl.",
-    },
-    {
-        title: "2 · Calibrate here",
-        body: "Upload one or more JSONL exports (merge in the browser), then Run calibration. Pipeline: save → phones → pairs → Sound blend weights.",
-    },
-    {
-        title: "3 · Smoke-test",
-        body: "Smoke-test applies this round’s weights. Research Explore sound does not — it keeps the legacy poetic scorer.",
-    },
-    {
-        title: "4 · Research",
-        body: "Back in Research, Explore sound on a hit (legacy poetic). Sense Ask stays MiniLM. Bridge Sense from a sound neighbor when you want parallels.",
-    },
-] as const;
-
-function TrainLiveDesk({
-    live,
-    log,
-    pct,
-    phase,
-}: {
-    live: string;
-    log: TrainLogEntry[];
-    pct: number;
-    phase?: string;
-}) {
-    const cur = TRAIN_PHASES.findIndex((p) => p.id === (phase || ""));
+function TrainLiveDesk({ live }: { live: string }) {
     return (
-        <section className="train-panel space-y-3" aria-live="polite">
-            <p className="train-panel-kicker">Calibration live desk</p>
-            <div className="flex items-start gap-2">
-                <CircularProgress size={16} className="mt-0.5" />
-                <div className="min-w-0 flex-1">
-                    <p className="text-sm" style={{ color: "#e8ecf4" }}>
-                        {live || "Starting…"}
-                    </p>
-                    <p className="text-[0.7rem] opacity-55 mt-1">
-                        Reweighting rhyme / partial-phone / meter from your labeled pairs — not
-                        neural epochs. Sense Ask stays MiniLM.
-                    </p>
-                </div>
+        <section className="train-panel" aria-live="polite">
+            <div className="flex items-center gap-2">
+                <CircularProgress size={14} />
+                <p className="text-[0.8rem]" style={{ color: "#e8ecf4" }}>
+                    {live || "Saving mix…"}
+                </p>
             </div>
-            <div className="flex gap-0.5" aria-hidden>
-                {TRAIN_PHASES.map((p, i) => (
-                    <div
-                        key={p.id}
-                        className="h-1.5 flex-1 rounded-sm"
-                        title={p.label}
-                        style={{
-                            background:
-                                i <= cur
-                                    ? "rgba(45, 212, 191, 0.75)"
-                                    : "rgba(255,255,255,0.08)",
-                        }}
-                    />
-                ))}
-            </div>
-            <div className="flex justify-between text-[10px] opacity-45 uppercase tracking-wide">
-                {TRAIN_PHASES.map((p) => (
-                    <span key={p.id}>{p.label}</span>
-                ))}
-            </div>
-            <div
-                className="h-1.5 rounded-sm overflow-hidden"
-                style={{ background: "rgba(255,255,255,0.08)" }}
-            >
-                <div
-                    className="h-full transition-all duration-300"
-                    style={{
-                        width: `${Math.max(4, Math.min(100, pct))}%`,
-                        background: "rgba(45, 212, 191, 0.85)",
-                    }}
-                />
-            </div>
-            {log.length > 0 ? (
-                <ol className="space-y-1 max-h-36 overflow-y-auto">
-                    {[...log].reverse().slice(0, 10).map((entry, i) => (
-                        <li key={`${entry.preview}-${i}`} className="text-[11px] leading-snug opacity-65">
-                            <span className="opacity-90">{entry.preview}</span>
-                            {entry.detail ? (
-                                <span className="block opacity-45 mt-0.5">{entry.detail}</span>
-                            ) : null}
-                        </li>
-                    ))}
-                </ol>
-            ) : null}
         </section>
     );
 }
 
 export default function TrainFineTune({
     onBack,
-    onTryInResearch,
 }: {
     onBack: () => void;
-    /** Jump to Research with a Sound seed from this round (optional). */
     onTryInResearch?: (seed: string) => void;
 }) {
-    const [prefs, setPrefs] = useState<TrainPrefs>(DEFAULT_PREFS);
-    const [saved, setSaved] = useState("");
+    const [, setPrefs] = useState<TrainPrefs>(DEFAULT_PREFS);
     const [mergeParts, setMergeParts] = useState<MergePart[]>([]);
-    const [busy, setBusy] = useState<"ingest" | "test" | null>(null);
+    const [busy, setBusy] = useState<"ingest" | "dry" | "compare" | "kinds" | null>(null);
+    const [inspectReport, setInspectReport] = useState<Record<string, any> | null>(null);
+    const [compareReport, setCompareReport] = useState<Record<string, any> | null>(null);
+    const [kindSummary, setKindSummary] = useState<Record<string, any> | null>(null);
+    const [savedRounds, setSavedRounds] = useState<Record<string, any>[]>([]);
     const [ingestError, setIngestError] = useState("");
     const [active, setActive] = useState<ActiveRound | null>(null);
-    const [smoke, setSmoke] = useState<SmokeResult | null>(null);
-    const [senseExportNote, setSenseExportNote] = useState("");
     const [trainLive, setTrainLive] = useState("");
-    const [trainLog, setTrainLog] = useState<TrainLogEntry[]>([]);
-    const [trainPct, setTrainPct] = useState(0);
-    const [trainPhase, setTrainPhase] = useState<string | undefined>();
     const fileRef = useRef<HTMLInputElement>(null);
 
     const mergeStats = useMemo(() => {
@@ -333,7 +778,22 @@ export default function TrainFineTune({
         const links = mergeParts.reduce((n, p) => n + p.links, 0);
         const poems = new Set(mergeParts.flatMap((p) => p.poems));
         const collisions = collidingPoemIds(mergeParts);
-        return { lines, links, poems: poems.size, collisions };
+        const sound = mergeParts.reduce((n, p) => n + p.sound, 0);
+        const enjambment = mergeParts.reduce((n, p) => n + p.enjambment, 0);
+        const caesura = mergeParts.reduce((n, p) => n + p.caesura, 0);
+        const sense = mergeParts.reduce((n, p) => n + p.sense, 0);
+        return {
+            lines,
+            links,
+            poems: poems.size,
+            collisions,
+            sound,
+            enjambment,
+            caesura,
+            sense,
+            syntax: enjambment + caesura,
+            types: mergeLinkTypes(mergeParts),
+        };
     }, [mergeParts]);
 
     const mergedFile = useMemo(() => {
@@ -368,7 +828,14 @@ export default function TrainFineTune({
                     name: f.name,
                     lines: stats.lines,
                     links: stats.links,
+                    sound: stats.sound,
+                    enjambment: stats.enjambment,
+                    caesura: stats.caesura,
+                    sense: stats.sense,
+                    scanned: stats.scanned,
+                    substitutions: stats.substitutions,
                     poems: stats.poems,
+                    types: stats.types,
                     text: stats.normalized,
                 });
             } catch {
@@ -386,6 +853,9 @@ export default function TrainFineTune({
     const clearParts = () => {
         setMergeParts([]);
         setIngestError("");
+        setCompareReport(null);
+        setInspectReport(null);
+        setKindSummary(null);
         if (fileRef.current) fileRef.current.value = "";
     };
 
@@ -397,6 +867,43 @@ export default function TrainFineTune({
         a.download = mergedFile.name;
         a.click();
         URL.revokeObjectURL(url);
+    };
+
+    const downloadProposedKinds = async () => {
+        if (!mergedFile) {
+            setIngestError("Add one or more corpus.jsonl exports from Create Dataset.");
+            return;
+        }
+        setBusy("kinds");
+        setIngestError("");
+        try {
+            const body = new FormData();
+            body.append("file", mergedFile);
+            const res = await fetch("/api/scriblerus/train/rhyme-kinds", {
+                method: "POST",
+                body,
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(
+                    typeof data?.detail === "string"
+                        ? data.detail
+                        : `Request failed (${res.status})`,
+                );
+            }
+            setKindSummary(data.summary || null);
+            const blob = new Blob([data.jsonl || ""], { type: "application/jsonl" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = data.filename || "corpus.kinds.jsonl";
+            a.click();
+            URL.revokeObjectURL(url);
+        } catch (e: any) {
+            setIngestError(e?.message || "Kind backfill failed — is the API running?");
+        } finally {
+            setBusy(null);
+        }
     };
 
     const refreshStatus = async () => {
@@ -412,52 +919,21 @@ export default function TrainFineTune({
         } catch {
             /* API may be down while editing UI */
         }
+        try {
+            const origin = window.location.origin;
+            const res = await fetch(new URL(API_BASE_URL + "scriblerus/train/rounds", origin));
+            const data = await res.json();
+            const rows = Array.isArray(data?.rounds) ? data.rounds : [];
+            setSavedRounds(rows);
+        } catch {
+            /* no registry yet */
+        }
     };
 
     useEffect(() => {
         setPrefs(loadTrainPrefs());
         refreshStatus();
     }, []);
-
-    const update = (patch: Partial<TrainPrefs>) => {
-        setPrefs((prev) => ({ ...prev, ...patch }));
-        setSaved("");
-    };
-
-    const persist = (nextPrefs?: TrainPrefs) => {
-        const next = saveTrainPrefs(nextPrefs ?? prefs);
-        setPrefs(next);
-        setSaved("Stored in this browser.");
-        // Push slider blend into active_round for Train smoke-tests.
-        if (next.exposeInResearch && active) {
-            const origin = window.location.origin;
-            fetch(new URL(API_BASE_URL + "scriblerus/train/weights", origin), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(next.soundWeights),
-            })
-                .then(async (res) => {
-                    const data = await res.json().catch(() => ({}));
-                    if (res.ok && data?.sound_weights) {
-                        setActive((prev) =>
-                            prev
-                                ? {
-                                      ...prev,
-                                      sound_weights: data.sound_weights,
-                                      how_searches_feel:
-                                          data.how_searches_feel || prev.how_searches_feel,
-                                  }
-                                : prev,
-                        );
-                        setSaved("Blend saved · pushed to active round.");
-                    }
-                })
-                .catch(() => {
-                    /* local prefs still saved */
-                });
-        }
-        return next;
-    };
 
     const applyRoundToPrefs = (round: ActiveRound) => {
         const w = round.sound_weights || {};
@@ -467,6 +943,9 @@ export default function TrainFineTune({
                 activeRoundId: round.round_id,
                 soundWeights: {
                     rhyme: Number(w.rhyme ?? prev.soundWeights.rhyme),
+                    internal_rhyme: Number(
+                        w.internal_rhyme ?? prev.soundWeights.internal_rhyme ?? 0,
+                    ),
                     partial_phone: Number(w.partial_phone ?? prev.soundWeights.partial_phone),
                     meter: Number(w.meter ?? prev.soundWeights.meter),
                 },
@@ -474,30 +953,11 @@ export default function TrainFineTune({
             };
             return saveTrainPrefs(next);
         });
-        setSaved("Round weights stored — Sound search will use them.");
     };
 
     const applyProgress = (ev: TrainProgressEvent) => {
         const preview = (ev.preview || "").trim();
         if (preview) setTrainLive(preview);
-        if (ev.phase) setTrainPhase(ev.phase);
-        if (typeof ev.pct === "number") setTrainPct(ev.pct);
-        if (preview) {
-            setTrainLog((prev) => {
-                const last = prev[prev.length - 1];
-                if (last && last.preview === preview) return prev;
-                const next = [
-                    ...prev,
-                    {
-                        preview,
-                        phase: ev.phase,
-                        detail: typeof ev.detail === "string" ? ev.detail : undefined,
-                        pct: ev.pct,
-                    },
-                ];
-                return next.length > 24 ? next.slice(-24) : next;
-            });
-        }
     };
 
     const runIngest = async () => {
@@ -513,17 +973,13 @@ export default function TrainFineTune({
         }
         setBusy("ingest");
         setIngestError("");
-        setSmoke(null);
-        setTrainLive("Starting training round…");
-        setTrainLog([]);
-        setTrainPct(2);
-        setTrainPhase("save");
+        setTrainLive("Saving mix…");
         try {
             const data = (await streamTrainIngest(mergedFile, applyProgress)) as ActiveRound;
             setActive(data);
             applyRoundToPrefs(data);
-            setTrainPhase("done");
-            setTrainPct(100);
+            setTrainLive("");
+            await refreshStatus();
         } catch (e: any) {
             setIngestError(e?.message || "Ingest failed — is the API running?");
             setTrainLive("");
@@ -532,37 +988,106 @@ export default function TrainFineTune({
         }
     };
 
-    const runTest = async () => {
-        setBusy("test");
+    const runCompareExports = async () => {
+        if (mergeParts.length < 2) {
+            setIngestError("Add two JSONL exports (two experts or two passes) to compare.");
+            return;
+        }
+        setBusy("compare");
         setIngestError("");
         try {
             const origin = window.location.origin;
-            const res = await fetch(new URL(API_BASE_URL + "scriblerus/train/test", origin), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ query: null }),
-            });
+            const body = new FormData();
+            body.append(
+                "file_a",
+                new File([mergeParts[0].text], mergeParts[0].name, {
+                    type: "application/jsonl",
+                }),
+            );
+            body.append(
+                "file_b",
+                new File([mergeParts[1].text], mergeParts[1].name, {
+                    type: "application/jsonl",
+                }),
+            );
+            const res = await fetch(
+                new URL(API_BASE_URL + "scriblerus/train/compare-exports", origin),
+                { method: "POST", body },
+            );
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
                 throw new Error(
-                    typeof data?.detail === "string" ? data.detail : `Test failed (${res.status})`,
+                    typeof data?.detail === "string"
+                        ? data.detail
+                        : `Compare failed (${res.status})`,
                 );
             }
-            setSmoke(data);
+            setCompareReport(data);
         } catch (e: any) {
-            setSmoke({ ok: false, error: e?.message || "Test failed" });
+            setIngestError(e?.message || "Compare failed — is the API running?");
         } finally {
             setBusy(null);
         }
     };
 
-    const trySeed =
-        smoke?.seed ||
-        active?.test_seed_lines?.[0]?.text ||
-        "";
+    const activateSaved = async (roundId: string) => {
+        setBusy("ingest");
+        setIngestError("");
+        try {
+            const origin = window.location.origin;
+            const res = await fetch(new URL(API_BASE_URL + "scriblerus/train/activate", origin), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ round_id: roundId }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(
+                    typeof data?.detail === "string" ? data.detail : `Activate failed (${res.status})`,
+                );
+            }
+            setActive(data);
+            applyRoundToPrefs(data);
+            await refreshStatus();
+        } catch (e: any) {
+            setIngestError(e?.message || "Activate failed — is the API running?");
+        } finally {
+            setBusy(null);
+        }
+    };
+
+    const runDry = async () => {
+        if (!mergedFile) {
+            setIngestError("Add one or more corpus.jsonl exports from Create Dataset.");
+            return;
+        }
+        setBusy("dry");
+        setIngestError("");
+        try {
+            const body = new FormData();
+            body.append("file", mergedFile);
+            const res = await fetch("/api/scriblerus/train/dry-run", {
+                method: "POST",
+                body,
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(
+                    typeof data?.detail === "string"
+                        ? data.detail
+                        : `Request failed (${res.status})`,
+                );
+            }
+            setInspectReport({ kind: "dry", ...data });
+        } catch (e: any) {
+            setIngestError(e?.message || "Quiz failed — is the API running?");
+        } finally {
+            setBusy(null);
+        }
+    };
 
     return (
-        <div className="train-shell overflow-y-auto text-sm">
+        <div className="train-shell desk-scroll text-sm">
             <div className="train-shell-nav">
                 <button type="button" onClick={onBack}>
                     ← Research
@@ -570,45 +1095,24 @@ export default function TrainFineTune({
                 <h1 className="train-shell-title">Calibrate Sound</h1>
             </div>
 
-            <TrainFlowNote />
-
             <div className="flex flex-col gap-3 max-w-3xl pb-8">
-                <SoundMethodPriors />
-
                 <section className="train-panel space-y-3">
-                    <p className="train-panel-kicker">
-                        Upload ScansionDesk JSONL → Sound blend for Train smoke-tests
-                    </p>
-                    <ol className="space-y-2.5">
-                        {HOW_TO.map((step) => (
-                            <li key={step.title} className="leading-snug">
-                                <p className="text-[0.8rem] font-medium" style={{ color: "#e8ecf4" }}>
-                                    {step.title}
-                                </p>
-                                <p className="text-[0.72rem] opacity-65 mt-0.5">{step.body}</p>
-                            </li>
-                        ))}
-                    </ol>
-                    <p className="text-[0.68rem] opacity-50 border-t border-[rgba(212,175,110,0.15)] pt-2 font-mono leading-snug">
-                        This is weight calibration from your labeled pairs — not neural epochs.
-                        Research Explore sound uses the legacy poetic scorer; Train smoke-test
-                        can apply active_round.json.
-                    </p>
-                </section>
-
-                <section className="train-panel space-y-3">
-                    <p className="train-panel-kicker">Feed Create Dataset JSONL</p>
-                    <p className="text-[0.72rem] opacity-60 leading-relaxed">
-                        Add one export, or several (one per work). They merge in the browser into a
-                        single corpus for this round — same as{" "}
-                        <span className="font-mono opacity-80">cat a.jsonl b.jsonl</span>.
+                    <p className="train-panel-kicker">Your file from Create Data</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-70">
+                        The files in this list are enough — one bag download or several
+                        poem files. Try quiz runs three exams: Sound retrieval per poem,
+                        line scansion (meter template, then desk-gated word variation),
+                        and work kinship (same work first, other couplet works second,
+                        blank verse only tangentially). Save mix fits the Sound ranker
+                        to marked partners and writes the meter-and-words prior.
+                        Sense Ask stays MiniLM.
                     </p>
                     <input
                         ref={fileRef}
                         type="file"
                         multiple
                         accept=".jsonl,.json,application/jsonl,application/json"
-                        className="block w-full text-xs file:mr-3 file:py-1.5 file:px-3 file:border file:border-[rgba(212,175,110,0.4)] file:bg-transparent file:text-[inherit] file:rounded-sm"
+                        className="block w-full text-xs file:mr-3 file:py-1.5 file:px-3 file:border file:border-[rgba(30,176,185,0.4)] file:bg-transparent file:text-[inherit] file:rounded-sm"
                         onChange={(e) => {
                             void addFiles(e.target.files);
                         }}
@@ -619,16 +1123,17 @@ export default function TrainFineTune({
                                 <li
                                     key={p.key}
                                     className="flex items-start gap-2 text-[0.72rem] leading-snug border-l-2 pl-2"
-                                    style={{ borderColor: "rgba(212,175,110,0.35)" }}
+                                    style={{ borderColor: "rgba(30,176,185,0.35)" }}
                                 >
                                     <div className="min-w-0 flex-1">
                                         <p className="opacity-90 truncate font-mono text-[0.68rem]">
                                             {p.name}
                                         </p>
                                         <p className="opacity-50 mt-0.5">
-                                            {p.lines} lines · {p.links} links
+                                            {p.lines} lines · {p.sound} sound pairs
+                                            {p.scanned ? ` · ${p.scanned} scanned` : ""}
                                             {p.poems.length
-                                                ? ` · ${p.poems.length} poem_id(s): ${p.poems.slice(0, 3).join(", ")}${p.poems.length > 3 ? "…" : ""}`
+                                                ? ` · ${p.poems.slice(0, 3).join(", ")}${p.poems.length > 3 ? "…" : ""}`
                                                 : ""}
                                         </p>
                                     </div>
@@ -645,11 +1150,12 @@ export default function TrainFineTune({
                         </ul>
                     ) : null}
                     {mergeParts.length > 0 ? (
-                        <p className="text-[0.7rem] opacity-55">
-                            Merged upload:{" "}
-                            <span className="font-mono opacity-80">{mergedFile?.name}</span> ·{" "}
-                            {mergeStats.lines} lines · {mergeStats.links} links ·{" "}
-                            {mergeStats.poems} work(s)
+                        <MarksBars types={mergeStats.types} caesura={mergeStats.caesura} />
+                    ) : null}
+                    {mergeStats.enjambment > mergeStats.sound && mergeStats.enjambment > 0 ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-60">
+                            Run-on is the line checkbox. It is not a sound pair and does
+                            not enter the quiz.
                         </p>
                     ) : null}
                     {mergeStats.collisions.length > 0 ? (
@@ -659,408 +1165,218 @@ export default function TrainFineTune({
                             remove a duplicate or re-export with distinct ids before running.
                         </p>
                     ) : null}
-                    <div className="flex flex-wrap gap-2 items-center">
-                        <button
-                            type="button"
-                            className="train-save"
-                            disabled={busy === "ingest" || !mergedFile}
-                            onClick={runIngest}
-                        >
-                            {busy === "ingest" ? "Running…" : "Run calibration"}
-                        </button>
-                        <button
-                            type="button"
-                            className="train-chip"
-                            disabled={!mergedFile || busy === "ingest"}
-                            onClick={downloadMerged}
-                        >
-                            Download merged JSONL
-                        </button>
-                        <button
-                            type="button"
-                            className="train-chip"
-                            disabled={!mergeParts.length || busy === "ingest"}
-                            onClick={clearParts}
-                        >
-                            Clear list
-                        </button>
-                        <button
-                            type="button"
-                            className="train-chip"
-                            disabled={busy !== null || !active}
-                            onClick={runTest}
-                        >
-                            {busy === "test" ? "Testing…" : "Smoke-test Sound"}
-                        </button>
-                        <button type="button" className="train-chip" onClick={onBack}>
-                            Open Search
-                        </button>
+                    <div className="space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                className="train-chip"
+                                disabled={busy !== null || !mergedFile}
+                                onClick={runDry}
+                            >
+                                {busy === "dry" ? "Quizzing…" : "Try quiz"}
+                            </button>
+                            <span className="text-[0.68rem] opacity-55 leading-snug">
+                                Scores each poem, line scansion, and kinship. Does not save.
+                            </span>
+                        </div>
+                        {mergeParts.length === 2 && mergeStats.collisions.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    className="train-chip"
+                                    disabled={busy !== null}
+                                    onClick={runCompareExports}
+                                >
+                                    {busy === "compare" ? "Comparing…" : "Compare the two files"}
+                                </button>
+                                <span className="text-[0.68rem] opacity-55 leading-snug">
+                                    Did two passes mark the same pairs?
+                                </span>
+                            </div>
+                        ) : null}
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                className="train-save"
+                                disabled={busy !== null || !mergedFile}
+                                onClick={runIngest}
+                            >
+                                {busy === "ingest" ? "Saving…" : "Save mix"}
+                            </button>
+                            <span className="text-[0.68rem] opacity-55 leading-snug">
+                                Makes the ranker and meter-and-words prior live in Research Sound.
+                            </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                            <button
+                                type="button"
+                                className="train-chip"
+                                disabled={!mergedFile || busy === "ingest"}
+                                onClick={downloadMerged}
+                            >
+                                Download a copy
+                            </button>
+                            <button
+                                type="button"
+                                className="train-chip"
+                                disabled={!mergedFile || busy !== null}
+                                onClick={downloadProposedKinds}
+                                title="Writes a new JSONL. End-rhyme rows CMU can name (identical, feminine, semi, eye, slant) get a finer type. Original type is kept as type_was. Load the new file on the scansion desk to correct guesses."
+                            >
+                                {busy === "kinds" ? "Proposing…" : "Download proposed kinds"}
+                            </button>
+                            <button
+                                type="button"
+                                className="train-chip"
+                                disabled={!mergeParts.length || busy === "ingest"}
+                                onClick={clearParts}
+                            >
+                                Clear list
+                            </button>
+                        </div>
                     </div>
                     {ingestError ? (
                         <p className="text-xs text-red-300/90">{ingestError}</p>
                     ) : null}
+                    {kindSummary ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-80">
+                            Proposed kinds: {kindSummary.n_applied ?? 0} renamed
+                            {kindSummary.applied
+                                ? ` (${Object.entries(kindSummary.applied)
+                                      .map(([k, n]) => `${k.replace(/_/g, " ")} ${n}`)
+                                      .join(", ")})`
+                                : ""}
+                            . Original type kept as type_was. Load the new file in Create Data
+                            to correct guesses — this list is unchanged.
+                        </p>
+                    ) : null}
+                    {inspectReport ? <UploadPlain report={inspectReport} /> : null}
+                    {compareReport &&
+                    mergeParts.length === 2 &&
+                    mergeStats.collisions.length > 0 ? (
+                        <div className="space-y-2 pt-2 border-t border-[rgba(30,176,185,0.15)]">
+                            <p className="train-panel-kicker">Two-file compare — not saved</p>
+                            {compareReport.agreement ? (
+                                <p className="text-[0.72rem] leading-relaxed opacity-80">
+                                    Lines in both files:{" "}
+                                    {compareReport.agreement.shared_lines ?? "—"}. Sound-pair
+                                    overlap:{" "}
+                                    {asPct(
+                                        compareReport.agreement.sound?.jaccard ??
+                                            compareReport.agreement.link_set_jaccard,
+                                    )}
+                                    . Run-on overlap:{" "}
+                                    {asPct(compareReport.agreement.syntax?.jaccard)}. 100%
+                                    means you marked the same pairs.
+                                </p>
+                            ) : null}
+                        </div>
+                    ) : null}
                 </section>
 
-                {busy === "ingest" || trainLog.length > 0 ? (
-                    <TrainLiveDesk
-                        live={trainLive}
-                        log={trainLog}
-                        pct={trainPct}
-                        phase={trainPhase}
-                    />
-                ) : null}
+                {busy === "ingest" && trainLive ? <TrainLiveDesk live={trainLive} /> : null}
 
                 {active ? (
                     <section className="train-panel space-y-2">
-                        <p className="train-panel-kicker">Active round (wired into Sound)</p>
-                        <p className="text-xs font-mono opacity-80">{active.round_id}</p>
-                        <p className="text-[0.72rem] opacity-65 leading-relaxed">
-                            {active.source_filename} ·{" "}
-                            {active.positive_sound_pairs ?? "n/a"} positive Sound pairs · lines{" "}
-                            {active.build?.lines ?? active.input_counts?.lines ?? "n/a"} · links{" "}
-                            {active.build?.links ?? active.input_counts?.links ?? "n/a"}
+                        <p className="train-panel-kicker">Live in Research Sound</p>
+                        <p className="text-[0.72rem] opacity-70">
+                            {active.source_filename} · {active.positive_sound_pairs ?? "—"} sound
+                            pairs
                         </p>
-                        {active.annotate?.note ? (
-                            <p className="text-[0.7rem] opacity-50">{active.annotate.note}</p>
-                        ) : null}
+                        <MixFromNote
+                            mixFrom={
+                                active.split?.mix_from ||
+                                active.eval_sound?.split?.mix_from
+                            }
+                            quizOnly={
+                                active.split?.quiz_only ||
+                                active.eval_sound?.split?.quiz_only
+                            }
+                        />
                         {active.sound_weights ? (
-                            <div className="space-y-1.5 pt-1">
-                                <p className="text-[0.72rem] opacity-70">
-                                    Sound blend — how ranking weighs each cue
-                                </p>
-                                {(
-                                    [
-                                        ["rhyme", "Rhyme / echo", active.sound_weights.rhyme],
-                                        [
-                                            "partial_phone",
-                                            "Assonance / consonance",
-                                            active.sound_weights.partial_phone,
-                                        ],
-                                        ["meter", "Meter / stress", active.sound_weights.meter],
-                                    ] as const
-                                ).map(([key, label, val]) => (
-                                    <div key={key} className="flex items-center gap-2">
-                                        <span className="text-[11px] w-36 shrink-0 opacity-70">
-                                            {label}
-                                        </span>
-                                        <span
-                                            className="flex-1 h-1.5 rounded overflow-hidden"
-                                            style={{ background: "rgba(255,255,255,0.08)" }}
-                                        >
-                                            <span
-                                                className="block h-full"
-                                                style={{
-                                                    width: `${Math.max(4, Number(val) || 0)}%`,
-                                                    background: "rgba(45, 212, 191, 0.7)",
-                                                }}
-                                            />
-                                        </span>
-                                        <span className="text-[10px] opacity-50 w-8 text-right">
-                                            {val}
-                                        </span>
-                                    </div>
-                                ))}
-                            </div>
+                            <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
-                        <p className="text-[0.75rem] leading-relaxed" style={{ color: "#b8ebe4" }}>
-                            {active.how_searches_feel}
-                        </p>
-                        {active.eval_sound?.headline?.ranked_by_MRR?.length ? (
-                            <div className="space-y-2 pt-2 border-t border-[rgba(212,175,110,0.15)]">
-                                <p className="train-panel-kicker">Sound@k holdout</p>
-                                <p className="text-[0.68rem] opacity-55">
-                                    Split: {active.split?.policy || active.eval_sound.split?.policy || "—"}
-                                    {typeof active.split?.n_test === "number"
-                                        ? ` · ${active.split.n_train} train / ${active.split.n_test} test positives`
-                                        : ""}
-                                    {active.split?.chicago_prior
-                                        ? ` · Chicago AA prior ×${active.split.chicago_prior}`
-                                        : ""}
-                                </p>
-                                <table className="w-full text-[0.7rem] opacity-85">
-                                    <thead>
-                                        <tr className="opacity-50 text-left">
-                                            <th className="py-0.5 font-normal">Policy</th>
-                                            <th className="py-0.5 font-normal">MRR</th>
-                                            <th className="py-0.5 font-normal">R@1</th>
-                                            <th className="py-0.5 font-normal">R@3</th>
-                                            <th className="py-0.5 font-normal">R@5</th>
-                                            <th className="py-0.5 font-normal">R@10</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {active.eval_sound.headline.ranked_by_MRR.map((row) => (
-                                            <tr
-                                                key={row.policy}
-                                                className={
-                                                    row.policy === active.eval_sound?.headline?.winner
-                                                        ? "text-teal-200/90"
-                                                        : ""
-                                                }
-                                            >
-                                                <td className="py-0.5 font-mono">{row.policy}</td>
-                                                <td className="py-0.5">{row.MRR ?? "—"}</td>
-                                                <td className="py-0.5">{row["Recall@1"] ?? "—"}</td>
-                                                <td className="py-0.5">{row["Recall@3"] ?? "—"}</td>
-                                                <td className="py-0.5">{row["Recall@5"] ?? "—"}</td>
-                                                <td className="py-0.5">{row["Recall@10"] ?? "—"}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                                <p className="text-[0.65rem] opacity-45 leading-snug">
-                                    Primary pool: same_poem (couplet-fair). MRR = 1/rank of first
-                                    gold; Recall@k = gold coverage in top k (both ranked). R@10
-                                    kept for false-positive audit. Winner by MRR then R@1/R@3.
-                                </p>
-                                {active.eval_sound.headline.sense_strata_MRR ? (
-                                    <p className="text-[0.65rem] opacity-55 leading-snug">
-                                        Sense strata MRR (gold vs seed):{" "}
-                                        {Object.entries(
-                                            active.eval_sound.headline.sense_strata_MRR,
-                                        )
-                                            .map(
-                                                ([band, v]) =>
-                                                    `${band} ${(v as { MRR?: number }).MRR ?? "—"}`,
-                                            )
-                                            .join(" · ")}
-                                    </p>
-                                ) : null}
-                                {active.eval_sound.headline.rhyme_rarity_MRR ? (
-                                    <p className="text-[0.65rem] opacity-55 leading-snug">
-                                        Chicago rhyme rarity MRR:{" "}
-                                        {Object.entries(
-                                            active.eval_sound.headline.rhyme_rarity_MRR,
-                                        )
-                                            .map(
-                                                ([band, v]) =>
-                                                    `${band} ${(v as { MRR?: number }).MRR ?? "—"}`,
-                                            )
-                                            .join(" · ")}
-                                    </p>
-                                ) : null}
-                            </div>
-                        ) : null}
-                        {active.eval_cross?.headline ? (
-                            <div className="space-y-1.5 pt-2 border-t border-[rgba(212,175,110,0.15)]">
-                                <p className="train-panel-kicker">Sense × Sound cross-check</p>
-                                <p className="text-[0.72rem] opacity-70 leading-relaxed">
-                                    Sense MRR on Sound gold:{" "}
-                                    <span className="font-mono">
-                                        {active.eval_cross.headline.sense_MRR_on_sound_gold ?? "—"}
-                                    </span>
-                                    {" · "}
-                                    Sound MRR:{" "}
-                                    <span className="font-mono">
-                                        {active.eval_cross.headline.sound_MRR_on_sound_gold ?? "—"}
-                                    </span>
-                                    {active.eval_cross.headline.channels_look_separate
-                                        ? " · channels look separate"
-                                        : " · channels may overlap"}
-                                </p>
-                                <p className="text-[0.68rem] opacity-55 leading-snug">
-                                    Separability should stay high (Sound@k ≫ Sense@k on rhyme gold).
-                                    That is the dual-space check — Sound calibration must not look like Sense gains.
-                                </p>
-                                {active.eval_cross.sense_lift?.available ? (
-                                    <p className="text-[0.72rem] opacity-75 leading-relaxed">
-                                        Sense gold ({active.eval_cross.sense_lift.n_sense_pairs ?? "—"}
-                                        {typeof active.eval_cross.sense_lift.n_primary === "number"
-                                            ? ` · ${active.eval_cross.sense_lift.n_primary} primary`
-                                            : ""}
-                                        {typeof active.eval_cross.sense_lift.n_external === "number" &&
-                                        active.eval_cross.sense_lift.n_external > 0
-                                            ? ` · ${active.eval_cross.sense_lift.n_external} external`
-                                            : ""}
-                                        ): MiniLM MRR{" "}
-                                        <span className="font-mono">
-                                            {(
-                                                active.eval_cross.sense_lift.sense_only?.metrics
-                                                    ?.MRR ?? "—"
-                                            ).toString()}
-                                        </span>
-                                        {" · "}
-                                        fusion Δ{" "}
-                                        <span className="font-mono">
-                                            {active.eval_cross.sense_lift
-                                                .delta_MRR_calibrated_minus_sense ?? "—"}
-                                        </span>
-                                        {" — "}
-                                        {active.eval_cross.sense_lift.verdict ||
-                                            active.eval_cross.headline.sense_lift_verdict}
-                                    </p>
-                                ) : (
-                                    <p className="text-[0.68rem] opacity-55 leading-snug">
-                                        Prosody→Sense lift needs Ask↔line sense_pairs.jsonl
-                                        (ScansionDesk motif tags + Train export). Absent that,
-                                        separability above is the honest cross-check.
-                                    </p>
-                                )}
-                                <button
-                                    type="button"
-                                    className="train-save"
-                                    onClick={async () => {
-                                        setSenseExportNote("");
-                                        try {
-                                            const res = await fetch(
-                                                `${API_BASE_URL}scriblerus/feedback/sense/export-pairs`,
-                                                { method: "POST" }
-                                            );
-                                            const data = await res.json();
-                                            if (!res.ok) {
-                                                setSenseExportNote(
-                                                    data?.detail || "Export failed"
-                                                );
-                                                return;
-                                            }
-                                            setSenseExportNote(
-                                                `Wrote ${data.n_positive ?? 0} positive · ${data.n_primary ?? 0} primary → ${data.path}`
-                                            );
-                                        } catch (e: any) {
-                                            setSenseExportNote(
-                                                e?.message || "Export failed"
-                                            );
-                                        }
-                                    }}
-                                >
-                                    Export Sense pairs from Research feedback
-                                </button>
-                                {senseExportNote ? (
-                                    <p className="text-[0.65rem] font-mono opacity-55">
-                                        {senseExportNote}
-                                    </p>
-                                ) : null}
-                            </div>
-                        ) : null}
-                        {trySeed && onTryInResearch ? (
-                            <button
-                                type="button"
-                                className="train-save mt-1"
-                                onClick={() => onTryInResearch(trySeed)}
-                            >
-                                Try Sound in Research with this seed
-                            </button>
-                        ) : null}
-                        {active.out_dir ? (
-                            <p className="text-[0.65rem] font-mono opacity-50 break-all">
-                                {active.out_dir}
-                            </p>
-                        ) : null}
-                    </section>
-                ) : (
-                    <section className="train-panel">
-                        <p className="text-[0.72rem] opacity-55">
-                            No active round yet. Download JSONL from Create Dataset, then feed it
-                            above.
-                        </p>
-                    </section>
-                )}
-
-                {smoke ? (
-                    <section className="train-panel space-y-2">
-                        <p className="train-panel-kicker">Smoke test result</p>
-                        {smoke.error ? (
-                            <p className="text-xs text-red-300/90">{smoke.error}</p>
+                        {active.eval_sound?.by_poem?.length ? (
+                            <PoemQuizList poems={active.eval_sound.by_poem} />
                         ) : (
                             <>
-                                <p className="text-[0.72rem] opacity-70">
-                                    Seed: <span className="opacity-90">{smoke.seed}</span>
-                                </p>
-                                <p className="text-[0.7rem] opacity-50 font-mono">
-                                    {smoke.script || smoke.endpoint}
-                                </p>
-                                {smoke.sound_weights_source ? (
-                                    <p className="text-[0.7rem] opacity-60">
-                                        Weights source: {smoke.sound_weights_source}
-                                        {smoke.sound_weights_applied
-                                            ? ` · rhyme ${smoke.sound_weights_applied.rhyme} / partial ${smoke.sound_weights_applied.partial_phone} / meter ${smoke.sound_weights_applied.meter}`
-                                            : ""}
-                                    </p>
-                                ) : null}
-                                <p className="text-[0.72rem] opacity-65">
-                                    {smoke.hit_count ?? 0} Sound neighbor(s) — same path Explore
-                                    sound uses.
-                                </p>
-                                <ul className="space-y-1.5">
-                                    {(smoke.hits || []).map((h, i) => (
-                                        <li
-                                            key={i}
-                                            className="text-[0.72rem] leading-snug opacity-80 border-l-2 pl-2"
-                                            style={{ borderColor: "rgba(45,212,191,0.35)" }}
-                                        >
-                                            {h.text}
-                                            {h.work_title ? (
-                                                <span className="block text-[0.65rem] opacity-45 mt-0.5">
-                                                    {h.work_title}
-                                                    {typeof h.score === "number"
-                                                        ? ` · ${h.score.toFixed(3)}`
-                                                        : ""}
-                                                </span>
-                                            ) : null}
-                                        </li>
-                                    ))}
-                                </ul>
-                                {smoke.seed && onTryInResearch ? (
-                                    <button
-                                        type="button"
-                                        className="train-chip"
-                                        onClick={() => onTryInResearch(smoke.seed!)}
-                                    >
-                                        Open Research with this seed
-                                    </button>
+                                <HoldoutNote
+                                    policy={
+                                        active.split?.policy ||
+                                        active.eval_sound?.split?.policy
+                                    }
+                                    nQueries={
+                                        active.eval_sound?.split?.n_test_queries ??
+                                        active.eval_sound?.policies?.calibrated?.n_queries
+                                    }
+                                    nTest={
+                                        active.split?.n_test ??
+                                        active.eval_sound?.split?.n_test_positives
+                                    }
+                                />
+                                {active.eval_sound?.headline?.ranked_by_MRR?.length ? (
+                                    <QuizTable
+                                        rows={active.eval_sound.headline.ranked_by_MRR}
+                                        nQueries={
+                                            active.eval_sound?.split?.n_test_queries ??
+                                            active.eval_sound?.policies?.calibrated?.n_queries
+                                        }
+                                    />
                                 ) : null}
                             </>
                         )}
                     </section>
                 ) : null}
 
-                <section className="train-panel space-y-3">
-                    <p className="train-panel-kicker">Sound blend (browser + active round)</p>
-                    <p className="text-[0.72rem] opacity-60 leading-relaxed">
-                        Hand-tune rhyme / partial-phone / meter. Save stores the blend on the
-                        active round for Train smoke-tests. Research Explore sound keeps the
-                        legacy poetic scorer unless you pass an explicit override.
-                    </p>
-                    <div className="space-y-2">
-                        {(
-                            [
-                                ["rhyme", "Rhyme / echo"],
-                                ["partial_phone", "Partial phone"],
-                                ["meter", "Meter"],
-                            ] as const
-                        ).map(([key, label]) => (
-                            <label key={key} className="flex items-center gap-2 text-[0.72rem]">
-                                <span className="w-28 shrink-0 opacity-70">{label}</span>
-                                <input
-                                    type="range"
-                                    min={0}
-                                    max={100}
-                                    value={prefs.soundWeights[key]}
-                                    onChange={(e) =>
-                                        update({
-                                            soundWeights: {
-                                                ...prefs.soundWeights,
-                                                [key]: Number(e.target.value),
-                                            },
-                                        })
-                                    }
-                                    className="flex-1"
-                                />
-                                <span className="w-8 text-right opacity-50">
-                                    {prefs.soundWeights[key]}
-                                </span>
-                            </label>
-                        ))}
-                    </div>
-                    <div className="flex flex-wrap gap-2 items-center">
-                        <button type="button" className="train-save" onClick={() => persist()}>
-                            Save blend
-                        </button>
-                        {saved ? (
-                            <span className="text-[0.7rem] opacity-55">{saved}</span>
-                        ) : null}
-                    </div>
-                </section>
+                {savedRounds.filter((r) => (r.positive_pairs ?? 0) >= 2).length > 0 ? (
+                    <section className="train-panel space-y-2">
+                        <p className="train-panel-kicker">Earlier mixes</p>
+                        <ul className="space-y-1.5">
+                            {savedRounds
+                                .filter((r) => (r.positive_pairs ?? 0) >= 2)
+                                .map((r) => (
+                                <li
+                                    key={String(r.round_id)}
+                                    className="flex items-start gap-2 text-[0.7rem] leading-snug"
+                                >
+                                    <div className="min-w-0 flex-1">
+                                        <p className="font-mono opacity-80 truncate">
+                                            {r.round_id}
+                                            {r.active ? " · on this page" : ""}
+                                        </p>
+                                        <p className="opacity-50">
+                                            {r.positive_pairs ?? "—"} pairs
+                                            {typeof r.chime_beats_nonrhyme === "number"
+                                                ? ` · ${
+                                                      r.primary_poem
+                                                          ? `${prettyPoem(String(r.primary_poem))} `
+                                                          : ""
+                                                  }chime vs mute ${asPct(r.chime_beats_nonrhyme)}`
+                                                : typeof r["Recall@1"] === "number"
+                                                ? ` · ${
+                                                      r.primary_poem
+                                                          ? `${prettyPoem(String(r.primary_poem))} `
+                                                          : ""
+                                                  }marked partner ${asPct(r["Recall@1"])}`
+                                                : ""}
+                                            {r.health?.trustworthy === false
+                                                ? " · one poem or too few pairs"
+                                                : ""}
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="train-chip shrink-0"
+                                        disabled={busy !== null || r.active}
+                                        onClick={() => activateSaved(String(r.round_id))}
+                                    >
+                                        Show this mix
+                                    </button>
+                                </li>
+                            ))}
+                        </ul>
+                    </section>
+                ) : null}
             </div>
         </div>
     );

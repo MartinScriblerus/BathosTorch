@@ -16,6 +16,9 @@ Primary metrics for this instrument
 Prefer poem-held-out split over random 80/20 of pairs (avoids couplet leakage).
 Fall back to pair-level holdout when only one poem_id is present.
 
+A partner not present in the poem's line list is hidden, not a miss. Ranking
+the famous second line when it is the only other indexed line is Sense.
+
 Poetry vs prose
 ---------------
 Sound qrels are verse-line links. Prose paragraphs are not Sound gold; Sense
@@ -57,6 +60,51 @@ def _is_verse_line(row: Mapping[str, Any]) -> bool:
     if "\n" in text and len(words) > 40:
         return False
     return True
+
+
+def poem_id_of(pair: Mapping[str, Any]) -> str:
+    return (
+        str(pair.get("poem_id") or "")
+        or str((pair.get("a") or {}).get("poem_id") or "")
+        or str((pair.get("b") or {}).get("poem_id") or "")
+        or "unknown"
+    )
+
+
+def positives_for_sound_mix(
+    positives: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """
+    Research mix comes from poems that marked end-rhyme / echo / slant.
+    Poems with only assonance/consonance/internal (blank verse) are quiz-only
+    so they do not drown Pope-and-circle couplets.
+    """
+    by_poem: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in positives:
+        row = dict(p)
+        row["poem_id"] = poem_id_of(row)
+        by_poem[row["poem_id"]].append(row)
+    mix_poems = [
+        poem
+        for poem, rows in by_poem.items()
+        if any(str(r.get("feature") or "") == "rhyme" for r in rows)
+    ]
+    quiz_only = [poem for poem in by_poem if poem not in set(mix_poems)]
+    if not mix_poems:
+        return [dict(p) for p in positives], sorted(by_poem), []
+    src = [p for poem in mix_poems for p in by_poem[poem]]
+    return src, sorted(mix_poems), sorted(quiz_only)
+
+
+def _slot1_tied(policies: Mapping[str, Any]) -> bool:
+    vals = []
+    for block in policies.values():
+        m = (block or {}).get("metrics") or {}
+        if m:
+            vals.append(float(m.get("Recall@1") or 0))
+    if len(vals) < 2:
+        return True
+    return max(vals) - min(vals) < 0.051
 
 
 def split_positive_pairs(
@@ -116,6 +164,129 @@ def split_positive_pairs(
     return shuffled[n_test:], shuffled[:n_test], "pair_holdout"
 
 
+def _line_index_from_records(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for r in records:
+        if r.get("record_type") != "line":
+            continue
+        lid = str(r.get("id") or "")
+        if lid:
+            out[lid] = dict(r)
+    return out
+
+
+def _lines_rhyme(a: str, b: str) -> bool:
+    try:
+        import prosody_analyzer
+
+        return bool(prosody_analyzer.lines_rhyme(a, b))
+    except Exception:
+        return False
+
+
+def rhyme_chime_exam(
+    qrels: Mapping[str, set[str]],
+    lines: Mapping[str, Mapping[str, Any]],
+    *,
+    poem_id: str,
+    sound_weights: Optional[Mapping[str, Any]] = None,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+    max_queries: int = 80,
+) -> dict[str, Any]:
+    """
+    Couplet Sound vs “fill in dance because you know the quotation.”
+
+    Gold is still the desk partner. That partner can be *hidden* (not in the
+    poem's line list). A hidden partner is not a miss — there is nothing to
+    retrieve.
+
+    Sound: among lines that are present, does a last-word chime (desk partner
+    or CMU rhyming-part) beat lines that do not chime? “ants” vs “dance” only
+    arises when another chime is in the pool; picking *dance* then is this
+    couplet, not the rhyme class.
+    """
+    seeds = [
+        sid
+        for sid in qrels
+        if sid in lines
+        and _is_verse_line(lines[sid])
+        and poem_id_of({"a": lines[sid]}) == poem_id
+    ][:max_queries]
+    n_hidden = n_used = n_chime_over_mute = n_mute_ok = 0
+    n_multi_chime = n_partner_among_chimes = n_only_chime = 0
+    for sid in seeds:
+        seed = lines[sid]
+        gold = set(qrels.get(sid) or ())
+        pool = [
+            c
+            for c in _pool_for_seed(seed, lines, pool_mode="same_poem")
+            if str(c.get("id") or "") != sid
+        ]
+        pool_ids = {str(c.get("id") or "") for c in pool}
+        in_pool = gold & pool_ids
+        hidden = gold - pool_ids
+        n_hidden += len(hidden)
+        if not in_pool:
+            continue
+        n_used += 1
+        seed_text = str(seed.get("text") or "")
+        chime_ids: set[str] = set(in_pool)
+        for c in pool:
+            cid = str(c.get("id") or "")
+            if cid in chime_ids:
+                continue
+            if _lines_rhyme(seed_text, str(c.get("text") or "")):
+                chime_ids.add(cid)
+        mute_ids = pool_ids - chime_ids
+        ranked = rank_candidates(
+            seed,
+            pool,
+            sound_weights=sound_weights,
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
+        )
+        order = [i for i, _ in ranked]
+        scores = {i: s for i, s in ranked}
+        chime_scores = [scores[i] for i in chime_ids if i in scores]
+        mute_scores = [scores[i] for i in mute_ids if i in scores]
+        if chime_scores and mute_scores:
+            n_mute_ok += 1
+            if max(chime_scores) > max(mute_scores):
+                n_chime_over_mute += 1
+        if len(chime_ids) == 1:
+            n_only_chime += 1
+        elif len(chime_ids) >= 2:
+            n_multi_chime += 1
+            chime_rank = [i for i in order if i in chime_ids]
+            if chime_rank and chime_rank[0] in in_pool:
+                n_partner_among_chimes += 1
+
+    return {
+        "n_seeds": len(seeds),
+        "n_with_partner_in_pool": n_used,
+        "n_hidden_partner_ids": n_hidden,
+        "chime_beats_nonrhyme": _rate(n_chime_over_mute, n_mute_ok) if n_mute_ok else None,
+        "n_compared_to_nonrhyme": n_mute_ok,
+        "n_only_one_chime_in_poem": n_only_chime,
+        "n_other_chimes_in_poem": n_multi_chime,
+        "this_couplet_first_among_chimes": (
+            _rate(n_partner_among_chimes, n_multi_chime) if n_multi_chime else None
+        ),
+        "note": (
+            "Hidden partner = marked line missing from the poem lines (not a miss). "
+            "Chime vs non-rhyme is Sound. This-couplet vs other chimes is not Sense, "
+            "but it is not ‘any rhyme’ either — only scored when another chime is present."
+        ),
+    }
+
+
+def _rate(num: int, den: int) -> Optional[float]:
+    if den <= 0:
+        return None
+    return round(num / den, 4)
+
+
 def _line_index_from_pairs(pairs: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for p in pairs:
@@ -127,6 +298,22 @@ def _line_index_from_pairs(pairs: Sequence[Mapping[str, Any]]) -> dict[str, dict
             if lid and lid not in out:
                 out[lid] = dict(row)
     return out
+
+
+def _merge_line_index(
+    pairs: Sequence[Mapping[str, Any]],
+    corpus_lines: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> dict[str, dict[str, Any]]:
+    """Every verse line in the file, not only sides of marked pairs."""
+    lines = _line_index_from_records(corpus_lines or [])
+    for lid, row in _line_index_from_pairs(pairs).items():
+        if lid not in lines:
+            lines[lid] = row
+            continue
+        for k, v in row.items():
+            if v is not None and v != "":
+                lines[lid].setdefault(k, v)
+    return lines
 
 
 def qrels_from_pairs(
@@ -196,12 +383,99 @@ def ndcg_at_k(ranked_ids: Sequence[str], relevant: set[str], k: int) -> float:
     return dcg(ranked_ids) / ideal
 
 
+def paired_bootstrap(
+    a_vals: Sequence[float],
+    b_vals: Sequence[float],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 7,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """
+    Paired bootstrap on per-query scores: is policy A really above policy B?
+
+    Same seeds score under both policies, so resample seed indices (not scores)
+    and recompute the mean difference. Returns the CI of that difference and a
+    two-sided p-value. With 10-40 gold couplets a 0.05 MRR gap is usually noise;
+    this is what stops the desk calling that a "winner".
+    """
+    n = min(len(a_vals), len(b_vals))
+    if n < 2:
+        return {
+            "n": n,
+            "delta": None,
+            "significant": False,
+            "note": "Too few shared queries to test — add gold links.",
+        }
+    diffs = [float(a_vals[i]) - float(b_vals[i]) for i in range(n)]
+    observed = sum(diffs) / n
+    rng = random.Random(seed)
+    means: list[float] = []
+    n_at_or_below_zero = 0
+    for _ in range(n_resamples):
+        total = 0.0
+        for _ in range(n):
+            total += diffs[rng.randrange(n)]
+        m = total / n
+        means.append(m)
+        if (observed > 0 and m <= 0) or (observed < 0 and m >= 0):
+            n_at_or_below_zero += 1
+    means.sort()
+    lo_i = max(0, int((alpha / 2) * len(means)) - 1)
+    hi_i = min(len(means) - 1, int((1 - alpha / 2) * len(means)))
+    ci_low, ci_high = means[lo_i], means[hi_i]
+    p_value = min(1.0, 2.0 * n_at_or_below_zero / max(1, n_resamples))
+    significant = ci_low > 0 or ci_high < 0
+    return {
+        "n": n,
+        "delta": round(observed, 4),
+        "ci95": [round(ci_low, 4), round(ci_high, 4)],
+        "p_value": round(p_value, 4),
+        "significant": bool(significant),
+        "note": (
+            "95% CI of the paired difference excludes 0 — the gap survives resampling."
+            if significant
+            else "95% CI spans 0 — treat this gap as noise, not an improvement."
+        ),
+    }
+
+
+def mean_ci(
+    vals: Sequence[float],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 7,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Bootstrap CI for one metric — how much the score itself could move."""
+    n = len(vals)
+    if n < 2:
+        return {"n": n, "mean": round(sum(vals) / n, 4) if n else None, "ci95": None}
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_resamples):
+        total = 0.0
+        for _ in range(n):
+            total += float(vals[rng.randrange(n)])
+        means.append(total / n)
+    means.sort()
+    lo_i = max(0, int((alpha / 2) * len(means)) - 1)
+    hi_i = min(len(means) - 1, int((1 - alpha / 2) * len(means)))
+    return {
+        "n": n,
+        "mean": round(sum(vals) / n, 4),
+        "ci95": [round(means[lo_i], 4), round(means[hi_i], 4)],
+    }
+
+
 def rank_candidates(
     seed: Mapping[str, Any],
     candidates: Sequence[Mapping[str, Any]],
     *,
     sound_weights: Optional[Mapping[str, Any]] = None,
     rhyme_prior: Optional[Mapping[str, Any]] = None,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
 ) -> list[tuple[str, float]]:
     """Return (id, score) sorted descending, excluding the seed id."""
     seed_id = str(seed.get("id") or "")
@@ -228,6 +502,10 @@ def rank_candidates(
             poetic=True,
             sound_weights=sound_weights,
             rhyme_prior=rhyme_prior,
+            query_feet=seed.get("feet"),
+            candidate_feet=cand.get("feet"),
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
         )
         scored.append((cid, float(score)))
     scored.sort(key=lambda t: t[1], reverse=True)
@@ -317,13 +595,14 @@ def evaluate_policy(
     pool_mode: str = "corpus",
     max_queries: int = 80,
     with_sense_strata: bool = True,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Rank every seed in qrels against the candidate pool; aggregate IR metrics.
 
-    MRR is rank-aware (1/rank of first gold). Recall@k is set-coverage in top k
-    (also depends on the ranked list — both need ranking; they answer different
-    questions). Headline for couplets: MRR + R@1/@3/@5; keep R@10 for FP audit.
+    Gold is the desk partner, and only if that line is in the candidate pool.
+    A marked partner missing from the poem file is hidden — skip, not Recall=0.
     """
     seeds = [sid for sid in qrels if sid in lines and _is_verse_line(lines[sid])]
     seeds = seeds[:max_queries]
@@ -338,27 +617,57 @@ def evaluate_policy(
     per_k = {k: {"recall": [], "ndcg": []} for k in ks}
     mrrs: list[float] = []
     maps: list[float] = []
+    # Per-seed scores keep the paired bootstrap honest (policy A vs B on same seeds).
+    per_query: list[dict[str, Any]] = []
     examples: list[dict[str, Any]] = []
     strata_mrr: dict[str, list[float]] = defaultdict(list)
     rarity_mrr: dict[str, list[float]] = defaultdict(list)
     n_cand_total = 0
+    n_hidden_gold = 0
+    n_skipped_hidden = 0
+    n_trivial_pool = 0
 
-    # Optional Sense bands for gold partners (batch per seed)
     for sid in seeds:
         seed = lines[sid]
         candidates = _pool_for_seed(seed, lines, pool_mode=pool_mode)
-        n_cand_total += len(candidates)
-        relevant = qrels[sid]
+        pool_ids = {str(c.get("id") or "") for c in candidates} - {sid}
+        relevant_all = set(qrels[sid])
+        hidden = relevant_all - pool_ids
+        n_hidden_gold += len(hidden)
+        relevant = relevant_all & pool_ids
+        if not relevant:
+            n_skipped_hidden += 1
+            continue
+        n_cand_total += len(pool_ids)
+        if len(pool_ids) <= 1:
+            n_trivial_pool += 1
         ranked = rank_candidates(
-            seed, candidates, sound_weights=sound_weights, rhyme_prior=rhyme_prior
+            seed,
+            candidates,
+            sound_weights=sound_weights,
+            rhyme_prior=rhyme_prior,
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
         )
         ranked_ids = [i for i, _ in ranked]
         rr = reciprocal_rank(ranked_ids, relevant)
         mrrs.append(rr)
         maps.append(average_precision(ranked_ids, relevant))
+        row_k: dict[str, float] = {}
         for k in ks:
-            per_k[k]["recall"].append(recall_at_k(ranked_ids, relevant, k))
+            r_k = recall_at_k(ranked_ids, relevant, k)
+            per_k[k]["recall"].append(r_k)
             per_k[k]["ndcg"].append(ndcg_at_k(ranked_ids, relevant, k))
+            row_k[f"Recall@{k}"] = round(r_k, 4)
+        per_query.append(
+            {
+                "seed_id": sid,
+                "poem_id": str(seed.get("poem_id") or ""),
+                "MRR": round(rr, 4),
+                "MAP": round(maps[-1], 4),
+                **row_k,
+            }
+        )
 
         # Rarity of first gold partner
         first_gold = next((g for g in ranked_ids if g in relevant), None)
@@ -389,7 +698,8 @@ def evaluate_policy(
                     "seed_text": (seed.get("text") or "")[:120],
                     "n_gold": len(relevant),
                     "gold_ranks": gold_ranks,
-                    "pool_size": len(candidates),
+                    "pool_size": len(pool_ids),
+                    "n_hidden_gold": len(hidden),
                     "top3": [
                         {
                             "id": i,
@@ -400,6 +710,21 @@ def evaluate_policy(
                     ],
                 }
             )
+
+    if not mrrs:
+        return {
+            "n_queries": 0,
+            "n_seeds_seen": len(seeds),
+            "n_hidden_gold": n_hidden_gold,
+            "n_skipped_all_gold_hidden": n_skipped_hidden,
+            "n_trivial_pool": n_trivial_pool,
+            "metrics": {},
+            "pool_mode": pool_mode,
+            "note": (
+                "Every marked partner was missing from the poem lines — "
+                "not a miss, and not a Sound score."
+            ),
+        }
 
     def mean(xs: list[float]) -> float:
         return sum(xs) / len(xs) if xs else 0.0
@@ -423,20 +748,29 @@ def evaluate_policy(
         if vals
     }
 
+    n_used = len(mrrs)
     return {
-        "n_queries": len(seeds),
-        "n_candidates_mean": round(n_cand_total / max(len(seeds), 1), 1),
+        "n_queries": n_used,
+        "n_seeds_seen": len(seeds),
+        "n_hidden_gold": n_hidden_gold,
+        "n_skipped_all_gold_hidden": n_skipped_hidden,
+        "n_trivial_pool": n_trivial_pool,
+        "n_candidates_mean": round(n_cand_total / max(n_used, 1), 1),
         "pool_mode": pool_mode,
         "metrics": metrics,
+        "metrics_ci": {
+            "MRR": mean_ci(mrrs),
+            "Recall@1": mean_ci(per_k[ks[0]]["recall"]) if ks else None,
+        },
+        "per_query": per_query,
         "sense_strata_MRR": sense_strata,
         "rhyme_rarity_MRR": rarity_strata,
         "examples": examples,
         "authoritative": list(HEADLINE_METRICS),
         "note": (
-            "MRR = rank of first gold (1/rank). Recall@k = fraction of gold in top k "
-            "(also uses the ranked list). Headlines: MRR + R@1/@3/@5; R@10 for "
-            "false-positive / long-tail audit. Sense strata = MiniLM band of gold "
-            "vs seed (contrary couplets are a feature). Rarity from Chicago classes."
+            "Gold = marked partner in the poem's line list. Hidden partners are not "
+            "misses. Recall@1 among all lines is tautological when the pool is only "
+            "the marked pair — that is not a Sound exam."
         ),
     }
 
@@ -447,44 +781,61 @@ def compare_policies(
     *,
     calibrated_weights: Mapping[str, Any],
     all_pairs_for_index: Optional[Sequence[Mapping[str, Any]]] = None,
+    corpus_lines: Optional[Sequence[Mapping[str, Any]]] = None,
     rhyme_prior: Optional[Mapping[str, Any]] = None,
     ks: Sequence[int] = DEFAULT_KS,
+    pool_modes: Sequence[str] = ("same_poem",),
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """
-    Rank test qrels under defaults / equal / Chicago couplet / calibrated,
-    for both same_poem and corpus pools.
+    Rank test pairs under defaults / equal / Chicago couplet / calibrated.
+    Calibrated is the fitted Sound ranker when sound_ranker is set.
+    corpus_lines is the poem's verse (JSONL) so unmarked lines stay in the pool.
     """
     index_src = list(all_pairs_for_index or []) + list(pairs_train) + list(pairs_test)
-    lines = _line_index_from_pairs(index_src)
+    lines = _merge_line_index(index_src, corpus_lines)
     qrels = qrels_from_pairs(pairs_test)
 
     policies = {
         "defaults": None,
-        "equal": {"rhyme": 33, "partial_phone": 33, "meter": 34},
-        "chicago_couplet_prior": {"rhyme": 70, "partial_phone": 20, "meter": 10},
+        "equal": {
+            "rhyme": 25,
+            "internal_rhyme": 25,
+            "partial_phone": 25,
+            "meter": 25,
+        },
+        "chicago_couplet_prior": {
+            "rhyme": 70,
+            "internal_rhyme": 0,
+            "partial_phone": 20,
+            "meter": 10,
+        },
         "calibrated": calibrated_weights,
     }
 
     by_pool: dict[str, Any] = {}
-    for pool_mode in ("same_poem", "corpus"):
+    for pool_mode in pool_modes:
         results = {}
         for name, weights in policies.items():
+            use_ranker = sound_ranker if name == "calibrated" else None
             results[name] = evaluate_policy(
                 qrels,
                 lines,
-                sound_weights=weights,
+                sound_weights=None if use_ranker else weights,
                 rhyme_prior=rhyme_prior,
                 ks=ks,
                 pool_mode=pool_mode,
-                with_sense_strata=(name == "calibrated"),
+                with_sense_strata=False,
+                sound_ranker=use_ranker,
+                scansion_prior=scansion_prior,
             )
         by_pool[pool_mode] = {
             "policies": results,
             "headline": _headline(results),
         }
 
-    # Primary headline = same_poem (fair couplet); corpus reported alongside.
-    primary = by_pool["same_poem"]
+    primary = by_pool.get("same_poem") or next(iter(by_pool.values()), {})
     return {
         "split": {
             "n_train_positives": sum(
@@ -498,11 +849,10 @@ def compare_policies(
             .get("n_queries", 0),
         },
         "pools": by_pool,
-        # Back-compat for UI expecting policies at top level → same_poem
         "policies": primary.get("policies"),
         "headline": primary.get("headline"),
-        "corpus_headline": by_pool["corpus"].get("headline"),
-        "primary_pool": "same_poem",
+        "corpus_headline": (by_pool.get("corpus") or {}).get("headline"),
+        "primary_pool": "same_poem" if "same_poem" in by_pool else next(iter(by_pool), None),
         "rhyme_prior_classes": len((rhyme_prior or {}).get("class_rarity") or {}),
     }
 
@@ -535,11 +885,82 @@ def _headline(results: Mapping[str, Any]) -> dict[str, Any]:
         reverse=True,
     )
     cal = (results.get("calibrated") or {})
+    winner = rows[0]["policy"] if rows else None
+
+    # A raw MRR lead means nothing on 12 couplets. Test calibrated vs defaults
+    # (and vs the top rival) on the seeds both policies actually scored.
+    def _aligned(name_a: str, name_b: str) -> tuple[list[float], list[float]]:
+        pa = {r["seed_id"]: r for r in ((results.get(name_a) or {}).get("per_query") or [])}
+        pb = {r["seed_id"]: r for r in ((results.get(name_b) or {}).get("per_query") or [])}
+        shared = [s for s in pa if s in pb]
+        return (
+            [float(pa[s].get("MRR") or 0) for s in shared],
+            [float(pb[s].get("MRR") or 0) for s in shared],
+        )
+
+    significance: dict[str, Any] = {}
+    if results.get("calibrated") and results.get("defaults"):
+        a, b = _aligned("calibrated", "defaults")
+        significance["calibrated_vs_defaults_MRR"] = paired_bootstrap(a, b)
+    runner_up = next((r["policy"] for r in rows if r["policy"] != winner), None)
+    if winner and runner_up:
+        a, b = _aligned(winner, runner_up)
+        significance[f"{winner}_vs_{runner_up}_MRR"] = paired_bootstrap(a, b)
+
+    top_test = significance.get(f"{winner}_vs_{runner_up}_MRR") if runner_up else None
+    winner_is_real = bool((top_test or {}).get("significant"))
     return {
         "ranked_by_MRR": rows,
-        "winner": rows[0]["policy"] if rows else None,
+        "winner": winner,
+        "winner_significant": winner_is_real,
+        "verdict": (
+            f"{winner} leads and the gap survives bootstrap."
+            if winner_is_real
+            else (
+                f"{winner} ranks first, but the gap over {runner_up} is within noise — "
+                "do not ship this as an improvement; add gold links."
+                if runner_up
+                else "Only one policy scored — nothing to compare."
+            )
+        ),
+        "significance": significance,
+        "MRR_ci95": ((cal.get("metrics_ci") or {}).get("MRR") or {}).get("ci95"),
         "sense_strata_MRR": cal.get("sense_strata_MRR"),
         "rhyme_rarity_MRR": cal.get("rhyme_rarity_MRR"),
+    }
+
+
+def _poem_quiz_row(
+    *,
+    poem: str,
+    test: Sequence[Mapping[str, Any]],
+    mix_poems: Sequence[str],
+    cmp: Mapping[str, Any],
+    chime: Mapping[str, Any],
+) -> dict[str, Any]:
+    policies = cmp.get("policies") or {}
+    cal = policies.get("calibrated") or {}
+    cal_m = cal.get("metrics") or {}
+    return {
+        "poem_id": poem,
+        "n_positives": len(test),
+        "n_rhyme": sum(1 for p in test if str(p.get("feature") or "") == "rhyme"),
+        "in_mix": poem in set(mix_poems),
+        "n_queries": cal.get("n_queries") or 0,
+        "n_pool_mean": cal.get("n_candidates_mean"),
+        "n_trivial_pool": cal.get("n_trivial_pool") or 0,
+        "n_hidden_gold": cal.get("n_hidden_gold") or 0,
+        "n_skipped_all_gold_hidden": cal.get("n_skipped_all_gold_hidden") or 0,
+        "Recall@1": cal_m.get("Recall@1"),
+        "Recall@3": cal_m.get("Recall@3"),
+        "tied": _slot1_tied(policies),
+        "ranked_by_MRR": ((cmp.get("headline") or {}).get("ranked_by_MRR") or []),
+        "chime_beats_nonrhyme": chime.get("chime_beats_nonrhyme"),
+        "n_compared_to_nonrhyme": chime.get("n_compared_to_nonrhyme") or 0,
+        "n_other_chimes_in_poem": chime.get("n_other_chimes_in_poem") or 0,
+        "this_couplet_first_among_chimes": chime.get("this_couplet_first_among_chimes"),
+        "n_only_one_chime_in_poem": chime.get("n_only_one_chime_in_poem") or 0,
+        "n_hidden_partner_ids": chime.get("n_hidden_partner_ids") or 0,
     }
 
 
@@ -551,24 +972,113 @@ def run_eval_from_sound_pairs(
     seed: int = 42,
     chicago_prior_pairs: Optional[Sequence[Mapping[str, Any]]] = None,
     rhyme_prior: Optional[Mapping[str, Any]] = None,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    corpus_lines: Optional[Sequence[Mapping[str, Any]]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """
-    Full path used by Calibrate Sound ingest:
-      split → compare policies on test (same_poem + corpus) with Chicago rarity prior.
+    Score each poem against every verse line in that poem (JSONL), not only
+    marked pair sides. Hidden marked partners are not misses.
     """
-    train, test, split_name = split_positive_pairs(
-        [p for p in sound_pairs if p.get("pair_type") == "positive"],
-        test_ratio=test_ratio,
-        seed=seed,
+    records = list(corpus_lines or [])
+    positives = [p for p in sound_pairs if p.get("pair_type") == "positive"]
+    mix_pairs, mix_poems, quiz_only = positives_for_sound_mix(positives)
+    by_poem: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in positives:
+        row = dict(p)
+        row["poem_id"] = poem_id_of(row)
+        by_poem[row["poem_id"]].append(row)
+    poems = sorted(by_poem)
+
+    def _exam(poem: str, test: Sequence[Mapping[str, Any]], cmp: Mapping[str, Any]):
+        lines = _merge_line_index(test, records)
+        return rhyme_chime_exam(
+            qrels_from_pairs(test),
+            lines,
+            poem_id=poem,
+            sound_weights=None if sound_ranker else calibrated_weights,
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
+        )
+
+    if len(poems) < 2:
+        train, test, split_name = split_positive_pairs(
+            positives, test_ratio=test_ratio, seed=seed
+        )
+        comparison = compare_policies(
+            train,
+            test,
+            calibrated_weights=calibrated_weights,
+            all_pairs_for_index=positives,
+            corpus_lines=records,
+            rhyme_prior=rhyme_prior,
+            pool_modes=("same_poem",),
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
+        )
+        pid = poems[0] if poems else "unknown"
+        chime = _exam(pid, test, comparison)
+        comparison["split"]["policy"] = split_name
+        comparison["split"]["test_ratio"] = test_ratio
+        comparison["split"]["mix_from"] = mix_poems or poems
+        comparison["split"]["quiz_only"] = quiz_only
+        comparison["chicago_prior_pairs"] = len(chicago_prior_pairs or [])
+        comparison["by_poem"] = [
+            _poem_quiz_row(
+                poem=pid,
+                test=test,
+                mix_poems=mix_poems or poems,
+                cmp=comparison,
+                chime=chime,
+            )
+        ]
+        return comparison
+
+    by_poem_rows: list[dict[str, Any]] = []
+    cmps: dict[str, dict[str, Any]] = {}
+    for poem in poems:
+        test = by_poem[poem]
+        cmp = compare_policies(
+            mix_pairs or positives,
+            test,
+            calibrated_weights=calibrated_weights,
+            all_pairs_for_index=test,
+            corpus_lines=records,
+            rhyme_prior=rhyme_prior,
+            pool_modes=("same_poem",),
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
+        )
+        cmps[poem] = cmp
+        chime = _exam(poem, test, cmp)
+        by_poem_rows.append(
+            _poem_quiz_row(
+                poem=poem,
+                test=test,
+                mix_poems=mix_poems,
+                cmp=cmp,
+                chime=chime,
+            )
+        )
+
+    mix_rows = [r for r in by_poem_rows if r.get("in_mix")]
+    pick_from = mix_rows or by_poem_rows
+    primary = max(
+        pick_from,
+        key=lambda r: (int(r.get("n_rhyme") or 0), int(r.get("n_queries") or 0)),
     )
-    comparison = compare_policies(
-        train,
-        test,
-        calibrated_weights=calibrated_weights,
-        all_pairs_for_index=list(sound_pairs) + list(chicago_prior_pairs or []),
-        rhyme_prior=rhyme_prior,
-    )
-    comparison["split"]["policy"] = split_name
-    comparison["split"]["test_ratio"] = test_ratio
-    comparison["chicago_prior_pairs"] = len(chicago_prior_pairs or [])
-    return comparison
+    primary_poem = str(primary.get("poem_id") or "")
+    primary_cmp = cmps[primary_poem]
+
+    out = dict(primary_cmp)
+    out["split"] = {
+        **(out.get("split") or {}),
+        "policy": "per_poem",
+        "test_ratio": test_ratio,
+        "mix_from": mix_poems,
+        "quiz_only": quiz_only,
+        "primary_poem": primary_poem,
+    }
+    out["by_poem"] = by_poem_rows
+    out["chicago_prior_pairs"] = len(chicago_prior_pairs or [])
+    return out

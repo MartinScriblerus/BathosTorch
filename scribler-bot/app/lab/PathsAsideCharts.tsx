@@ -15,8 +15,8 @@ import type { SearchDecision, SearchGlance, SearchHit } from "../constants";
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const teal = "#3d9b8f";
-const amber = "#c4a574";
+const teal = "#1EB0B9";
+const amber = "#4d6a9e";
 const rose = "#c47878";
 /** Fork chart: obvious green / red so the two lines read without a lab legend. */
 const forkKept = "#3d9a6a";

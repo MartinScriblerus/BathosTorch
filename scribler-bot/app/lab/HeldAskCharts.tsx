@@ -6,18 +6,20 @@ import { Bar } from "@visx/shape";
 import { scaleBand, scaleLinear } from "@visx/scale";
 import { AxisBottom, AxisLeft } from "@visx/axis";
 import type { SearchGlance, SearchHit } from "../constants";
+import { lumpTitleForHit } from "../literaryWorks";
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const brass = "#d4af6e";
-const teal = "#3d9b8f";
-const amber = "#c4a574";
+const brass = "#233b74";
+const teal = "#1EB0B9";
+const amber = "#4d6a9e";
 const mute = "rgba(232,236,244,0.45)";
 
-function workLabel(hit: SearchHit | SearchGlance): string {
-    if ("work_title" in hit && hit.work_title) return String(hit.work_title);
-    if ("work" in hit && hit.work) return String(hit.work);
-    return "Untitled";
+function workLabel(hit: SearchHit): string {
+    return lumpTitleForHit({
+        source: hit.source,
+        work_title: hit.work_title,
+    });
 }
 
 function WorksBars({
@@ -116,12 +118,20 @@ function SenseHist({
     width,
     height,
     bins,
+    /** When false, skip the axis title (desk inset uses an HTML caption instead). */
+    showAxisLabel = true,
 }: {
     width: number;
     height: number;
     bins: { label: string; n: number }[];
+    showAxisLabel?: boolean;
 }) {
-    const margin = { top: 8, right: 12, bottom: 40, left: 40 };
+    const margin = {
+        top: 8,
+        right: 12,
+        bottom: showAxisLabel ? 36 : 22,
+        left: 40,
+    };
     const xMax = Math.max(0, width - margin.left - margin.right);
     const yMax = Math.max(0, height - margin.top - margin.bottom);
     const x = scaleBand({
@@ -175,14 +185,18 @@ function SenseHist({
                         dy: 4,
                         fontFamily: "var(--font-inter), system-ui, sans-serif",
                     })}
-                    label="How close to your Ask"
-                    labelOffset={28}
-                    labelProps={{
-                        fill: mute,
-                        fontSize: 11,
-                        textAnchor: "middle",
-                        fontFamily: "var(--font-inter), system-ui, sans-serif",
-                    }}
+                    {...(showAxisLabel
+                        ? {
+                              label: "How close to your Ask",
+                              labelOffset: 28,
+                              labelProps: {
+                                  fill: mute,
+                                  fontSize: 11,
+                                  textAnchor: "middle" as const,
+                                  fontFamily: "var(--font-inter), system-ui, sans-serif",
+                              },
+                          }
+                        : {})}
                 />
             </Group>
         </svg>
@@ -244,7 +258,7 @@ function FollowedSplit({
                     fontSize={11}
                     fontFamily="var(--font-inter), system-ui, sans-serif"
                 >
-                    This Ask · kept as Matches vs left in Not followed
+                    Matches (kept) vs Not followed
                 </text>
             </Group>
         </svg>
@@ -266,7 +280,7 @@ export default function HeldAskCharts({
     const works = useMemo(() => {
         const counts = new Map<string, number>();
         for (const h of hits) {
-            const w = workLabel(h);
+            const w = workLabel(h) || "Unknown";
             counts.set(w, (counts.get(w) || 0) + 1);
         }
         return [...counts.entries()]
@@ -308,15 +322,16 @@ export default function HeldAskCharts({
         return (
             <div className="ask-desk-charts">
                 <p className="research-ui-label" style={{ marginBottom: "0.25rem" }}>
-                    Kept vs left aside
+                    Matches vs Not followed
                 </p>
-                <p
+                {/* <p
                     className="research-aside-hint"
                     style={{ margin: "0 0 0.35rem", fontSize: "0.68rem", opacity: 0.7 }}
                 >
-                    Left bar: lines on Matches. Right bar: scored but put in Not followed.
-                    Histogram: how close each Match is to your Ask (higher = nearer).
-                </p>
+                    Left: lines kept on the Matches list. Right: scored but parked in Not
+                    followed. Histogram: score bands for the Matches only — a useful Ask
+                    spikes high (.6+); a weak one piles up near the floor (.3–.5).
+                </p> */}
                 <div className="ask-desk-charts-grid">
                     <ChartFrame height={100}>
                         {({ width, height }) => (
@@ -328,9 +343,22 @@ export default function HeldAskCharts({
                             />
                         )}
                     </ChartFrame>
-                    <ChartFrame height={100}>
-                        {({ width, height }) => <SenseHist width={width} height={height} bins={bins} />}
-                    </ChartFrame>
+                    <div className="ask-desk-hist">
+                        <ChartFrame height={100}>
+                            {({ width, height }) => (
+                                <SenseHist
+                                    width={width}
+                                    height={height}
+                                    bins={bins}
+                                    showAxisLabel={false}
+                                />
+                            )}
+                        </ChartFrame>
+                        <p className="ask-desk-hist-caption">
+                            Histogram: score bands for Matches only — a useful Ask
+                            spikes high (.6+); a weak one piles near the floor (.3–.5).
+                        </p>
+                    </div>
                 </div>
             </div>
         );
@@ -359,9 +387,17 @@ export default function HeldAskCharts({
                         />
                     )}
                 </ChartFrame>
-                <ChartFrame height={160}>
-                    {({ width, height }) => <SenseHist width={width} height={height} bins={bins} />}
-                </ChartFrame>
+                <div className="ask-desk-hist">
+                    <ChartFrame height={160}>
+                        {({ width, height }) => (
+                            <SenseHist width={width} height={height} bins={bins} />
+                        )}
+                    </ChartFrame>
+                    <p className="ask-desk-hist-caption">
+                        Histogram: score bands for Matches only — a useful Ask spikes
+                        high (.6+); a weak one piles near the floor (.3–.5).
+                    </p>
+                </div>
             </div>
             {works.length > 0 ? (
                 <>

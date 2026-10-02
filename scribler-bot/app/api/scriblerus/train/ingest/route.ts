@@ -1,6 +1,6 @@
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 600;
 
 const UPSTREAM = "http://127.0.0.1:8000/scriblerus/train/ingest";
 

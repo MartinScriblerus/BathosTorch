@@ -89,7 +89,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 SenseAxis = Literal["similar", "opposite", "orthogonal"]
-SoundFeature = Literal["rhyme", "partial_phone", "meter", "audio_soft"]
+SoundFeature = Literal["rhyme", "internal_rhyme", "partial_phone", "meter", "audio_soft"]
 # Orthogonal Echo hop: strong Sound, Sense not near Ask (and not clearly contrary).
 HopVerdict = Literal[
     "echo_similar",       # S1 — Sound re-enters similar Sense
@@ -254,8 +254,9 @@ def cross_mode_label(sense_axis: SenseAxis, sound_feature: SoundFeature) -> str:
     }[sense_axis]
     p = {
         "rhyme": "rhyme/echo",
+        "internal_rhyme": "internal rhyme",
         "partial_phone": "assonance/consonance",
-        "meter": "meter/stress",
+        "meter": "unique rhythm",
         "audio_soft": "audio soft",
     }[sound_feature]
     return f"{s} × {p}"
@@ -333,8 +334,12 @@ def score_sound_sense_bridges(
 
         active = train_round.load_active_round()
         sound_weights = (active or {}).get("sound_weights")
+        sound_ranker = (active or {}).get("sound_ranker")
+        if not isinstance(sound_ranker, dict) or not sound_ranker.get("weights"):
+            sound_ranker = None
     except Exception:
         sound_weights = None
+        sound_ranker = None
     vecs = ml.embed(texts).detach().cpu()
     if vecs.ndim == 1:
         vecs = vecs.unsqueeze(0)
@@ -345,7 +350,11 @@ def score_sound_sense_bridges(
         sense = float(F.cosine_similarity(ask_v.unsqueeze(0), vecs[1 + i].unsqueeze(0)).item())
         sound = float(
             prosody_analyzer.phonetic_similarity(
-                q_pros, t, poetic=True, sound_weights=sound_weights
+                q_pros,
+                t,
+                poetic=True,
+                sound_weights=sound_weights,
+                sound_ranker=sound_ranker,
             )
         )
         if sound < sound_min:
@@ -512,3 +521,181 @@ def score_echo_fanout(
             )
         },
     }
+
+
+def _hit_display_text(hit: dict[str, Any]) -> str:
+    return str(
+        hit.get("match_text")
+        or hit.get("full_text")
+        or hit.get("text")
+        or ""
+    ).strip()
+
+
+def _display_lines(text: str) -> list[str]:
+    return [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+
+
+def sound_bind_of(hit: dict[str, Any]) -> tuple[str, int]:
+    """Reading unit on the card: line, couplet, or triplet. Not a Sense rank."""
+    unit = hit.get("display_unit") if isinstance(hit.get("display_unit"), dict) else {}
+    n = int(unit.get("line_count") or 0)
+    scheme = (
+        str(unit.get("rhyme_scheme") or "")
+        .strip()
+        .upper()
+        .replace(" ", "")
+        .replace("-", "")
+    )
+    lines = _display_lines(_hit_display_text(hit))
+    rhyme_n = 1
+    try:
+        from prosody_analyzer import lines_rhyme
+
+        if len(lines) >= 2 and lines_rhyme(lines[0], lines[1]):
+            rhyme_n = 2
+            if len(lines) >= 3 and (
+                lines_rhyme(lines[1], lines[2]) or lines_rhyme(lines[0], lines[2])
+            ):
+                rhyme_n = 3
+    except Exception:
+        rhyme_n = max(1, min(len(lines), 3)) if n >= 2 else 1
+    n = max(n, rhyme_n)
+    if n >= 3 or scheme in {"AAA", "AAB", "ABA"}:
+        return "triplet", max(n, 3)
+    if n >= 2 or scheme in {"AA", "COUPLET"} or rhyme_n >= 2:
+        return "couplet", 2
+    return "line", 1
+
+
+def bind_sense_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep Sense order. Drop a later card whose first line already sits in an earlier unit."""
+    kept: list[dict[str, Any]] = []
+    covered: list[set[str]] = []
+    for hit in hits:
+        row = dict(hit)
+        bind, bind_n = sound_bind_of(row)
+        row["sound_bind"] = bind
+        row["sound_bind_n"] = bind_n
+        text = _hit_display_text(row)
+        lines = {ln.lower() for ln in _display_lines(text)}
+        first = next((ln.lower() for ln in _display_lines(text)), "")
+        if first and any(first in blk for blk in covered):
+            continue
+        kept.append(row)
+        if lines:
+            covered.append(lines)
+    return kept
+
+
+def classify_sense_hit_sound(
+    *,
+    relation: str,
+    sense_to_ask: float,
+    sound_score: float,
+) -> tuple[str, str]:
+    """Sound reads a Sense-retrieved hit. Does not change Sense rank.
+
+    Returns (role, plain-English label).
+    """
+    rel = (relation or "similar").lower()
+    sound = float(sound_score)
+    lock = sound >= IRONIC_SOUND_MIN
+    weak = sound < ORPHAN_SOUND_MAX
+    _ = sense_to_ask  # Sense score stays on the card; labels follow the Ask axis.
+
+    if rel in {"opposite", "contrary"}:
+        if lock:
+            return "echo_contrary", "Opposite idea — still sounds alike"
+        if weak:
+            return "sense_only", "Opposite idea — cadence does not lock"
+        return "muted_sound", "Opposite idea — weak cadence kinship"
+
+    if rel in {"orthogonal", "~s1"}:
+        if lock:
+            return "bridge_out", "Idea sits aside — cadence still locks"
+        if weak:
+            return "sense_only", "Idea sits aside — cadence does not lock"
+        return "muted_sound", "Idea sits aside — weak cadence kinship"
+
+    if lock:
+        return "echo_fit", "Meaning matches — cadence also locks"
+    if weak:
+        return "sense_only", "Meaning matches — cadence does not"
+    return "muted_sound", "Meaning matches — weak cadence kinship"
+
+
+def _active_sound_scorer() -> tuple[Any, Any, Any]:
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+    except Exception:
+        active = None
+    ranker = (active or {}).get("sound_ranker") if active else None
+    if not isinstance(ranker, dict) or not ranker.get("weights"):
+        ranker = None
+    weights = (active or {}).get("sound_weights") if active else None
+    prior = (active or {}).get("rhyme_prior") if active else None
+    return ranker, weights, prior
+
+
+def annotate_sense_hits_with_sound(
+    ask: str,
+    hits: list[dict[str, Any]],
+    *,
+    relation: str = "similar",
+    limit: int = 16,
+    score: bool = True,
+) -> list[dict[str, Any]]:
+    """Sense order stays. Sound labels the list and binds couplet/triplet units.
+
+    No blended rank: MiniLM similarity is untouched. Sound may drop a later
+    hit already shown inside an earlier couplet/triplet card.
+    """
+    bound = bind_sense_hits(list(hits))
+    motif = (ask or "").strip()
+    if not score or not motif or not bound:
+        return bound
+
+    import prosody_analyzer
+
+    ranker, weights, prior = _active_sound_scorer()
+    try:
+        q_pros = prosody_analyzer.analyze_prosody(motif, include_phoneme_sequence=True)
+    except Exception:
+        return bound
+
+    out: list[dict[str, Any]] = []
+    for i, hit in enumerate(bound):
+        row = dict(hit)
+        if i >= max(1, int(limit)):
+            out.append(row)
+            continue
+        text = _hit_display_text(row)
+        if not text:
+            out.append(row)
+            continue
+        try:
+            sound = float(
+                prosody_analyzer.phonetic_similarity(
+                    q_pros,
+                    text,
+                    poetic=True,
+                    sound_weights=weights,
+                    rhyme_prior=prior,
+                    sound_ranker=ranker,
+                )
+            )
+        except Exception:
+            sound = 0.0
+        role, label = classify_sense_hit_sound(
+            relation=relation,
+            sense_to_ask=float(row.get("similarity") or 0.0),
+            sound_score=sound,
+        )
+        row["sound_to_ask"] = round(sound, 3)
+        row["sound_role"] = role
+        row["sound_label"] = label
+        out.append(row)
+    return out

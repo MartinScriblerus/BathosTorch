@@ -10,12 +10,16 @@ STEP MAP — keep this order; each step is a separate script or UI action.
    Fields that matter for Sound:
      - line.text, words[].syllables, contour, feet, meter
      - phenomena (caesura, assonance, consonance, …)
-     - link records: rhyme / echo / assonance / consonance / enjambment
+     - link records: end_rhyme / feminine_rhyme / semi_rhyme / slant_rhyme /
+       eye_rhyme / identical_rhyme / echo / assonance / consonance / enjambment
+     Optional backfill (new file, originals untouched):
+       python -m training.rhyme_kinds propose corpus.jsonl
+       python -m training.rhyme_kinds apply corpus.jsonl -o corpus.kinds.jsonl
    Sense pairs are NOT invented here. Sense training comes from Ask↔held
    line logs later (or hand-curated motif↔line JSONL). Do not ask an LLM
    to label this file — that contaminates gold prosody.
 
-1. ANNOTATE PHONES  (CLI)
+  1. ANNOTATE PHONES  (CLI)
    python annotate_prosody.py corpus.jsonl corpus.annotated.jsonl
    Adds computed_phonemes / oov_words. Never overwrites hand feet/phonemes.
 
@@ -25,6 +29,13 @@ STEP MAP — keep this order; each step is a separate script or UI action.
      sound_pairs.jsonl   — positive/negative phonetic pairs from links
      sense_pairs.jsonl   — empty stub unless you pass --sense-asks
      axes.json           — semiotic-square axis definitions for the UI
+
+2b. LINE SCANSION EXAM  (training/scansion.py — Calibrate Try quiz / Save mix)
+   Desk feet (including unpaired lines) vs CMU-predicted feet.
+   Place-conditioned variation P(foot | position, form): couplet works vs blank.
+   Stressed-syllable assonance/consonance vs substitutions.
+   Kinship: same work first, other couplet works second, blank only tangentially.
+   Does not train MiniLM. Does not replace Sound@k.
 
 3. CALIBRATE SOUND  (UI: Train → Calibrate Sound; local)
    Reweight rhyme / partial_phone / meter from labeled pairs → active_round.json.
@@ -93,6 +104,12 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from training.rhyme_kinds import (
+    SOUND_LINK_TYPES_INTERNAL,
+    SOUND_LINK_TYPES_PARTIAL,
+    SOUND_LINK_TYPES_RHYME,
+)
+
 
 # Axis ids shared by dual_space / research helper (Sense relations live on Ask).
 SEMIOTIC_AXES = [
@@ -122,7 +139,14 @@ SEMIOTIC_AXES = [
         "label": "Sound · Rhyme / echo",
         "channel": "sound",
         "feature": "rhyme",
-        "note": "From ScansionDesk link records (rhyme, internal_rhyme, echo).",
+        "note": "From ScansionDesk end-rhyme / feminine / semi / slant / eye / identical / echo links.",
+    },
+    {
+        "id": "sound_internal",
+        "label": "Sound · Internal rhyme",
+        "channel": "sound",
+        "feature": "internal_rhyme",
+        "note": "Mid-line chime. Not last-word vs last-word.",
     },
     {
         "id": "sound_partial",
@@ -136,7 +160,7 @@ SEMIOTIC_AXES = [
         "label": "Sound · Meter / stress homology",
         "channel": "sound",
         "feature": "meter",
-        "note": "Shared feet/contour without requiring phone match.",
+        "note": "Shared unusual beat (substitution / broken iambs). Same default meter is 0.",
     },
     {
         "id": "sound_audio_soft",
@@ -149,20 +173,6 @@ SEMIOTIC_AXES = [
         ),
     },
 ]
-
-
-SOUND_LINK_TYPES_RHYME = {
-    "rhyme",
-    "internal_rhyme",
-    "echo",
-    "end_rhyme",
-    "slant_rhyme",
-}
-SOUND_LINK_TYPES_PARTIAL = {
-    "assonance",
-    "consonance",
-    "alliteration",
-}
 
 
 def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
@@ -190,17 +200,30 @@ def _index_lines(records: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]
 
 def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
-    Step 2a — Sound pairs from human link gold.
-
-    Positive: two lines joined by a sound link.
-    Hard negative: same poem, similar meter, no sound link (when available).
+    Sound pairs from desk links, plus adjacent CMU end-rhymes on poems
+    that already have a human rhyme/echo mark (so unmarked couplets count).
+    Enjambment is not a chime label.
     """
+    import prosody_analyzer
+
     lines = _index_lines(records)
     by_poem: dict[str, list[str]] = defaultdict(list)
     for lid, row in lines.items():
         by_poem[str(row.get("poem_id") or "untitled")].append(lid)
 
-    linked: set[tuple[str, str]] = set()
+    def _side(lid: str) -> dict:
+        row = lines[lid]
+        return {
+            "id": lid,
+            "text": row.get("text"),
+            "poem_id": row.get("poem_id"),
+            "meter": row.get("meter"),
+            "feet": row.get("feet"),
+            "stress_notation": row.get("stress_notation"),
+        }
+
+    sound_linked: set[tuple[str, str]] = set()
+    rhyme_poems: set[str] = set()
     pairs: list[dict[str, Any]] = []
 
     for r in records:
@@ -213,35 +236,76 @@ def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         b = str((spans[1] or {}).get("line_id") or "")
         if not a or not b or a not in lines or b not in lines:
             continue
-        key = tuple(sorted((a, b)))
-        linked.add(key)
         ltype = str(r.get("type") or "").lower()
-        if ltype in SOUND_LINK_TYPES_RHYME:
+        if "enjamb" in ltype:
+            continue
+        if ltype in SOUND_LINK_TYPES_INTERNAL:
+            feature = "internal_rhyme"
+        elif ltype in SOUND_LINK_TYPES_RHYME:
             feature = "rhyme"
         elif ltype in SOUND_LINK_TYPES_PARTIAL:
             feature = "partial_phone"
-        elif "enjamb" in ltype:
-            continue  # syntactic, not phonetic training
         else:
             feature = "rhyme"
+        key = tuple(sorted((a, b)))
+        sound_linked.add(key)
+        if feature == "rhyme":
+            rhyme_poems.add(str(lines[a].get("poem_id") or lines[b].get("poem_id") or ""))
+        axis = {
+            "rhyme": "sound_rhyme",
+            "internal_rhyme": "sound_internal",
+            "partial_phone": "sound_partial",
+        }.get(feature, "sound_rhyme")
         pairs.append(
             {
                 "pair_type": "positive",
                 "channel": "sound",
                 "feature": feature,
                 "link_type": ltype,
-                "a": {"id": a, "text": lines[a].get("text"), "meter": lines[a].get("meter")},
-                "b": {"id": b, "text": lines[b].get("text"), "meter": lines[b].get("meter")},
-                "axis": "sound_rhyme" if feature == "rhyme" else "sound_partial",
+                "poem_id": lines[a].get("poem_id") or lines[b].get("poem_id"),
+                "a": _side(a),
+                "b": _side(b),
+                "axis": axis,
             }
         )
 
-    # Hard negatives: same poem, not linked, prefer matching meter.
+    # Unmarked couplets: next-line CMU end-rhyme, only on poems you already
+    # marked as rhymed (Pope / Addison), not blank verse.
+    for lid, row in lines.items():
+        poem = str(row.get("poem_id") or "")
+        if poem not in rhyme_poems:
+            continue
+        nxt = str(row.get("next_line_id") or "")
+        if not nxt or nxt not in lines:
+            continue
+        key = tuple(sorted((lid, nxt)))
+        if key in sound_linked:
+            continue
+        t1 = str(row.get("text") or "")
+        t2 = str(lines[nxt].get("text") or "")
+        if not t1.strip() or not t2.strip():
+            continue
+        if not prosody_analyzer.lines_rhyme(t1, t2):
+            continue
+        sound_linked.add(key)
+        pairs.append(
+            {
+                "pair_type": "positive",
+                "channel": "sound",
+                "feature": "rhyme",
+                "link_type": "adjacent_end_rhyme",
+                "poem_id": poem,
+                "a": _side(lid),
+                "b": _side(nxt),
+                "axis": "sound_rhyme",
+            }
+        )
+
     for poem_id, ids in by_poem.items():
         for i, a in enumerate(ids):
             for b in ids[i + 1 : i + 4]:
                 key = tuple(sorted((a, b)))
-                if key in linked:
+                if key in sound_linked:
                     continue
                 ma = str(lines[a].get("meter") or "")
                 mb = str(lines[b].get("meter") or "")

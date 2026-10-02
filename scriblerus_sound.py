@@ -11,6 +11,22 @@ import scriblerus_search
 from sqlalchemy import text as sql_text
 
 
+def _resolve_sound_ranker(req) -> Optional[dict[str, Any]]:
+    override = getattr(req, "sound_ranker", None)
+    if isinstance(override, Mapping) and override.get("weights"):
+        return dict(override)
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+        ranker = (active or {}).get("sound_ranker")
+        if isinstance(ranker, Mapping) and ranker.get("weights"):
+            return dict(ranker)
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_sound_weights(req) -> tuple[Optional[dict[str, float]], Optional[str]]:
     """
     Prefer explicit req.sound_weights; else active training round; else defaults.
@@ -103,6 +119,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
     MAX_SCORE = 2500
 
     sound_weights, weights_round_id = _resolve_sound_weights(req)
+    sound_ranker = _resolve_sound_ranker(req)
     rhyme_prior = _resolve_rhyme_prior(req)
     # Display ints ~100 for the UI (fractions → percents).
     display_weights = sound_weights or prosody_analyzer.normalize_sound_weights(None)
@@ -133,6 +150,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 poetic=from_line,
                 sound_weights=sound_weights,
                 rhyme_prior=rhyme_prior,
+                sound_ranker=sound_ranker,
             )
             phonetics.append(phonetic)
             if phonetic > best_ph:
@@ -355,16 +373,36 @@ def run_sound_search(db, req) -> dict[str, Any]:
     for r in ranked:
         r["channel"] = "sound"
         r["role"] = "sound"
+        # Keep score parts for ranking / Train calibration — do not strip.
+        ph = float(r.get("_phonetic") or 0)
+        lx = float(r.get("_lexical") or 0)
+        ne = float(r.get("_name_echo") or 0)
+        r["phonetic"] = round(ph, 4)
+        if not from_line:
+            r["lexical"] = round(lx, 4)
+            r["name_echo"] = round(ne, 4)
         r.pop("_phonetic", None)
         r.pop("_lexical", None)
         r.pop("_name_echo", None)
+    # Strict score order before dedupe/cluster (rank is the contract).
+    ranked.sort(
+        key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+        reverse=True,
+    )
     clustered = scriblerus_search.dedupe_results(ranked)
     if not from_line:
         clustered = scriblerus_search.cluster_overlapping_results(clustered)
+    clustered.sort(
+        key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+        reverse=True,
+    )
     take = req.limit if not from_line else min(req.limit or 8, 8)
     final_results = scriblerus_search.enrich_results_with_sentence_context(
         db, clustered[:take], query=req.query
     )
+    for i, r in enumerate(final_results, start=1):
+        r["rank"] = i
+        r["sound_score"] = round(float(r.get("similarity") or 0), 4)
     
     return {
         "query": req.query,
@@ -376,6 +414,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         "results": final_results,
         "count": len(final_results),
         "total_candidates": total_candidates,
+        "ranked_by": "sound_score",
         "sound_weights": weights_display if sound_weights is not None else None,
         "sound_weights_round_id": weights_round_id,
         "sound_weights_source": (

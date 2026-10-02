@@ -473,9 +473,10 @@ class TrainTestRequest(BaseModel):
 
 
 class TrainWeightsRequest(BaseModel):
-    rhyme: float = 55
-    partial_phone: float = 25
-    meter: float = 20
+    rhyme: float = 40
+    internal_rhyme: float = 25
+    partial_phone: float = 20
+    meter: float = 15
 
 
 @app.post("/scriblerus/train/weights")
@@ -493,6 +494,7 @@ def train_set_weights(req: TrainWeightsRequest):
         raise HTTPException(400, "No active round — run a training ingest first.")
     w = {
         "rhyme": int(req.rhyme),
+        "internal_rhyme": int(req.internal_rhyme),
         "partial_phone": int(req.partial_phone),
         "meter": int(req.meter),
     }
@@ -500,7 +502,8 @@ def train_set_weights(req: TrainWeightsRequest):
     w = {k: int(round(100 * v / total)) for k, v in w.items()}
     feel = (
         "Explore sound / Echo / Sound bridges use this blend "
-        f"(rhyme {w['rhyme']}, partial {w['partial_phone']}, meter {w['meter']}). "
+        f"(rhyme {w['rhyme']}, internal {w['internal_rhyme']}, "
+        f"partial {w['partial_phone']}, meter {w['meter']}). "
         "Updated from Calibrate Sound. Plain Sense Ask is still MiniLM."
     )
     active["sound_weights"] = w
@@ -611,6 +614,128 @@ def train_test(req: TrainTestRequest, db: Session = Depends(get_db)):
         "sound_weights_source": result.get("sound_weights_source") if isinstance(result, dict) else None,
         "script": "training.round.prepare_smoke_test → scriblerus_sound.run_sound_search (active_round weights)",
     }
+
+
+@app.get("/scriblerus/train/rounds")
+def train_rounds():
+    """Persisted calibration rounds (newest first). Does not change the active slot."""
+    from training import registry as train_registry
+
+    return {"ok": True, "rounds": train_registry.list_rounds()}
+
+
+@app.post("/scriblerus/train/activate")
+def train_activate(req: dict):
+    """Point Sound weights at an earlier ingested round."""
+    from training import registry as train_registry
+
+    rid = str((req or {}).get("round_id") or "").strip()
+    if not rid:
+        raise HTTPException(400, "round_id required")
+    try:
+        meta = train_registry.activate_round(rid)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return {"ok": True, "active": True, **meta}
+
+
+@app.get("/scriblerus/train/compare")
+def train_compare_rounds(a: str, b: str):
+    """A/B two ingested rounds on shared seed lines (paired bootstrap)."""
+    from training import registry as train_registry
+
+    try:
+        return {"ok": True, **train_registry.compare_rounds(a, b)}
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/scriblerus/train/compare-exports")
+async def train_compare_exports(
+    file_a: UploadFile = File(...),
+    file_b: UploadFile = File(...),
+):
+    """
+    Compare two ScansionDesk JSONL exports (two experts or two passes).
+    Writes nothing — agreement + inventories only.
+    """
+    from training import registry as train_registry
+
+    raw_a, raw_b = await file_a.read(), await file_b.read()
+    if not raw_a.strip() or not raw_b.strip():
+        raise HTTPException(400, "Both files must be non-empty JSONL.")
+    return train_registry.compare_exports(
+        raw_a,
+        raw_b,
+        name_a=file_a.filename or "a.jsonl",
+        name_b=file_b.filename or "b.jsonl",
+    )
+
+
+@app.post("/scriblerus/train/inspect")
+async def train_inspect(file: UploadFile = File(...)):
+    """
+    Read a ScansionDesk JSONL and say what jobs it can support.
+    Writes nothing — no active_round, no Research weight change.
+    """
+    from training import inspect as train_inspect
+
+    name = file.filename or "corpus.jsonl"
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    recs, bad = train_inspect.parse_jsonl_bytes(raw)
+    report = train_inspect.inspect_records(recs, bad_lines=bad)
+    report["source_filename"] = name
+    return report
+
+
+@app.post("/scriblerus/train/rhyme-kinds")
+async def train_rhyme_kinds(
+    file: UploadFile = File(...),
+    high_only: bool = False,
+):
+    """
+    Write a *new* JSONL with named rhyme kinds proposed from CMU.
+    Does not overwrite the upload and does not change active_round.
+    """
+    from pathlib import Path
+
+    from training.inspect import parse_jsonl_bytes
+    from training.rhyme_kinds import apply_to_records, records_to_jsonl
+
+    name = file.filename or "corpus.jsonl"
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    recs, _bad = parse_jsonl_bytes(raw)
+    new_recs, summary = apply_to_records(recs, high_only=high_only)
+    stem = Path(name).stem or "corpus"
+    return {
+        "ok": True,
+        "persisted": False,
+        "summary": summary,
+        "filename": f"{stem}.kinds.jsonl",
+        "jsonl": records_to_jsonl(new_recs),
+    }
+
+
+@app.post("/scriblerus/train/dry-run")
+async def train_dry_run(file: UploadFile = File(...)):
+    """
+    In-memory tests on an upload: inventory, syntax-vs-Sound, optional Sound@k.
+    Does not write active_round or change live search.
+    """
+    from training import inspect as train_inspect
+
+    name = file.filename or "corpus.jsonl"
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    try:
+        return train_inspect.dry_run(raw, filename=name)
+    except Exception as e:
+        raise HTTPException(500, f"Dry-run failed: {e}") from e
 
 
 @app.get("/scriblerus/train/eval")

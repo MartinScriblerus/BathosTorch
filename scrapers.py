@@ -1772,7 +1772,8 @@ def _misc_plain(text: str) -> str:
     text = text.replace("\u00ad", "").replace("∣", "")
     text = re.sub(r"_\s*\+\s*_\s*\+\s*", "—", text)
     text = re.sub(r"PAGE\s*(?:\[UNNUMBERED\]|\d+\.?)", "", text, flags=re.I)
-    text = re.sub(r"\\n", " ", text)
+    # Soft wraps — spaces (not the letter n).
+    text = re.sub(r"\\r\\n|\\n|\\r", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -1850,11 +1851,80 @@ def _article_chunks(article, headed: list[tuple[str, str]], current: str) -> lis
     return chunks or [(current, text) for text in paras]
 
 
+def _misc_sentence_complete(text: str) -> bool:
+    """True when a Miscellanies paragraph looks finished (not an ECCO page split)."""
+    t = (text or "").rstrip()
+    if not t:
+        return True
+    # Soft hyphen / mid-word cut at page end.
+    if t.endswith("-") or t.endswith("\u00ad"):
+        return False
+    return bool(re.search(r"[.!?…][\"'”’)\]]*\s*$", t))
+
+
+_MISC_FUNCTION_STUMPS = {
+    "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "or", "and",
+    "as", "if", "is", "be", "we", "he", "it", "my", "no", "so", "do", "me",
+    "us", "ye", "our", "his", "her", "not", "but", "nor", "yet", "all", "any",
+    "who", "whom", "which", "that", "with", "from", "into", "upon",
+}
+
+
+def _misc_should_glue_words(left: str, right: str) -> bool:
+    """True for mid-word page breaks (Pre|ferment), not normal word boundaries (by|such)."""
+    if left.endswith("-") or left.endswith("\u00ad"):
+        return True
+    last = re.sub(r"[^A-Za-z'].*$", "", (left.split() or [""])[-1])
+    if not last or not right[:1].islower():
+        return False
+    if last.lower() in _MISC_FUNCTION_STUMPS:
+        return False
+    # Short non-function stump + lowercase continuation → likely hyphenless split.
+    return 1 <= len(last) <= 4
+
+
+def _stitch_misc_chunks(chunks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Merge ECCO page-broken paragraphs within the same piece.
+
+    Pages often end mid-clause (…administer'd by) and the next page continues
+    with a lowercase run-on (such Persons…). Without this, Sense Matches stop
+    halfway through a sentence.
+    """
+    out: list[tuple[str, str]] = []
+    pending_key: str | None = None
+    pending_text = ""
+    for key, text in chunks:
+        text = (text or "").strip()
+        if not text:
+            continue
+        if pending_key is not None:
+            if key == pending_key:
+                if _misc_should_glue_words(pending_text, text):
+                    pending_text = pending_text.rstrip("-").rstrip("\u00ad") + text.lstrip()
+                else:
+                    pending_text = pending_text.rstrip() + " " + text.lstrip()
+                if _misc_sentence_complete(pending_text):
+                    out.append((pending_key, pending_text))
+                    pending_key, pending_text = None, ""
+                continue
+            # Piece changed — flush incomplete prior.
+            out.append((pending_key, pending_text))
+            pending_key, pending_text = None, ""
+        if _misc_sentence_complete(text):
+            out.append((key, text))
+        else:
+            pending_key, pending_text = key, text
+    if pending_key is not None and pending_text:
+        out.append((pending_key, pending_text))
+    return out
+
+
 async def scraper_miscellanies(divs, sent_tokenize):
     """Pope/Swift 1742 Miscellanies: one paragraph per row, keyed by piece.
 
     Walks ECCO article pages and real h3/h4 titles. Page-number headings,
     Motte ads, and subtitle leaves stay folded into the parent piece.
+    Incomplete page-end paragraphs are stitched to the next page's lead-in.
     """
     start = time.time()
     print("in miscellanies -> scrape")
@@ -1866,6 +1936,7 @@ async def scraper_miscellanies(divs, sent_tokenize):
     current: str | None = None
     epitaph_n = [0]
     node_id = 0
+    raw_chunks: list[tuple[str, str]] = []
     for article in soup.select("article.fullview-page"):
         headed: list[tuple[str, str]] = []
         stopped = False
@@ -1881,16 +1952,17 @@ async def scraper_miscellanies(divs, sent_tokenize):
             break
         if not current:
             continue
-        chunks = _article_chunks(article, headed, current)
-        for key, text in chunks:
-            # ChapterProseNode → Sense-searchable. GeneralNode was invisible to Ask.
-            data.setdefault(key, []).append(nodes.ChapterProseNode(
-                id=node_id,
-                chapter_number=node_id,
-                subtitle=key.replace("_", " "),
-                text=text,
-            ))
-            node_id += 1
+        raw_chunks.extend(_article_chunks(article, headed, current))
+
+    for key, text in _stitch_misc_chunks(raw_chunks):
+        # ChapterProseNode → Sense-searchable. GeneralNode was invisible to Ask.
+        data.setdefault(key, []).append(nodes.ChapterProseNode(
+            id=node_id,
+            chapter_number=node_id,
+            subtitle=key.replace("_", " "),
+            text=text,
+        ))
+        node_id += 1
 
     print(f"Elapsed time in Miscellanies: {time.time() - start:.4f}s")
     for key, items in data.items():
@@ -1918,7 +1990,9 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
     for div in divs:
         content_text = await div.inner_text()
         soup_memoirs = BeautifulSoup(content_text, "html.parser").get_text()
-        soup_memoirs = re.sub(r'\s+', ' ', soup_memoirs).strip()
+        # ECCO embeds the two-character sequence \n as soft wraps — spaces, not "n".
+        soup_memoirs = re.sub(r"\\r\\n|\\n|\\r", " ", soup_memoirs)
+        soup_memoirs = re.sub(r"\s+", " ", soup_memoirs).strip()
         lines = sent_tokenize(soup_memoirs)
 
         # Hoisted out of the inner loop -- only depends on the div's full
@@ -1935,7 +2009,11 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
                 continue
             line = re.sub(r'PAGE \[UNNUMBERED\]', '', line)
             line = re.sub(r'PAGE \d+\.', '', line)
-            line = re.sub(r'[|/\\]', '', line)
+            # Any leftover ECCO soft-wrap markers → space (never strip `\` alone —
+            # that left bare "n" between words).
+            line = re.sub(r"\\r\\n|\\n|\\r", " ", line)
+            line = re.sub(r'[|/]', '', line)
+            line = re.sub(r"\s+", " ", line).strip()
             scriblerus_data['memoirs'].append(nodes.ChapterProseNode(
                 id=node_id,
                 chapter_number=curr_chapter,

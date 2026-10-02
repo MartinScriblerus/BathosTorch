@@ -43,11 +43,10 @@ export default function InputArea(props: InputAreaProps) {
 
     const textRef = useRef<HTMLInputElement>(null);
     const [relation, setRelation] = useState<RelationMode>("similar");
-    const [aboutOpen, setAboutOpen] = useState(false);
     const [soundActivity, setSoundActivity] = useState<SoundDeskActivity | null>(null);
     const scope = buildSearchScope(availableSources, selectedWorks);
 
-    const askPlaceholder = "Ask a motif, keyword, or question…";
+    const askPlaceholder = "Search by keyword, phrase, or quotation…";
     const askButton = showSpinner
         ? currentAskText.trim()
             ? "Search now"
@@ -106,6 +105,7 @@ export default function InputArea(props: InputAreaProps) {
               : scoringGlances;
     const showNotFollowedPane =
         liveSearching ||
+        Boolean(askResult) ||
         asideGlances.length > 0 ||
         scoringGlances.length > 0 ||
         Boolean(soundActivity);
@@ -114,6 +114,10 @@ export default function InputArea(props: InputAreaProps) {
         askResult?.research_interest ||
         currentAskText ||
         "";
+
+    useEffect(() => {
+        if (showSpinner) setSoundActivity(null);
+    }, [showSpinner]);
 
     useEffect(() => {
         textRef.current?.focus();
@@ -163,45 +167,44 @@ export default function InputArea(props: InputAreaProps) {
                 requestAnimationFrame(focusTextarea);
             }}
         >
-            <div className="research-about">
-                <button
-                    type="button"
-                    className="research-about-toggle"
-                    aria-expanded={aboutOpen}
-                    onClick={() => setAboutOpen((o) => !o)}
-                >
+            <details className="research-about">
+                <summary className="research-about-toggle">
                     <span className="research-about-title">About this instrument</span>
-                    <span className="research-about-chevron" aria-hidden>
-                        {aboutOpen ? "▴" : "▾"}
+                    <span className="research-about-summary">
+                        Ask gathers by Sense. Sound then marks those hits — couplet, triplet,
+                        cadence lock or miss — without mixing the two scores.
                     </span>
-                </button>
+                    <span className="research-about-chevron" aria-hidden>
+                        ▾
+                    </span>
+                </summary>
 
-                {aboutOpen ? (
                     <div className="research-static">
                         <div className="research-lede" id="textbar-instructions">
                             <p>
                                 Echo to the Sense is an early research instrument for reading a
-                                Scriblerian corpus (chiefly works by famous eighteenth-century
-                                satirists Swift, Gay, and Pope) with two separable retrieval modes:
-                                Sense (MiniLM semantic search) and Sound (historical prosody—rhyme,
-                                feet, cadence).
+                                Scriblerian corpus (chiefly Pope, Swift, and Gay) with two engines
+                                that stay separate. Sense (MiniLM) retrieves. Sound (CMUdict +
+                                marked rhyme) then revises that list: it labels whether cadence
+                                locks, sits aside, or fails, and it groups a couplet or triplet when
+                                adjacent lines rhyme. The Sense score does not become a Sound score,
+                                and the two are not averaged into one rank.
                             </p>
                             <p>
                                 It is not a chatbot and not a{" "}
                                 <Link href="/issues">scholarly edition</Link>. Web-scraped texts are
                                 a deliberate tradeoff: one query surface across works rarely indexed
-                                together, at the cost of textual uncertainty. The point of the demo
-                                is methodological — keep meaning and prosody unfused so a reader can
-                                watch sound echo, fail, or bridge sense — not to announce a finished
-                                large language model of Augustan poetry.
+                                together, at the cost of textual uncertainty. The point is
+                                methodological — watch sound echo, fail, or bridge sense — not to
+                                announce a finished language model of Augustan poetry.
                             </p>
                             <p>
-                                For AI / NLP research, the stake is dual retrieval you can inspect:
-                                Sense stays a fixed MiniLM index; Create Dataset and Calibrate Sound
-                                only reweight the Sound blend from labeled prosodic links. For satire
-                                readers and scholars, Ask a motif, set the semiotic-square axis
-                                (similar · contrary · orthogonal), scope Works if you want, then fan
-                                out from a held hit with Explore sound.
+                                Create Dataset and Calibrate Sound only teach Sound (desk marks,
+                                adjacent end-rhyme harvest, a linear ranker on phonetic features).
+                                They do not retrain MiniLM. Ask a motif, set the semiotic-square
+                                axis (similar · contrary · orthogonal), scope Works if you want;
+                                hop labels appear on the Sense hits. Explore sound still fans
+                                neighbors from a held line.
                             </p>
                         </div>
 
@@ -217,13 +220,12 @@ export default function InputArea(props: InputAreaProps) {
                                 referrerPolicy="no-referrer"
                             />
                             <figcaption>
-                                Semiotic square — the Sense axis, and the frame for Sound bridges
-                                when orthogonal.
+                                Semiotic square — Sense axis for Ask. Sound labels sit on those
+                                hits; Explore sound still fans neighbors from a held line.
                             </figcaption>
                         </figure>
                     </div>
-                ) : null}
-            </div>
+            </details>
 
             <div className="research-desk">
                 <div className="research-desk-ask">
@@ -261,7 +263,7 @@ export default function InputArea(props: InputAreaProps) {
 
                     <div className="research-desk-actions ui">
                         <label className="flex flex-col justify-left text-left gap-1.5 shrink-0">
-                            <span className="research-ui-label">Sense axis</span>
+                            {/* <span className="research-ui-label">Sense axis</span> */}
                             <select
                                 className="research-ui-select"
                                 value={relation}

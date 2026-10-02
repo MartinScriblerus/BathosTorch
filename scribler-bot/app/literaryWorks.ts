@@ -113,6 +113,62 @@ export const collectionTitle = (id: string): string =>
     SOURCE_COLLECTIONS.find((c) => c.id === id)?.title ??
     id.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
+/**
+ * Source-lump titles for MatchWorks / charts — features (Modest Proposal, Tub
+ * sections, Essay epistles, …) roll into their collection so they are not
+ * counted beside the parent residual.
+ * Aligned with literary_works.SOURCE_TITLES on the server.
+ */
+export const SOURCE_LUMP_TITLES: Record<string, string> = {
+    elwin_popeworks: "Pope Early Poems",
+    volume_one: "Pope Volume One",
+    essay_on_man_1751: "Essay on Man",
+    moral_essays: "Pope Moral Poetry",
+    pope_iliad: "Pope's Iliad",
+    dunciad: "The Dunciad",
+    gulliver: "Gulliver's Travels",
+    peri_bathous: "Peri Bathous",
+    memoirs_scriblerus: "Scriblerus's Memoirs",
+    pope_letters: "Pope's Letters",
+    miscellanies: "Miscellanies",
+    beggars_opera: "Beggar's Opera",
+    three_hours: "Three Hours After Marriage",
+    tale_of_a_tub: "A Tale of a Tub",
+    parnell_hermit: "Parnell — The Hermit",
+    gay_trivia: "Gay — Trivia",
+    gay_shepherds_week: "Gay — The Shepherd's Week",
+    mechanical_operation: "Mechanical Operation of the Spirit",
+    battle_of_the_books: "Battle of the Books",
+};
+
+/** Collapse a fine work_title (section / epistle / nested feature) to its lump. */
+export function rollupWorkTitle(fine: string): string {
+    const t = (fine || "").trim();
+    if (!t) return "Untitled";
+    // "A Tale of a Tub — Section VII" / em/en dashes
+    const dash = t.match(/^(.+?)\s*[—–]\s+/);
+    if (dash) return dash[1].trim();
+    // "Essay on Man, Epistle IV" / "Trivia, Book I" / "Epilogue to the Satires, I"
+    const commaPart = t.match(
+        /^(Essay on Man|Trivia|Epilogue to the Satires|Shepherd's Week)\s*,/i
+    );
+    if (commaPart) return commaPart[1].trim();
+    return t;
+}
+
+/** Collection lump for strip / filter / charts (not the HitCard line label). */
+export function lumpTitleForHit(hit: {
+    source?: string;
+    work_title?: string;
+    work?: string;
+}): string {
+    const src = (hit.source || "").trim();
+    if (src && SOURCE_LUMP_TITLES[src]) return SOURCE_LUMP_TITLES[src];
+    if (src) return collectionTitle(src);
+    const fine = (hit.work_title || hit.work || "").trim();
+    return rollupWorkTitle(fine);
+}
+
 const CATEGORY_TITLES: Record<string, string> = {
     essay_on_criticism_poem: "An Essay on Criticism",
     essay_on_criticism_contents: "An Essay on Criticism",

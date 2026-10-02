@@ -156,26 +156,95 @@ def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) ->
     """
     Truncate long prose so the snippet ends on sentence punctuation.
     Stretches past soft_max to the next . ! ? … ; rather than cutting mid-clause.
+    Does not treat .!? inside an open quotation as a sentence end (Tub &c.).
     """
     t = (text or "").strip()
     if not t or len(t) <= soft_max:
         return t
 
-    window = t[:hard_max]
+    # Allow a second stretch so long quoted clauses can finish (Miscellanies).
+    stretch_max = max(hard_max * 2, hard_max + 600, 1600)
+    window = t[: min(len(t), stretch_max)]
+    openers = "\"\u201c\u2018'"
+    closers = "\"\u201d\u2019'"
+    _ABBREV_STOP = re.compile(
+        r"(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c)\.$",
+        re.I,
+    )
+
+    def _quote_delta(ch: str, in_quote: bool) -> bool:
+        """Toggle in-quote; straight \" and ' are self-closing pairs."""
+        if ch in "\"'":
+            return not in_quote
+        if not in_quote and ch in "\u201c\u2018":
+            return True
+        if in_quote and ch in "\u201d\u2019":
+            return False
+        return in_quote
+
+    def _scan_state_until(end: int) -> bool:
+        in_quote = False
+        for i in range(min(end, len(window))):
+            in_quote = _quote_delta(window[i], in_quote)
+        return in_quote
+
+    def _is_abbrev_stop(end: int) -> bool:
+        return bool(_ABBREV_STOP.search(window[max(0, end - 12) : end]))
+
+    def _next_terminator(start: int) -> int | None:
+        in_quote = _scan_state_until(start)
+        i = start
+        while i < len(window):
+            ch = window[i]
+            if ch in openers + closers:
+                in_quote = _quote_delta(ch, in_quote)
+                i += 1
+                continue
+            if not in_quote and ch in ".!?…;":
+                end = i + 1
+                while end < len(window) and window[end] in "\"\u201c\u201d')\u2019]":
+                    end += 1
+                if ch == "." and _is_abbrev_stop(end):
+                    i += 1
+                    continue
+                return end
+            i += 1
+        return None
+
     # Prefer first terminator at/after the soft limit (stretch forward).
-    match = re.search(r'[.!?…;]["\')\]]*', window[soft_max:])
-    if match:
-        return window[: soft_max + match.end()].rstrip()
+    forward = _next_terminator(soft_max)
+    if forward is not None:
+        return window[:forward].rstrip()
 
-    # Else last terminator in the window (still a complete sentence if possible).
-    for i in range(len(window) - 1, max(soft_max // 2, 0), -1):
-        if window[i] in ".!?…;":
+    # Else last terminator before soft_max (still a complete sentence if possible).
+    floor = max(soft_max // 2, 0)
+    in_quote = False
+    last_end = None
+    i = 0
+    while i < soft_max and i < len(window):
+        ch = window[i]
+        if ch in openers + closers:
+            in_quote = _quote_delta(ch, in_quote)
+            i += 1
+            continue
+        if not in_quote and ch in ".!?…;" and i >= floor:
             end = i + 1
-            while end < len(window) and window[end] in "\"')]":
+            while end < len(window) and window[end] in "\"\u201c\u201d')\u2019]":
                 end += 1
-            return window[:end].rstrip()
+            if not (ch == "." and _is_abbrev_stop(end)):
+                last_end = end
+        i += 1
+    if last_end is not None:
+        return window[:last_end].rstrip()
 
-    return window.rstrip()
+    # No safe stop — keep the whole paragraph when it fits; never amputate mid-clause.
+    if len(t) <= stretch_max:
+        return t
+    cut = t[:stretch_max]
+    sp = cut.rfind(" ")
+    if sp > soft_max // 2:
+        return cut[:sp].rstrip()
+    return cut.rstrip()
 
 
 # Colon counts: Pope verse often ends a complete line with :
@@ -225,7 +294,7 @@ def expand_to_period(
 ) -> str:
     """
     Grow a short hit forward through following rows in the same source
-    until the snippet ends on . ! ? … ; or :.
+    until the snippet ends on . ! ? … (or ; : for verse-like stops).
     Do not swallow one-word enjambment crumbs as fake context.
     """
     seed = clean_display_text(seed_text)
@@ -259,18 +328,68 @@ def expand_to_period(
     except Exception:
         return seed
 
+    prose_join = table in {
+        "chapter_prose_nodes",
+        "short_general_nodes",
+        "general_nodes",
+        "misc_rows",
+    } or (source or "").lower() in {
+        "gulliver",
+        "miscellanies",
+        "tale_of_a_tub",
+        "mechanical_operation",
+        "memoirs_scriblerus",
+    }
+
     for row in rows:
         nxt = clean_display_text(row._mapping["text"] or "")
         if not nxt:
             continue
         if not _looks_like_display_line(nxt):
             break
-        parts.append(nxt)
-        joined = "\n".join(parts)
-        if ends_with_sentence_punct(nxt) or len(joined) >= max_chars:
+        # Mid-word ECCO stump: "Pre" + "ferment"
+        prev = parts[-1]
+        last = re.sub(r"[^A-Za-z'].*$", "", (prev.split() or [""])[-1])
+        if (
+            last
+            and 1 <= len(last) <= 4
+            and last.lower()
+            not in {
+                "a",
+                "an",
+                "the",
+                "of",
+                "to",
+                "in",
+                "on",
+                "at",
+                "by",
+                "for",
+                "or",
+                "and",
+                "as",
+                "if",
+                "is",
+                "be",
+                "we",
+                "he",
+                "it",
+            }
+            and nxt[:1].islower()
+        ):
+            parts[-1] = prev.rstrip("-") + nxt.lstrip()
+        else:
+            parts.append(nxt)
+        joined = (" " if prose_join else "\n").join(parts)
+        # Prefer strong stops for prose page healing; ;/: alone often mid-clause.
+        if prose_join:
+            done = bool(re.search(r"[.!?…][\"'”’)\]]*\s*$", nxt)) or len(joined) >= max_chars
+        else:
+            done = ends_with_sentence_punct(nxt) or len(joined) >= max_chars
+        if done:
             break
 
-    return "\n".join(parts)
+    return (" " if prose_join else "\n").join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -374,15 +493,16 @@ def focus_prose_unit(
 
 
 def _sentence_containing_lexical(text: str, query: str) -> Optional[str]:
-    """Return the first sentence/clause span that lexically matches ``query``."""
+    """Return the first sentence that lexically matches ``query``.
+
+    Only strong stops (.!?…) end a sentence. Augustan ``:`` / ``;`` often
+    continue the same period (Memoirs Nuremberg hydraulick Engine … muscles:
+    And we are perswaded…) — splitting there amputates the citation.
+    """
     t = clean_display_text(text)
     if not t or lexical_match_score(query, t) < 0.5:
         return None
-    # Split on strong stops while keeping the delimiter with the left span.
-    parts = re.split(r'(?<=[.!?…])\s+', t)
-    if len(parts) <= 1:
-        # Try semicolon clauses for long Augustan prose.
-        parts = re.split(r'(?<=[;:])\s+', t)
+    parts = re.split(r"(?<=[.!?…])\s+", t)
     for part in parts:
         p = part.strip()
         if p and lexical_match_score(query, p) >= 0.5:
@@ -984,16 +1104,33 @@ def expand_display_unit(
         # Do NOT call expand_to_period here — that was swallowing extra couplets.
         return verse_text, meta
 
-    # Chapter / Miscellanies / Gulliver prose: one focused sentence, no neighbor pad.
-    # Miscellanies paragraphs are long ECCO dumps — same treatment as Gulliver.
+    # Chapter / Miscellanies / Gulliver prose: focus one sentence, but first
+    # heal ECCO page splits (seed ending mid-clause → pull following rows).
     src = (source or "").lower()
     if table in _PROSE_TABLES or src in {"gulliver", "miscellanies"}:
         if src in {"gulliver", "miscellanies"} or table == "chapter_prose_nodes":
             soft, hard = (240, 400) if src == "gulliver" else (280, 480)
             if src == "miscellanies":
-                soft, hard = (260, 420)
+                soft, hard = (520, 1100)
+            if src in {"tale_of_a_tub", "mechanical_operation", "memoirs_scriblerus"}:
+                soft, hard = (480, 1000)
+            working = seed
+            # Page-broken prose: grow forward until a real stop (.!?), not ;/: alone.
+            if working and not re.search(r"[.!?…][\"'”’)\]]*\s*$", working):
+                working = expand_to_period(
+                    db,
+                    table,
+                    row_id,
+                    source,
+                    category,
+                    working,
+                    max_extra_lines=6 if src == "miscellanies" else 4,
+                    max_chars=max(hard * 2, 1600),
+                )
+                # ECCO page joins are the same sentence — prefer spaces over newlines.
+                working = re.sub(r"\s*\n\s*", " ", working).strip()
             text = focus_prose_unit(
-                seed, soft_max=soft, hard_max=hard, contain_query=contain_query
+                working, soft_max=soft, hard_max=hard, contain_query=contain_query
             )
         else:
             expanded = expand_to_period(

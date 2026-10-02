@@ -55,6 +55,8 @@ export default function UIContainer() {
     const [hopStack, setHopStack] = useState<HopFrame[]>([]);
     const [hopIndex, setHopIndex] = useState(0);
     const askAbortRef = useRef<AbortController | null>(null);
+    /** Bumps on every main-bar Search so stale SSE from an aborted Ask cannot revive the old desk. */
+    const askGenRef = useRef(0);
 
     const handleSoundText = useCallback((text: string) => {
         setCurrentSoundText(text);
@@ -77,10 +79,12 @@ export default function UIContainer() {
         setSearchProgress(null);
     }
 
-    const applyAskProgress = (ev: AskProgressEvent) => {
+    const applyAskProgress = (ev: AskProgressEvent, gen: number) => {
+        if (askGenRef.current !== gen) return;
         const preview = (ev.preview || "").trim();
         if (preview) setSearchPreview(preview);
         setSearchProgress((prev) => {
+            if (askGenRef.current !== gen) return prev;
             const nextLog = [...(prev?.log || [])];
             const logPreview = (preview || prev?.preview || "").trim();
             const last = nextLog[nextLog.length - 1];
@@ -111,6 +115,12 @@ export default function UIContainer() {
                 });
                 if (nextLog.length > 48) nextLog.splice(0, nextLog.length - 48);
             }
+            // Prefer explicit arrays from the event (incl. []) so a fresh Search
+            // does not keep the previous Ask's looking_at / glances / trail.
+            const hasLooking = Object.prototype.hasOwnProperty.call(ev, "looking_at");
+            const hasAsideWorks = Object.prototype.hasOwnProperty.call(ev, "aside_works");
+            const hasTried = Object.prototype.hasOwnProperty.call(ev, "tried_queries");
+            const hasTrail = Object.prototype.hasOwnProperty.call(ev, "decision_trail");
             return {
                 preview: preview || prev?.preview || "Working",
                 phase: ev.phase ?? prev?.phase,
@@ -124,15 +134,20 @@ export default function UIContainer() {
                 scoring_n: ev.scoring_n ?? prev?.scoring_n,
                 note: ev.note ?? prev?.note,
                 loop: ev.loop ?? prev?.loop,
-                tried_queries: ev.tried_queries ?? prev?.tried_queries,
-                looking_at: ev.looking_at ?? prev?.looking_at,
+                tried_queries: hasTried
+                    ? (ev.tried_queries || [])
+                    : prev?.tried_queries,
+                looking_at: hasLooking ? (ev.looking_at || []) : prev?.looking_at,
+                aside_works: hasAsideWorks
+                    ? (ev.aside_works || [])
+                    : prev?.aside_works,
                 retrieval: ev.retrieval ?? prev?.retrieval,
                 glances: (() => {
-                    const incoming = Array.isArray(ev.glances) ? ev.glances : [];
-                    // True asides only. Never wipe on heartbeats that still have none.
-                    if (incoming.length) return incoming.slice(-48);
+                    if (Array.isArray(ev.glances)) {
+                        return ev.glances.slice(-48);
+                    }
                     if (typeof ev.unfollowed_n === "number" && ev.unfollowed_n === 0) {
-                        return prev?.glances;
+                        return [];
                     }
                     return prev?.glances;
                 })(),
@@ -141,14 +156,14 @@ export default function UIContainer() {
                     return prev?.scoring;
                 })(),
                 held_preview: (() => {
-                    if (Array.isArray(ev.held_preview) && ev.held_preview.length) {
+                    if (Array.isArray(ev.held_preview)) {
                         return ev.held_preview;
                     }
                     return prev?.held_preview;
                 })(),
                 log: nextLog,
-                decision_trail: Array.isArray(ev.decision_trail)
-                    ? ev.decision_trail
+                decision_trail: hasTrail
+                    ? (ev.decision_trail || [])
                     : prev?.decision_trail,
             };
         });
@@ -157,13 +172,26 @@ export default function UIContainer() {
             Array.isArray(ev.citations) &&
             ev.citations.length
         ) {
+            if (askGenRef.current !== gen) return;
             const ranked = [...(ev.citations as any[])].sort(
                 (a, b) => (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
             );
-            setSearchHits((prev) => ({
-                query: ev.research_interest || ev.sense_query || prev.query,
-                results: ranked,
-            }));
+            setSearchHits((prev) => {
+                if (askGenRef.current !== gen) return prev;
+                const nextKey = ranked
+                    .slice(0, 12)
+                    .map((h) => `${h?.table}-${h?.id}:${Number(h?.similarity) || 0}`)
+                    .join("|");
+                const prevKey = (prev.results || [])
+                    .slice(0, 12)
+                    .map((h: any) => `${h?.table}-${h?.id}:${Number(h?.similarity) || 0}`)
+                    .join("|");
+                if (nextKey === prevKey) return prev;
+                return {
+                    query: ev.research_interest || ev.sense_query || prev.query,
+                    results: ranked,
+                };
+            });
         }
     };
 
@@ -356,7 +384,7 @@ export default function UIContainer() {
     /** Attach Sound neighbors from Explore so Figures → dual nearness can plot ♪. */
     const attachSoundEchoes = useCallback((hit: SearchHit, echoes: SearchHit[]) => {
         const key = `${hit?.table ?? "hit"}-${hit?.id}`;
-        const sound_echoes = echoes.map((e) => ({
+        const sound_echoes = echoes.map((e, i) => ({
             id: e.id,
             table: e.table,
             source: e.source,
@@ -364,8 +392,14 @@ export default function UIContainer() {
             text: e.text,
             full_text: e.full_text,
             match_text: e.match_text,
-            similarity: Number(e.similarity) || 0,
+            similarity: Number(e.sound_score ?? e.similarity) || 0,
+            sound_score: Number(e.sound_score ?? e.similarity) || 0,
+            rank: e.rank ?? i + 1,
+            phonetic: e.phonetic,
+            lexical: e.lexical,
+            name_echo: e.name_echo,
             channel: "sound" as const,
+            role: "sound" as const,
             work_title: e.work_title,
             speaker: e.speaker,
             display_unit: e.display_unit,
@@ -548,30 +582,49 @@ export default function UIContainer() {
         askAbortRef.current?.abort();
         const ac = new AbortController();
         askAbortRef.current = ac;
+        const gen = ++askGenRef.current;
         const continueThread = Boolean(data.continue_thread && askThreadId);
-        // Fresh Search: wipe prior Ask so old holds / trails / graphs cannot linger.
+        // Fresh main-bar Search: wipe prior Ask / Matches / trail.
+        // Sound branching keeps that state; this path does not.
         setHopStack([]);
         setHopIndex(0);
         setAskResult(null);
         setSearchHits({ query: data.question, results: [] });
+        setSearchPreview("");
+        setSearchProgress({
+            preview: "Starting…",
+            phase: "intent",
+            log: [],
+            glances: [],
+            scoring: [],
+            held_preview: [],
+            looking_at: [],
+            aside_works: [],
+            tried_queries: [],
+            decision_trail: [],
+        });
+        setShowSpinner(true);
         if (!continueThread) {
             setAskThreadId(undefined);
         }
-        startSpinner();
         try {
-            const result = await streamAsk({
-                question: data.question,
-                ...(continueThread && askThreadId ? { thread_id: askThreadId } : {}),
-                sense_query: data.sense_query,
-                sound_query: data.sound_query,
-                sources: data.sources ?? [],
-                works: data.works ?? [],
-                relation: data.relation,
-                min_syllables: data.min_syllables,
-                max_syllables: data.max_syllables,
-                limit: data.limit,
-            }, applyAskProgress, ac.signal);
-            if (ac.signal.aborted) return;
+            const result = await streamAsk(
+                {
+                    question: data.question,
+                    ...(continueThread && askThreadId ? { thread_id: askThreadId } : {}),
+                    sense_query: data.sense_query,
+                    sound_query: data.sound_query,
+                    sources: data.sources ?? [],
+                    works: data.works ?? [],
+                    relation: data.relation,
+                    min_syllables: data.min_syllables,
+                    max_syllables: data.max_syllables,
+                    limit: data.limit,
+                },
+                (ev) => applyAskProgress(ev, gen),
+                ac.signal
+            );
+            if (ac.signal.aborted || askGenRef.current !== gen) return;
             setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
             const rankedCitations = [...(result?.citations || [])].sort(
                 (a: any, b: any) =>
@@ -596,13 +649,18 @@ export default function UIContainer() {
                 intent_kind: result?.intent_kind,
                 research_interest: result?.research_interest,
                 relation: data.relation || "similar",
+                sense_forks: Array.isArray(result?.sense_forks) ? result.sense_forks : [],
+                qualitative: result?.qualitative || "",
                 decision_trail: Array.isArray(result?.decision_trail)
                     ? result.decision_trail
                     : [],
                 tried_queries: result?.tried_queries,
                 looking_at: Array.isArray(result?.looking_at)
                     ? result.looking_at
-                    : searchProgress?.looking_at,
+                    : undefined,
+                aside_works: Array.isArray(result?.aside_works)
+                    ? result.aside_works
+                    : undefined,
                 sense_query: result?.sense_query,
             });
             setSearchHits({
@@ -613,7 +671,7 @@ export default function UIContainer() {
             setHopIndex(0);
             return result;
         } catch (e: any) {
-            if (e?.name === "AbortError" || ac.signal.aborted) {
+            if (e?.name === "AbortError" || ac.signal.aborted || askGenRef.current !== gen) {
                 return;
             }
             console.error("ask failed:", e);
@@ -623,7 +681,7 @@ export default function UIContainer() {
             });
             setSearchHits({ query: data.question, results: [] });
         } finally {
-            if (askAbortRef.current === ac) {
+            if (askAbortRef.current === ac && askGenRef.current === gen) {
                 askAbortRef.current = null;
                 stopSpinner();
             }
@@ -788,12 +846,12 @@ export default function UIContainer() {
                 ) : appMode === "dataset" ? (
                     <div
                         className="flex flex-col h-full min-h-0"
-                        style={{ background: "#F1ECDE", color: "#2B2620" }}
+                        style={{ background: "#0c1220", color: "#e8ecf4" }}
                     >
                         <div
                             className="shrink-0 flex items-center px-5 py-2"
                             style={{
-                                borderBottom: "1px solid #E6DFCB",
+                                borderBottom: "1px solid rgba(30, 176, 185, 0.25)",
                                 fontFamily: "'IBM Plex Mono', monospace",
                                 fontSize: 12,
                             }}
@@ -804,7 +862,7 @@ export default function UIContainer() {
                                 style={{
                                     background: "none",
                                     border: "none",
-                                    color: "#6B6455",
+                                    color: "rgba(232, 236, 244, 0.72)",
                                     cursor: "pointer",
                                     padding: 0,
                                     textDecoration: "underline",
@@ -814,7 +872,7 @@ export default function UIContainer() {
                                 ← Research
                             </button>
                         </div>
-                        <div className="flex-1 min-h-0 overflow-y-auto">
+                        <div className="desk-scroll flex-1 min-h-0">
                             <ScansionDesk />
                         </div>
                     </div>

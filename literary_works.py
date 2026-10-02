@@ -466,3 +466,31 @@ def stamp_work_title(hit: dict[str, Any], seed: dict[str, Any] | None = None) ->
     hit["work_title"] = title
     return title
 
+
+def lump_title_for_hit(hit: dict[str, Any]) -> str:
+    """Collection lump for work breakdowns — features roll into their source.
+
+    Hit cards keep the fine ``work_title`` (Modest Proposal, Tub §VII, …);
+    Matches-by-work bars / looking_at must not count those beside the parent.
+    """
+    source = str(hit.get("source") or "").strip()
+    if source and source in SOURCE_TITLES:
+        return SOURCE_TITLES[source]
+    if source:
+        return source.replace("_", " ").title()
+    fine = str(hit.get("work_title") or "").strip()
+    if not fine:
+        return "Untitled"
+    # "A Tale of a Tub — Section VII"
+    m = re.match(r"^(.+?)\s*[—–]\s+", fine)
+    if m:
+        return m.group(1).strip()
+    m = re.match(
+        r"^(Essay on Man|Trivia|Epilogue to the Satires|Shepherd's Week)\s*,",
+        fine,
+        re.I,
+    )
+    if m:
+        return m.group(1).strip()
+    return fine
+

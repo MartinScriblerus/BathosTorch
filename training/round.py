@@ -39,6 +39,13 @@ def _emit(on_progress: Optional[ProgressFn], **payload: Any) -> dict[str, Any]:
     return ev
 
 
+def _pct(v: Any) -> str:
+    try:
+        return f"{round(float(v) * 100)}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
 def annotate_jsonl(src: Path, dest: Path) -> dict[str, Any]:
     """
     Add computed_phonemes via annotate_prosody when CMU/g2p are available.
@@ -64,7 +71,7 @@ def calibrate_sound_weights(sound_pairs: list[dict[str, Any]]) -> dict[str, int]
     Tiny local "fit": blend weights from positive pair feature counts.
     Not a neural fine-tune — enough that Explore sound / prefs reflect this round.
     """
-    counts = {"rhyme": 0, "partial_phone": 0, "meter": 0}
+    counts = {"rhyme": 0, "internal_rhyme": 0, "partial_phone": 0, "meter": 0}
     for p in sound_pairs:
         if p.get("pair_type") != "positive":
             continue
@@ -110,6 +117,8 @@ def _enrich_pairs_with_poem_id(
                 row["stress_notation"] = src.get("stress_notation")
             if src.get("syllable_count") is not None:
                 row["syllable_count"] = src.get("syllable_count")
+            if src.get("feet"):
+                row["feet"] = src.get("feet")
             p[side] = row
         if not p.get("poem_id"):
             p["poem_id"] = (
@@ -264,34 +273,63 @@ def ingest_round(
     )
 
     from training.chicago_rhyme import load_chicago_prior
-    from training.eval_sound import run_eval_from_sound_pairs, split_positive_pairs
+    from training.eval_sound import positives_for_sound_mix, run_eval_from_sound_pairs
 
     chicago = load_chicago_prior(author="pope", limit=400)
     chicago_pairs = chicago.get("pairs") or []
     rhyme_prior = chicago.get("rhyme_prior") or {}
 
-    train_pos, test_pos, split_name = split_positive_pairs(
-        [p for p in sound_pairs if p.get("pair_type") == "positive"],
-        test_ratio=0.2,
-        seed=42,
-    )
-    calibrate_src = train_pos + list(chicago_pairs)
-    if not calibrate_src:
-        calibrate_src = [p for p in sound_pairs if p.get("pair_type") == "positive"]
+    positives = [p for p in sound_pairs if p.get("pair_type") == "positive"]
+    mix_pairs, mix_poems, quiz_only = positives_for_sound_mix(positives)
+    calibrate_src = mix_pairs or positives
+    test_pos = [
+        p for p in positives if (p.get("poem_id") or "") in set(quiz_only)
+    ] or positives
+
+    samples = smoke_test_lines(annotated_path)
+    scansion_eval: dict[str, Any] = {}
+    scansion_prior: dict[str, Any] | None = None
+    try:
+        from training.scansion import evaluate_scansion
+
+        recs = _read_jsonl(annotated_path)
+        scansion_eval = evaluate_scansion(recs)
+        scansion_prior = scansion_eval.get("prior")
+        if scansion_prior:
+            (out_dir / "scansion_prior.json").write_text(
+                json.dumps(scansion_prior, indent=2), encoding="utf-8"
+            )
+        (out_dir / "eval_scansion.json").write_text(
+            json.dumps(scansion_eval, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        scansion_eval = {"available": False, "error": str(e)}
 
     _emit(
         on_progress,
         step="calibrate",
         phase="calibrate",
-        preview="Calibrating Sound blend weights…",
+        preview="Fitting the Sound ranker…",
         detail=(
-            f"Train positives {len(train_pos)} · Chicago AA prior {len(chicago_pairs)} · "
-            f"rhyme classes {len(rhyme_prior.get('class_rarity') or {})} · "
-            f"holdout {split_name}"
+            f"Mix from {', '.join(mix_poems) or 'all poems'} · "
+            f"{len(calibrate_src)} pairs · "
+            f"rhyme classes {len(rhyme_prior.get('class_rarity') or {})}"
         ),
         pct=80,
     )
     weights = calibrate_sound_weights(calibrate_src)
+    ranker = None
+    try:
+        from training.sound_ranker import display_weights, fit_sound_ranker
+
+        ranker = fit_sound_ranker(calibrate_src, scansion_prior=scansion_prior)
+        if ranker:
+            weights = display_weights(ranker)
+            (out_dir / "sound_ranker.json").write_text(
+                json.dumps(ranker, indent=2), encoding="utf-8"
+            )
+    except Exception:
+        ranker = None
     (out_dir / "sound_weights.json").write_text(
         json.dumps(weights, indent=2), encoding="utf-8"
     )
@@ -300,7 +338,13 @@ def ingest_round(
         step="calibrated",
         phase="calibrate",
         preview=(
-            f"Weights ready — rhyme {weights.get('rhyme')} · "
+            (
+                "Sound ranker fitted — "
+                if ranker
+                else "Count mix (too few pairs to fit) — "
+            )
+            + f"rhyme {weights.get('rhyme')} · "
+            f"internal {weights.get('internal_rhyme')} · "
             f"partial {weights.get('partial_phone')} · meter {weights.get('meter')}"
         ),
         sound_weights=weights,
@@ -311,7 +355,7 @@ def ingest_round(
         on_progress,
         step="eval",
         phase="calibrate",
-        preview="Running Sound@k holdout eval (MRR · Recall@10 · MAP)…",
+        preview="Quizzing each poem…",
         pct=92,
     )
     eval_report: dict[str, Any] = {}
@@ -324,20 +368,30 @@ def ingest_round(
             seed=42,
             chicago_prior_pairs=chicago_pairs,
             rhyme_prior=rhyme_prior if rhyme_prior.get("ok") else None,
+            sound_ranker=ranker,
+            corpus_lines=_read_jsonl(annotated_path),
+            scansion_prior=scansion_prior,
         )
         (out_dir / "eval_sound.json").write_text(
             json.dumps(eval_report, indent=2), encoding="utf-8"
         )
-        winner = (eval_report.get("headline") or {}).get("winner")
-        cal = ((eval_report.get("policies") or {}).get("calibrated") or {}).get("metrics") or {}
+        rows = eval_report.get("by_poem") or []
+        primary = (eval_report.get("split") or {}).get("primary_poem") or ""
+        primary_row = next((r for r in rows if r.get("poem_id") == primary), rows[0] if rows else {})
+        chime_pct = primary_row.get("chime_beats_nonrhyme")
+        hidden = int(primary_row.get("n_hidden_partner_ids") or 0)
         _emit(
             on_progress,
             step="evaluated",
             phase="calibrate",
             preview=(
-                f"Sound@k done — winner {winner or 'n/a'} (same_poem) · "
-                f"MRR {cal.get('MRR', '—')} · R@1 {cal.get('Recall@1', '—')} · "
-                f"R@3 {cal.get('Recall@3', '—')}"
+                f"Quiz done — {primary.replace('_', ' ') or 'mix poem'}: "
+                + (
+                    f"chime beat a mute line {_pct(chime_pct)}"
+                    if chime_pct is not None
+                    else "no mute-line comparison"
+                )
+                + (f" · {hidden} marked partners off-page" if hidden else "")
             ),
             eval_headline=eval_report.get("headline"),
             pct=94,
@@ -348,61 +402,74 @@ def ingest_round(
             on_progress,
             step="eval_failed",
             phase="calibrate",
-            preview=f"Sound@k eval skipped ({e})",
+            preview=f"Quiz skipped ({e})",
             pct=94,
         )
 
-    _emit(
-        on_progress,
-        step="cross",
-        phase="calibrate",
-        preview="Cross-check: Sense@k on Sound gold (+ Sense fusion if sense_pairs)…",
-        pct=96,
-    )
-    try:
-        from training.eval_cross import run_cross_eval
-
-        sense_path = out_dir / "sense_pairs.jsonl"
-        sense_pairs = _read_jsonl(sense_path) if sense_path.exists() else []
-        # Drop empty stub rows
-        sense_pairs = [
-            p
-            for p in sense_pairs
-            if (p.get("motif") or p.get("ask") or p.get("line_text"))
-        ]
-        cross_report = run_cross_eval(
-            sound_pairs,
-            calibrated_weights=weights,
-            sense_pairs=sense_pairs or None,
-            test_sound_pairs=test_pos or None,
-        )
-        (out_dir / "eval_cross.json").write_text(
-            json.dumps(cross_report, indent=2), encoding="utf-8"
-        )
-        h = cross_report.get("headline") or {}
+    sense_path = out_dir / "sense_pairs.jsonl"
+    sense_pairs = _read_jsonl(sense_path) if sense_path.exists() else []
+    sense_pairs = [
+        p
+        for p in sense_pairs
+        if (p.get("motif") or p.get("ask") or p.get("line_text"))
+    ]
+    if not sense_pairs:
+        cross_report = {
+            "ok": True,
+            "skipped": True,
+            "reason": "no sense pairs in this round",
+        }
         _emit(
             on_progress,
-            step="crossed",
+            step="cross_skipped",
             phase="calibrate",
-            preview=(
-                f"Cross — Sense MRR on Sound gold {h.get('sense_MRR_on_sound_gold', '—')} · "
-                f"Sound MRR {h.get('sound_MRR_on_sound_gold', '—')} · "
-                f"{'separate' if h.get('channels_look_separate') else 'overlapping?'}"
-            ),
-            cross_headline=h,
+            preview="No Sense pairs — skipping that check.",
             pct=98,
         )
-    except Exception as e:
-        cross_report = {"ok": False, "error": str(e)}
+    else:
         _emit(
             on_progress,
-            step="cross_failed",
+            step="cross",
             phase="calibrate",
-            preview=f"Cross-eval skipped ({e})",
-            pct=98,
+            preview="Checking whether Sense ranking finds the Sound partners…",
+            pct=96,
         )
+        try:
+            from training.eval_cross import run_cross_eval
 
-    samples = smoke_test_lines(annotated_path)
+            cross_report = run_cross_eval(
+                sound_pairs,
+                calibrated_weights=weights,
+                sense_pairs=sense_pairs,
+                test_sound_pairs=test_pos or None,
+            )
+            (out_dir / "eval_cross.json").write_text(
+                json.dumps(cross_report, indent=2), encoding="utf-8"
+            )
+            h = cross_report.get("headline") or {}
+            _emit(
+                on_progress,
+                step="crossed",
+                phase="calibrate",
+                preview=(
+                    "Sense check done — "
+                    f"{'channels look separate' if h.get('channels_look_separate') else 'Sense and Sound overlap more than usual'}"
+                ),
+                cross_headline=h,
+                pct=98,
+            )
+        except Exception as e:
+            cross_report = {"ok": False, "error": str(e)}
+            _emit(
+                on_progress,
+                step="cross_failed",
+                phase="calibrate",
+                preview=f"Sense check skipped ({e})",
+                pct=98,
+            )
+
+    # scansion_eval / scansion_prior already fit before the ranker.
+
     active: dict[str, Any] = {
         "round_id": rid,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -413,25 +480,33 @@ def ingest_round(
         "annotate": ann,
         "build": summary,
         "sound_weights": weights,
+        "sound_ranker": ranker,
         "rhyme_prior": rhyme_prior if rhyme_prior.get("ok") else None,
         "split": {
-            "policy": split_name,
-            "n_train": len(train_pos),
-            "n_test": len(test_pos),
+            "policy": (eval_report.get("split") or {}).get("policy") or "per_poem",
+            "n_train": len(calibrate_src),
+            "mix_from": mix_poems,
+            "quiz_only": quiz_only,
+            "primary_poem": (eval_report.get("split") or {}).get("primary_poem"),
             "chicago_prior": len(chicago_pairs),
             "chicago_note": chicago.get("note"),
             "rhyme_classes": len(rhyme_prior.get("class_rarity") or {}),
         },
         "eval_sound": eval_report,
         "eval_cross": cross_report,
+        "eval_scansion": scansion_eval,
+        "scansion_prior": scansion_prior,
         "how_searches_feel": (
-            "Train smoke-test can apply this round's blend "
-            f"(rhyme {weights.get('rhyme')}, partial {weights.get('partial_phone')}, "
-            f"meter {weights.get('meter')}) plus Chicago expected/rare rhyme classes. "
-            "Research Explore sound keeps the legacy poetic scorer. "
-            "Plain Sense Ask is still MiniLM. "
-            "Holdout Sound@k (same_poem + corpus; MRR + R@1/@3/@5/@10) and "
-            "Sense×Sound cross-check are in eval_sound / eval_cross."
+            "This round's mix is "
+            f"rhyme {weights.get('rhyme')}, internal {weights.get('internal_rhyme')}, "
+            f"partial {weights.get('partial_phone')}, meter {weights.get('meter')}. "
+            "Counted from a Sound ranker fit to marked partners "
+            "(end-rhyme poems / Pope and his circle). "
+            "Line scansion starts from the marked meter, then keeps a word-level "
+            "variation only where the desk marked that foot. Shared inversions "
+            "can then score in Research Sound. "
+            "Sense Ask is still MiniLM. "
+            "The quiz scores each poem separately."
         ),
         "test_seed_lines": samples,
         "positive_sound_pairs": pos,
@@ -439,11 +514,17 @@ def ingest_round(
     }
     ACTIVE_PATH.write_text(json.dumps(active, indent=2), encoding="utf-8")
     (out_dir / "round_meta.json").write_text(json.dumps(active, indent=2), encoding="utf-8")
+    try:
+        from training.scansion import _active_scansion_prior
+
+        _active_scansion_prior.cache_clear()
+    except Exception:
+        pass
     _emit(
         on_progress,
         step="done",
         phase="done",
-        preview="Calibration round active — Sound search will use these weights",
+        preview="Sound ranker active in Research Sound — Sense Ask is still MiniLM",
         pct=100,
         round_id=rid,
         sound_weights=weights,

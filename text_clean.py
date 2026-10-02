@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import re
 
-# Conservative repairs only: literal newline-as-`n` after punctuation / before a capital.
-# Aggressive mid-word glues (inthe → it the, innocent → in ocent) destroyed real English
-# in Pope's letters and similar prose.
-_NEWLINE_AS_N_AFTER_PUNCT = re.compile(
-    r"(?<=[.!?;:,…\"'”’)\]])n(?=[A-Za-z“\"'‘])"
-)
-_NEWLINE_AS_N_BEFORE_CAP = re.compile(r"(?<=[a-z,.!?;:\"'”’)])n(?=[A-Z])")
-_NEWLINE_AS_N_LEADING = re.compile(r"(?:(?<=\s)|^)n\s*(?=[A-Z“\"'])")
+# ECCO / UMich dumps often embed the two-character sequence \n as a soft
+# line-wrap marker inside a sentence (not a real newline). Treat those as
+# spaces — never as the letter "n", and never as a hard break.
+_ESCAPED_NEWLINE = re.compile(r"\\r\\n|\\n|\\r")
+
+# Memoirs-style glued newline-as-n — only when `n` is clearly not a letter
+# of an English word. Broad patterns like (?<=[a-z])n(?=[A-Z]) ate "in"/"an";
+# (?<=["”])n(?=[a-z]) ate "never"/"nine" after opening quotes.
+_NEWLINE_AS_N_AFTER_STOP = re.compile(r"(?<=[.!?…])n(?=[A-Z“\"'‘])")
+_NEWLINE_AS_N_LEADING = re.compile(r"(?:(?<=\s)|^)n(?=[A-Z“\"'‘])")
 # Memoirs-style glued starts: "nfirst hint…" / "nFaithfully…"
 _NEWLINE_AS_N_LEADING_LOWER = re.compile(
     r"(?:(?<=\s)|^)n(?=("
@@ -43,18 +45,17 @@ _NEWLINE_AS_N_MODAL = re.compile(
     re.IGNORECASE,
 )
 # "Portraitsnby" — proper noun glued to a short preposition.
-_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{4,})n(by|in|of|to|at|on)\b")
+_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{4,})n(by|of|to|at)\b")
 
 
 def repair_newline_as_n(text: str) -> str:
     """Turn scrapers' literal 'n' stand-ins for newlines back into spaces.
 
-    Kept narrow on purpose: broader glues deleted real letters (in/on/an/men)
-    from Pope letters and other prose.
+    Kept narrow on purpose: broader glues deleted real letters (in/on/an,
+    never/nine after quotes) from Gulliver, Tub, Miscellanies, etc.
     """
     t = text
-    t = _NEWLINE_AS_N_AFTER_PUNCT.sub(" ", t)
-    t = _NEWLINE_AS_N_BEFORE_CAP.sub(" ", t)
+    t = _NEWLINE_AS_N_AFTER_STOP.sub(" ", t)
     t = _NEWLINE_AS_N_LEADING.sub("", t)
     t = _NEWLINE_AS_N_LEADING_LOWER.sub("", t)
     t = _NEWLINE_AS_N_BEFORE_LONG.sub(" ", t)
@@ -119,13 +120,16 @@ def clean_display_text(text: str) -> str:
     if not text:
         return ""
     cleaned = str(text)
-    cleaned = cleaned.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n").replace("\\t", " ")
+    # Soft-wrap markers in ECCO dumps → spaces (not the letter n, not hard breaks).
+    cleaned = _ESCAPED_NEWLINE.sub(" ", cleaned)
+    cleaned = cleaned.replace("\\t", " ")
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
     cleaned = re.sub(r"[\u00ad¬∣]\n?", "", cleaned)
     cleaned = re.sub(r"(\w)∣(\w)", r"\1\2", cleaned)
 
     cleaned = repair_newline_as_n(cleaned)
+    # Stray "n The" after a soft wrap that lost its backslash.
     cleaned = re.sub(r"(?:(?<=\s)|^)(?:n\s+){1,}(?=[A-Z“\"'])", "", cleaned)
 
     cleaned = re.sub(r"\s*\[\d{1,4}\]\s*$", "", cleaned, flags=re.MULTILINE)

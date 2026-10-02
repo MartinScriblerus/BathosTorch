@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, Fragment } from "react";
 import { dictionary as CMU_DICT } from "cmu-pronouncing-dictionary";
 
 const FOOT_TYPES: any = {
@@ -45,17 +45,182 @@ const FOOT_SIZE_FOR_METER: any = { iamb: 2, trochee: 2, anapest: 3, dactyl: 3 };
 // special, non-pattern-derived foot classifications a person can apply by hand
 const SPECIAL_FOOT_STATES = ["irregular", "catalectic", "hypermetric", "removed"];
 
+const END_RHYME_FAMILY = new Set([
+  "end_rhyme",
+  "rhyme",
+  "eye_rhyme",
+  "identical_rhyme",
+  "slant_rhyme",
+  "feminine_rhyme",
+  "semi_rhyme",
+]);
+
+const LINK_TYPE_OPTIONS: { value: string; label: string }[] = [
+  { value: "end_rhyme", label: "end rhyme" },
+  { value: "internal_rhyme", label: "internal rhyme" },
+  { value: "feminine_rhyme", label: "feminine rhyme (double)" },
+  { value: "semi_rhyme", label: "semi-rhyme" },
+  { value: "slant_rhyme", label: "slant rhyme" },
+  { value: "eye_rhyme", label: "eye rhyme" },
+  { value: "identical_rhyme", label: "identical rhyme" },
+  { value: "echo", label: "echo" },
+  { value: "assonance", label: "assonance" },
+  { value: "consonance", label: "consonance" },
+];
+
+const LINK_TYPE_LABEL: Record<string, string> = Object.fromEntries(
+  LINK_TYPE_OPTIONS.map((o) => [o.value, o.label]),
+);
+
+function linkTypeLabel(t: string) {
+  return LINK_TYPE_LABEL[t] || String(t || "").replace(/_/g, " ");
+}
+
+function footTypeLabel(t: string) {
+  if (t === "hypermetric") return "hypermetric (fem. ending)";
+  return t;
+}
+
 const METER_FULL_NAME:any = { iamb: "iambic", trochee: "trochaic", anapest: "anapestic", dactyl: "dactylic" };
 const METER_CODE_FROM_FULL:any = { iambic: "iamb", trochaic: "trochee", anapestic: "anapest", dactylic: "dactyl" };
 const METER_LENGTH_MAP:any = { 3: "trimeter", 4: "tetrameter", 5: "pentameter", 6: "hexameter", 7: "heptameter", 8: "octameter" };
 const STORAGE_PREFIX:any = "scansion:";
 
+const LINE_ESTIMATE = 220;
+const LINE_OVERSCAN = 8;
+const VIRTUALIZE_AFTER = 36;
+
+function offsetOfLine(heights: number[], index: number) {
+  let y = 0;
+  for (let i = 0; i < index; i++) y += heights[i] || LINE_ESTIMATE;
+  return y;
+}
+
+function lineAtOffset(heights: number[], count: number, px: number) {
+  let y = 0;
+  for (let i = 0; i < count; i++) {
+    const h = heights[i] || LINE_ESTIMATE;
+    if (y + h >= px) return i;
+    y += h;
+  }
+  return Math.max(0, count - 1);
+}
+
+function useVisibleLines(lineCount: number) {
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const heightsRef = useRef<number[]>([]);
+  const [win, setWin] = useState({ start: 0, end: Math.min(lineCount, 28) });
+
+  const recompute = () => {
+    const n = lineCount;
+    if (n <= VIRTUALIZE_AFTER) {
+      setWin({ start: 0, end: n });
+      return;
+    }
+    const anchor = anchorRef.current;
+    const scroller = anchor?.closest(".desk-scroll") as HTMLElement | null;
+    if (!anchor || !scroller) {
+      setWin({ start: 0, end: Math.min(n, 28) });
+      return;
+    }
+    const sRect = scroller.getBoundingClientRect();
+    const aRect = anchor.getBoundingClientRect();
+    const startPx = Math.max(0, sRect.top - aRect.top);
+    const endPx = startPx + sRect.height;
+    const heights = heightsRef.current;
+    const start = Math.max(0, lineAtOffset(heights, n, startPx) - LINE_OVERSCAN);
+    const end = Math.min(n, lineAtOffset(heights, n, endPx) + 1 + LINE_OVERSCAN);
+    setWin((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  };
+
+  useLayoutEffect(() => {
+    heightsRef.current = Array.from({ length: lineCount }, (_, i) => heightsRef.current[i] || LINE_ESTIMATE);
+    recompute();
+    const scroller = anchorRef.current?.closest(".desk-scroll") as HTMLElement | null;
+    if (!scroller) return;
+    const onScroll = () => recompute();
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineCount]);
+
+  const measure = (index: number, el: HTMLDivElement | null) => {
+    if (!el) return;
+    const h = el.offsetHeight;
+    if (!h) return;
+    if (Math.abs((heightsRef.current[index] || 0) - h) > 2) {
+      heightsRef.current[index] = h;
+    }
+  };
+
+  const topPad = offsetOfLine(heightsRef.current, win.start);
+  const bottomPad =
+    offsetOfLine(heightsRef.current, lineCount) - offsetOfLine(heightsRef.current, win.end);
+
+  return { anchorRef, win, topPad, bottomPad, measure, virtual: lineCount > VIRTUALIZE_AFTER };
+}
+
 // Line-level emphasis contour. This is deliberately NOT syllable metadata:
-// it records the relative emphasis of the line's first and last metrical feet.
-// rising = last foot more emphasized than first; falling = first more emphasized;
-// level = no endpoint difference asserted.
+// rising / falling compare first and last feet; arch peaks on one word
+// (rise to it, then fall). Split is two of those shapes at a caesura.
 const LINE_CONTOUR_CYCLE = ["level", "rising", "falling"];
 const SPLIT_CONTOUR_CYCLE = ["level", "rising", "falling"];
+const CONTOUR_EMPTY = {
+  type: "whole",
+  value: "level",
+  cutoff: null,
+  before: "level",
+  after: "level",
+  peak_word: null,
+  peak_text: null,
+};
+
+function normalizeContour(line: any) {
+  const raw = line?.contour ?? line?.line_contour ?? "level";
+  if (!raw || typeof raw !== "object") {
+    return { ...CONTOUR_EMPTY, value: raw || "level" };
+  }
+  const type = raw.type === "split" ? "split" : raw.type === "arch" ? "arch" : "whole";
+  const nWords = Array.isArray(line?.words) ? line.words.length : null;
+  let peak_word = typeof raw.peak_word === "number" ? raw.peak_word : null;
+  if (peak_word != null && nWords != null && (peak_word < 0 || peak_word >= nWords)) {
+    peak_word = null;
+  }
+  const word = peak_word != null ? line?.words?.[peak_word] : null;
+  const peak_text = word
+    ? String(word.raw || raw.peak_text || "")
+    : raw.peak_text || null;
+  if (type === "arch" && peak_word == null) {
+    return { ...CONTOUR_EMPTY };
+  }
+  return {
+    type,
+    value: type === "arch" ? "arch" : raw.value || "level",
+    cutoff: typeof raw.cutoff === "number" ? raw.cutoff : null,
+    before: raw.before || "level",
+    after: raw.after || "level",
+    peak_word: type === "arch" ? peak_word : null,
+    peak_text: type === "arch" ? peak_text : null,
+  };
+}
+
+function contourLabel(v: any) {
+  if (v === "rising") return "↗ rising";
+  if (v === "falling") return "↘ falling";
+  if (v === "arch") return "∧ arch";
+  return "↔ level";
+}
+
+function peakWordLabel(line: any, contour: any) {
+  if (contour?.type !== "arch" || contour.peak_word == null) return "";
+  const word = line?.words?.[contour.peak_word];
+  const raw = word?.raw || contour.peak_text || "";
+  return String(raw).replace(/[^\w''-]+/g, "") || raw || "that word";
+}
 
 // suggested (not exhaustive) figurative-language techniques, offered via a datalist
 // so free text is still allowed
@@ -395,15 +560,11 @@ export default function ScansionDesk() {
   const footSize = FOOT_SIZE_FOR_METER[dominantMeter] || 2;
 
   const [poemId, setPoemId] = useState<string>("");
-  /** Optional Sense motif for this poem — exports Ask↔line stubs (channel:sense), not Sound links. */
-  const [senseMotif, setSenseMotif] = useState<string>("");
-  const [authorTag, setAuthorTag] = useState<string>("");
-  const [corpusScope, setCorpusScope] = useState<"primary" | "external">("external");
   const [lines, setLines] = useState<any>([]);
   const [links, setLinks] = useState<any>([]);
   const [mode, setMode] = useState<any>("stress");
   const [linkSelection, setLinkSelection] = useState<any>([]);
-  const [linkType, setLinkType] = useState<string>("internal_rhyme");
+  const [linkType, setLinkType] = useState<string>("end_rhyme");
   const [linkSound, setLinkSound] = useState<string>("");
   const [corpus, setCorpus] = useState<Record<string, any[]>>({});
   const [savedKeys, setSavedKeys] = useState<any>([]);
@@ -547,29 +708,38 @@ export default function ScansionDesk() {
     });
   }
 
-  // Contour is line-level. A line can have either one contour, or two contours
-  // separated by a marked caesura. In split mode, `cutoff` is the syllable index
-  // immediately before the caesura; `before` and `after` describe the emphasis
-  // movement on the two sides independently.
-  function normalizeContour(line:any) {
-    if (line.contour && typeof line.contour === "object") {
-      return {
-        type: line.contour.type === "split" ? "split" : "whole",
-        value: line.contour.value || "level",
-        cutoff: typeof line.contour.cutoff === "number" ? line.contour.cutoff : null,
-        before: line.contour.before || "level",
-        after: line.contour.after || "level",
-      };
-    }
-    const legacy = line.contour || "level";
-    return { type: "whole", value: legacy, cutoff: null, before: "level", after: "level" };
-  }
-
   function cycleLineContour(lineId:any) {
     updateLine(lineId, (line:any) => {
       const c = normalizeContour(line);
+      if (c.type === "arch") {
+        line.contour = { ...CONTOUR_EMPTY };
+        return;
+      }
       const i = LINE_CONTOUR_CYCLE.indexOf(c.value);
-      line.contour = { ...c, type: "whole", value: LINE_CONTOUR_CYCLE[(i + 1) % LINE_CONTOUR_CYCLE.length], cutoff: null };
+      line.contour = {
+        ...CONTOUR_EMPTY,
+        type: "whole",
+        value: LINE_CONTOUR_CYCLE[(i + 1) % LINE_CONTOUR_CYCLE.length],
+      };
+    });
+  }
+
+  function setArchPeak(lineId:any, wordIndex:any) {
+    updateLine(lineId, (line:any) => {
+      const word = line.words[wordIndex];
+      if (!word) return;
+      const c = normalizeContour(line);
+      if (c.type === "arch" && c.peak_word === wordIndex) {
+        line.contour = { ...CONTOUR_EMPTY };
+        return;
+      }
+      line.contour = {
+        ...CONTOUR_EMPTY,
+        type: "arch",
+        value: "arch",
+        peak_word: wordIndex,
+        peak_text: word.raw || "",
+      };
     });
   }
 
@@ -579,9 +749,10 @@ export default function ScansionDesk() {
       if (!caesura) return;
       const c = normalizeContour(line);
       if (c.type === "split" && c.cutoff === gapAfterIndex) {
-        line.contour = { ...c, type: "whole", cutoff: null };
+        line.contour = { ...CONTOUR_EMPTY, value: c.value === "arch" ? "level" : c.value || "level" };
       } else {
         line.contour = {
+          ...CONTOUR_EMPTY,
           type: "split",
           value: "level",
           cutoff: gapAfterIndex,
@@ -623,9 +794,11 @@ export default function ScansionDesk() {
         });
       });
     } else if (mode === "contour") {
-      // Contour is line-level, so syllable clicks do nothing here. The line control
-      // below changes the contour; a marked caesura gap sets the split cutoff.
-      return;
+      const targetLine = lines.find((l: any) => l.id === lineId);
+      if (!targetLine) return;
+      const target = flatSyllables(targetLine)[flatIndex];
+      if (!target) return;
+      setArchPeak(lineId, target.wi);
     } else if (mode === "link") {
       // one unified selection mechanism for rhyme, echo, consonance, and assonance —
       // click any number of syllables, in one line or scattered across several, then
@@ -694,18 +867,20 @@ export default function ScansionDesk() {
   }
 
   // dir: +1 forward, -1 back — long cycle is costly if you can only go one way
-  function overrideFoot(lineId:any, footIndex:any, currentFootType:any, dir: 1 | -1 = 1) {
-    if (currentFootType === "removed") return; // use the dedicated remove/restore toggle instead
+  function setFootType(lineId:any, footIndex:any, next: string) {
+    if (next === "removed") return;
     updateLine(lineId, (line:any) => {
-      const cur = FOOT_CYCLE_ORDER.indexOf(currentFootType);
-      const start = cur < 0 ? 0 : cur;
-      const next = FOOT_CYCLE_ORDER[(start + dir + FOOT_CYCLE_ORDER.length) % FOOT_CYCLE_ORDER.length];
       line.footOverrides[footIndex] = next;
-      // repaint immediately so a freshly-chosen label never sits on top of stale
-      // marks — this is what was missing before: a label change never touched the
-      // actual stress bits underneath it
       paintFootPattern(line, footSize, footIndex, next);
     });
+  }
+
+  function overrideFoot(lineId:any, footIndex:any, currentFootType:any, dir: 1 | -1 = 1) {
+    if (currentFootType === "removed") return; // use the dedicated remove/restore toggle instead
+    const cur = FOOT_CYCLE_ORDER.indexOf(currentFootType);
+    const start = cur < 0 ? 0 : cur;
+    const next = FOOT_CYCLE_ORDER[(start + dir + FOOT_CYCLE_ORDER.length) % FOOT_CYCLE_ORDER.length];
+    setFootType(lineId, footIndex, next);
   }
 
   // one-click fixes for a foot whose label and marks have drifted apart (mainly from
@@ -773,6 +948,21 @@ export default function ScansionDesk() {
     });
   }
 
+  function nextLinkId(existing: any[] = links) {
+    const used = new Set((existing || []).map((l: any) => String(l.id || "")));
+    let n = existing.length + 1;
+    for (const l of existing || []) {
+      const m = String(l.id || "").match(/link_(\d+)$/);
+      if (m) n = Math.max(n, parseInt(m[1], 10) + 1);
+    }
+    let id = "link_" + String(n).padStart(3, "0");
+    while (used.has(id)) {
+      n += 1;
+      id = "link_" + String(n).padStart(3, "0");
+    }
+    return id;
+  }
+
   function commitLink() {
     if (linkSelection.length < 2) return;
     const lineIndexOf = (id:any) => lines.findIndex((l:any) => l.id === id);
@@ -781,7 +971,7 @@ export default function ScansionDesk() {
     setLinks((prev:any) => [
       ...prev,
       {
-        id: "link_" + String(prev.length + 1).padStart(3, "0"),
+        id: nextLinkId(prev),
         type: linkType,
         spans: linkSelection.map((s:any) => ({ line_id: s.lineId, position: s.flatIndex, sound: linkSound })),
         distance_lines: distance,
@@ -793,6 +983,81 @@ export default function ScansionDesk() {
 
   function removeLink(idx:any) {
     setLinks((prev:any) => prev.filter((_:any, i:any) => i !== idx));
+  }
+
+  function isSoundLink(l: any) {
+    return l && l.type && !String(l.type).toLowerCase().includes("enjamb");
+  }
+
+  function linksTouchingLine(lineId: string) {
+    return links
+      .map((l: any, idx: number) => ({ l, idx }))
+      .filter(({ l }: any) => isSoundLink(l) && (l.spans || []).some((s: any) => s.line_id === lineId));
+  }
+
+  function syllableAlreadyLinked(lineId: string, flatIndex: number) {
+    return links.some(
+      (l: any) =>
+        isSoundLink(l) &&
+        (l.spans || []).some((s: any) => s.line_id === lineId && s.position === flatIndex),
+    );
+  }
+
+  function alreadyEndRhymes(aId: string, bId: string) {
+    return links.some((l: any) => {
+      if (!isSoundLink(l)) return false;
+      const t = String(l.type || "").toLowerCase();
+      if (!END_RHYME_FAMILY.has(t)) return false;
+      const ids = new Set((l.spans || []).map((s: any) => s.line_id));
+      return ids.has(aId) && ids.has(bId);
+    });
+  }
+
+  /** One couplet mark: last syllable of this line ↔ last syllable of the next. */
+  function endRhymeWithNext(line: any) {
+    const next = lines.find((l: any) => l.id === line.nextLineId);
+    if (!next) return;
+    const aFlat = flatSyllables(line);
+    const bFlat = flatSyllables(next);
+    if (!aFlat.length || !bFlat.length) return;
+    if (alreadyEndRhymes(line.id, next.id)) return;
+    const kind = END_RHYME_FAMILY.has(linkType) ? linkType : "end_rhyme";
+    setLinks((prev: any) => [
+      ...prev,
+      {
+        id: nextLinkId(prev),
+        type: kind,
+        spans: [
+          { line_id: line.id, position: aFlat.length - 1, sound: linkSound },
+          { line_id: next.id, position: bFlat.length - 1, sound: linkSound },
+        ],
+        distance_lines: 1,
+      },
+    ]);
+    setLinkSound("");
+  }
+
+  function hasFeminineEnding(line: any) {
+    return (line.phenomena || []).some(
+      (p: any) => String(p?.type || "").toLowerCase() === "feminine_ending",
+    );
+  }
+
+  /** Extra unstressed syllable after the last ictus — a line fact, not a pair. */
+  function markFeminineEnding(line: any) {
+    if (hasFeminineEnding(line)) return;
+    const aFlat = flatSyllables(line);
+    if (!aFlat.length) return;
+    updateLine(line.id, (ln: any) => {
+      ln.phenomena = [
+        ...(ln.phenomena || []),
+        {
+          type: "feminine_ending",
+          positions: [aFlat.length - 1],
+          detail: { note: "extra unstressed after last ictus" },
+        },
+      ];
+    });
   }
 
   // commits the currently selected span(s) as one figurative-language entry. Only the
@@ -920,27 +1185,6 @@ export default function ScansionDesk() {
       spans: f.spans,
       distance_lines: f.distance_lines,
     }));
-    // Sense gold stubs — separate channel from Sound links; human motif only.
-    const motif = (senseMotif || "").trim();
-    if (motif) {
-      lines.forEach((line: any) => {
-        const text = (line.text || "").trim();
-        if (!text) return;
-        out.push({
-          record_type: "sense_pair",
-          pair_type: "positive",
-          channel: "sense",
-          relation: "similar",
-          motif,
-          line_text: text,
-          poem_id: line.poemId || poemId,
-          line_id: line.id,
-          author: (authorTag || "").trim() || null,
-          corpus: corpusScope,
-          work: poemId || null,
-        });
-      });
-    }
     return out;
   }
 
@@ -1124,17 +1368,7 @@ export default function ScansionDesk() {
         enjambment: enjambedFromLinks.has(r.id),
         phenomena: otherPhenomena,
         footOverrides,
-        contour: (() => {
-          const c = r.contour || r.line_contour || "level";
-          if (typeof c === "object") return {
-            type: c.type === "split" ? "split" : "whole",
-            value: c.value || "level",
-            cutoff: typeof c.cutoff === "number" ? c.cutoff : null,
-            before: c.before || "level",
-            after: c.after || "level",
-          };
-          return c;
-        })(),
+        contour: normalizeContour({ ...r, words }),
         importMismatch: mismatchNote,
       };
     });
@@ -1195,7 +1429,19 @@ export default function ScansionDesk() {
     setCorpus(next);
     try {
       localStorage.setItem(STORAGE_PREFIX + "corpus:master", JSON.stringify(next));
-      setCorpusStatus("Added " + Object.keys(byPoem).length + " poem(s).");
+      setCorpusStatus("Added " + Object.keys(byPoem).join(", ") + ".");
+    } catch (e) {
+      setCorpusStatus("Save error.");
+    }
+  }
+
+  function removeFromBag(pid: string) {
+    const next = { ...corpus };
+    delete next[pid];
+    setCorpus(next);
+    try {
+      localStorage.setItem(STORAGE_PREFIX + "corpus:master", JSON.stringify(next));
+      setCorpusStatus("Removed " + pid + ".");
     } catch (e) {
       setCorpusStatus("Save error.");
     }
@@ -1215,12 +1461,39 @@ export default function ScansionDesk() {
     (sum: number, arr: any[]) => sum + arr.length,
     0
   );
+  const { anchorRef, win, topPad, bottomPad, measure, virtual } = useVisibleLines(lines.length);
+  const linkedByLine = useMemo(() => {
+    const m = new Map<string, { l: any; idx: number }[]>();
+    links.forEach((l: any, idx: number) => {
+      if (!l?.type || String(l.type).toLowerCase().includes("enjamb")) return;
+      const seen = new Set<string>();
+      for (const s of l.spans || []) {
+        const id = String(s.line_id || "");
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const arr = m.get(id) || [];
+        arr.push({ l, idx });
+        m.set(id, arr);
+      }
+    });
+    return m;
+  }, [links]);
+  const linkedSyl = useMemo(() => {
+    const set = new Set<string>();
+    links.forEach((l: any) => {
+      if (!l?.type || String(l.type).toLowerCase().includes("enjamb")) return;
+      for (const sp of l.spans || []) {
+        if (sp.line_id != null && sp.position != null) set.add(`${sp.line_id}:${sp.position}`);
+      }
+    });
+    return set;
+  }, [links]);
   const MODE_HINTS: any = {
     stress: "Every syllable starts pre-marked to the dominant meter. Click one only to flip it — that both corrects it and marks it as human-reviewed (shown solid instead of faded). If it's part of an elided pair, both syllables flip together. If a whole line's guess is already right, check \"line OK as marked\" below it instead of clicking every syllable.",
     caesura: "Click the small gap between two syllables to cycle: none \u2192 weak \u2192 medial \u2192 strong.",
     elide: "Click the gap between two syllables (even across a word boundary) to mark them as eliding into a single metrical beat — e.g. synalepha. Click the same gap again to undo. Elided syllables still both appear in the text; they just count as one beat when feet are built.",
-    contour: "Contour is line-level. Use the line control for whole-line emphasis. For a mid-line turn, first mark a caesura, then click that caesura gap in Contour mode to make it the cutoff. The two sides can then be marked independently as rising, falling, or level.",
-    link: "Click any number of syllables — in one line or scattered across several (a couplet, an internal echo, a consonance or assonance chain running through the passage) — then name the shared sound below and add the link. Same mechanism for rhyme, echo, consonance, and assonance; only the type and how many points you pick differ.",
+    contour: "Intensity is line-level, not a second stress mark. Cycle first-foot ↔ last-foot (level, rising, falling). Click a word to place an arch peak on that word — the line rises to it, then falls. Click the same word again to clear. For a mid-line turn, mark a caesura first, then click that gap to split the two sides.",
+    link: "Click a syllable here, then its partner — one Add link covers both. For a couplet, use “end-rhyme with next” on the first line (uses the type in the bar). Feminine ending is the extra unstressed syllable after the last beat (same fact as a hypermetric last foot); feminine rhyme is when that extra syllable chimes (motion/ocean). Semi-rhyme: one partner has the extra syllable (end/ending). Eye: spelling rhymes, sound does not. Identical: same word or homophone. Slant: near rhyme.",
     reshape: "Edit syllable boundaries without changing the printed word. Use ←/→ at a boundary to shift one letter, Merge to collapse two syllables (e.g. Al-pes → Alpes), or click a syllable to edit the breaks directly. Then use Re-guess line when you want meter/stress regenerated from the new syllable count.",
     figure: "Click any number of syllables — in one line or scattered across several — to mark the span a figure of speech covers, then name the technique below. Comparison is optional and one line of shorthand: \"grief > storm\", or \"grief > storm || calm > sea\" for a parallel/extended mapping. The technique label alone is enough to log a figure; spans and comparison can both be left blank.",
   };
@@ -1247,7 +1520,7 @@ export default function ScansionDesk() {
                   setFigureSelection([]);
                 }}
               >
-                {m === "link" ? "Link sound" : m === "reshape" ? "Syllables" : m === "figure" ? "Figurative lang." : m.charAt(0).toUpperCase() + m.slice(1)}
+                {m === "link" ? "Link sound" : m === "reshape" ? "Syllables" : m === "contour" ? "Intensity" : m === "figure" ? "Figures" : m.charAt(0).toUpperCase() + m.slice(1)}
               </button>
             ))}
           </div>
@@ -1257,21 +1530,37 @@ export default function ScansionDesk() {
 
       <style>{CSS_VARS}</style>
       <h1 style={styles.h1}>Scansion desk</h1>
+      <p style={styles.subhead}>
+        {corpusPoemCount > 0 ? (
+          <>
+            The bag at the bottom already has {corpusPoemCount} poem
+            {corpusPoemCount === 1 ? "" : "s"}
+            {Object.keys(corpus).length
+              ? ` (${Object.keys(corpus).join(", ")})`
+              : ""}
+            . The desk can stay empty. Download corpus.jsonl is the file for
+            Calibrate Sound. Load a poem only if you are marking another.
+          </>
+        ) : (
+          <>
+            Create Data is this desk. Load one, draw Link sound pairs, add it to
+            the bag at the bottom, then load the next. One Download corpus.jsonl
+            is what Calibrate wants — not a trip there after each poem.
+          </>
+        )}
+      </p>
       <button style={{background: "black", color: "white", fontSize: 11, padding: "8px 12px", cursor: "pointer"}} onClick={viewCurrentJson}>View Curr JSON</button>
-      {/* <p style={styles.subhead}>
-        Paste a poem — every syllable pre-marks to the dominant meter as a low-confidence guess. Click only the
-        syllables that are actual substitutions; regular feet need no clicks at all — or check "line OK as marked"
-        on a line whose whole guess is already right. Faded marks = still just a guess; solid marks = reviewed.
-        Foot chips cycle through detected type \u2192 irregular \u2192 catalectic \u2192 hypermetric \u2192 removed; use
-        "+ add foot" for a line that's short a whole foot. Switch to Elide to mark two syllables collapsing into
-        one metrical beat.
-      </p> */}
 
       <div style={styles.panel}>
-        <p style={styles.panelTitle}>Load a poem</p>
+        <p style={styles.panelTitle}>New poem</p>
+        <p style={styles.modeHint}>
+          Paste the verse. One printed line per row — blank rows are skipped. Give it a
+          short name, pick the meter you expect, then Load poem. That replaces whatever
+          is already on the desk. Feet are a guess; flip only the ones that break the meter.
+        </p>
         <div style={styles.row}>
           <div style={styles.field}>
-            <label style={styles.label}>Poem id (slug, no spaces)</label>
+            <label style={styles.label}>Short name</label>
             <input
               style={styles.input}
               type="text"
@@ -1281,7 +1570,7 @@ export default function ScansionDesk() {
             />
           </div>
           <div style={styles.field}>
-            <label style={styles.label}>Dominant meter</label>
+            <label style={styles.label}>Expected meter</label>
             <select style={styles.input} value={dominantMeter} onChange={(e) => setDominantMeter(e.target.value)}>
               <option value="iamb">Iambic (duple)</option>
               <option value="trochee">Trochaic (duple)</option>
@@ -1290,7 +1579,7 @@ export default function ScansionDesk() {
             </select>
           </div>
         </div>
-        <label style={styles.label}>Lines (one verse line per line; blank line = stanza break)</label>
+        <label style={styles.label}>Verse (one line per row)</label>
         <textarea
           style={styles.textarea}
           value={poemTextInput}
@@ -1301,55 +1590,13 @@ export default function ScansionDesk() {
           <button style={styles.button} onClick={loadPoem}>Load poem</button>
           <span style={styles.status}>{loadStatus}</span>
         </div>
-        <div style={{ ...styles.row, marginTop: 10 }}>
-          <div style={styles.field}>
-            <label style={styles.label}>Sense motif (optional)</label>
-            <input
-              style={styles.input}
-              type="text"
-              value={senseMotif}
-              onChange={(e) => setSenseMotif(e.target.value)}
-              placeholder="e.g. pride — tags every line as Sense gold on export"
-            />
-          </div>
-          <div style={styles.field}>
-            <label style={styles.label}>Author tag</label>
-            <input
-              style={styles.input}
-              type="text"
-              value={authorTag}
-              onChange={(e) => setAuthorTag(e.target.value)}
-              placeholder="e.g. Pope"
-            />
-          </div>
-          <div style={styles.field}>
-            <label style={styles.label}>Sense corpus scope</label>
-            <select
-              style={styles.input}
-              value={corpusScope}
-              onChange={(e) =>
-                setCorpusScope(e.target.value === "primary" ? "primary" : "external")
-              }
-            >
-              <option value="external">external (not in Ask dump)</option>
-              <option value="primary">primary (searchable corpus)</option>
-            </select>
-          </div>
-        </div>
-        <p style={styles.modeHint}>
-          Sense motifs export as channel:sense pairs — separate from Sound rhyme/echo links.
-          Prefer primary only when lines exist in the Research Postgres dump.
-        </p>
       </div>
 
       <div style={styles.panel}>
-        <p style={styles.panelTitle}>Import existing jsonl</p>
+        <p style={styles.panelTitle}>Already marked</p>
         <p style={styles.modeHint}>
-          Feed in a file this tool exported earlier (or one shaped like it) to resume work or recover from a stuck
-          session. Text is re-tokenized fresh; stored feet are overlaid as far as they line up, and only the part
-          that doesn't gets reset to the meter guess — flagged on the line itself, fixable with the ± foot controls.
-          Catalectic/hypermetric/removed/synthetic foot classifications, elisions, line-level contour, and figurative
-          language entries are always restored.
+          Choose a .jsonl you downloaded from this desk (or paste that file). Marks come
+          back with the lines. Poems stashed in this browser are at the bottom of the page.
         </p>
         <div style={styles.btnRow}>
           <input type="file" accept=".jsonl,.txt" style={{background: "black", color: "white", padding: "8px 6px", cursor: "pointer"}} onChange={handleImportFile} />
@@ -1358,11 +1605,11 @@ export default function ScansionDesk() {
           style={{ ...styles.textarea, minHeight: 80, marginTop: 10 }}
           value={importText}
           onChange={(e) => setImportText(e.target.value)}
-          placeholder="…or paste jsonl content directly here"
+          placeholder="Paste the .jsonl here if you are not choosing a file"
         />
         <div style={styles.btnRow}>
           <button style={styles.buttonSecondary} onClick={() => importText.trim() && importJsonl(importText)}>
-            Import pasted text
+            Load pasted file
           </button>
           <span style={styles.status}>{importStatus}</span>
         </div>
@@ -1396,14 +1643,28 @@ export default function ScansionDesk() {
         </div>
       )} */}
 
-      {lines.length === 0 && <div style={styles.empty}>No poem loaded yet.</div>}
+      {lines.length === 0 && (
+        <div style={styles.empty}>
+          {corpusPoemCount > 0
+            ? "Nothing on the desk. The bag below still has your poems."
+            : "No poem loaded yet."}
+        </div>
+      )}
 
-      {lines.map((line: any) => {
+      {lines.length > 0 ? (
+        <div ref={anchorRef}>
+          {virtual ? <div style={{ height: topPad }} aria-hidden="true" /> : null}
+          {lines.slice(win.start, win.end).map((line: any, localI: number) => {
+            const lineIndex = win.start + localI;
         const flat = flatSyllables(line);
         const feet = computeFeet(line, footSize, dominantMeter);
         const lineReviewed = flat.length > 0 && flat.every((item:any) => item.syl.confirmed);
         return (
-          <div key={line.id} style={styles.lineBlock}>
+          <div
+            key={line.id}
+            ref={(el) => measure(lineIndex, el)}
+            style={styles.lineBlock}
+          >
             <div style={styles.lineMeta}>
               <span>#{line.positionInStanza}</span>
               <span>{line.id}</span>
@@ -1421,11 +1682,27 @@ export default function ScansionDesk() {
                 const nodes:any = [];
                 let currentWi:any = null;
                 let wordBuffer:any = [];
+                const lineContour = normalizeContour(line);
                 const flush = () => {
                   if (wordBuffer.length) {
                     if (nodes.length > 0) nodes.push(" ");
+                    const isArchPeak =
+                      lineContour.type === "arch" && lineContour.peak_word === currentWi;
                     nodes.push(
-                      <span key={"wg-" + currentWi} style={styles.wordGroup}>
+                      <span
+                        key={"wg-" + currentWi}
+                        style={{
+                          ...styles.wordGroup,
+                          ...(isArchPeak ? styles.archPeakWord : {}),
+                        }}
+                        title={
+                          isArchPeak
+                            ? "Intensity arch peaks on this word"
+                            : mode === "contour"
+                              ? "Click to place the arch peak on this word"
+                              : undefined
+                        }
+                      >
                         {wordBuffer}
                       </span>
                     );
@@ -1454,7 +1731,14 @@ export default function ScansionDesk() {
                   }
                   const isLinkSelected = linkSelection.some((s:any) => s.lineId === line.id && s.flatIndex === idx);
                   const isFigureSelected = figureSelection.some((s:any) => s.lineId === line.id && s.flatIndex === idx);
-                  const highlightColor = isLinkSelected ? "#E3CFA0" : isFigureSelected ? "#CFE0EE" : "transparent";
+                  const isCommittedLink = linkedSyl.has(`${line.id}:${idx}`);
+                  const highlightColor = isLinkSelected
+                    ? "rgba(30, 176, 185, 0.38)"
+                    : isFigureSelected
+                      ? "rgba(30, 176, 185, 0.38)"
+                      : isCommittedLink
+                        ? "rgba(30, 176, 185, 0.18)"
+                        : "transparent";
                   const reshapeWord = mode === "reshape";
                   wordBuffer.push(
                     <span
@@ -1466,7 +1750,13 @@ export default function ScansionDesk() {
                       }
                       onClick={() => mode === "figure" ? toggleFigureSelection(line.id, idx) : handleSylClick(line.id, idx)}
                       aria-pressed={mode === "figure" ? isFigureSelected : undefined}
-                      title={mode === "figure" ? (isFigureSelected ? "Selected for figurative-language annotation — click to remove" : "Select this syllable for figurative-language annotation") : undefined}
+                      title={
+                        mode === "figure"
+                          ? (isFigureSelected ? "Selected for figurative-language annotation — click to remove" : "Select this syllable for figurative-language annotation")
+                          : mode === "contour"
+                            ? "Place the intensity arch peak on this word"
+                            : undefined
+                      }
                     >
                       <span style={markStyle(item.syl)}>{markSymbol(item.syl.stressed)}</span>
                       {item.syl.text}
@@ -1493,13 +1783,28 @@ export default function ScansionDesk() {
 
             {mode === "contour" && (() => {
               const contour = normalizeContour(line);
-              const contourLabel = (v:any) => v === "rising" ? "↗ rising" : v === "falling" ? "↘ falling" : "↔ level";
               const cutoffCaesura = contour.type === "split"
                 ? (line.caesura || []).find((c:any) => c.after === contour.cutoff)
                 : null;
+              const peakName = peakWordLabel(line, contour);
               return (
                 <div style={styles.contourBar}>
-                  {contour.type !== "split" ? (
+                  {contour.type === "arch" ? (
+                    <>
+                      <button
+                        type="button"
+                        style={styles.contourBtn}
+                        onClick={() => cycleLineContour(line.id)}
+                        title="Clear the word peak and return to level"
+                      >
+                        ∧ arch on {peakName || "a word"}
+                      </button>
+                      <span style={styles.contourHint}>
+                        the line rises to this word, then falls. Click the word again to
+                        clear, or another word to move the peak. Not a stress mark.
+                      </span>
+                    </>
+                  ) : contour.type !== "split" ? (
                     <>
                       <button
                         type="button"
@@ -1510,7 +1815,8 @@ export default function ScansionDesk() {
                         whole line: {contourLabel(contour.value)}
                       </button>
                       <span style={styles.contourHint}>
-                        first foot ↔ last foot across {feet.length} foot{feet.length === 1 ? "" : "s"}; click a marked caesura to split
+                        first foot ↔ last foot across {feet.length} foot{feet.length === 1 ? "" : "s"};
+                        click a word for an arch peak; click a marked caesura to split
                       </span>
                     </>
                   ) : (
@@ -1519,7 +1825,7 @@ export default function ScansionDesk() {
                         type="button"
                         style={styles.contourBtn}
                         onClick={() => cycleSplitContour(line.id, "before")}
-                        title="Cycle the contour before the cutoff"
+                        title="Cycle intensity before the cutoff"
                       >
                         before cutoff: {contourLabel(contour.before)}
                       </button>
@@ -1527,7 +1833,7 @@ export default function ScansionDesk() {
                         type="button"
                         style={styles.contourBtn}
                         onClick={() => cycleSplitContour(line.id, "after")}
-                        title="Cycle the contour after the cutoff"
+                        title="Cycle intensity after the cutoff"
                       >
                         after cutoff: {contourLabel(contour.after)}
                       </button>
@@ -1535,7 +1841,7 @@ export default function ScansionDesk() {
                         type="button"
                         style={styles.contourBtnSecondary}
                         onClick={() => contour.cutoff != null && toggleContourCutoff(line.id, contour.cutoff)}
-                        title="Remove the contour cutoff and return to whole-line contour"
+                        title="Remove the intensity cutoff and return to whole-line intensity"
                       >
                         remove split
                       </button>
@@ -1548,39 +1854,74 @@ export default function ScansionDesk() {
               );
             })()}
 
+            {mode !== "link" && mode !== "figure" ? (
             <div style={styles.feetRow}>
-              {feet.map((f) => (
-                <span key={f.index} style={styles.footChipGroup}>
-                  <span
-                    style={
-                      f.labelMismatch ? styles.footChipMismatch :
-                      f.removed ? styles.footChipRemoved :
-                      f.hypermetric ? styles.footChipHyper :
-                      f.catalectic ? styles.footChipCatalectic :
-                      f.substitution ? styles.footChipSub :
-                      f.partial ? styles.footChipPartial :
-                      f.reviewed ? styles.footChip : styles.footChipGuess
-                    }
-                    title={
-                      f.labelMismatch ? "the marks under this foot don't actually match this label anymore — use ▶mark or ◀label to resync" :
-                      f.removed ? "excluded from foot count — use the restore button to bring it back" :
-                      f.hypermetric ? "extrametrical — click forward · shift/right-click back" :
-                      f.catalectic ? "truncated foot — click forward · shift/right-click back" :
-                      f.partial ? "short of a full foot — click to mark catalectic or hypermetric, or leave irregular" :
-                      f.reviewed
-                        ? "click → next foot · shift-click / right-click → previous (no full wrap penalty)"
-                        : "still a guess — click a syllable above to review"
-                    }
-                    onClick={(e) =>
-                      overrideFoot(line.id, f.index, f.footType, e.shiftKey ? -1 : 1)
-                    }
-                    onContextMenu={(e) => {
-                      e.preventDefault();
+              {feet.map((f, i) => (
+                <Fragment key={f.index}>
+                  {i > 0 ? <span style={styles.footBreak} aria-hidden="true" /> : null}
+                <span style={styles.footChipGroup}>
+                  <button
+                    type="button"
+                    style={styles.footStepBtn}
+                    title="previous foot"
+                    disabled={f.removed}
+                    onClick={(e) => {
+                      e.stopPropagation();
                       overrideFoot(line.id, f.index, f.footType, -1);
                     }}
                   >
-                    {f.labelMismatch ? "⚠ " : ""}{f.footType}
-                  </span>
+                    ◀
+                  </button>
+                  <select
+                    style={{
+                      ...(
+                        f.labelMismatch ? styles.footChipMismatch :
+                        f.removed ? styles.footChipRemoved :
+                        f.hypermetric ? styles.footChipHyper :
+                        f.catalectic ? styles.footChipCatalectic :
+                        f.substitution ? styles.footChipSub :
+                        f.partial ? styles.footChipPartial :
+                        f.reviewed ? styles.footChip : styles.footChipGuess
+                      ),
+                      width: `calc(${String(f.footType).length}ch + 1.15em)`,
+                      overflow: "visible",
+                      cursor: f.removed ? "default" : "pointer",
+                      appearance: "none",
+                      WebkitAppearance: "none",
+                    } as any}
+                    value={f.footType}
+                    disabled={f.removed}
+                    title={
+                      f.labelMismatch
+                        ? "the marks under this foot don't actually match this label anymore — use ▶mark or ◀label to resync"
+                        : f.removed
+                          ? "excluded from foot count — use the restore button to bring it back"
+                          : "pick a foot — ◀ / ▶ step one"
+                    }
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      setFootType(line.id, f.index, e.target.value);
+                    }}
+                  >
+                    {!FOOT_CYCLE_ORDER.includes(f.footType) ? (
+                      <option value={f.footType}>{f.labelMismatch ? "⚠ " : ""}{f.footType}</option>
+                    ) : null}
+                    {FOOT_CYCLE_ORDER.map((t) => (
+                      <option key={t} value={t}>{footTypeLabel(t)}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    style={styles.footStepBtn}
+                    title="next foot"
+                    disabled={f.removed}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      overrideFoot(line.id, f.index, f.footType, 1);
+                    }}
+                  >
+                    ▶
+                  </button>
                   {f.labelMismatch && (
                     <>
                       <button
@@ -1607,27 +1948,37 @@ export default function ScansionDesk() {
                     {f.removed ? "↺" : "−"}
                   </button>
                 </span>
+                </Fragment>
               ))}
-              {(line.syntheticFeet || []).map((sf:any) => (
+              {(line.syntheticFeet || []).map((sf:any, i:number) => (
+                <Fragment key={sf.id}>
+                  {(feet.length > 0 || i > 0) ? <span style={styles.footBreak} aria-hidden="true" /> : null}
                 <span
-                  key={sf.id}
-                  style={styles.footChipSynthetic}
-                  title="synthetic foot — click → next · shift/right-click → previous"
+                  style={styles.footChipGroup}
+                  title="synthetic foot"
                 >
-                  <span
-                    onClick={(e) => cycleSyntheticFoot(line.id, sf.id, e.shiftKey ? -1 : 1)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      cycleSyntheticFoot(line.id, sf.id, -1);
-                    }}
+                  <button
+                    type="button"
+                    style={styles.footStepBtn}
+                    onClick={(e) => { e.stopPropagation(); cycleSyntheticFoot(line.id, sf.id, -1); }}
                   >
-                    + {sf.footType}
-                  </span>
+                    ◀
+                  </button>
+                  <span style={styles.footChipSynthetic}>+ {sf.footType}</span>
+                  <button
+                    type="button"
+                    style={styles.footStepBtn}
+                    onClick={(e) => { e.stopPropagation(); cycleSyntheticFoot(line.id, sf.id, 1); }}
+                  >
+                    ▶
+                  </button>
                   <button style={styles.chipX} onClick={(e) => { e.stopPropagation(); removeSyntheticFoot(line.id, sf.id); }}>✕</button>
                 </span>
+                </Fragment>
               ))}
               <button style={styles.addFootBtn} onClick={() => addSyntheticFoot(line.id)}>+ add foot</button>
             </div>
+            ) : null}
 
             <div style={styles.lineControls}>
               <label style={styles.toggle}>
@@ -1653,13 +2004,47 @@ export default function ScansionDesk() {
               >
                 re-guess line
               </button>
+              {mode === "link" && line.nextLineId ? (
+                <button
+                  style={styles.buttonSecondary}
+                  onClick={() => endRhymeWithNext(line)}
+                  disabled={alreadyEndRhymes(line.id, line.nextLineId)}
+                  title="One end-chime link: last syllable of this line and the next. Uses the type in the bar if it is a rhyme kind."
+                >
+                  {(END_RHYME_FAMILY.has(linkType) ? linkTypeLabel(linkType) : "end rhyme")} with next
+                </button>
+              ) : null}
+              {mode === "link" ? (
+                <button
+                  style={styles.buttonSecondary}
+                  onClick={() => markFeminineEnding(line)}
+                  disabled={hasFeminineEnding(line)}
+                  title="Line fact: extra unstressed syllable after the last ictus. Same as cycling the last foot to hypermetric. Use feminine rhyme in the bar when the extra syllable also chimes with a partner."
+                >
+                  feminine ending
+                </button>
+              ) : null}
             </div>
+
+            {(linkedByLine.get(line.id) || []).length > 0 && (
+              <div style={styles.phenomList}>
+                {(linkedByLine.get(line.id) || []).map(({ l, idx: li }: any) => (
+                  <span key={`${line.id}-${l.id}-${li}`} style={styles.chip}>
+                    {linkTypeLabel(l.type)}
+                    {l.spans?.[0]?.sound ? ` "${l.spans[0].sound}"` : ""}
+                    {" · "}
+                    {(l.spans || []).map((s: any) => s.line_id).join(" ↔ ")}
+                    <button style={styles.chipX} onClick={() => removeLink(li)}>✕</button>
+                  </span>
+                ))}
+              </div>
+            )}
 
             {line.phenomena.length > 0 && (
               <div style={styles.phenomList}>
                 {line.phenomena.map((p:any, pi:any) => (
                   <span key={pi} style={styles.chip}>
-                    {p.type} · {p.detail?.sound || ""}
+                    {String(p.type) === "feminine_ending" ? "feminine ending" : p.type} · {p.detail?.sound || ""}
                     <button style={styles.chipX} onClick={() => removePhenomenon(line.id, pi)}>✕</button>
                   </span>
                 ))}
@@ -1667,19 +2052,22 @@ export default function ScansionDesk() {
             )}
           </div>
         );
-      })}
+          })}
+          {virtual ? <div style={{ height: Math.max(0, bottomPad) }} aria-hidden="true" /> : null}
+        </div>
+      ) : null}
 
-      {mode === "link" && linkSelection.length > 0 && (
+      {mode === "link" && (
         <div style={styles.linkBar}>
           <span>
             {linkSelection.length} syllable{linkSelection.length === 1 ? "" : "s"} selected
-            {linkSelection.length === 1 ? " — pick at least one more" : ""}
+            {linkSelection.length === 1 ? " — pick the partner (other line is fine)" : ""}
+            {linkSelection.length >= 2 ? " — one Add link covers every selected line" : ""}
           </span>
           <select style={styles.linkBarSelect} value={linkType} onChange={(e) => setLinkType(e.target.value)}>
-            <option value="internal_rhyme">internal rhyme</option>
-            <option value="echo">echo</option>
-            <option value="consonance">consonance</option>
-            <option value="assonance">assonance</option>
+            {LINK_TYPE_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
           </select>
           <input
             style={styles.linkBarInput}
@@ -1720,10 +2108,10 @@ export default function ScansionDesk() {
 
       {links.length > 0 && (
         <div style={styles.panel}>
-          <p style={styles.panelTitle}>Sound links (rhyme, echo, consonance, assonance)</p>
+          <p style={styles.panelTitle}>Sound links (each chip is one pair — shown on both lines)</p>
           {links.map((l:any, li:any) => (
-            <span key={l.id} style={{ ...styles.chip, marginRight: 6 }}>
-              {l.type}{l.spans[0]?.sound ? ` "${l.spans[0].sound}"` : ""}: {l.spans.map((s:any) => s.line_id).join(" → ")}
+            <span key={`${l.id}-${li}`} style={{ ...styles.chip, marginRight: 6 }}>
+              {linkTypeLabel(l.type)}{l.spans[0]?.sound ? ` "${l.spans[0].sound}"` : ""}: {l.spans.map((s:any) => s.line_id).join(" → ")}
               <button style={styles.chipX} onClick={() => removeLink(li)}>✕</button>
             </span>
           ))}
@@ -1732,7 +2120,7 @@ export default function ScansionDesk() {
 
       {figures.length > 0 && (
         <div style={styles.panel}>
-          <p style={styles.panelTitle}>Figurative language</p>
+          <p style={styles.panelTitle}>Figures</p>
           {figures.map((f:any, fi:any) => (
             <span key={f.id} style={{ ...styles.chip, marginRight: 6, marginBottom: 6 }}>
               {f.technique}
@@ -1748,11 +2136,6 @@ export default function ScansionDesk() {
       {lines.length > 0 && (
         <div style={styles.footerPanel}>
           <p style={styles.panelTitle}>This poem (session)</p>
-          <p style={styles.modeHint}>
-            Mark stress, feet, caesura, and sound links above. Download JSONL, then open
-            Train → Calibrate Sound → upload the file → Run calibration (API runs annotate +
-            pair build + Sound blend). Smoke-test Sound there before you rely on Explore sound.
-          </p>
           <div style={styles.btnRow}>
             <button
               style={styles.button}
@@ -1777,19 +2160,63 @@ export default function ScansionDesk() {
       )}
 
       <div style={styles.footerPanel}>
-        <p style={styles.panelTitle}>Corpus bag (many poems → one file)</p>
-        <p style={styles.modeHint}>
-          Add several poems, download one corpus.jsonl, then feed that file in Calibrate
-          Sound (not a separate CLI step unless you prefer the command line).
-        </p>
+        <p style={styles.panelTitle}>Corpus bag</p>
+        {corpusPoemCount > 0 ? (
+          <p style={styles.modeHint}>
+            Already in the bag. Download corpus.jsonl — that one file is what
+            Calibrate wants. You do not need a poem on the desk.
+          </p>
+        ) : (
+          <p style={styles.modeHint}>
+            After you mark Link sound pairs, add this poem to the bag. Load the next
+            poem (that clears the desk, not the bag). When the bag has the works you
+            want, download corpus.jsonl and take that one file to Calibrate Sound.
+          </p>
+        )}
+        {corpusPoemCount > 0 ? (
+          <ul style={{ margin: "0 0 12px", padding: 0, listStyle: "none" }}>
+            {Object.entries(corpus).map(([pid, recs]) => (
+              <li
+                key={pid}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12,
+                  marginBottom: 6,
+                }}
+              >
+                <span style={{ flex: 1, opacity: 0.85 }}>
+                  {pid}
+                  <span style={{ opacity: 0.5 }}>
+                    {" "}
+                    · {Array.isArray(recs) ? recs.length : 0} records
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  style={styles.buttonSecondary}
+                  onClick={() => removeFromBag(pid)}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <div style={styles.btnRow}>
-          <button style={styles.button} onClick={addToCorpus}>
+          <button
+            style={styles.button}
+            onClick={addToCorpus}
+            disabled={!lines.length}
+          >
             Add loaded poem to corpus bag
           </button>
           <button
             style={styles.buttonSecondary}
             onClick={exportCorpus}
             title="Downloads corpus.jsonl to your Downloads folder"
+            disabled={!corpusPoemCount}
           >
             Download corpus.jsonl
           </button>
@@ -1798,6 +2225,18 @@ export default function ScansionDesk() {
           </span>
         </div>
       </div>
+
+      {lines.length > 0 && (
+        <div style={styles.stickySave}>
+          <button style={styles.button} onClick={exportLoaded}>
+            Download JSONL
+          </button>
+          <button style={styles.buttonSecondary} onClick={saveToBrowser}>
+            Stash
+          </button>
+          <span style={styles.status}>{saveStatus}</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -1814,7 +2253,7 @@ function markStyle(syl:any): any {
     left: "50%",
     transform: "translateX(-50%)",
     fontSize: 13,
-    color: syl.stressed ? "#7A2E2E" : "#55605B",
+    color: syl.stressed ? "#e8a0a0" : "#9aa8a4",
     fontWeight: syl.stressed && solid ? 600 : 400,
     opacity: solid ? 1 : 0.4,
   };
@@ -1841,7 +2280,7 @@ function tickStyle(strength:any): any {
     transform: "translateX(-50%)",
     width: strength === "strong" ? 3 : 2,
     height: strength ? heights[strength] : 0,
-    background: "#A87B2E",
+    background: "#233b74",
   };
 }
 
@@ -1850,69 +2289,98 @@ const CSS_VARS = `
 `;
 
 const styles:any = {
-  wrap: { overflow: "visible", maxWidth: 760, margin: "0 auto", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#2B2620", padding: "24px 20px 80px", background: "#F1ECDE" },
-  h1: { fontFamily: "'Lora', serif", fontWeight: 600, fontSize: 26, margin: "0 0 4px" },
-  subhead: { color: "#6B6455", fontSize: 13, margin: "0 0 28px", maxWidth: "62ch" },
-  panel: { border: "1px solid #E6DFCB", borderTop: "2px solid #2B2620", padding: "18px 20px", marginBottom: 20, background: "rgba(255,255,255,0.25)" },
-  panelFixed: { position: "fixed", top: "0px", left: "78vw", background: "black", border: "1px solid #E6DFCB", borderTop: "2px solid #2B2620", padding: "24px", marginBottom: 20 },
-  panelTitle: { fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: "#6B6455", margin: "0 0 14px", borderBottom: "1px solid #E6DFCB", paddingBottom: 8 },
+  wrap: { overflow: "visible", maxWidth: 880, margin: "0 auto", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#e8ecf4", padding: "12px 20px 88px", background: "#0c1220", colorScheme: "dark" },
+  h1: { fontFamily: "'Lora', serif", fontWeight: 600, fontSize: 26, margin: "0 0 4px", color: "#1EB0B9" },
+  subhead: { color: "rgba(232, 236, 244, 0.72)", fontSize: 13, margin: "0 0 28px", maxWidth: "62ch" },
+  panel: { border: "1px solid rgba(30, 176, 185, 0.28)", borderTop: "2px solid #233b74", padding: "18px 20px", marginBottom: 20, background: "rgba(18, 26, 43, 0.72)" },
+  panelFixed: {
+    position: "sticky",
+    top: 0,
+    zIndex: 30,
+    background: "#0c1220",
+    borderBottom: "1px solid rgba(30, 176, 185, 0.25)",
+    padding: "10px 0 12px",
+    margin: "0 0 16px",
+  },
+  panelTitle: { fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: "#1EB0B9", margin: "0 0 14px", borderBottom: "1px solid rgba(30, 176, 185, 0.25)", paddingBottom: 8 },
   row: { display: "flex", gap: 14, marginBottom: 12, flexWrap: "wrap" },
   field: { flex: 1, minWidth: 150 },
-  label: { display: "block", fontSize: 12, color: "#6B6455", marginBottom: 4 },
-  input: { width: "100%", fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid #E6DFCB", background: "#FBF9F2", color: "#2B2620", borderRadius: 2 },
-  textarea: { width: "100%", minHeight: 130, fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid #E6DFCB", background: "#FBF9F2", color: "#2B2620", borderRadius: 2, lineHeight: 1.6 },
+  label: { display: "block", fontSize: 12, color: "rgba(232, 236, 244, 0.72)", marginBottom: 4 },
+  input: { width: "100%", fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid rgba(30, 176, 185, 0.28)", background: "#121a2b", color: "#e8ecf4", borderRadius: 2 },
+  textarea: { width: "100%", minHeight: 130, fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid rgba(30, 176, 185, 0.28)", background: "#121a2b", color: "#e8ecf4", borderRadius: 2, lineHeight: 1.6 },
   btnRow: { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10, alignItems: "center" },
-  button: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, padding: "8px 14px", background: "#2B2620", color: "#F1ECDE", border: "none", borderRadius: 2, cursor: "pointer" },
-  buttonSecondary: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, padding: "8px 14px", background: "transparent", color: "#2B2620", border: "1px solid #6B6455", borderRadius: 2, cursor: "pointer" },
-  status: { fontSize: 11.5, color: "#6B6455" },
-  warningLine: { fontSize: 11, color: "#7A2E2E", padding: "3px 0" },
-  lineWarning: { fontSize: 11, color: "#7A2E2E", background: "#F7ECEC", border: "1px solid #E7C9C9", borderRadius: 3, padding: "4px 8px", margin: "4px 0 8px", display: "flex", alignItems: "center", gap: 6, justifyContent: "space-between" },
+  button: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, padding: "8px 14px", background: "#233b74", color: "#f4f7fb", border: "none", borderRadius: 2, cursor: "pointer" },
+  buttonSecondary: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, padding: "8px 14px", background: "transparent", color: "#e8ecf4", border: "1px solid rgba(30, 176, 185, 0.45)", borderRadius: 2, cursor: "pointer" },
+  status: { fontSize: 11.5, color: "rgba(232, 236, 244, 0.72)" },
+  warningLine: { fontSize: 11, color: "#e8a0a0", padding: "3px 0" },
+  lineWarning: { fontSize: 11, color: "#e8a0a0", background: "rgba(122, 46, 46, 0.28)", border: "1px solid rgba(232, 160, 160, 0.4)", borderRadius: 3, padding: "4px 8px", margin: "4px 0 8px", display: "flex", alignItems: "center", gap: 6, justifyContent: "space-between" },
   modeBar: { display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 },
-  modeBtn: { background: "transparent", color: "#6B6455", border: "1px solid #E6DFCB", fontSize: 11, padding: "6px 11px", borderRadius: 2, cursor: "pointer", fontFamily: "'IBM Plex Mono', monospace" },
-  modeBtnActive: { background: "#2B2620", color: "#F1ECDE", border: "1px solid #2B2620", fontSize: 11, padding: "6px 11px", borderRadius: 2, cursor: "pointer", fontFamily: "'IBM Plex Mono', monospace" },
-  modeHint: { fontSize: 11.5, color: "#6B6455", fontStyle: "italic", margin: 0 },
-  empty: { color: "#6B6455", fontStyle: "italic", fontSize: 13, padding: "30px 0", textAlign: "center" },
-  lineBlock: { padding: "16px 4px 22px", borderBottom: "1px dashed #E6DFCB" },
-  lineMeta: { display: "flex", justifyContent: "space-between", fontSize: 11, color: "#6B6455", marginBottom: 6 },
-  verse: { fontFamily: "'Lora', serif", fontSize: 19, lineHeight: 2.5, display: "flex", flexWrap: "wrap", alignItems: "flex-end" },
+  modeBtn: { background: "transparent", color: "rgba(232, 236, 244, 0.72)", border: "1px solid rgba(30, 176, 185, 0.28)", fontSize: 11, padding: "6px 11px", borderRadius: 2, cursor: "pointer", fontFamily: "'IBM Plex Mono', monospace" },
+  modeBtnActive: { background: "#1EB0B9", color: "#0c1220", border: "1px solid #1EB0B9", fontSize: 11, padding: "6px 11px", borderRadius: 2, cursor: "pointer", fontFamily: "'IBM Plex Mono', monospace" },
+  modeHint: { fontSize: 11.5, color: "rgba(232, 236, 244, 0.72)", fontStyle: "italic", margin: 0 },
+  empty: { color: "rgba(232, 236, 244, 0.72)", fontStyle: "italic", fontSize: 13, padding: "30px 0", textAlign: "center" },
+  lineBlock: { padding: "16px 4px 22px", borderBottom: "1px dashed rgba(30, 176, 185, 0.22)" },
+  lineMeta: { display: "flex", justifyContent: "space-between", fontSize: 11, color: "rgba(232, 236, 244, 0.55)", marginBottom: 6 },
+  verse: { fontFamily: "'Lora', serif", fontSize: 19, lineHeight: 2.5, display: "flex", flexWrap: "wrap", alignItems: "flex-end", color: "#e8ecf4" },
   wordGroup: { display: "inline-flex", alignItems: "flex-end", marginRight: "0.45em" },
+  archPeakWord: {
+    boxShadow: "inset 0 -2px 0 #c9a227",
+    background: "rgba(201, 162, 39, 0.16)",
+    borderRadius: 2,
+    padding: "0 1px",
+  },
   gap: { display: "inline-block", width: 9, height: 26, cursor: "pointer", position: "relative", margin: "0 -1px" },
-  contourCutoffGap: { borderLeft: "2px solid #35556E", borderRight: "2px solid #35556E", borderRadius: 2, background: "rgba(74,107,138,0.10)" },
+  contourCutoffGap: { borderLeft: "2px solid #1EB0B9", borderRight: "2px solid #1EB0B9", borderRadius: 2, background: "rgba(30, 176, 185, 0.16)" },
   reshapeBoundary: { display: "inline-flex", alignItems: "center", gap: 1, margin: "0 1px", verticalAlign: "middle" },
-  reshapeBtn: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 9, lineHeight: 1, padding: "2px 3px", border: "1px solid #C6CFC8", background: "#FBF9F2", color: "#6B6455", borderRadius: 2, cursor: "pointer" },
-  reshapeWord: { display: "inline-flex", alignItems: "flex-end", marginRight: "0.45em", borderBottom: "1px dotted #A87B2E" },
-  elisionTie: { position: "absolute", top: -6, left: "50%", transform: "translateX(-50%)", fontSize: 13, color: "#4A6B8A", lineHeight: 1, pointerEvents: "none" },
+  reshapeBtn: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 9, lineHeight: 1, padding: "2px 3px", border: "1px solid rgba(30, 176, 185, 0.35)", background: "#121a2b", color: "rgba(232, 236, 244, 0.8)", borderRadius: 2, cursor: "pointer" },
+  reshapeWord: { display: "inline-flex", alignItems: "flex-end", marginRight: "0.45em", borderBottom: "1px dotted #1EB0B9" },
+  elisionTie: { position: "absolute", top: -6, left: "50%", transform: "translateX(-50%)", fontSize: 13, color: "#7eb8b0", lineHeight: 1, pointerEvents: "none" },
   contourBar: { display: "flex", alignItems: "center", gap: 8, marginTop: 8, marginBottom: 3, flexWrap: "wrap" },
-  contourBtn: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 10.5, padding: "4px 8px", border: "1px solid #4A6B8A", borderRadius: 10, background: "#EAF0F5", color: "#35556E", cursor: "pointer" },
-  contourBtnSecondary: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 10.5, padding: "4px 8px", border: "1px solid #C6CFC8", borderRadius: 10, background: "transparent", color: "#6B6455", cursor: "pointer" },
-  contourHint: { fontSize: 10.5, color: "#6B6455" },
-  feetRow: { display: "flex", gap: 3, marginTop: 8, flexWrap: "wrap", alignItems: "center" },
-  footChipGroup: { display: "inline-flex", alignItems: "center", gap: 2 },
-  footRemoveBtn: { fontSize: 10, lineHeight: 1, padding: "2px 5px", border: "1px solid #C6CFC8", borderRadius: 8, background: "transparent", color: "#6B6455", cursor: "pointer" },
-  footRestoreBtn: { fontSize: 10, lineHeight: 1, padding: "2px 5px", border: "1px solid #4A6B8A", borderRadius: 8, background: "#EAF0F5", color: "#4A6B8A", cursor: "pointer" },
-  footChipMismatch: { fontSize: 10.5, padding: "2px 7px", border: "2px solid #B8860B", borderRadius: 10, color: "#8A6300", cursor: "pointer", background: "#FCF3D9", fontWeight: 600 },
-  footSyncBtn: { fontSize: 9.5, lineHeight: 1, padding: "2px 5px", border: "1px solid #B8860B", borderRadius: 8, background: "#FCF3D9", color: "#8A6300", cursor: "pointer" },
-  footChip: { fontSize: 10.5, padding: "2px 7px", border: "1px solid #C6CFC8", borderRadius: 10, color: "#55605B", cursor: "pointer", background: "#FBF9F2" },
-  footChipSub: { fontSize: 10.5, padding: "2px 7px", border: "1px solid #7A2E2E", borderRadius: 10, color: "#7A2E2E", cursor: "pointer", background: "#F7ECEC" },
-  footChipGuess: { fontSize: 10.5, padding: "2px 7px", border: "1px dashed #C6CFC8", borderRadius: 10, color: "#A39C89", cursor: "pointer", background: "transparent" },
-  footChipPartial: { fontSize: 10.5, padding: "2px 7px", border: "1px dashed #A87B2E", borderRadius: 10, color: "#A87B2E", cursor: "pointer", background: "transparent" },
-  footChipCatalectic: { fontSize: 10.5, padding: "2px 7px", border: "1px dashed #4A6B8A", borderRadius: 10, color: "#4A6B8A", cursor: "pointer", background: "#EAF0F5" },
-  footChipHyper: { fontSize: 10.5, padding: "2px 7px", border: "1px solid #A87B2E", borderRadius: 10, color: "#A87B2E", cursor: "pointer", background: "#F7EEDD" },
-  footChipRemoved: { fontSize: 10.5, padding: "2px 7px", border: "1px solid #A39C89", borderRadius: 10, color: "#A39C89", cursor: "pointer", background: "#EFEAE0", textDecoration: "line-through" },
-  footChipSynthetic: { fontSize: 10.5, padding: "2px 4px 2px 7px", border: "1px dashed #55605B", borderRadius: 10, color: "#55605B", cursor: "pointer", background: "transparent", display: "inline-flex", alignItems: "center", gap: 4 },
-  addFootBtn: { fontSize: 10.5, padding: "2px 8px", border: "1px dashed #6B6455", borderRadius: 10, color: "#6B6455", cursor: "pointer", background: "transparent" },
+  contourBtn: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 10.5, padding: "4px 8px", border: "1px solid #1EB0B9", borderRadius: 10, background: "rgba(30, 176, 185, 0.16)", color: "#f4f7fb", cursor: "pointer" },
+  contourBtnSecondary: { fontFamily: "'IBM Plex Mono', monospace", fontSize: 10.5, padding: "4px 8px", border: "1px solid rgba(30, 176, 185, 0.35)", borderRadius: 10, background: "transparent", color: "rgba(232, 236, 244, 0.72)", cursor: "pointer" },
+  contourHint: { fontSize: 10.5, color: "rgba(232, 236, 244, 0.72)" },
+  feetRow: { display: "flex", columnGap: 12, rowGap: 10, marginTop: 8, flexWrap: "wrap", alignItems: "center", justifyContent: "flex-start" },
+  footChipGroup: { display: "inline-flex", alignItems: "center", gap: 3, flex: "0 0 auto", padding: "3px 6px", background: "rgba(18, 26, 43, 0.85)", border: "1px solid rgba(30, 176, 185, 0.28)", borderRadius: 5 },
+  footBreak: { width: 1, height: 22, background: "rgba(30, 176, 185, 0.35)", flex: "0 0 auto", alignSelf: "center" },
+  footStepBtn: { fontSize: 9, lineHeight: 1, padding: "2px 3px", border: "1px solid rgba(30, 176, 185, 0.35)", borderRadius: 4, background: "transparent", color: "rgba(232, 236, 244, 0.8)", cursor: "pointer", flex: "0 0 auto" },
+  footRemoveBtn: { fontSize: 10, lineHeight: 1, padding: "2px 5px", border: "1px solid rgba(30, 176, 185, 0.35)", borderRadius: 4, background: "transparent", color: "rgba(232, 236, 244, 0.8)", cursor: "pointer" },
+  footRestoreBtn: { fontSize: 10, lineHeight: 1, padding: "2px 5px", border: "1px solid #1EB0B9", borderRadius: 4, background: "rgba(30, 176, 185, 0.16)", color: "#f4f7fb", cursor: "pointer" },
+  footChipMismatch: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "2px solid #1EB0B9", borderRadius: 4, color: "#1EB0B9", cursor: "pointer", background: "rgba(30, 176, 185, 0.14)", fontWeight: 600, boxSizing: "border-box", flex: "0 0 auto" },
+  footSyncBtn: { fontSize: 9.5, lineHeight: 1, padding: "2px 5px", border: "1px solid #1EB0B9", borderRadius: 4, background: "rgba(30, 176, 185, 0.14)", color: "#1EB0B9", cursor: "pointer" },
+  footChip: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px solid rgba(30, 176, 185, 0.35)", borderRadius: 4, color: "#e8ecf4", cursor: "pointer", background: "#121a2b", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipSub: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px solid #e8a0a0", borderRadius: 4, color: "#e8a0a0", cursor: "pointer", background: "rgba(122, 46, 46, 0.28)", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipGuess: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px dashed rgba(232, 236, 244, 0.28)", borderRadius: 4, color: "rgba(232, 236, 244, 0.55)", cursor: "pointer", background: "transparent", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipPartial: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px dashed #1EB0B9", borderRadius: 4, color: "#1EB0B9", cursor: "pointer", background: "transparent", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipCatalectic: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px dashed #7eb8b0", borderRadius: 4, color: "#f4f7fb", cursor: "pointer", background: "rgba(30, 176, 185, 0.14)", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipHyper: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px solid #1EB0B9", borderRadius: 4, color: "#1EB0B9", cursor: "pointer", background: "rgba(30, 176, 185, 0.12)", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipRemoved: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "2px 7px", border: "1px solid rgba(232, 236, 244, 0.28)", borderRadius: 4, color: "rgba(232, 236, 244, 0.45)", cursor: "pointer", background: "rgba(232, 236, 244, 0.06)", textDecoration: "line-through", boxSizing: "border-box", flex: "0 0 auto" },
+  footChipSynthetic: { fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 10, lineHeight: 1.3, padding: "1px 4px", border: "1px dashed rgba(232, 236, 244, 0.45)", borderRadius: 4, color: "#e8ecf4", cursor: "pointer", background: "transparent", display: "inline-flex", alignItems: "center", gap: 4, flex: "0 0 auto" },
+  addFootBtn: { fontSize: 10.5, padding: "2px 8px", border: "1px dashed rgba(232, 236, 244, 0.45)", borderRadius: 10, color: "rgba(232, 236, 244, 0.72)", cursor: "pointer", background: "transparent" },
   lineControls: { display: "flex", gap: 14, alignItems: "center", marginTop: 10, flexWrap: "wrap" },
-  toggle: { fontSize: 11, color: "#6B6455", cursor: "pointer", display: "flex", alignItems: "center", gap: 5 },
+  toggle: { fontSize: 11, color: "rgba(232, 236, 244, 0.72)", cursor: "pointer", display: "flex", alignItems: "center", gap: 5 },
   phenomList: { display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 },
-  chip: { fontSize: 10.5, padding: "2px 8px", borderRadius: 10, background: "#EFE6D2", color: "#6B6455", display: "inline-flex", alignItems: "center", gap: 5 },
-  chipX: { background: "none", border: "none", color: "#6B6455", padding: 0, fontSize: 12, cursor: "pointer" },
-  linkBar: { position: "fixed", bottom: 16, left: "50%", transform: "translateX(-50%)", background: "#2B2620", color: "#F1ECDE", padding: "8px 12px", borderRadius: 4, display: "flex", gap: 8, alignItems: "center", fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, zIndex: 100, flexWrap: "wrap", maxWidth: "92vw", justifyContent: "center" },
-  linkBarSelect: { width: "auto", padding: "4px 6px" },
-  linkBarInput: { width: 110, padding: "4px 6px" },
-  linkBarInputWide: { width: 280, padding: "4px 6px" },
-  figureSelectedSyl: { background: "#CFE0EE", boxShadow: "inset 0 -2px 0 #4A6B8A", borderRadius: 2 },
-  linkBarBtn: { padding: "4px 10px", background: "#F1ECDE", color: "#2B2620", border: "none", borderRadius: 2, cursor: "pointer" },
-  linkBarBtnSecondary: { padding: "4px 10px", background: "transparent", border: "1px solid #F1ECDE", color: "#F1ECDE", borderRadius: 2, cursor: "pointer" },
-  footerPanel: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", border: "1px solid #E6DFCB", borderTop: "2px solid #2B2620", padding: "18px 20px", marginBottom: 20, background: "rgba(255,255,255,0.25)" },
-  savedSelect: { flex: 1, minWidth: 140, fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid #E6DFCB", background: "#FBF9F2", color: "#2B2620", borderRadius: 2 },
+  chip: { fontSize: 10.5, padding: "2px 8px", borderRadius: 10, background: "rgba(30, 176, 185, 0.14)", color: "#1EB0B9", display: "inline-flex", alignItems: "center", gap: 5 },
+  chipX: { background: "none", border: "none", color: "rgba(232, 236, 244, 0.72)", padding: 0, fontSize: 12, cursor: "pointer" },
+  linkBar: { position: "fixed", bottom: 16, left: "50%", transform: "translateX(-50%)", background: "#121a2b", color: "#e8ecf4", padding: "8px 12px", borderRadius: 4, display: "flex", gap: 8, alignItems: "center", fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, zIndex: 100, flexWrap: "wrap", maxWidth: "92vw", justifyContent: "center", border: "1px solid rgba(30, 176, 185, 0.35)" },
+  linkBarSelect: { width: "auto", padding: "4px 6px", background: "#0c1220", color: "#e8ecf4", border: "1px solid rgba(30, 176, 185, 0.35)" },
+  linkBarInput: { width: 110, padding: "4px 6px", background: "#0c1220", color: "#e8ecf4", border: "1px solid rgba(30, 176, 185, 0.35)" },
+  linkBarInputWide: { width: 280, padding: "4px 6px", background: "#0c1220", color: "#e8ecf4", border: "1px solid rgba(30, 176, 185, 0.35)" },
+  figureSelectedSyl: { background: "rgba(30, 176, 185, 0.38)", boxShadow: "inset 0 -2px 0 #1EB0B9", borderRadius: 2 },
+  linkBarBtn: { padding: "4px 10px", background: "#233b74", color: "#f4f7fb", border: "none", borderRadius: 2, cursor: "pointer" },
+  linkBarBtnSecondary: { padding: "4px 10px", background: "transparent", border: "1px solid rgba(232, 236, 244, 0.45)", color: "#e8ecf4", borderRadius: 2, cursor: "pointer" },
+  stickySave: {
+    position: "sticky",
+    bottom: 0,
+    zIndex: 25,
+    display: "flex",
+    gap: 8,
+    alignItems: "center",
+    flexWrap: "wrap",
+    background: "#0c1220",
+    borderTop: "1px solid rgba(30, 176, 185, 0.25)",
+    padding: "10px 0 8px",
+    marginTop: 12,
+  },
+  footerPanel: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", border: "1px solid rgba(30, 176, 185, 0.28)", borderTop: "2px solid #233b74", padding: "18px 20px", marginBottom: 20, background: "rgba(18, 26, 43, 0.72)" },
+  savedSelect: { flex: 1, minWidth: 140, fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid rgba(30, 176, 185, 0.28)", background: "#121a2b", color: "#e8ecf4", borderRadius: 2 },
 };

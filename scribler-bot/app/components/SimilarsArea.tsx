@@ -1,35 +1,90 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AskResult, GET, POST, SearchDecision, SearchGlance, SearchHit, SearchHitVariant, SearchProgress, SimilarsProps, type SoundDeskActivity } from "../constants";
+import { AskResult, POST, SearchDecision, SearchGlance, SearchHit, SearchHitVariant, SearchProgress, SimilarsProps, type SoundDeskActivity } from "../constants";
 import HeldAskCharts from "../lab/HeldAskCharts";
 import PathsAsideCharts from "../lab/PathsAsideCharts";
 import HopTrail from "./HopTrail";
-import { workTitle } from "../literaryWorks";
+import { lumpTitleForHit, workTitle } from "../literaryWorks";
 import { fetchData } from "../utils/utils";
 import { CircularProgress } from "@mui/material";
 
 export type { SoundDeskActivity };
 
-/** Prefer a complete sentence: stretch past a soft length to the next . ! ? ; */
+/** Prefer a complete sentence: stretch past a soft length to the next . ! ? ;.
+ *  Skip terminators inside open quotes (Tub dialogue) and common abbreviations.
+ */
 function clipToSentenceEnd(text: string, softMax = 280, hardMax = 480): string {
     const t = text.trim();
     if (!t || t.length <= softMax) return t;
 
     const window = t.slice(0, hardMax);
-    const afterSoft = window.slice(softMax);
-    const forward = afterSoft.match(/[.!?…;]["')\]]*/);
-    if (forward && forward.index !== undefined) {
-        return window.slice(0, softMax + forward.index + forward[0].length).trimEnd();
-    }
+    const openers = "\"\u201c\u2018'";
+    const closers = "\"\u201d\u2019'";
+    const abbrev = /(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c)\.$/i;
 
-    for (let i = window.length - 1; i > softMax / 2; i--) {
-        if (".!?…;".includes(window[i])) {
+    const quoteDelta = (ch: string, inQuote: boolean): boolean => {
+        if (ch === '"' || ch === "'") return !inQuote;
+        if (!inQuote && (ch === "\u201c" || ch === "\u2018")) return true;
+        if (inQuote && (ch === "\u201d" || ch === "\u2019")) return false;
+        return inQuote;
+    };
+
+    const scanQuoteUntil = (end: number): boolean => {
+        let inQuote = false;
+        for (let i = 0; i < end && i < window.length; i++) {
+            inQuote = quoteDelta(window[i], inQuote);
+        }
+        return inQuote;
+    };
+
+    const isAbbrevStop = (end: number): boolean => {
+        const left = window.slice(Math.max(0, end - 12), end);
+        return abbrev.test(left);
+    };
+
+    const nextTerminator = (start: number): number | null => {
+        let inQuote = scanQuoteUntil(start);
+        for (let i = start; i < window.length; i++) {
+            const ch = window[i];
+            if (openers.includes(ch) || closers.includes(ch)) {
+                inQuote = quoteDelta(ch, inQuote);
+                continue;
+            }
+            if (!inQuote && ".!?…;".includes(ch)) {
+                let end = i + 1;
+                while (end < window.length && "\"\u201c\u201d')\u2019]".includes(window[end])) {
+                    end++;
+                }
+                if (ch === "." && isAbbrevStop(end)) continue;
+                return end;
+            }
+        }
+        return null;
+    };
+
+    const forward = nextTerminator(softMax);
+    if (forward != null) return window.slice(0, forward).trimEnd();
+
+    const floor = Math.floor(softMax / 2);
+    let inQuote = false;
+    let lastEnd: number | null = null;
+    for (let i = 0; i < softMax && i < window.length; i++) {
+        const ch = window[i];
+        if (openers.includes(ch) || closers.includes(ch)) {
+            inQuote = quoteDelta(ch, inQuote);
+            continue;
+        }
+        if (!inQuote && ".!?…;".includes(ch) && i >= floor) {
             let end = i + 1;
-            while (end < window.length && "\"')]".includes(window[end])) end++;
-            return window.slice(0, end).trimEnd();
+            while (end < window.length && "\"\u201c\u201d')\u2019]".includes(window[end])) {
+                end++;
+            }
+            if (ch === "." && isAbbrevStop(end)) continue;
+            lastEnd = end;
         }
     }
+    if (lastEnd != null) return window.slice(0, lastEnd).trimEnd();
     return window.trimEnd();
 }
 
@@ -64,6 +119,11 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
     }
     // Play speech: already clipped to one speaker on the backend.
     if (unit?.display_kind === "speech") {
+        return (raw || "").trim();
+    }
+    // Prose: backend focus_prose_unit already chose the sentence — don't re-clip
+    // (second pass was cutting Tub quotes / Mr./Dr. abbreviations).
+    if (unit?.display_kind === "prose") {
         return (raw || "").trim();
     }
     return clipToSentenceEnd(raw || "");
@@ -170,10 +230,15 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
         ("work_title" in hit && hit.work_title) ||
         workTitle(hit.source, hit.category);
     const sim = typeof hit.similarity === "number" ? hit.similarity : null;
+    const isSound =
+        ("channel" in hit && hit.channel === "sound") ||
+        ("role" in hit && hit.role === "sound");
     const fitness =
         sim == null
             ? ""
-            : ` · Sense ${sim.toFixed(2)}`;
+            : isSound
+              ? ` · Sound ${sim.toFixed(2)}`
+              : ` · Sense ${sim.toFixed(2)}`;
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
@@ -198,6 +263,42 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
             ? ` · ${schemeRaw}`
             : "";
     return `${title}${fitness}${cue}${locus}${scheme}`;
+}
+
+/** Strict Sound rank: score desc, then stable table/id. */
+function rankSoundHits(rows: SearchHit[]): SearchHit[] {
+    return [...rows]
+        .sort((a, b) => {
+            const sa =
+                Number(a.sound_score ?? a.similarity ?? a.phonetic) || 0;
+            const sb =
+                Number(b.sound_score ?? b.similarity ?? b.phonetic) || 0;
+            if (sb !== sa) return sb - sa;
+            const ta = `${a.table ?? ""}-${a.id ?? 0}`;
+            const tb = `${b.table ?? ""}-${b.id ?? 0}`;
+            return ta.localeCompare(tb);
+        })
+        .map((r, i) => ({
+            ...r,
+            channel: "sound" as const,
+            role: r.role || "sound",
+            rank: i + 1,
+            sound_score: Number(r.sound_score ?? r.similarity) || 0,
+        }));
+}
+
+function soundScoreParts(hit: SearchHit): string {
+    const bits: string[] = [];
+    if (typeof hit.phonetic === "number") {
+        bits.push(`ph ${hit.phonetic.toFixed(2)}`);
+    }
+    if (typeof hit.lexical === "number" && hit.lexical > 0) {
+        bits.push(`lex ${hit.lexical.toFixed(2)}`);
+    }
+    if (typeof hit.name_echo === "number" && hit.name_echo > 0) {
+        bits.push(`name ${hit.name_echo.toFixed(2)}`);
+    }
+    return bits.join(" · ");
 }
 
 function HitCard({
@@ -236,7 +337,7 @@ function HitCard({
         "context" in hit && hit.context ? hit.context.trim() : "";
     const [soundHits, setSoundHits] = useState<SearchHit[]>(() =>
         (hit.sound_echoes as SearchHit[] | undefined)?.length
-            ? ([...(hit.sound_echoes as SearchHit[])])
+            ? rankSoundHits([...(hit.sound_echoes as SearchHit[])])
             : []
     );
     const [soundOpen, setSoundOpen] = useState(false);
@@ -328,22 +429,22 @@ function HitCard({
                 ...(soundScope?.sources?.length ? { sources: soundScope.sources } : {}),
                 ...(soundScope?.works?.length ? { works: soundScope.works } : {}),
             });
-            const rows = (res?.results || []) as SearchHit[];
+            const rows = rankSoundHits((res?.results || []) as SearchHit[]);
             setSoundHits(rows);
             setSoundOpen(true);
             if (rows.length) {
                 onSoundEchoes?.(hit, rows);
-                const top = Number(rows[0]?.similarity) || 0;
+                const top = Number(rows[0]?.sound_score ?? rows[0]?.similarity) || 0;
                 setSoundPhase(
-                    `Found ${rows.length} Sound neighbor${rows.length === 1 ? "" : "s"}` +
-                        (top ? ` · top ${top.toFixed(2)}` : "")
+                    `Ranked ${rows.length} Sound neighbor${rows.length === 1 ? "" : "s"}` +
+                        (top ? ` · #1 @ ${top.toFixed(2)}` : "")
                 );
                 onSoundActivity?.({
                     phase: "done",
-                    message: `Sound · ${rows.length} neighbor${rows.length === 1 ? "" : "s"}`,
+                    message: `Sound · ${rows.length} ranked neighbor${rows.length === 1 ? "" : "s"}`,
                     glances: rows.slice(0, 12).map((r) => ({
                         text: (r.match_text || r.text || "").split("\n")[0].trim(),
-                        similarity: r.similarity,
+                        similarity: r.sound_score ?? r.similarity,
                         work: r.work_title || r.source,
                         table: r.table,
                         id: r.id,
@@ -364,7 +465,7 @@ function HitCard({
                 const w = res.sound_weights;
                 const src = res.sound_weights_source || "defaults";
                 setSoundBlendNote(
-                    `Sound blend (${src}${res.sound_weights_round_id ? ` · ${res.sound_weights_round_id}` : ""}): rhyme ${w.rhyme} · partial ${w.partial_phone} · meter ${w.meter}`,
+                    `Sound mix (${src}${res.sound_weights_round_id ? ` · ${res.sound_weights_round_id}` : ""}): end-rhyme ${w.rhyme} · internal ${w.internal_rhyme ?? 0} · shared-phone ${w.partial_phone} · rhythm ${w.meter}`,
                 );
             } else if (res?.sound_weights_source === "legacy_poetic") {
                 setSoundBlendNote("Sound: legacy poetic scorer (phone shape · rhyme · onset)");
@@ -405,6 +506,33 @@ function HitCard({
                     <p className="text-xs mt-1 opacity-60">
                         {hitMeta(hit)}
                     </p>
+                    {hit.sound_label ||
+                    hit.sound_bind === "couplet" ||
+                    hit.sound_bind === "triplet" ? (
+                        <p
+                            className={
+                                hit.sound_role === "echo_fit"
+                                    ? "hit-sound-revise is-similar"
+                                    : hit.sound_role === "echo_contrary"
+                                      ? "hit-sound-revise is-contrary"
+                                      : hit.sound_role === "bridge_out"
+                                        ? "hit-sound-revise is-contradictory"
+                                        : "hit-sound-revise"
+                            }
+                        >
+                            {hit.sound_bind === "triplet"
+                                ? "Triplet"
+                                : hit.sound_bind === "couplet"
+                                  ? "Couplet"
+                                  : null}
+                            {hit.sound_bind &&
+                            hit.sound_bind !== "line" &&
+                            hit.sound_label
+                                ? " · "
+                                : null}
+                            {hit.sound_label || null}
+                        </p>
+                    ) : null}
                         </div>
                     </div>
                     <div className="hit-card-actions">
@@ -433,7 +561,7 @@ function HitCard({
                                     <CircularProgress size={12} sx={{ color: "#e0f2fe" }} />
                                 ) : null}
                                 {loadingSound
-                                    ? "Sound…"
+                                    ? "Searching for Sound neighbors…"
                                     : soundHits.length
                                       ? (soundOpen ? "Hide sound" : `Sound · ${soundHits.length}`)
                                       : strongEcho
@@ -455,37 +583,47 @@ function HitCard({
                             </div>
                         ) : null}
                     </div>
-                    {loadingSound || (soundPhase && !soundError) ? (
+                    {/* {loadingSound || (soundPhase && !soundError) ? (
                         <p className="hit-sound-status" aria-live="polite">
                             {loadingSound ? soundPhase || "Listening…" : soundPhase}
                         </p>
-                    ) : null}
+                    ) : null} */}
 
             {soundError ? (
                 <p className="text-xs text-red-400 mt-2">{soundError}</p>
             ) : null}
-            {soundBlendNote ? (
+            {/* {soundBlendNote ? (
                 <p className="text-[10px] text-sky-300/70 mt-1 leading-snug">{soundBlendNote}</p>
-            ) : null}
-            {(soundOpen && soundHits.length > 0) || loadingSound ? (
-                <div className="mt-2 space-y-2 rounded border border-sky-500/50 bg-sky-950/40 pl-3 pr-2 py-2 border-l-4 border-l-sky-400">
-                    <p className="text-[10px] uppercase tracking-wide text-sky-300/70">
+            ) : null} */}
+            {(soundOpen && soundHits.length > 0) 
+            // || loadingSound 
+            ? (
+                <div className="hit-sound-panel">
+                    <p className="hit-sound-panel-title">
                         {loadingSound && !soundHits.length
                             ? "Sound listening…"
-                            : "Lines that sound like this one"}
+                            : `Sound matches · ranked by prosody${
+                                  soundHits.length ? ` · ${soundHits.length}` : ""
+                              }`}
                     </p>
-                    {loadingSound && !soundHits.length ? (
-                        <p className="text-[11px] text-sky-200/70 flex items-center gap-2">
-                            <CircularProgress size={12} sx={{ color: "#7dd3fc" }} />
+                    {/* {soundHits.length > 0 ? (
+                        <p className="hit-sound-panel-rank-note">
+                            #1 is the strongest cadence lock. Scores are Sound
+                            (prosody), not Sense.
+                        </p>
+                    ) : null} */}
+                    {/* {loadingSound && !soundHits.length ? (
+                        <p className="hit-sound-panel-status">
+                            <CircularProgress size={14} sx={{ color: "#7dd3fc" }} />
                             Scanning cadence neighbors…
                         </p>
-                    ) : null}
+                    ) : null} */}
                     {soundHits.length > 0 ? (
                     <>
-                    <p className="text-[10px] text-sky-200/50 leading-snug">
+                    {/* <p className="hit-sound-panel-sub">
                         Compared to your Ask: same idea, opposite idea, or neither.
-                    </p>
-                    <div className="flex flex-wrap gap-2 text-[10px]">
+                    </p> */}
+                    <div className="hit-sound-axes">
                         {(
                             [
                                 ["similar", "Same idea"],
@@ -493,7 +631,7 @@ function HitCard({
                                 ["orthogonal", "Neither"],
                             ] as const
                         ).map(([key, label]) => (
-                            <label key={key} className="flex items-center gap-1 opacity-80">
+                            <label key={key} className="hit-sound-axis">
                                 <input
                                     type="checkbox"
                                     checked={echoAxes[key]}
@@ -537,50 +675,80 @@ function HitCard({
                         ))}
                     </div>
                     {echoHops.length > 0 ? (
-                        <ul className="space-y-1.5 mb-2">
+                        <ul className="hit-sound-hops">
                             {echoHops.map((h, i) => (
-                                <li key={`hop-${i}`} className="text-[11px] leading-snug">
+                                <li key={`hop-${i}`} className="hit-sound-hop">
                                     <button
                                         type="button"
-                                        className="text-left w-full hover:bg-sky-900/40 rounded px-1 py-0.5"
+                                        className="hit-sound-hop-btn"
                                         onClick={() => onTuneAsk?.(h.text)}
                                     >
                                         <span
                                             className={
                                                 h.verdict === "echo_similar"
-                                                    ? "text-teal-300"
+                                                    ? "hit-sound-hop-label is-similar"
                                                     : h.verdict === "echo_contrary"
-                                                      ? "text-violet-300"
+                                                      ? "hit-sound-hop-label is-contrary"
                                                       : h.verdict === "echo_contradictory"
-                                                        ? "text-amber-300"
+                                                        ? "hit-sound-hop-label is-contradictory"
                                                         : h.verdict === "ironic_sound"
-                                                          ? "text-orange-300/90"
-                                                          : "text-zinc-400"
+                                                          ? "hit-sound-hop-label is-ironic"
+                                                          : "hit-sound-hop-label"
                                             }
                                         >
                                             {h.label}
                                         </span>
-                                        <span className="block text-sky-50/90 mt-0.5">{h.text}</span>
+                                        <span className="hit-sound-hop-text">{h.text}</span>
                                         {h.work_title ? (
-                                            <span className="opacity-50">{h.work_title}</span>
+                                            <span className="hit-sound-hop-work">{h.work_title}</span>
                                         ) : null}
                                     </button>
                                 </li>
                             ))}
                         </ul>
                     ) : (
-                        <p className="text-[11px] opacity-50 mb-2">
+                        <p className="hit-sound-panel-empty">
                             Nothing on these filters — try another checkbox.
                         </p>
                     )}
-                    {soundHits.map((echoHit) => (
-                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}`} className="py-1">
+                    {soundHits.map((echoHit, i) => {
+                        const rank = echoHit.rank ?? i + 1;
+                        const score =
+                            Number(echoHit.sound_score ?? echoHit.similarity) || 0;
+                        const parts = soundScoreParts(echoHit);
+                        return (
+                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}`} className="hit-sound-match">
+                            <div className="hit-sound-match-rankrow">
+                                <span
+                                    className={
+                                        rank === 1
+                                            ? "hit-sound-rank is-top"
+                                            : "hit-sound-rank"
+                                    }
+                                    title="Strict Sound rank (prosody score descending)"
+                                >
+                                    #{rank}
+                                </span>
+                                <span
+                                    className="hit-sound-score"
+                                    title={
+                                        parts
+                                            ? `Sound score · ${parts}`
+                                            : "Blended Sound / prosody score"
+                                    }
+                                >
+                                    {score.toFixed(2)}
+                                </span>
+                                {parts ? (
+                                    <span className="hit-sound-score-parts">{parts}</span>
+                                ) : null}
+                            </div>
                             <p className="hit-verse hit-verse--echo">
                                 {highlightHitText(echoHit)}
                             </p>
-                            <p className="text-xs text-sky-400/80 mt-1">{hitMeta(echoHit)}</p>
+                            <p className="hit-sound-match-meta">{hitMeta(echoHit)}</p>
                             {onBridgeSense ? (
-                                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                <div className="hit-sound-bridge-row">
                                     {(
                                         [
                                             ["similar", "Sense · same"],
@@ -592,7 +760,7 @@ function HitCard({
                                             key={rel}
                                             type="button"
                                             disabled={bridgingRel != null}
-                                            className="text-[10px] px-1.5 py-0.5 rounded border border-teal-600/50 text-teal-200/90 hover:bg-teal-950/50 disabled:opacity-50"
+                                            className="hit-sound-bridge-btn"
                                             title="Run Sense from this Sound line (same / contrary / neither to your Ask). Opens a hop on the trail — does not wipe the Ask."
                                             onClick={async () => {
                                                 setBridgingRel(rel);
@@ -609,7 +777,8 @@ function HitCard({
                                 </div>
                             ) : null}
                         </div>
-                    ))}
+                        );
+                    })}
                     </>
                     ) : null}
                 </div>
@@ -673,49 +842,149 @@ const PHASE_LABELS: Record<string, string> = {
     guide: "Ready for you",
 };
 
+/** Stable pastel per work title — same color on Matches chip + pie slice. */
+function workAccent(title: string): string {
+    const palette = [
+        "#1EB0B9",
+        "#233b74",
+        "#6b8cae",
+        "#a67c8a",
+        "#7a9e6e",
+        "#4d6a9e",
+        "#8b7bb8",
+        "#5a9a9a",
+    ];
+    let h = 0;
+    for (let i = 0; i < title.length; i++) h = (h * 31 + title.charCodeAt(i)) >>> 0;
+    return palette[h % palette.length];
+}
+
+/** Source-lump title for Matches-by-work strip + filter (features roll up). */
+function hitWorkTitle(hit: SearchHit | SearchGlance): string {
+    return lumpTitleForHit({
+        source: "source" in hit ? hit.source : undefined,
+        work_title: "work_title" in hit ? hit.work_title : undefined,
+        work: "work" in hit ? (hit as SearchGlance).work : undefined,
+    });
+}
+
 function MatchWorksStrip({
     hits,
-    onTuneAsk,
+    asides = [],
+    activeWork = null,
+    onFilterWork,
 }: {
     hits: SearchHit[];
-    onTuneAsk?: (text: string) => void;
+    asides?: SearchGlance[];
+    /** When set, that work’s bar is active (results list is filtered). */
+    activeWork?: string | null;
+    onFilterWork?: (workTitle: string | null) => void;
 }) {
-    const rows = (() => {
-        const counts = new Map<string, { n: number; best: number }>();
+    const { shown, more, maxN } = (() => {
+        const matchCounts = new Map<string, { n: number; best: number }>();
         for (const h of hits) {
-            const title = (h.work_title || h.source || "Untitled").trim() || "Untitled";
+            const title = hitWorkTitle(h);
             const sim = Number(h.similarity) || 0;
-            const prev = counts.get(title);
-            if (!prev) counts.set(title, { n: 1, best: sim });
-            else counts.set(title, { n: prev.n + 1, best: Math.max(prev.best, sim) });
+            const prev = matchCounts.get(title);
+            if (!prev) matchCounts.set(title, { n: 1, best: sim });
+            else matchCounts.set(title, { n: prev.n + 1, best: Math.max(prev.best, sim) });
         }
-        return [...counts.entries()]
-            .map(([title, v]) => ({ title, n: v.n, best: v.best }))
+        const asideCounts = new Map<string, number>();
+        for (const g of asides) {
+            const title = hitWorkTitle(g);
+            asideCounts.set(title, (asideCounts.get(title) || 0) + 1);
+        }
+        const rows = [...matchCounts.entries()]
+            .map(([title, v]) => ({
+                title,
+                n: v.n,
+                best: v.best,
+                aside: asideCounts.get(title) || 0,
+                color: workAccent(title),
+            }))
             .sort((a, b) => b.n - a.n || b.best - a.best);
+        const shown = rows.slice(0, 6);
+        return {
+            shown,
+            more: Math.max(0, rows.length - 6),
+            maxN: Math.max(1, ...shown.map((r) => r.n)),
+        };
     })();
-    if (rows.length < 2) return null;
-    const shown = rows.slice(0, 6);
-    const more = rows.length - shown.length;
+    if (shown.length < 1) return null;
     return (
-        <div className="match-works-strip" aria-label="How many Matches from each work">
-            <span className="research-ui-label" style={{ width: "100%", marginBottom: "0.15rem" }}>
-                Matches by work
-            </span>
-            {shown.map((r) => (
-                <button
-                    key={r.title}
-                    type="button"
-                    className="match-works-chip"
-                    title={`${r.n} Match${r.n === 1 ? "" : "es"} · best score ${r.best.toFixed(2)} · load work into Ask`}
-                    onClick={() => onTuneAsk?.(r.title)}
-                >
-                    <span className="match-works-chip-title">{r.title}</span>
-                    <span className="match-works-chip-n">{r.n}</span>
-                </button>
-            ))}
-            {more > 0 ? (
-                <span className="match-works-more">+{more} more</span>
-            ) : null}
+        <div 
+            className="match-works-strip" 
+            // aria-label="Matches by work"
+        >
+            {/* <div className="match-works-strip-head">
+                <span className="research-ui-label">Matches by work</span>
+            </div> */}
+            <div className="match-works-bars" role="list">
+                {shown.map((r) => {
+                    const isActive = activeWork === r.title;
+                    return (
+                    <button
+                        key={r.title}
+                        type="button"
+                        className={
+                            isActive
+                                ? "match-works-bar-row is-active"
+                                : "match-works-bar-row"
+                        }
+                        role="listitem"
+                        aria-pressed={isActive}
+                        title={
+                            isActive
+                                ? `Showing only ${r.title} — click again or All works to clear`
+                                : r.aside
+                                  ? `${r.n} Match${r.n === 1 ? "" : "es"} · ${r.aside} also in Not followed · best ${r.best.toFixed(2)} · filter Matches to this work`
+                                  : `${r.n} Match${r.n === 1 ? "" : "es"} · best ${r.best.toFixed(2)} · filter Matches to this work`
+                        }
+                        onClick={() =>
+                            onFilterWork?.(isActive ? null : r.title)
+                        }
+                    >
+                        <span className="match-works-bar-label" title={r.title}>
+                            {r.title}
+                        </span>
+                        <span className="match-works-bar-track" aria-hidden>
+                            <span
+                                className="match-works-bar-fill"
+                                style={{
+                                    width: `${Math.max(8, (r.n / maxN) * 100)}%`,
+                                    background: r.color,
+                                }}
+                            />
+                        </span>
+                        <span className="match-works-bar-n">{r.n}</span>
+                        {r.aside > 0 ? (
+                            <span className="match-works-chip-aside" title="Also in Not followed">
+                                ·{r.aside}
+                            </span>
+                        ) : (
+                            <span className="match-works-bar-aside-spacer" aria-hidden />
+                        )}
+                    </button>
+                    );
+                })}
+                {more > 0 ? <span className="match-works-more">+{more} more</span> : null}
+            </div>
+            {/* {asideOnly.length > 0 ? (
+                <p className="match-works-aside-only">
+                    Aside-only ·{" "}
+                    {asideOnly.map(([t, n], i) => (
+                        <button
+                            key={t}
+                            type="button"
+                            className="match-works-aside-link"
+                            onClick={() => onTuneAsk?.(t)}
+                        >
+                            {t} ({n})
+                            {i < asideOnly.length - 1 ? ", " : ""}
+                        </button>
+                    ))}
+                </p>
+            ) : null} */}
         </div>
     );
 }
@@ -739,7 +1008,7 @@ function isSameAsk(a: string, b: string): boolean {
 
 function statusWithoutAsk(preview: string, sense: string): string {
     const p = (preview || "").trim();
-    if (!p) return "Reading your Ask";
+    if (!p) return "Assessing search needs";
     if (!sense) return p;
     const folded = foldAsk(sense);
     // Strip trailing · "query" / for 'query' echoes from backend previews
@@ -770,6 +1039,15 @@ export function MotifHud({
     const [available, setAvailable] = useState<boolean | null>(null);
     const [enabled, setEnabled] = useState(true);
     const lastKey = useRef("");
+    const glancesKey = useMemo(
+        () =>
+            glances
+                .map((g) => (g.text || "").trim())
+                .filter(Boolean)
+                .slice(0, 8)
+                .join("¦"),
+        [glances]
+    );
 
     useEffect(() => {
         try {
@@ -789,8 +1067,8 @@ export function MotifHud({
             setMotifs([]);
             return;
         }
-        const texts = glances.map((g) => g.text).filter(Boolean).slice(0, 8);
-        const key = `${ask}|${texts.join("¦")}`;
+        const texts = glancesKey ? glancesKey.split("¦") : [];
+        const key = `${ask}|${glancesKey}`;
         if (!texts.length || key === lastKey.current) return;
         lastKey.current = key;
         let cancelled = false;
@@ -815,7 +1093,7 @@ export function MotifHud({
             cancelled = true;
             window.clearTimeout(t);
         };
-    }, [ask, glances, enabled]);
+    }, [ask, enabled, glancesKey]);
 
     if (!enabled || available === false) return null;
     if (!motifs.length) return null;
@@ -904,7 +1182,15 @@ export function NotFollowedFeed({
     }, [unique, cursor, windowSize, live]);
 
     if (!rows.length && !live) {
-        return null;
+        return (
+            <div className="not-followed-feed not-followed-feed--empty">
+                <p className="research-ui-label">Not followed</p>
+                <p className="research-aside-hint" style={{ margin: 0, fontSize: "0.68rem", opacity: 0.65 }}>
+                    Every scored line was kept as a Match,
+                    or Sense search returned too few edges to list.
+                </p>
+            </div>
+        );
     }
 
     const title =
@@ -949,48 +1235,50 @@ export function NotFollowedFeed({
                     : "not-followed-feed"
             }
         >
-            <div className="not-followed-feed-head">
-                <p className="not-followed-feed-title">
-                    {title}
-                    {unique.length > 0 ? ` · ${unique.length}` : ""}
-                    {live ? " · live" : ""}
-                </p>
-                <p className="not-followed-feed-hint">{hint}</p>
-            </div>
-            {rows.length ? (
-                <ul className="not-followed-feed-list">
-                    {rows.map((g) => (
-                        <li key={`${g.key}-${cursor}`} className="not-followed-row-enter">
-                            <button
-                                type="button"
-                                onClick={() => onTuneAsk?.(g.text)}
-                                className="not-followed-row-btn"
-                            >
-                                <p className="not-followed-row-text">{g.text}</p>
-                                <p className="not-followed-row-meta">
-                                    {typeof g.similarity === "number"
-                                        ? `${g.similarity.toFixed(2)} · `
-                                        : ""}
-                                    {reasonLabel(g.reason)
-                                        ? `${reasonLabel(g.reason)} · `
-                                        : ""}
-                                    {g.work || "—"}
-                                </p>
-                            </button>
-                        </li>
-                    ))}
-                </ul>
-            ) : (
-                <p className="not-followed-feed-empty">
-                    {live
-                        ? mode === "scoring"
-                            ? "Neighbors appear as Sense scores batches…"
-                            : mode === "sound"
-                              ? "Cadence neighbors appear as Sound scans…"
-                              : "Drops land when the graph finishes a pass…"
-                        : "Nothing left aside for this Ask."}
-                </p>
-            )}
+            {mode !== "scoring" && <>
+                <div className="not-followed-feed-head">
+                    <p className="not-followed-feed-title">
+                        {title}
+                        {unique.length > 0 ? ` · ${unique.length}` : ""}
+                        {live ? " · live" : ""}
+                    </p>
+                    {/* <p className="not-followed-feed-hint">{hint}</p> */}
+                </div>
+                {rows.length ? (
+                    <ul className="not-followed-feed-list">
+                        {rows.map((g) => (
+                            <li key={`${g.key}-${cursor}`} className="not-followed-row-enter">
+                                <button
+                                    type="button"
+                                    onClick={() => onTuneAsk?.(g.text)}
+                                    className="not-followed-row-btn"
+                                >
+                                    <p className="not-followed-row-text">{g.text}</p>
+                                    <p className="not-followed-row-meta">
+                                        {typeof g.similarity === "number"
+                                            ? `${g.similarity.toFixed(2)} · `
+                                            : ""}
+                                        {reasonLabel(g.reason)
+                                            ? `${reasonLabel(g.reason)} · `
+                                            : ""}
+                                        {g.work || "—"}
+                                    </p>
+                                </button>
+                            </li>
+                        ))}
+                    </ul>
+                ) : (
+                    <p className="not-followed-feed-empty">
+                        {live
+                            ? mode === "scoring"
+                                ? "Neighbors appear as Sense scores batches…"
+                                : mode === "sound"
+                                ? "Cadence neighbors appear as Sound scans…"
+                                : "Drops land when the graph finishes a pass…"
+                            : "Nothing left aside for this Ask."}
+                    </p>
+                )}
+            </>}
         </div>
     );
 }
@@ -1037,16 +1325,34 @@ export function ResearchLiveDesk({
     onHopSelect?: (index: number) => void;
 }) {
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
-    const [soundRound, setSoundRound] = useState<{
-        round_id?: string;
-        sound_weights?: { rhyme?: number; partial_phone?: number; meter?: number };
-    } | null>(null);
-    const sense = progress?.sense_query || askResult?.research_interest || query || "";
+    const [workFilter, setWorkFilter] = useState<string | null>(null);
+    const askLabel =
+        progress?.research_interest ||
+        askResult?.research_interest ||
+        query ||
+        "";
+    const probeRaw = (progress?.sense_query || "").trim();
+    const probeLive =
+        live &&
+        probeRaw &&
+        askLabel &&
+        !isSameAsk(probeRaw, askLabel) &&
+        probeRaw.length <= 64
+            ? probeRaw
+            : "";
+    const sense = askLabel;
+    const resultsSig = `${sense}|${results.length}|${results[0]?.id ?? ""}|${results[results.length - 1]?.id ?? ""}`;
+    useEffect(() => {
+        setWorkFilter(null);
+    }, [resultsSig]);
+    const visibleResults = workFilter
+        ? results.filter((h) => hitWorkTitle(h) === workFilter)
+        : results;
     const settledUnfollowed = askResult?.unfollowed || [];
     const lookingAt =
-        progress?.looking_at?.length
+        live && progress?.looking_at?.length
             ? progress.looking_at
-            : askResult?.looking_at || [];
+            : [];
     const trail =
         progress?.decision_trail?.length
             ? progress.decision_trail
@@ -1091,29 +1397,10 @@ export function ResearchLiveDesk({
     const showSoundBridges =
         !live && (relation === "orthogonal" || relation === "opposite") && results.length > 0 && Boolean(sense);
 
-    useEffect(() => {
-        let cancelled = false;
-        (async () => {
-            try {
-                const res = await fetchData("scriblerus/train/status", GET);
-                if (cancelled) return;
-                if (res?.active && res.round_id) {
-                    setSoundRound({
-                        round_id: res.round_id,
-                        sound_weights: res.sound_weights,
-                    });
-                } else {
-                    setSoundRound(null);
-                }
-            } catch {
-                if (!cancelled) setSoundRound(null);
-            }
-        })();
-        return () => {
-            cancelled = true;
-        };
-    }, [results.length, preview]);
-
+    
+    
+console.log("results!!!: ", results);
+        
     return (
         <div
             className={
@@ -1122,7 +1409,7 @@ export function ResearchLiveDesk({
                     : "research-live-desk flex flex-col h-full w-full min-h-0 overflow-y-auto"
             }
         >
-            <div className="px-3 pt-2.5 pb-2 border-b border-zinc-700/45 space-y-2">
+            <div className="px-3 pt-2.5 pb-2 border-b border-zinc-700/45 space-y-2 bg-[rgba(255,255,255,0.08)]">
                 {hopStack && hopStack.length > 1 && onHopSelect != null && hopIndex != null ? (
                     <HopTrail stack={hopStack} index={hopIndex} onSelect={onHopSelect} />
                 ) : null}
@@ -1132,7 +1419,8 @@ export function ResearchLiveDesk({
                     ) : null}
                     <div className="min-w-0 flex-1">
                         <p className="research-ui-label">
-                            {live ? `Search live desk · ${phaseLabel}` : "Matches under Search"}
+                            {/* {live ? `Search live desk · ${phaseLabel}` : "Matches under Search"} */}
+                            {live ? `Searching` : "Matches under Search"}
                         </p>
                         <p className="research-live-status" aria-live="polite">
                             {live
@@ -1142,7 +1430,7 @@ export function ResearchLiveDesk({
                                         {typeof progress?.approved_n === "number" && progress.approved_n > 0
                                             ? ` · ${progress.approved_n} matches`
                                             : ""}
-                                        {typeof progress?.pass_n === "number" && progress.pass_n > 0
+                                        {/* {typeof progress?.pass_n === "number" && progress.pass_n > 0
                                             ? ` · ${progress.pass_n} this pass`
                                             : ""}
                                         {typeof progress?.scoring_n === "number" && progress.scoring_n > 0
@@ -1153,7 +1441,7 @@ export function ResearchLiveDesk({
                                             : ""}
                                         {typeof progress?.loop === "number" && progress.loop > 0
                                             ? ` · widen ${progress.loop}`
-                                            : ""}
+                                            : ""} */}
                                         {progress?.retrieval?.floor != null
                                             ? ` · floor ${progress.retrieval.floor.toFixed(2)}`
                                             : ""}
@@ -1161,9 +1449,9 @@ export function ResearchLiveDesk({
                                         (progress?.retrieval?.held_n || 0) > 0
                                             ? ` · mean ${progress.retrieval.mean_sim.toFixed(2)}`
                                             : ""}
-                                        {progress?.retrieval?.on_target != null
+                                        {/* {progress?.retrieval?.on_target != null
                                             ? ` · on-target ${progress.retrieval.on_target.toFixed(2)}`
-                                            : ""}
+                                            : ""} */}
                                     </>
                                 )
                                 : (
@@ -1183,10 +1471,16 @@ export function ResearchLiveDesk({
                         </p>
                         {sense ? (
                             <p className="research-live-ask">
-                                Ask · <span className="italic">“{sense}”</span>
+                                Search Term · <span className="italic">“{sense}”</span>
+                                {probeLive ? (
+                                    <span className="research-live-probe">
+                                        {" "}
+                                        · probing “{probeLive}”
+                                    </span>
+                                ) : null}
                             </p>
                         ) : null}
-                        {(results.length > 0 || settledUnfollowed.length > 0) && onOpenFigures ? (
+                        {/* {(results.length > 0 || settledUnfollowed.length > 0) && onOpenFigures ? (
                             <div className="flex flex-wrap gap-2">
                                 <button
                                     type="button"
@@ -1196,10 +1490,10 @@ export function ResearchLiveDesk({
                                     Open figures →
                                 </button>
                             </div>
-                        ) : null}
-                        {motiveUseful ? (
+                        ) : null} */}
+                        {/* {motiveUseful ? (
                             <p className="research-live-motive">{progress?.motive}</p>
-                        ) : null}
+                        ) : null} */}
                         {live && progress?.scope ? (
                             <p className="research-live-scope">{progress.scope}</p>
                         ) : null}
@@ -1242,46 +1536,49 @@ export function ResearchLiveDesk({
                 ) : null}
 
                 {lookingAt.length > 0 ? (
-                    <div className="space-y-1">
-                        <p className="research-ui-label">Works with Matches so far</p>
-                        {lookingAt.map((w) => (
-                            <button
-                                key={w.title}
-                                type="button"
-                                onClick={() => onTuneAsk?.(w.title)}
-                                className="w-full flex items-center gap-2 text-left group ui"
-                                title={`${w.n} line${w.n === 1 ? "" : "s"} from this work · load into Ask`}
-                            >
-                                <span className="text-[11px] w-28 shrink-0 truncate opacity-80 group-hover:text-teal-200">
-                                    {w.title}
-                                </span>
-                                <span className="flex-1 h-1.5 rounded bg-zinc-800 overflow-hidden">
-                                    <span
-                                        className="block h-full bg-teal-600/70"
-                                        style={{ width: `${Math.max(8, (w.n / maxLook) * 100)}%` }}
-                                    />
-                                </span>
-                                <span className="text-[10px] opacity-50 w-4 text-right">{w.n}</span>
-                            </button>
-                        ))}
+                    <div className="match-works-strip" aria-label="Still scoring by work">
+                        <div className="match-works-strip-head">
+                            <span className="research-ui-label">
+                                Still scoring 
+                                {/* · · not Matches yet */}
+                            </span>
+                        </div>
+                        {/* <div className="match-works-bars" role="list">
+                            {lookingAt.map((w) => (
+                                <button
+                                    key={w.title}
+                                    type="button"
+                                    className="match-works-bar-row match-works-bar-row--scoring"
+                                    role="listitem"
+                                    title={`${w.n} line${w.n === 1 ? "" : "s"} still scoring · load into Ask`}
+                                    onClick={() => onTuneAsk?.(w.title)}
+                                >
+                                    <span className="match-works-bar-label" title={w.title}>
+                                        {w.title}
+                                    </span>
+                                    <span className="match-works-bar-track" aria-hidden>
+                                        <span
+                                            className="match-works-bar-fill"
+                                            style={{
+                                                width: `${Math.max(8, (w.n / maxLook) * 100)}%`,
+                                                background: "rgba(148, 163, 184, 0.55)",
+                                            }}
+                                        />
+                                    </span>
+                                    <span className="match-works-bar-n">{w.n}</span>
+                                </button>
+                            ))}
+                        </div> */}
                     </div>
                 ) : null}
 
-                {logLines.length > 0 || soundRound?.round_id ? (
+                {logLines.length > 0 ? (
                     <details className="research-pass-log">
                         <summary className="research-pass-log-summary">
                             Pass log
                             {logLines.length ? ` · ${logLines.length}` : ""}
                         </summary>
                         <ol className="space-y-0.5 max-h-24 overflow-y-auto mt-1 pl-0">
-                            {soundRound?.round_id ? (
-                                <li className="research-live-logline">
-                                    Sound blend active
-                                    {soundRound.sound_weights
-                                        ? ` · rhyme ${soundRound.sound_weights.rhyme} / partial ${soundRound.sound_weights.partial_phone} / meter ${soundRound.sound_weights.meter}`
-                                        : ""}
-                                </li>
-                            ) : null}
                             {logLines.map((entry) => (
                                 <li key={entry.key} className="research-live-logline">
                                     {entry.preview}
@@ -1304,34 +1601,87 @@ export function ResearchLiveDesk({
                     <p className="text-sm text-red-400">{askResult.error}</p>
                 ) : null}
                 {!live && askResult?.answer && results.length === 0 ? (
-                    <div className="rounded border border-teal-800/60 px-3 py-2">
+                    <div className="rounded border border-teal-800/60 px-3 py-2 space-y-2">
                         <p className="text-sm leading-relaxed whitespace-pre-wrap">{askResult.answer}</p>
+                        {(askResult.sense_forks?.length ?? 0) > 0 ? (
+                            <div className="sense-forks" aria-label="Period Sense forks">
+                                <p className="research-ui-label">Period Sense — choose one</p>
+                                <div className="sense-forks-chips">
+                                    {askResult.sense_forks!.map((fork) => (
+                                        <button
+                                            key={fork}
+                                            type="button"
+                                            className="sense-fork-chip"
+                                            title="Load into Ask — then Search"
+                                            onClick={() => onTuneAsk?.(fork)}
+                                        >
+                                            {fork}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        ) : null}
                     </div>
                 ) : null}
-                {showSoundBridges ? (
+                {!live &&
+                !askResult?.answer &&
+                results.length === 0 &&
+                (askResult?.sense_forks?.length ?? 0) > 0 ? (
+                    <div className="sense-forks px-1" aria-label="Period Sense forks">
+                        <p className="research-ui-label">Period Sense — choose one</p>
+                        <div className="sense-forks-chips">
+                            {askResult!.sense_forks!.map((fork) => (
+                                <button
+                                    key={fork}
+                                    type="button"
+                                    className="sense-fork-chip"
+                                    title="Load into Ask — then Search"
+                                    onClick={() => onTuneAsk?.(fork)}
+                                >
+                                    {fork}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                ) : null}                {showSoundBridges ? (
                     <SoundSenseBridgePanel
                         ask={sense}
                         relation={relation}
-                        hits={results}
+                        hits={visibleResults}
                         onTuneAsk={onTuneAsk}
                     />
                 ) : null}
                 {results.length > 0 ? (
                     <>
                         <div className="space-y-1.5">
-                            <p className="research-ui-label">
-                                {live ? "Matches so far" : "Matches"}
-                                {` · ${results.length}`}
-                                {" · closest meaning first"}
+                            <p className="research-ui-label match-works-filter-line">
+                                <span>
+                                    {live ? "Matches so far" : "Matches"}
+                                    {` · ${visibleResults.length}`}
+                                    {workFilter ? ` of ${results.length}` : ""}
+                                    {" · closest meaning first"}
+                                </span>
+                                {workFilter ? (
+                                    <button
+                                        type="button"
+                                        className="match-works-clear-filter"
+                                        onClick={() => setWorkFilter(null)}
+                                        title="Show Matches from every work again"
+                                    >
+                                        All works
+                                    </button>
+                                ) : null}
                             </p>
                             <MatchWorksStrip
                                 hits={results}
-                                onTuneAsk={onTuneAsk}
+                                asides={settledUnfollowed}
+                                activeWork={workFilter}
+                                onFilterWork={setWorkFilter}
                             />
-                            {!live && results.length > 0 ? (
+                            {!live && visibleResults.length > 0 ? (
                                 <div className="research-inline-nearness">
                                     <HeldAskCharts
-                                        hits={results}
+                                        hits={visibleResults}
                                         unfollowed={settledUnfollowed}
                                         query={sense}
                                         compact
@@ -1340,7 +1690,7 @@ export function ResearchLiveDesk({
                                         <div style={{ marginTop: "0.55rem" }}>
                                             <PathsAsideCharts
                                                 unfollowed={settledUnfollowed}
-                                                held={results}
+                                                held={visibleResults}
                                                 trail={trail}
                                                 triedQueries={triedAlt}
                                                 query={sense}
@@ -1352,7 +1702,7 @@ export function ResearchLiveDesk({
                                 </div>
                             ) : null}
                         </div>
-                        {results.map((hit, idx) => {
+                        {visibleResults.map((hit) => {
                             const key = `${hit.table ?? "hit"}-${hit.id}`;
                             return (
                                 <HitCard

@@ -21,7 +21,7 @@ type FigureDef = {
     needsAside?: boolean;
 };
 
-/** Research desk figures — live Ask + preference store. Chicago priors → Calibrate Sound. */
+/** Research desk figures — live Ask + preference store. */
 const FIGURES: FigureDef[] = [
     {
         id: "held",
@@ -271,11 +271,7 @@ export default function ResearchFiguresDialog({
                         </div>
                     </div>
 
-                    <footer className="research-figures-popup-foot">
-                        <p className="research-figures-more" style={{ margin: 0, opacity: 0.65 }}>
-                            Couplet / Sound@k priors → Calibrate Sound
-                        </p>
-                    </footer>
+                    <footer className="research-figures-popup-foot" />
                 </div>
             ) : (
                 <div

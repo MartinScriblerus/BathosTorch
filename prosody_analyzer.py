@@ -15,11 +15,14 @@ import numpy as np
 dic = pyphen.Pyphen(lang='en_US')
 
 
-# Default Sound blend when no training round is active (rhyme / partial / meter).
+# Default mix when no training round is active.
+# Old 3-key rounds (no internal_rhyme key) keep internal at 0 so they do not
+# silently pick up this default.
 DEFAULT_SOUND_WEIGHTS: Dict[str, float] = {
-    "rhyme": 55.0,
-    "partial_phone": 25.0,
-    "meter": 20.0,
+    "rhyme": 40.0,
+    "internal_rhyme": 25.0,
+    "partial_phone": 20.0,
+    "meter": 15.0,
 }
 
 
@@ -27,17 +30,27 @@ def normalize_sound_weights(
     weights: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, float]:
     """
-    Turn {rhyme, partial_phone, meter} (ints or floats, any scale) into
-    fractions that sum to 1.0. Missing keys fall back to defaults.
+    Turn weight ints/floats into fractions that sum to 1.0.
+
+    If the incoming map has no internal_rhyme key, that slot stays 0
+    (saved 3-number rounds keep their old mix).
     """
-    src = weights or {}
-    raw = {
-        "rhyme": float(src.get("rhyme", DEFAULT_SOUND_WEIGHTS["rhyme"])),
-        "partial_phone": float(
-            src.get("partial_phone", DEFAULT_SOUND_WEIGHTS["partial_phone"])
-        ),
-        "meter": float(src.get("meter", DEFAULT_SOUND_WEIGHTS["meter"])),
-    }
+    if not weights:
+        raw = {k: float(v) for k, v in DEFAULT_SOUND_WEIGHTS.items()}
+    else:
+        src = weights
+        raw = {
+            "rhyme": float(src.get("rhyme", DEFAULT_SOUND_WEIGHTS["rhyme"])),
+            "internal_rhyme": float(
+                src.get("internal_rhyme", 0.0)
+                if "internal_rhyme" not in src
+                else src.get("internal_rhyme")
+            ),
+            "partial_phone": float(
+                src.get("partial_phone", DEFAULT_SOUND_WEIGHTS["partial_phone"])
+            ),
+            "meter": float(src.get("meter", DEFAULT_SOUND_WEIGHTS["meter"])),
+        }
     for k, v in list(raw.items()):
         if v < 0 or v != v:  # NaN
             raw[k] = DEFAULT_SOUND_WEIGHTS[k]
@@ -45,17 +58,32 @@ def normalize_sound_weights(
     return {k: v / total for k, v in raw.items()}
 
 
+def _score_sound_ranker(parts: Mapping[str, Any], ranker: Mapping[str, Any]) -> float:
+    """Linear Sound ranker (CMU features). Not MiniLM."""
+    keys = ranker.get("feature_keys") or []
+    weights = ranker.get("weights") or {}
+    acc = float(ranker.get("bias") or 0.0)
+    if not keys:
+        keys = list(weights)
+    for k in keys:
+        acc += float(weights.get(k) or 0.0) * float(parts.get(k) or 0.0)
+    clipped = max(-20.0, min(20.0, acc))
+    return float(1.0 / (1.0 + np.exp(-clipped)))
+
+
 def _blend_with_weights(
     *,
     rhyme: float,
     partial: float,
     meter: float,
+    internal: float = 0.0,
     weights: Optional[Mapping[str, Any]] = None,
 ) -> float:
-    """Weighted sum of the three Sound feature families from a training round."""
+    """Weighted sum of end-rhyme / internal-rhyme / shared-phone / unique-rhythm."""
     w = normalize_sound_weights(weights)
     score = (
         w["rhyme"] * float(rhyme)
+        + w.get("internal_rhyme", 0.0) * float(internal)
         + w["partial_phone"] * float(partial)
         + w["meter"] * float(meter)
     )
@@ -440,6 +468,7 @@ def analyze_prosody(text: str, include_phoneme_sequence: bool = True) -> Dict:
 
     vector = create_prosody_vector(text, include_phoneme_sequence)
     return {
+        'text': text,
         'syllable_count': sum(count_syllables(w) for w in words),
         'stress_pattern': stress_pattern,
         'stress_notation': '/'.join(map(str, stress_pattern)),
@@ -447,6 +476,7 @@ def analyze_prosody(text: str, include_phoneme_sequence: bool = True) -> Dict:
         'alliteration_score': detect_alliteration(text),
         'final_phoneme': get_final_phoneme(text),
         'rhyme_part': get_rhyme_phones(words[-1]) if words else None,
+        'word_rhyme_parts': _content_rhyme_parts(text),
         'vowel_pattern': compute_vowel_pattern(text).tolist(),
         'onset_phones': content_onset_phones(text),
         'phone_bag': phone_bag(text),
@@ -536,6 +566,115 @@ def _seq_similarity(a: List, b: List) -> float:
     return 0.55 * align + 0.45 * length
 
 
+def _content_rhyme_parts(text: str) -> List[str]:
+    """Rhyme phones of content words, in order. Empty strings dropped."""
+    out: List[str] = []
+    for word in re.findall(r"\b\w+\b", (text or "").lower()):
+        if word in _FUNCTION_WORDS or len(word) <= 1:
+            continue
+        part = get_rhyme_phones(word)
+        if part:
+            out.append(part)
+    return out
+
+
+def internal_rhyme_score(text_a: str, text_b: str) -> float:
+    """
+    Mid-line chime between two lines. Last-word vs last-word is end rhyme
+    and does not count here.
+    """
+    a = _content_rhyme_parts(text_a)
+    b = _content_rhyme_parts(text_b)
+    if len(a) < 2 and len(b) < 2:
+        return 0.0
+    a_mid, b_mid = a[:-1], b[:-1]
+    a_all, b_all = set(a), set(b)
+    a_mid_set, b_mid_set = set(a_mid), set(b_mid)
+    # A mid-word matching anything in the other line (including its end).
+    cross = (a_mid_set & b_all) | (b_mid_set & a_all)
+    if not cross and not (a_mid_set & b_mid_set):
+        # Shared within-line internals (same class twice in each line).
+        def _doubled(parts: List[str]) -> set:
+            seen: set = set()
+            twice: set = set()
+            for p in parts:
+                if p in seen:
+                    twice.add(p)
+                seen.add(p)
+            return twice
+
+        shared_within = _doubled(a) & _doubled(b)
+        return 0.85 if shared_within else 0.0
+    denom = max(1, min(len(a_mid) or 1, len(b_mid) or 1))
+    mid_mid = a_mid_set & b_mid_set
+    hits = len(cross) + 0.5 * len(mid_mid - cross)
+    return float(min(1.0, hits / denom))
+
+
+def _substitution_map(feet: Optional[List]) -> Dict[int, str]:
+    out: Dict[int, str] = {}
+    if not feet:
+        return out
+    for f in feet:
+        if not isinstance(f, Mapping):
+            continue
+        if f.get("removed") or not f.get("substitution"):
+            continue
+        try:
+            pos = int(f.get("position") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pos <= 0:
+            continue
+        out[pos] = str(f.get("foot_type") or "")
+    return out
+
+
+def unique_rhythm_score(
+    q_stress: List,
+    c_stress: List,
+    query_feet: Optional[List] = None,
+    candidate_feet: Optional[List] = None,
+    query_text: Optional[str] = None,
+    candidate_text: Optional[str] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+) -> float:
+    """
+    Shared *unusual* beat. Two default iambic lines score 0.
+    A spondee you marked is a spondee. Desk feet win when present.
+    A CMU spondee is predicted only if the desk marks spondees at that place;
+    otherwise the meter template (your balancing) wins.
+    """
+    q_subs = _substitution_map(query_feet)
+    c_subs = _substitution_map(candidate_feet)
+    if not q_subs and query_text:
+        try:
+            from training.scansion import predicted_substitution_map
+
+            q_subs = predicted_substitution_map(
+                query_text, scansion_prior=scansion_prior
+            )
+        except Exception:
+            q_subs = {}
+    if not c_subs and candidate_text:
+        try:
+            from training.scansion import predicted_substitution_map
+
+            c_subs = predicted_substitution_map(
+                candidate_text, scansion_prior=scansion_prior
+            )
+        except Exception:
+            c_subs = {}
+    if not q_subs or not c_subs:
+        return 0.0
+    union = set(q_subs) | set(c_subs)
+    if not union:
+        return 0.0
+    exact = sum(1 for p, t in q_subs.items() if c_subs.get(p) == t)
+    same_pos = len(set(q_subs) & set(c_subs))
+    return float(min(1.0, 0.65 * (exact / len(union)) + 0.35 * (same_pos / len(union))))
+
+
 def _cosine_lists(a: List[float], b: List[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
@@ -599,20 +738,17 @@ def phonetic_similarity(
     poetic: bool = False,
     sound_weights: Optional[Mapping[str, Any]] = None,
     rhyme_prior: Optional[Mapping[str, Any]] = None,
-) -> float:
+    query_feet: Optional[List] = None,
+    candidate_feet: Optional[List] = None,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+    return_parts: bool = False,
+) -> Any:
     """
     Composite sound similarity in [0, 1].
 
-    Prefers distinctive phoneme structure (weighted bags + bigrams), onset
-    cascades, rhyme, and real stress-length agreement — not shared the/and/man
-    inventory that made every Pope line score ~0.6.
-
-    When `sound_weights` is set (active training round), the three feature
-    families rhyme / partial_phone / meter are blended by those weights.
-
-    When `rhyme_prior` is set (Chicago expected-rhyme table), matching rhyme
-    classes are scaled by rarity: common “expected” chimes count less than
-    rare / anomalous rhyme locks (EoC-aware).
+    Four families when weights are set: end-rhyme, internal-rhyme,
+    shared phones (assonance/consonance), unique rhythm (not “both iambic”).
     """
     cand_stress = _parse_stress_notation(candidate_stress_notation)
     if not cand_stress:
@@ -623,6 +759,20 @@ def phonetic_similarity(
 
     c_vowels = compute_vowel_pattern(candidate_text).tolist()
     vowel_score = _cosine_lists(query.get('vowel_pattern') or [0.0] * 10, c_vowels)
+    stressed_vowel = 0.0
+    q_text_early = str(query.get("text") or "")
+    if q_text_early and candidate_text:
+        try:
+            from training.scansion import stressed_vowel_overlap, consonant_overlap
+
+            stressed_vowel = float(stressed_vowel_overlap(q_text_early, candidate_text))
+            vowel_score = 0.55 * vowel_score + 0.45 * stressed_vowel
+            cons_overlap = float(consonant_overlap(q_text_early, candidate_text))
+        except Exception:
+            stressed_vowel = 0.0
+            cons_overlap = 0.0
+    else:
+        cons_overlap = 0.0
 
     q_onsets = query.get('onset_phones') or []
     c_onsets = content_onset_phones(candidate_text)
@@ -711,23 +861,20 @@ def phonetic_similarity(
             best_repeat = max(best_repeat, min(echoes / denom, 1.0))
         repeat_score = best_repeat
 
-    q_syl = query.get('syllable_count') or 0
-    c_syl = candidate_syllables if candidate_syllables is not None else sum(
-        count_syllables(w) for w in re.findall(r'\b\w+\b', candidate_text)
+    q_text = str(query.get("text") or "")
+    internal_score = internal_rhyme_score(q_text, candidate_text) if q_text else 0.0
+
+    # Unusual shared beat only. Same default iambs score 0.
+    meter_family = unique_rhythm_score(
+        q_stress or [],
+        cand_stress or [],
+        query_feet=query_feet if query_feet is not None else query.get("feet"),
+        candidate_feet=candidate_feet,
+        query_text=str(query.get("text") or ""),
+        candidate_text=candidate_text,
+        scansion_prior=scansion_prior,
     )
-    if q_syl and c_syl:
-        syl_score = max(0.0, 1.0 - abs(q_syl - c_syl) / max(q_syl, c_syl))
-        if abs(q_syl - c_syl) > 3:
-            syl_score *= 0.5
-    else:
-        syl_score = 0.5
 
-    meter_score = 1.0 if (
-        candidate_meter and query.get('meter') and candidate_meter == query.get('meter')
-        and query.get('meter') != 'irregular'
-    ) else (0.5 if candidate_meter and candidate_meter == query.get('meter') else 0.0)
-
-    # Three families the training round can rebalance (rhyme / partial / meter).
     rhyme_family = float(rhyme_score)
     rhyme_rarity = 1.0
     if rhyme_score >= 1.0 and q_rhyme:
@@ -735,8 +882,6 @@ def phonetic_similarity(
         rarity_map = prior.get("class_rarity") or {}
         if rarity_map:
             rhyme_rarity = float(rarity_map.get(q_rhyme, 0.75))
-            # Expected couplet chime: still a hit, but softer than a marked rhyme.
-            # Rare/anomalous: fuller credit (Pope mocks empty expected rhymes in EoC).
             rhyme_family = float(rhyme_score) * (0.52 + 0.48 * rhyme_rarity)
     partial_family = float(
         0.32 * bigram_score
@@ -746,13 +891,33 @@ def phonetic_similarity(
         + 0.08 * vowel_score
         + 0.06 * repeat_score
     )
-    meter_family = float(
-        0.55 * stress_score + 0.30 * syl_score + 0.15 * meter_score
-    )
+    inline_sound = float((internal_score + stressed_vowel + cons_overlap) / 3.0)
+    parts = {
+        "end_rhyme": float(rhyme_score),
+        "internal_rhyme": float(internal_score),
+        "assonance": float(stressed_vowel),
+        "consonance": float(cons_overlap),
+        "phone_bigram": float(bigram_score),
+        "onset": float(onset_score),
+        "phone_bag": float(phone_score),
+        "vowel": float(vowel_score),
+        "stressed_vowel": float(stressed_vowel),
+        "repeat": float(repeat_score),
+        "rare_coverage": float(coverage),
+        "unique_rhythm": float(meter_family),
+        "rhyme_family": float(rhyme_family),
+        "partial_family": float(partial_family),
+        "inline_sound": inline_sound,
+    }
+    if return_parts:
+        return parts
+    if sound_ranker is not None:
+        return _score_sound_ranker(parts, sound_ranker)
 
     if cascade_mode:
         score = _blend_with_weights(
             rhyme=rhyme_family,
+            internal=inline_sound,
             partial=float(
                 0.40 * onset_score
                 + 0.30 * repeat_score
@@ -767,28 +932,29 @@ def phonetic_similarity(
         elif not cascade_hit:
             score *= 0.45
     elif poetic:
-        # Explore-from-line: prefer the proven phone-shape formula. Only the
-        # Train smoke-test path passes sound_weights to rebalance families.
         if sound_weights is not None:
             score = _blend_with_weights(
                 rhyme=rhyme_family,
+                internal=inline_sound,
                 partial=partial_family,
-                meter=float(0.70 * stress_score + 0.30 * vowel_score),
+                meter=meter_family,
                 weights=sound_weights,
             )
         else:
             score = (
-                0.30 * bigram_score
-                + 0.18 * coverage
-                + 0.16 * onset_score
+                0.22 * bigram_score
+                + 0.12 * coverage
+                + 0.12 * onset_score
                 + 0.16 * rhyme_score
-                + 0.10 * phone_score
+                + 0.16 * inline_sound
+                + 0.08 * phone_score
                 + 0.06 * vowel_score
-                + 0.04 * stress_score
+                + 0.08 * meter_family
             )
     else:
         score = _blend_with_weights(
             rhyme=rhyme_family,
+            internal=internal_score,
             partial=partial_family,
             meter=meter_family,
             weights=sound_weights,
@@ -800,10 +966,16 @@ def phonetic_similarity(
         if not cascade_hit and repeat_score < 0.5:
             score *= 0.5
     elif poetic:
-        distinctive = max(rhyme_score, bigram_score, onset_score, coverage if rare_q else 0.0)
+        distinctive = max(
+            rhyme_score,
+            internal_score,
+            bigram_score,
+            onset_score,
+            coverage if rare_q else 0.0,
+        )
         if distinctive < 0.22:
             score *= 0.35
-        if bigram_score < 0.10 and rhyme_score < 1.0:
+        if bigram_score < 0.10 and rhyme_score < 1.0 and internal_score < 0.45:
             score *= 0.55
     else:
         if bigram_score < 0.12:
@@ -978,6 +1150,7 @@ def windowed_phonetic_match(
     poetic: bool = False,
     sound_weights: Optional[Mapping[str, Any]] = None,
     rhyme_prior: Optional[Mapping[str, Any]] = None,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
 ) -> tuple[float, str]:
     """
     Score the whole candidate. Windowing is only for name-in-paragraph
@@ -993,6 +1166,7 @@ def windowed_phonetic_match(
         poetic=poetic,
         sound_weights=sound_weights,
         rhyme_prior=rhyme_prior,
+        sound_ranker=sound_ranker,
     )
     if not allow_windows:
         return float(whole), text
@@ -1014,6 +1188,7 @@ def windowed_phonetic_match(
             poetic=poetic,
             sound_weights=sound_weights,
             rhyme_prior=rhyme_prior,
+            sound_ranker=sound_ranker,
         )
         if score > best:
             best = score

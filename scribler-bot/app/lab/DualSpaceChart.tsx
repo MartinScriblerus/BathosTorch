@@ -10,8 +10,8 @@ import { POPE_AA_SAMPLES } from "./data";
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const rhyme = "#d4af6e";
-const other = "#3d9b8f";
+const rhyme = "#233b74";
+const other = "#1EB0B9";
 const mute = "rgba(232,236,244,0.55)";
 
 type LivePt = {

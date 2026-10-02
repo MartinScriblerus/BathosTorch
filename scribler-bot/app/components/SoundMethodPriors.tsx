@@ -53,7 +53,7 @@ const PANELS: {
 ];
 
 export default function SoundMethodPriors() {
-    const [open, setOpen] = useState(true);
+    const [open, setOpen] = useState(false);
     const [active, setActive] = useState<PanelId>("couplet");
     const panel = PANELS.find((p) => p.id === active) || PANELS[0];
 

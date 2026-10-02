@@ -128,6 +128,7 @@ export type AskProgressEvent = {
     note?: string;
     tried_queries?: string[];
     looking_at?: { title: string; n: number }[];
+    aside_works?: { title: string; n: number }[];
     glances?: {
         text: string;
         work?: string;

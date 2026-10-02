@@ -85,6 +85,8 @@ export type SearchProgress = {
     loop?: number;
     tried_queries?: string[];
     looking_at?: SearchWorkCount[];
+    /** Mid-search / final: works among Not followed (not Matches). */
+    aside_works?: SearchWorkCount[];
     glances?: SearchGlance[];
     /** Mid-search pool edges — not yet Not-Followed. */
     scoring?: SearchGlance[];
@@ -140,7 +142,13 @@ export type SearchHitVariant = {
     full_text?: string;
     match_text?: string;
     similarity: number;
+    rank?: number;
+    sound_score?: number;
+    phonetic?: number;
+    lexical?: number;
+    name_echo?: number;
     channel?: "sense" | "sound";
+    role?: string;
     context?: string;
     work_title?: string;
     speaker?: string;
@@ -156,6 +164,14 @@ export type SearchHit = {
     full_text?: string;
     match_text?: string;
     similarity: number;
+    /** 1-based rank when channel is sound (strict score order). */
+    rank?: number;
+    /** Same as similarity for sound hits — explicit prosody score. */
+    sound_score?: number;
+    /** Phonetic component (rhyme / meter / stress blend). */
+    phonetic?: number;
+    lexical?: number;
+    name_echo?: number;
     syllable_count?: number;
     meter?: string;
     channel?: "sense" | "sound";
@@ -170,6 +186,15 @@ export type SearchHit = {
     /** Play cue when the held span is a speech unit. */
     speaker?: string;
     display_unit?: HitDisplayUnit;
+    /** Sound vs Ask (prosody). Does not replace Sense similarity. */
+    sound_to_ask?: number;
+    /** echo_fit | sense_only | echo_contrary | bridge_out | muted_sound */
+    sound_role?: string;
+    /** Plain-English hop label on Ask hits (not only after Explore sound). */
+    sound_label?: string;
+    /** Reading unit Sound bound: line | couplet | triplet */
+    sound_bind?: "line" | "couplet" | "triplet";
+    sound_bind_n?: number;
 };
 
 /** One step on the Research hop stack (Ask → Sound → Sense bridge). */
@@ -271,10 +296,15 @@ export type AskResult = {
     research_interest?: string;
     /** Ask axis used for this run — drives Sound-bridge panel. */
     relation?: "similar" | "opposite" | "orthogonal";
+    /** Period Sense candidates when the Ask has no archive claim — reader chooses. */
+    sense_forks?: string[];
+    qualitative?: string;
     decision_trail?: SearchDecision[];
     tried_queries?: string[];
-    /** Works that showed up in asides / last pass — kept after Search settles. */
+    /** Works in the current pass / held Matches (not Not followed). */
     looking_at?: SearchWorkCount[];
+    /** Works among Not followed asides — separate from Matches. */
+    aside_works?: SearchWorkCount[];
     sense_query?: string;
     stats?: {
         count?: number;
