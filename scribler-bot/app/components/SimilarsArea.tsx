@@ -226,9 +226,17 @@ function highlightHitText(hit: SearchHit | SearchHitVariant): ReactNode {
 }
 
 function hitMeta(hit: SearchHit | SearchHitVariant): string {
+    const fine =
+        ("work_title" in hit && typeof hit.work_title === "string" && hit.work_title.trim()) ||
+        "";
     const title =
-        ("work_title" in hit && hit.work_title) ||
-        workTitle(hit.source, hit.category);
+        fine ||
+        workTitle(hit.source, hit.category) ||
+        lumpTitleForHit({
+            source: hit.source,
+            work_title: fine || undefined,
+        }) ||
+        "Untitled";
     const sim = typeof hit.similarity === "number" ? hit.similarity : null;
     const isSound =
         ("channel" in hit && hit.channel === "sound") ||
@@ -819,19 +827,22 @@ function HitCard({
 const PHASES = [
     "intent",
     "search",
+    "search_plays",
+    "search_short",
+    "search_prose",
     "language",
     "topic",
     "echo",
     "reassess",
-    "widen",
-    "bear_down",
     "brief",
-    "guide",
 ] as const;
 
 const PHASE_LABELS: Record<string, string> = {
     intent: "Read your Ask",
-    search: "Scan the library (Sense)",
+    search: "Scan verse",
+    search_plays: "Scan plays",
+    search_short: "Scan short prose",
+    search_prose: "Scan prose",
     language: "Check the wording",
     topic: "Sign the lines",
     echo: "Listen for echoes",
@@ -840,6 +851,18 @@ const PHASE_LABELS: Record<string, string> = {
     bear_down: "Zoom in",
     brief: "Set the list",
     guide: "Ready for you",
+};
+
+/** Alias late / loop phases onto the strip without collapsing the Sense scan. */
+const PHASE_STRIP_ALIAS: Record<string, (typeof PHASES)[number]> = {
+    search_wide: "search",
+    search_hit: "search",
+    widen: "reassess",
+    bear_down: "reassess",
+    guide: "brief",
+    done: "brief",
+    need_focus: "brief",
+    narrow: "brief",
 };
 
 /** Stable pastel per work title — same color on Matches chip + pie slice. */
@@ -990,9 +1013,14 @@ function MatchWorksStrip({
 }
 
 function phaseIndex(phase?: string): number {
-    const p = (phase || "").replace(/^search_.*/, "search");
-    const i = PHASES.indexOf(p as (typeof PHASES)[number]);
-    return i < 0 ? 0 : i;
+    const raw = (phase || "").trim();
+    const mapped =
+        PHASE_STRIP_ALIAS[raw] ||
+        (PHASES.includes(raw as (typeof PHASES)[number])
+            ? (raw as (typeof PHASES)[number])
+            : null);
+    if (!mapped) return 0;
+    return PHASES.indexOf(mapped);
 }
 
 function foldAsk(s: string): string {
@@ -1228,14 +1256,16 @@ export function NotFollowedFeed({
     };
 
     return (
-        <div
-            className={
-                mode === "scoring" || mode === "sound"
-                    ? "not-followed-feed not-followed-feed--scoring"
-                    : "not-followed-feed"
-            }
-        >
-            {mode !== "scoring" && <>
+        <>
+        {unique.length > 0 &&        
+            <div
+                className={
+                    mode === "scoring" || mode === "sound"
+                        ? "not-followed-feed not-followed-feed--scoring"
+                        : "not-followed-feed"
+                }
+            >
+                <>
                 <div className="not-followed-feed-head">
                     <p className="not-followed-feed-title">
                         {title}
@@ -1244,6 +1274,8 @@ export function NotFollowedFeed({
                     </p>
                     {/* <p className="not-followed-feed-hint">{hint}</p> */}
                 </div>
+
+                
                 {rows.length ? (
                     <ul className="not-followed-feed-list">
                         {rows.map((g) => (
@@ -1278,8 +1310,10 @@ export function NotFollowedFeed({
                             : "Nothing left aside for this Ask."}
                     </p>
                 )}
-            </>}
-        </div>
+                </> : <></>
+            </div>
+        }
+        </>
     );
 }
 
@@ -1391,16 +1425,16 @@ export function ResearchLiveDesk({
         !isSameAsk(progress.motive, sense) &&
         foldAsk(progress.motive).indexOf(foldAsk(sense)) < 0;
     const maxLook = Math.max(1, ...lookingAt.map((w) => w.n));
-    const phaseKey = (progress?.phase || "").replace(/^search_.*/, "search");
+    const phaseKey = (() => {
+        const raw = (progress?.phase || "").trim();
+        return PHASE_STRIP_ALIAS[raw] || raw;
+    })();
     const phaseLabel = PHASE_LABELS[phaseKey] || progress?.phase || "Working";
     const relation = askResult?.relation || "similar";
     const showSoundBridges =
         !live && (relation === "orthogonal" || relation === "opposite") && results.length > 0 && Boolean(sense);
+    const stripPhase = phaseIndex(progress?.phase);
 
-    
-    
-console.log("results!!!: ", results);
-        
     return (
         <div
             className={
@@ -1503,8 +1537,7 @@ console.log("results!!!: ", results);
                 {live ? (
                     <div className="flex gap-0.5" aria-hidden>
                         {PHASES.map((p, i) => {
-                            const cur = phaseIndex(progress?.phase);
-                            const on = i <= cur;
+                            const on = i <= stripPhase;
                             return (
                                 <div
                                     key={p}

@@ -177,6 +177,9 @@ const CONTOUR_EMPTY = {
   after: "level",
   peak_word: null,
   peak_text: null,
+  carries: false,
+  punctuated: false,
+  chime_aligned: false,
 };
 
 function normalizeContour(line: any) {
@@ -205,6 +208,9 @@ function normalizeContour(line: any) {
     after: raw.after || "level",
     peak_word: type === "arch" ? peak_word : null,
     peak_text: type === "arch" ? peak_text : null,
+    carries: Boolean(raw.carries),
+    punctuated: Boolean(raw.punctuated),
+    chime_aligned: Boolean(raw.chime_aligned),
   };
 }
 
@@ -220,6 +226,87 @@ function peakWordLabel(line: any, contour: any) {
   const word = line?.words?.[contour.peak_word];
   const raw = word?.raw || contour.peak_text || "";
   return String(raw).replace(/[^\w''-]+/g, "") || raw || "that word";
+}
+
+function lastWordIndexOf(line: any) {
+  const n = Array.isArray(line?.words) ? line.words.length : 0;
+  return n ? n - 1 : null;
+}
+
+function lastFlatIndexOf(line: any) {
+  let n = 0;
+  for (const w of line?.words || []) n += (w.syllables || []).length;
+  return n ? n - 1 : null;
+}
+
+function hasLastWordEndRhyme(line: any, links: any[]) {
+  const lastFlat = lastFlatIndexOf(line);
+  if (lastFlat == null) return false;
+  return (links || []).some((l: any) => {
+    const t = String(l.type || "").toLowerCase();
+    if (!END_RHYME_FAMILY.has(t)) return false;
+    return (l.spans || []).some(
+      (s: any) => s.line_id === line.id && (s.position == null || s.position === lastFlat),
+    );
+  });
+}
+
+function contourIsMarked(c: any) {
+  if (!c) return false;
+  if (c.punctuated || c.carries) return true;
+  if (c.type === "arch") return true;
+  if (c.type === "split") {
+    return (c.before && c.before !== "level") || (c.after && c.after !== "level");
+  }
+  return c.value === "rising" || c.value === "falling";
+}
+
+function contourChipLabel(line: any, c: any) {
+  const extra = [
+    c.carries ? "→" : "",
+    c.punctuated ? "!" : "",
+  ].filter(Boolean).join("");
+  let core = "";
+  if (c.type === "arch") {
+    const name = peakWordLabel(line, c);
+    core = name ? `∧ ${name}` : "∧ arch";
+  } else if (c.type === "split") {
+    const bits = [];
+    if (c.before && c.before !== "level") bits.push(contourLabel(c.before));
+    if (c.after && c.after !== "level") bits.push(contourLabel(c.after));
+    core = bits.length ? bits.join(" / ") : "split";
+  } else {
+    core = contourLabel(c.value);
+  }
+  return extra ? `${core} ${extra}` : core;
+}
+
+function contourChimeAligned(line: any, c: any, links: any[]) {
+  const lastWi = lastWordIndexOf(line);
+  if (c.type === "arch" && lastWi != null && c.peak_word === lastWi) return true;
+  if (c.type === "whole" && c.value === "rising" && hasLastWordEndRhyme(line, links)) return true;
+  return false;
+}
+
+function contourStompNote(line: any, c: any, links: any[]) {
+  const lastWi = lastWordIndexOf(line);
+  const chimed = hasLastWordEndRhyme(line, links);
+  if (c.type === "arch" && lastWi != null && c.peak_word === lastWi) {
+    return chimed
+      ? "Peak is the last word — that is the couplet chime. Click an earlier word if the crest is inside the line."
+      : "Peak is the last word. If that close is just the rhyme, leave level or arch a mid-line word.";
+  }
+  if (c.type === "whole" && c.value === "rising" && chimed) {
+    return "Rising on a chiming line is usually the couplet echo. Leave level unless the close is louder than the rhyme, or arch a mid-line word.";
+  }
+  return "";
+}
+
+function lineHasBang(line: any) {
+  const t = [line?.text, ...(line?.words || []).map((w: any) => w.raw)]
+    .filter(Boolean)
+    .join(" ");
+  return /!/.test(String(t));
 }
 
 // suggested (not exhaustive) figurative-language techniques, offered via a datalist
@@ -711,13 +798,15 @@ export default function ScansionDesk() {
   function cycleLineContour(lineId:any) {
     updateLine(lineId, (line:any) => {
       const c = normalizeContour(line);
+      const kept = { carries: Boolean(c.carries), punctuated: Boolean(c.punctuated) };
       if (c.type === "arch") {
-        line.contour = { ...CONTOUR_EMPTY };
+        line.contour = { ...CONTOUR_EMPTY, ...kept };
         return;
       }
       const i = LINE_CONTOUR_CYCLE.indexOf(c.value);
       line.contour = {
         ...CONTOUR_EMPTY,
+        ...kept,
         type: "whole",
         value: LINE_CONTOUR_CYCLE[(i + 1) % LINE_CONTOUR_CYCLE.length],
       };
@@ -729,12 +818,14 @@ export default function ScansionDesk() {
       const word = line.words[wordIndex];
       if (!word) return;
       const c = normalizeContour(line);
+      const kept = { carries: Boolean(c.carries), punctuated: Boolean(c.punctuated) };
       if (c.type === "arch" && c.peak_word === wordIndex) {
-        line.contour = { ...CONTOUR_EMPTY };
+        line.contour = { ...CONTOUR_EMPTY, ...kept };
         return;
       }
       line.contour = {
         ...CONTOUR_EMPTY,
+        ...kept,
         type: "arch",
         value: "arch",
         peak_word: wordIndex,
@@ -743,16 +834,25 @@ export default function ScansionDesk() {
     });
   }
 
+  function toggleContourFlag(lineId:any, key:"carries"|"punctuated") {
+    updateLine(lineId, (line:any) => {
+      const c = normalizeContour(line);
+      line.contour = { ...c, [key]: !c[key] };
+    });
+  }
+
   function toggleContourCutoff(lineId:any, gapAfterIndex:any) {
     updateLine(lineId, (line:any) => {
       const caesura = (line.caesura || []).find((c:any) => c.after === gapAfterIndex);
       if (!caesura) return;
       const c = normalizeContour(line);
+      const kept = { carries: Boolean(c.carries), punctuated: Boolean(c.punctuated) };
       if (c.type === "split" && c.cutoff === gapAfterIndex) {
-        line.contour = { ...CONTOUR_EMPTY, value: c.value === "arch" ? "level" : c.value || "level" };
+        line.contour = { ...CONTOUR_EMPTY, ...kept, value: c.value === "arch" ? "level" : c.value || "level" };
       } else {
         line.contour = {
           ...CONTOUR_EMPTY,
+          ...kept,
           type: "split",
           value: "level",
           cutoff: gapAfterIndex,
@@ -1142,7 +1242,10 @@ export default function ScansionDesk() {
           syllables: w.syllables.map((s: any) => s.text),
           ...(w.syllableEdited ? { edited: true } : {}),
         })),
-        contour: normalizeContour(line),
+        contour: (() => {
+          const c = normalizeContour(line);
+          return { ...c, chime_aligned: contourChimeAligned(line, c, links) };
+        })(),
         meter: METER_FULL_NAME[dominantMeter],
         meter_length: METER_LENGTH_MAP[footCount] || "irregular",
         feet,
@@ -1488,11 +1591,25 @@ export default function ScansionDesk() {
     });
     return set;
   }, [links]);
+  const intensityTally = useMemo(() => {
+    let rising = 0;
+    let falling = 0;
+    let arch = 0;
+    let stamped = 0;
+    for (const line of lines) {
+      const c = normalizeContour(line);
+      if (contourIsMarked(c)) stamped += 1;
+      if (c.type === "arch") arch += 1;
+      else if (c.value === "rising") rising += 1;
+      else if (c.value === "falling") falling += 1;
+    }
+    return { rising, falling, arch, stamped, n: lines.length };
+  }, [lines]);
   const MODE_HINTS: any = {
     stress: "Every syllable starts pre-marked to the dominant meter. Click one only to flip it — that both corrects it and marks it as human-reviewed (shown solid instead of faded). If it's part of an elided pair, both syllables flip together. If a whole line's guess is already right, check \"line OK as marked\" below it instead of clicking every syllable.",
     caesura: "Click the small gap between two syllables to cycle: none \u2192 weak \u2192 medial \u2192 strong.",
     elide: "Click the gap between two syllables (even across a word boundary) to mark them as eliding into a single metrical beat — e.g. synalepha. Click the same gap again to undo. Elided syllables still both appear in the text; they just count as one beat when feet are built.",
-    contour: "Intensity is line-level, not a second stress mark. Cycle first-foot ↔ last-foot (level, rising, falling). Click a word to place an arch peak on that word — the line rises to it, then falls. Click the same word again to clear. For a mid-line turn, mark a caesura first, then click that gap to split the two sides.",
+    contour: "Intensity is line-level, not a second stress mark. Default is level — only mark the exception. Cycle first-foot ↔ last-foot (rising / falling). Click a word to arch on that word. A last-word peak or rising-to-the-rhyme is the couplet chime, not the line. Tick “carries” if the emphasis runs into the next line; tick “shout” only if punctuation or onomatopoeia is the intensity.",
     link: "Click a syllable here, then its partner — one Add link covers both. For a couplet, use “end-rhyme with next” on the first line (uses the type in the bar). Feminine ending is the extra unstressed syllable after the last beat (same fact as a hypermetric last foot); feminine rhyme is when that extra syllable chimes (motion/ocean). Semi-rhyme: one partner has the extra syllable (end/ending). Eye: spelling rhymes, sound does not. Identical: same word or homophone. Slant: near rhyme.",
     reshape: "Edit syllable boundaries without changing the printed word. Use ←/→ at a boundary to shift one letter, Merge to collapse two syllables (e.g. Al-pes → Alpes), or click a syllable to edit the breaks directly. Then use Re-guess line when you want meter/stress regenerated from the new syllable count.",
     figure: "Click any number of syllables — in one line or scattered across several — to mark the span a figure of speech covers, then name the technique below. Comparison is optional and one line of shorthand: \"grief > storm\", or \"grief > storm || calm > sea\" for a parallel/extended mapping. The technique label alone is enough to log a figure; spans and comparison can both be left blank.",
@@ -1525,6 +1642,18 @@ export default function ScansionDesk() {
             ))}
           </div>
           <p style={styles.modeHint}>{MODE_HINTS[mode]}</p>
+          {intensityTally.n > 0 ? (
+            <p style={styles.contourTally}>
+              Intensity marked {intensityTally.stamped} of {intensityTally.n}
+              {intensityTally.rising ? ` · ↗ ${intensityTally.rising}` : ""}
+              {intensityTally.falling ? ` · ↘ ${intensityTally.falling}` : ""}
+              {intensityTally.arch ? ` · ∧ ${intensityTally.arch}` : ""}
+              {intensityTally.n >= 8 && intensityTally.stamped / intensityTally.n > 0.35
+                ? " · most lines are marked — default is level; only mark the exception"
+                : ""}
+              .
+            </p>
+          ) : null}
         </div>
       )}
 
@@ -1667,7 +1796,23 @@ export default function ScansionDesk() {
           >
             <div style={styles.lineMeta}>
               <span>#{line.positionInStanza}</span>
-              <span>{line.id}</span>
+              <span style={styles.lineMetaRight}>
+                {(() => {
+                  const c = normalizeContour(line);
+                  if (!contourIsMarked(c)) return null;
+                  return (
+                    <button
+                      type="button"
+                      style={styles.contourChip}
+                      title="Intensity on this line — click to edit"
+                      onClick={() => setMode("contour")}
+                    >
+                      {contourChipLabel(line, c)}
+                    </button>
+                  );
+                })()}
+                <span>{line.id}</span>
+              </span>
             </div>
 
             {line.importMismatch && (
@@ -1850,8 +1995,36 @@ export default function ScansionDesk() {
                       </span>
                     </>
                   )}
+                  <label style={styles.toggle} title="Emphasis runs into the next line — a sentence span, not a new line shape">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(contour.carries)}
+                      onChange={() => toggleContourFlag(line.id, "carries")}
+                    />
+                    carries
+                  </label>
+                  <label
+                    style={styles.toggle}
+                    title="Punctuation or onomatopoeia is the intensity. Not auto-set from !."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(contour.punctuated)}
+                      onChange={() => toggleContourFlag(line.id, "punctuated")}
+                    />
+                    shout
+                  </label>
+                  {lineHasBang(line) && !contour.punctuated ? (
+                    <span style={styles.contourHint}>this line has ! — tick shout only if that mark is the intensity</span>
+                  ) : null}
                 </div>
               );
+            })()}
+            {(() => {
+              const c = normalizeContour(line);
+              const note = contourStompNote(line, c, links);
+              if (!note) return null;
+              return <p style={styles.contourStomp}>{note}</p>;
             })()}
 
             {mode !== "link" && mode !== "figure" ? (
@@ -2320,7 +2493,24 @@ const styles:any = {
   modeHint: { fontSize: 11.5, color: "rgba(232, 236, 244, 0.72)", fontStyle: "italic", margin: 0 },
   empty: { color: "rgba(232, 236, 244, 0.72)", fontStyle: "italic", fontSize: 13, padding: "30px 0", textAlign: "center" },
   lineBlock: { padding: "16px 4px 22px", borderBottom: "1px dashed rgba(30, 176, 185, 0.22)" },
-  lineMeta: { display: "flex", justifyContent: "space-between", fontSize: 11, color: "rgba(232, 236, 244, 0.55)", marginBottom: 6 },
+  lineMeta: { display: "flex", justifyContent: "space-between", fontSize: 11, color: "rgba(232, 236, 244, 0.55)", marginBottom: 6, gap: 8, alignItems: "center" },
+  lineMetaRight: { display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 },
+  contourChip: {
+    fontFamily: "'IBM Plex Mono', monospace",
+    fontSize: 10,
+    padding: "1px 6px",
+    border: "1px solid rgba(201, 162, 39, 0.55)",
+    borderRadius: 8,
+    background: "rgba(201, 162, 39, 0.14)",
+    color: "#e8d5a3",
+    cursor: "pointer",
+    maxWidth: 140,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  contourTally: { fontSize: 11, color: "rgba(232, 236, 244, 0.62)", margin: "6px 0 0" },
+  contourStomp: { fontSize: 11, color: "#e8c090", margin: "6px 0 0", maxWidth: "42em" },
   verse: { fontFamily: "'Lora', serif", fontSize: 19, lineHeight: 2.5, display: "flex", flexWrap: "wrap", alignItems: "flex-end", color: "#e8ecf4" },
   wordGroup: { display: "inline-flex", alignItems: "flex-end", marginRight: "0.45em" },
   archPeakWord: {

@@ -171,8 +171,7 @@ export default function InputArea(props: InputAreaProps) {
                 <summary className="research-about-toggle">
                     <span className="research-about-title">About this instrument</span>
                     <span className="research-about-summary">
-                        Ask gathers by Sense. Sound then marks those hits — couplet, triplet,
-                        cadence lock or miss — without mixing the two scores.
+                        Ask gathers by Sense. Sound fans out from those hits without mixing the two scores.
                     </span>
                     <span className="research-about-chevron" aria-hidden>
                         ▾

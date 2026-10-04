@@ -391,6 +391,9 @@ _WIDEN_BLOCKLIST = {
     "faith", "god", "gods", "lord", "christ", "heaven", "hell", "soul", "souls",
     "love", "man", "men", "nature", "world", "life", "death", "time", "truth",
     "power", "king", "queen", "heart", "mind", "good", "evil", "sin", "grace",
+    # High-frequency verse glue — never a Sense probe (floods the desk).
+    "another", "others", "other", "thing", "things", "place", "places",
+    "great", "little", "every", "never", "still", "first", "last",
 }
 
 
@@ -857,6 +860,8 @@ def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, An
         "sound_label",
         "sound_bind",
         "sound_bind_n",
+        "sound_boxes",
+        "poetic",
     ):
         if hit.get(key) is not None:
             item[key] = hit[key]
@@ -1035,6 +1040,56 @@ def _exact_sense_hit(query: str, hit: dict[str, Any]) -> bool:
         return False
 
 
+def _curated_motif_forms(ask: str) -> list[str]:
+    """Ask tokens + inflection + hand period synonyms (stink/dung for farts, &c.)."""
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push(form: str) -> None:
+        f = (form or "").strip()
+        if not f or f.lower() in seen:
+            return
+        seen.add(f.lower())
+        out.append(f)
+
+    for span in re.findall(r"[a-z]+(?:-[a-z]+)?", ask0.lower()):
+        for form in scriblerus_search._english_inflection_variants(span):
+            push(form)
+        for syn in _MOTIF_SYNONYMS.get(span, ()):
+            push(syn)
+            for form in scriblerus_search._english_inflection_variants(syn):
+                push(form)
+    return out
+
+
+def _exact_claim_hit(ask: str, hit: dict[str, Any]) -> bool:
+    """Claim-worthy lexical hit: Ask token or a curated period synonym of the Ask.
+
+    Probe queries like \"another\" never stamp exact — only the Ask and its
+    hand map (farts → stink / dung / ordure).
+    """
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return False
+    if _exact_sense_hit(ask0, hit):
+        return True
+    text = hit.get("match_text") or hit.get("full_text") or hit.get("text") or ""
+    if not text:
+        return False
+    try:
+        for form in _curated_motif_forms(ask0):
+            if form.lower() == ask0.lower():
+                continue
+            if scriblerus_search.lexical_match_score(form, str(text)) >= 1.0:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _shortlist_with_exacts(
     candidates: list[dict[str, Any]],
     query: str,
@@ -1044,18 +1099,18 @@ def _shortlist_with_exacts(
     """
     Desk shortlist by Sense fitness, with source fairness.
 
-    Exact lexical hits still expand past ``limit`` (every true ``dog`` line can
-    be held), but the overflow is diversified the same way — Iliad stays in,
-    it does not dump 30 rows ahead of Dunciad / Essay on Man.
+    On Similar, exact Ask/motif hits may expand past ``limit``. Contrary and
+    Orthogonal keep fitness order only — lexical presence of the Ask is not a
+    claim there (it often marks the pole you are turning away from).
     """
     if not candidates:
         return []
+    rel = (relation or "similar").lower()
     for h in candidates:
-        if not h.get("exact_match") and _exact_sense_hit(query, h):
-            h["exact_match"] = True
-    ranked = _rank_hits_by_sense(candidates, relation=relation)
-    exacts = [h for h in ranked if h.get("exact_match")]
-    # Primary desk: fair slice of the ranked pool.
+        # Always recompute against the Ask (or Ask+motifs). Never keep a sticky
+        # exact_match from a widen probe like \"another\".
+        h["exact_match"] = _exact_claim_hit(query, h) if rel == "similar" else False
+    ranked = _rank_hits_by_sense(candidates, relation=rel)
     desk_n = max(int(limit), 1)
     desk = scriblerus_search.diversify_by_source(
         ranked,
@@ -1063,6 +1118,10 @@ def _shortlist_with_exacts(
         max_share=0.30,
         min_cap=2,
     )
+    if rel != "similar":
+        return _rank_hits_by_sense(desk, relation=rel)
+
+    exacts = [h for h in ranked if h.get("exact_match")]
     picked: list[dict[str, Any]] = []
     seen: set[tuple[Any, Any]] = set()
     for h in desk:
@@ -1086,20 +1145,29 @@ def _shortlist_with_exacts(
                 continue
             seen.add(key)
             picked.append(h)
-        # Any exact still missing (tiny sources after overflow_cap) — append last.
         for h in exacts:
             key = _hit_key(h)
             if key in seen:
                 continue
             seen.add(key)
             picked.append(h)
-    return _rank_hits_by_sense(picked, relation=relation)
+    return _rank_hits_by_sense(picked, relation=rel)
 
 
 def _sense_floor(state: ResearchState) -> float:
     """Later synonym passes accept slightly weaker MiniLM neighbors."""
     loops = int(state.get("loop_count") or 0)
     return max(0.22, RESEARCH_RANGE_MIN - 0.03 * loops)
+
+
+def _sense_scan_phase(table: str) -> str:
+    """Map Sense corpus table → live desk strip segment (not a graph node)."""
+    return {
+        "poem_nodes": "search",
+        "play_nodes": "search_plays",
+        "short_general_nodes": "search_short",
+        "chapter_prose_nodes": "search_prose",
+    }.get((table or "").strip(), "search")
 
 def _goodness(sim: float, relation: str) -> float:
     if relation == "opposite":
@@ -1137,7 +1205,9 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             if short:
                 state["_pass_hits"] = list(short)
         state["preview"] = msg
-        state["phase"] = "search"
+        # Advance the desk strip through corpus tables — otherwise phase stays
+        # "search" for the whole Sense scan and the counter never leaves bar 2.
+        state["phase"] = _sense_scan_phase(str(info.get("table") or ""))
         _emit_custom_progress(
             state,
             step=info.get("step"),
@@ -1168,8 +1238,10 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         if fp:
             seen_this.add(fp)
         if _keep_sense(item, min_sim=(hold_floor if hold_floor is not None else 0.0)):
-            if _exact_sense_hit(query, item):
-                item["exact_match"] = True
+            ask0 = str(state.get("research_interest") or query).strip()
+            item["exact_match"] = (
+                _exact_claim_hit(ask0, item) if relation == "similar" else False
+            )
             candidates.append(item)
         # Do not break early — finish the over-fetch so Not Followed has real asides.
 
@@ -1237,14 +1309,20 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 continue
             if fp:
                 seen_r.add(fp)
-            if _exact_sense_hit(ask, item):
-                item["exact_match"] = True
+            # Reset: probe exact does not stick. Ask + curated motifs claim on Similar.
+            item["exact_match"] = (
+                _exact_claim_hit(ask, item) if relation == "similar" else False
+            )
             if _keep_sense(item, min_sim=(floor_ask or 0.0)):
                 rescored.append(item)
         candidates = rescored
         rank_q = ask
     else:
-        rank_q = query
+        rank_q = ask or query
+        for item in candidates:
+            item["exact_match"] = (
+                _exact_claim_hit(rank_q, item) if relation == "similar" else False
+            )
 
     # Full neighbor list (incl. below hold floor) → Not Followed; shortlist → Matches.
     hits = _shortlist_with_exacts(candidates, rank_q, limit, relation)
@@ -1586,15 +1664,19 @@ def _admit_exact_matches(state: ResearchState, query: str) -> int:
     """
     Promote exact lexical hits from the Sense pool into approved even when they
     fell outside the usual target_n shortlist. Returns how many were newly held.
+
+    Similar only — on Contrary/Orthogonal, Ask-token presence is not a claim.
     """
     q = (query or "").strip()
     if not q:
+        return 0
+    if (state.get("relation") or "similar").lower() != "similar":
         return 0
     pool = list(state.get("_sense_pool") or []) + list(state.get("_pass_hits") or [])
     exacts = [
         h
         for h in pool
-        if (h.get("exact_match") or _exact_sense_hit(q, h))
+        if _exact_claim_hit(q, h)
         and scriblerus_search.is_searchable_sense_text(
             h.get("full_text") or h.get("text") or ""
         )
@@ -1829,7 +1911,9 @@ def _search(state: ResearchState) -> ResearchState:
     state["sound_hits"] = []
     state["hits"] = list(nodes)
     state["_pass_hits"] = list(nodes)
-    state["phase"] = "language"
+    # Keep last scan segment until language stamps itself — avoids skipping prose bar.
+    if not str(state.get("phase") or "").startswith("search"):
+        state["phase"] = "search"
     state["awaiting_user"] = False
     _note(
         state,
@@ -1849,13 +1933,14 @@ def _search(state: ResearchState) -> ResearchState:
 
 def _language(state: ResearchState) -> ResearchState:
     """Language reader: sign off on legibility before Agent 4 may approve."""
+    state["phase"] = "language"
+    state["preview"] = _preview_for("language", state)
+    _emit_custom_progress(state, step="language-start")
     hits = list(state.get("hits") or [])
-    print("state in legibility: ", state)
     note = _apply_language(hits, interest=str(state.get("research_interest") or ""))
     state["hits"] = hits
     state["_pass_hits"] = list(hits)
     state["language_note"] = note
-    state["phase"] = "topic"
     state["awaiting_user"] = False
     n_ok = sum(1 for h in hits if h.get("legible"))
     n_drop = len(hits) - n_ok
@@ -1870,15 +1955,16 @@ def _language(state: ResearchState) -> ResearchState:
 
 def _topic(state: ResearchState) -> ResearchState:
     """Agent 2: heuristic textual validity; no global topical summary."""
+    state["phase"] = "topic"
+    state["preview"] = _preview_for("topic", state)
+    _emit_custom_progress(state, step="topic-start")
     hits = list(state.get("hits") or [])
-    print("state in topic: ", state)
     if not hits or not any(h.get("legible") for h in hits):
         for h in hits:
             h["valid"] = False
         state["topic"] = ""
         state["topic_note"] = "No legible Sense lines to sign."
         state["quote_setup"] = ""
-        state["phase"] = "echo"
         state["awaiting_user"] = False
         _note(state, "topic", state["topic_note"])
         state["preview"] = state["topic_note"]
@@ -1898,7 +1984,6 @@ def _topic(state: ResearchState) -> ResearchState:
     state["_pass_hits"] = list(hits)
     state["sense_hits"] = [h for h in hits if h.get("channel") == "sense"]
     state["sound_hits"] = [h for h in hits if h.get("channel") == "sound"]
-    state["phase"] = "echo"
     state["awaiting_user"] = False
     _note(state, "topic", note)
     state["preview"] = note
@@ -1908,14 +1993,15 @@ def _topic(state: ResearchState) -> ResearchState:
 
 def _echo(state: ResearchState) -> ResearchState:
     """Tag distinctive Sense lines as Sound seeds. Do not run Sound on Ask."""
+    state["phase"] = "echo"
+    state["preview"] = _preview_for("echo", state)
+    _emit_custom_progress(state, step="echo-start")
     sense_hits = [
         h for h in (state.get("hits") or [])
         if h.get("channel") != "sound" and h.get("legible") and h.get("valid")
     ]
-    print("state check in echo: ", state)
     if not sense_hits:
         state["echo_note"] = "No dual-signed Sense lines."
-        state["phase"] = "reassess"
         state["awaiting_user"] = False
         _note(state, "echo", state["echo_note"])
         state["preview"] = state["echo_note"]
@@ -1932,7 +2018,6 @@ def _echo(state: ResearchState) -> ResearchState:
     state["sense_hits"] = sense_hits
     state["sound_hits"] = []
     state["echo_note"] = f"{len(echoes)} distinctive line(s) tagged as Sound seeds."
-    state["phase"] = "reassess"
     state["awaiting_user"] = False
     _note(state, "echo", state["echo_note"])
     state["preview"] = state["echo_note"]
@@ -2226,6 +2311,9 @@ def _quality_note(hits: list[dict[str, Any]], *, ask: str = "", relation: str = 
 
 def _reassess(state: ResearchState) -> ResearchState:
     """Approve this pass. Widen, wait for a tighter focus, or bear down on a good line."""
+    state["phase"] = "reassess"
+    state["preview"] = _preview_for("reassess", state)
+    _emit_custom_progress(state, step="reassess-start")
     hits = list(state.get("hits") or [])
     relation = (state.get("relation") or "similar").lower()
     this_pass = _eligible_hits(hits)
@@ -3229,6 +3317,9 @@ def _run_until_wait(state: ResearchState) -> ResearchState:
 _PREVIEW: dict[str, str] = {
     "intent": "",
     "search": "",
+    "search_plays": "",
+    "search_short": "",
+    "search_prose": "",
     "search_wide": "Wider",
     "search_hit": "Tightening",
     "language": "Language pass",
@@ -3297,7 +3388,7 @@ def _motive_for(node: str, state: ResearchState) -> str:
                 f"(loop {loops}; keep reader scope{f' — {scope}' if scope else ''})."
             )
         return (
-            f"Retrieve lines for {q or interest or 'the Ask'!r}"
+            # f"Retrieve lines for {q or interest or 'the Ask'!r}"
             f"{f' limited to {scope}' if scope else ''}."
         )
     if name == "language":
@@ -3363,7 +3454,15 @@ def _under_consideration(st: dict[str, Any]) -> list[dict[str, Any]]:
     These are *not* Not-Followed — they are still in flight until reassess.
     """
     phase = str(st.get("phase") or "")
-    if phase not in {"search", "language", "topic", "echo", "widen", "bear_down"}:
+    inflight = phase in {
+        "search",
+        "language",
+        "topic",
+        "echo",
+        "widen",
+        "bear_down",
+    } or phase.startswith("search_")
+    if not inflight:
         return []
     shortlist = list(st.get("_pass_hits") or st.get("hits") or [])
     held = [h for h in (st.get("approved_hits") or []) if h.get("approved")]

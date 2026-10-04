@@ -68,13 +68,19 @@ export function MarksBars({
     return <NumList title="Marks in this file" rows={rows} />;
 }
 
-export function MixBars({ weights }: { weights?: Record<string, number> | null }) {
+export function MixBars({
+    weights,
+    title = "Sound mix",
+}: {
+    weights?: Record<string, number> | null;
+    title?: string;
+}) {
     if (!weights) return null;
     const rows = MIX_PARTS.map((p) => ({
         label: p.label,
         n: Math.round(Number(weights[p.key]) || 0),
     })).filter((r) => r.n > 0);
-    return <NumList title="Share of marks in this file — not a score" rows={rows} suffix="%" />;
+    return <NumList title={title} rows={rows} suffix="%" />;
 }
 
 export function mergeLinkTypes(parts: { types?: Record<string, number> }[]) {

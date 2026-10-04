@@ -195,6 +195,9 @@ export type SearchHit = {
     /** Reading unit Sound bound: line | couplet | triplet */
     sound_bind?: "line" | "couplet" | "triplet";
     sound_bind_n?: number;
+    /** Plain-English Sound tape kinship (variation, spine, join) — not Sense. */
+    sound_boxes?: string[];
+    poetic?: number;
 };
 
 /** One step on the Research hop stack (Ask → Sound → Sense bridge). */

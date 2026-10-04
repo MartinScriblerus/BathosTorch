@@ -141,8 +141,10 @@ Every row also has `source` (scraper name) and `category` (dict key from that sc
 
 ### Search columns
 
-- **Sound** uses `prosody_vector` / live phonetic scoring (`prosody_analyzer.py`), written during `push_scraper_output`.
+- **Sound** uses `prosody_vector` / live phonetic scoring (`prosody_analyzer.py`), written during `push_scraper_output`. Explore-from-a-line also uses a **Sound tape** (shared variation, demotions, contour, joins, in-line chime) — see `TOOL_METHODS.md`.
 - **Sense** uses `embedding` (`all-MiniLM-L6-v2`). `run_scrapers.py` fills missing vectors at the end; `backfill_embeddings.py` does the same if you run it alone.
+
+**Methods log.** `TOOL_METHODS.md` is the running capture (Greimas Ask, desk gold, quizzes, tape). It includes **Putting this build on the site**: restart API + Next, Try quiz, Save mix if you want the new prior live, then Ask / Explore sound. Do not re-embed MiniLM for this pass.
 
 ---
 

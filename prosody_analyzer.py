@@ -1151,6 +1151,7 @@ def windowed_phonetic_match(
     sound_weights: Optional[Mapping[str, Any]] = None,
     rhyme_prior: Optional[Mapping[str, Any]] = None,
     sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
 ) -> tuple[float, str]:
     """
     Score the whole candidate. Windowing is only for name-in-paragraph
@@ -1167,6 +1168,7 @@ def windowed_phonetic_match(
         sound_weights=sound_weights,
         rhyme_prior=rhyme_prior,
         sound_ranker=sound_ranker,
+        scansion_prior=scansion_prior,
     )
     if not allow_windows:
         return float(whole), text
@@ -1189,6 +1191,7 @@ def windowed_phonetic_match(
             sound_weights=sound_weights,
             rhyme_prior=rhyme_prior,
             sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
         )
         if score > best:
             best = score

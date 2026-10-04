@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 import { loadTrainPrefs } from "./TrainFineTune";
 
 /** Bump when Train / Echo / dual_space contracts change. */
-export const SCRIBLER_TRAIN_BUILD = "0.3.4-spondee-gold";
+export const SCRIBLER_TRAIN_BUILD = "0.3.6-intensity-chip";
 
 const FLOW = [
     {
@@ -19,7 +19,7 @@ const FLOW = [
     {
         id: "quiz",
         title: "Quiz",
-        body: "Try quiz: each poem is its own exam. Expected feet come from the marked meter. A spondee you marked is a spondee; a dictionary spondee you balanced to the meter is not. Assonance, consonance, and internal rhyme are equal in-line measurements. Couplet Sound is last-word chime vs a mute line in the whole poem, not filling the famous second line.",
+        body: "Try quiz: each poem is its own exam. Couplet Sound is last-word chime vs a mute line. A second exam asks which other line shares an unusual foot you marked. Intensity (↗ ↘ ∧) is a line fact — default level; a last-word crest is the chime, not the line.",
     },
     {
         id: "save",

@@ -86,6 +86,7 @@ See training/pipeline.py for pair build; echo_lens() scores hops at runtime.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 SenseAxis = Literal["similar", "opposite", "orthogonal"]
@@ -537,33 +538,43 @@ def _display_lines(text: str) -> list[str]:
 
 
 def sound_bind_of(hit: dict[str, Any]) -> tuple[str, int]:
-    """Reading unit on the card: line, couplet, or triplet. Not a Sense rank."""
+    """Reading unit on the card: line, couplet, or triplet. Not a Sense rank.
+
+    Triplet = three consecutive lines that share one end-rhyme (aaa), or an
+    explicit scheme label \"triplet\". A 3+ line display or aba/aab is not.
+    """
     unit = hit.get("display_unit") if isinstance(hit.get("display_unit"), dict) else {}
-    n = int(unit.get("line_count") or 0)
-    scheme = (
-        str(unit.get("rhyme_scheme") or "")
-        .strip()
-        .upper()
-        .replace(" ", "")
-        .replace("-", "")
-    )
+    scheme_raw = str(unit.get("rhyme_scheme") or "").strip()
+    scheme_key = scheme_raw.upper().replace(" ", "").replace("-", "")
+    # "8-line (ababcdcd)" → ABABCDCD; "triplet" → TRIPLET
+    m = re.search(r"\(([a-z]+)\)", scheme_raw, flags=re.I)
+    pattern = (m.group(1) if m else "").upper()
     lines = _display_lines(_hit_display_text(hit))
-    rhyme_n = 1
+
+    if scheme_key == "TRIPLET" or pattern == "AAA":
+        return "triplet", 3
+    if scheme_key in {"COUPLET", "AA", "HEROICCOUPLET"} or pattern == "AA":
+        return "couplet", 2
+
     try:
         from prosody_analyzer import lines_rhyme
 
+        if (
+            len(lines) >= 3
+            and lines_rhyme(lines[0], lines[1])
+            and lines_rhyme(lines[1], lines[2])
+        ):
+            return "triplet", 3
         if len(lines) >= 2 and lines_rhyme(lines[0], lines[1]):
-            rhyme_n = 2
-            if len(lines) >= 3 and (
-                lines_rhyme(lines[1], lines[2]) or lines_rhyme(lines[0], lines[2])
-            ):
-                rhyme_n = 3
+            return "couplet", 2
     except Exception:
-        rhyme_n = max(1, min(len(lines), 3)) if n >= 2 else 1
-    n = max(n, rhyme_n)
-    if n >= 3 or scheme in {"AAA", "AAB", "ABA"}:
-        return "triplet", max(n, 3)
-    if n >= 2 or scheme in {"AA", "COUPLET"} or rhyme_n >= 2:
+        pass
+
+    # Display cell of two verse lines without a confirmed chime — still a couplet
+    # reading unit when the backend named it so; otherwise leave as a line.
+    n = int(unit.get("line_count") or 0)
+    rhyme_unit = int(unit.get("rhyme_unit") or 0)
+    if n == 2 or rhyme_unit == 2:
         return "couplet", 2
     return "line", 1
 
@@ -661,11 +672,23 @@ def annotate_sense_hits_with_sound(
     import prosody_analyzer
 
     ranker, weights, prior = _active_sound_scorer()
+    scan_prior = None
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+        sp = (active or {}).get("scansion_prior")
+        if isinstance(sp, dict) and (sp.get("by_form") or sp.get("follow")):
+            scan_prior = sp
+    except Exception:
+        scan_prior = None
     try:
         q_pros = prosody_analyzer.analyze_prosody(motif, include_phoneme_sequence=True)
     except Exception:
         return bound
 
+    verse_ask = len(motif.split()) <= 30
+    tapes: list[Any] = []
     out: list[dict[str, Any]] = []
     for i, hit in enumerate(bound):
         row = dict(hit)
@@ -685,6 +708,7 @@ def annotate_sense_hits_with_sound(
                     sound_weights=weights,
                     rhyme_prior=prior,
                     sound_ranker=ranker,
+                    scansion_prior=scan_prior,
                 )
             )
         except Exception:
@@ -697,5 +721,64 @@ def annotate_sense_hits_with_sound(
         row["sound_to_ask"] = round(sound, 3)
         row["sound_role"] = role
         row["sound_label"] = label
+        if verse_ask:
+            try:
+                from training.sound_tape import (
+                    box_labels,
+                    line_tape,
+                    tape_overlap,
+                    tension_boxes,
+                )
+
+                seed_t = line_tape(
+                    text=motif, meter="iambic", scansion_prior=scan_prior
+                )
+                hit_t = line_tape(
+                    text=text,
+                    meter=str(row.get("meter") or "iambic"),
+                    scansion_prior=scan_prior,
+                )
+                ov = tape_overlap(seed_t, hit_t)
+                keys = tension_boxes(ov, sound_role=role, sound_score=sound)
+                labs = box_labels(keys)
+                if labs:
+                    row["sound_boxes"] = labs
+                tapes.append((row, hit_t))
+            except Exception:
+                tapes.append((row, None))
         out.append(row)
+
+    # Among Sense hits, shared tape with a peer that sits on another axis
+    # is the opportunity: same cadence structure, different implication.
+    if len(tapes) >= 2:
+        try:
+            from training.sound_tape import box_labels, tape_overlap, tension_boxes
+
+            for i, (row_i, t_i) in enumerate(tapes):
+                if t_i is None:
+                    continue
+                best = 0.0
+                for j, (row_j, t_j) in enumerate(tapes):
+                    if i == j or t_j is None:
+                        continue
+                    ov = tape_overlap(t_i, t_j)
+                    best = max(best, float(ov.get("poetic") or 0))
+                    if (
+                        row_i.get("sound_role") != row_j.get("sound_role")
+                        and float(ov.get("poetic") or 0) >= 0.35
+                    ):
+                        keys = tension_boxes(
+                            ov,
+                            sound_role="bridge_out",
+                            sound_score=float(row_i.get("sound_to_ask") or 0),
+                        )
+                        extra = box_labels(keys)
+                        have = list(row_i.get("sound_boxes") or [])
+                        for lab in extra:
+                            if lab not in have:
+                                have.append(lab)
+                        if have:
+                            row_i["sound_boxes"] = have
+        except Exception:
+            pass
     return out

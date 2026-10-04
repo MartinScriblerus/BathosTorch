@@ -6,6 +6,7 @@ from training.scansion import (
     classify_poem_forms,
     evaluate_scansion,
     gold_feet,
+    kinship_exam,
     line_scansion_exam,
     overlay_meter_template,
     predict_feet_from_stress,
@@ -358,6 +359,76 @@ def test_evaluate_scansion_reports_live_predictor():
     assert report["features"]["available"]
 
 
+def test_kinship_exam_hides_when_only_one_work():
+    recs = [
+        _line(
+            "p1",
+            "pope",
+            "True ease in writing comes from art, not chance",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _line(
+            "p2",
+            "pope",
+            "As those move easiest who have learned to dance",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _link("r1", "end_rhyme", "p1", "p2"),
+    ]
+    k = kinship_exam(recs)
+    assert not k["available"]
+
+
+def test_kinship_exam_compares_couplet_and_blank():
+    recs = [
+        _line(
+            "p1",
+            "pope",
+            "True ease in writing comes from art, not chance",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _line(
+            "p2",
+            "pope",
+            "As those move easiest who have learned to dance",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _link("r1", "end_rhyme", "p1", "p2"),
+        _line(
+            "a1",
+            "addison",
+            "While wild ambition stirs within his breast",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _line(
+            "a2",
+            "addison",
+            "And sacred hunger for imaginary praise",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _link("r2", "end_rhyme", "a1", "a2"),
+        _line(
+            "m1",
+            "milton",
+            "Of Mans First Disobedience, and the Fruit",
+            _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _line(
+            "m2",
+            "milton",
+            "Of that Forbidden Tree, whose mortal tast",
+            _feet("trochee", "iamb", "iamb", "iamb", "iamb"),
+        ),
+        _link("e1", "enjambment", "m1", "m2"),
+    ]
+    k = kinship_exam(recs)
+    assert k["available"]
+    assert k["buckets"]["same_work"]["n"] >= 1
+    assert k["buckets"]["other_couplet_work"]["n"] >= 1
+    assert k["buckets"]["couplet_vs_blank"]["n"] >= 1
+    assert "tangential_internal" not in k["buckets"]
+
+
 if __name__ == "__main__":
     tests = [
         test_cmu_chunk_names_iamb_and_trochee,
@@ -374,6 +445,8 @@ if __name__ == "__main__":
         test_desk_spondee_is_kept_when_you_marked_it,
         test_desk_spondee_counts_as_unique_rhythm_even_with_prior,
         test_evaluate_scansion_reports_live_predictor,
+        test_kinship_exam_hides_when_only_one_work,
+        test_kinship_exam_compares_couplet_and_blank,
     ]
     for fn in tests:
         fn()

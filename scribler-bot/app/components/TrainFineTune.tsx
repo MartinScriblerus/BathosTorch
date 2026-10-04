@@ -30,6 +30,17 @@ export type TrainPrefs = {
 };
 
 export const TRAIN_PREFS_KEY = "scribler:train:prefs";
+const HIDDEN_ROUNDS_KEY = "scribler:train:hiddenRounds";
+
+function loadHiddenRounds(): string[] {
+    if (typeof window === "undefined") return [];
+    try {
+        const parsed = JSON.parse(localStorage.getItem(HIDDEN_ROUNDS_KEY) || "[]");
+        return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+    } catch {
+        return [];
+    }
+}
 
 /** Legacy axis keys may still sit in localStorage; UI no longer edits them here. */
 const DEFAULT_PREFS: TrainPrefs = {
@@ -334,15 +345,11 @@ function MixFromNote({
     mixFrom?: string[];
     quizOnly?: string[];
 }) {
-    if (!mixFrom?.length) return null;
-    const names = mixFrom.map(prettyPoem).join(", ");
+    if (!mixFrom?.length && !quizOnly?.length) return null;
     const skip = (quizOnly || []).map(prettyPoem);
     return (
-        <p className="text-[0.72rem] leading-relaxed opacity-80">
-            The four bars count how your couplet-archive marks split (end-rhyme vs
-            internal vs shared phone vs unusual foot). Blank verse
-            {skip.length ? ` (${skip.join(", ")})` : ""} does not set those bars.
-            Couplet works in the mix: {names}.
+        <p className="text-[0.72rem] leading-relaxed opacity-60">
+            {skip.length ? `Blank verse omitted from the mix: ${skip.join(", ")}.` : null}
         </p>
     );
 }
@@ -350,80 +357,67 @@ function MixFromNote({
 function PoemQuizList({ poems }: { poems: PoemQuiz[] }) {
     const couplet = poems.filter((p) => p.in_mix);
     const check = poems.filter((p) => !p.in_mix);
+    const onlyOne = couplet.reduce(
+        (n, p) => n + (Number(p.n_only_one_chime_in_poem) || 0),
+        0,
+    );
+    const allTied = couplet.length > 0 && couplet.every((p) => p.tied);
+    const moved = couplet.filter((p) => !p.tied && p.ranked_by_MRR?.length);
+    if (!couplet.length && !check.length) return null;
     return (
-        <div className="space-y-3">
+        <div className="space-y-2">
             {couplet.length ? (
-                <ul className="space-y-2">
-                    {couplet.map((p) => (
-                        <li key={p.poem_id || "poem"}>
-                            <p className="text-[0.72rem] leading-relaxed opacity-85">
-                                {prettyPoem(p.poem_id || "")}
-                                {": last-word chime beat a line that does not chime on "}
-                                {asPct(p.chime_beats_nonrhyme)}
-                                {typeof p.n_compared_to_nonrhyme === "number"
-                                    ? ` of ${p.n_compared_to_nonrhyme}`
-                                    : ""}
-                                {". Pool is every verse line in the poem"}
-                                {typeof p.n_pool_mean === "number"
-                                    ? ` (about ${p.n_pool_mean} other lines)`
-                                    : ""}
-                                {"."}
-                            </p>
-                            {p.n_hidden_partner_ids || p.n_hidden_gold ? (
-                                <p className="text-[0.72rem] leading-relaxed opacity-60">
-                                    {p.n_hidden_partner_ids || p.n_hidden_gold} marked
-                                    partner(s) were not in this poem’s lines — not counted as
-                                    misses.
-                                </p>
-                            ) : null}
-                            {p.n_other_chimes_in_poem ? (
-                                <p className="text-[0.72rem] leading-relaxed opacity-80">
-                                    Another last-word chime sat in the poem (ants, not the
-                                    famous partner): this couplet first{" "}
-                                    {asPct(p.this_couplet_first_among_chimes)} of{" "}
-                                    {p.n_other_chimes_in_poem}. That is this pair, not Sense
-                                    and not “any rhyme.”
-                                </p>
-                            ) : null}
-                            {p.n_only_one_chime_in_poem ? (
-                                <p className="text-[0.72rem] leading-relaxed opacity-60">
-                                    {p.n_only_one_chime_in_poem} seed(s) had only one chime
-                                    in the pool — partner-first there is the rhyme class, not
-                                    filling the famous second line.
-                                </p>
-                            ) : null}
-                            {p.n_trivial_pool ? (
-                                <p className="text-[0.72rem] leading-relaxed opacity-60">
-                                    {p.n_trivial_pool} seed(s) had only the marked partner as
-                                    a candidate. 100% there is not a Sound exam.
-                                </p>
-                            ) : null}
-                            {p.tied ? (
-                                <p className="text-[0.72rem] leading-relaxed opacity-60">
-                                    Changing the four bars did not change this ranking.
-                                </p>
-                            ) : p.ranked_by_MRR?.length ? (
-                                <QuizTable rows={p.ranked_by_MRR} nQueries={p.n_queries} />
-                            ) : null}
-                        </li>
-                    ))}
-                </ul>
+                <table className="w-full text-[0.72rem] opacity-85 max-w-lg">
+                    <thead>
+                        <tr className="opacity-50 text-left">
+                            <th className="py-0.5 font-normal">Work</th>
+                            <th className="py-0.5 font-normal">Chime vs mute</th>
+                            <th className="py-0.5 font-normal">This pair among chimes</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {couplet.map((p) => (
+                            <tr key={p.poem_id || "poem"}>
+                                <td className="py-0.5 pr-3">{prettyPoem(p.poem_id || "")}</td>
+                                <td className="py-0.5 pr-3">
+                                    {asPct(p.chime_beats_nonrhyme)}
+                                    {typeof p.n_compared_to_nonrhyme === "number"
+                                        ? ` (${p.n_compared_to_nonrhyme})`
+                                        : ""}
+                                </td>
+                                <td className="py-0.5">
+                                    {typeof p.n_other_chimes_in_poem === "number"
+                                        ? `${asPct(p.this_couplet_first_among_chimes)} (${p.n_other_chimes_in_poem})`
+                                        : "—"}
+                                </td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
             ) : null}
-            {check.length ? (
-                <div className="space-y-1">
-                    <p className="train-panel-kicker">Blank-verse check — not the couplet exam</p>
-                    {check.map((p) => (
-                        <p
-                            key={p.poem_id || "check"}
-                            className="text-[0.72rem] leading-relaxed opacity-60"
-                        >
-                            {prettyPoem(p.poem_id || "")}: no end-rhyme gold. Do not read
-                            partner-among-lines {asPct(p["Recall@1"])}
-                            {typeof p.n_queries === "number" ? ` of ${p.n_queries}` : ""} as
-                            a Scriblerus couplet score.
-                        </p>
-                    ))}
+            {onlyOne ? (
+                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                    {onlyOne} seeds had only one last-word chime in the poem — rhyme
+                    class, not the famous second line.
+                </p>
+            ) : null}
+            {allTied ? (
+                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                    Changing the mix did not reorder these lists.
+                </p>
+            ) : null}
+            {moved.map((p) => (
+                <div key={`mix-${p.poem_id || "m"}`}>
+                    <p className="text-[0.72rem] opacity-70">{prettyPoem(p.poem_id || "")}</p>
+                    <QuizTable rows={p.ranked_by_MRR || []} nQueries={p.n_queries} />
                 </div>
+            ))}
+            {check.length ? (
+                <p className="text-[0.72rem] leading-relaxed opacity-60">
+                    Blank verse
+                    {check.map((p) => ` ${prettyPoem(p.poem_id || "")}`).join(",")}
+                    : no end-rhyme gold.
+                </p>
             ) : null}
         </div>
     );
@@ -451,10 +445,9 @@ function QuizTable({
         const thin = typeof nQueries === "number" && nQueries < 10;
         return (
             <p className="text-[0.72rem] leading-relaxed opacity-80">
-                Marked couplet partner among other lines of the poem: {slot}
-                {ofN}. In the first three: {top3}. Changing the four bars did not
-                change this ranking
-                {thin ? " — too few lines to trust." : "."}
+                Partner first {slot}
+                {ofN} · first 3 {top3}
+                {thin ? " — too few lines to trust." : ". Mix did not reorder."}
             </p>
         );
     }
@@ -486,71 +479,62 @@ function ScansionExam({ exam }: { exam?: Record<string, any> | null }) {
     const line = exam.line || {};
     const chime = exam.stressed_chime || {};
     const features = exam.features || {};
+    const inv = exam.inversions || {};
+    const intensity = exam.intensity || {};
     const kin = exam.kinship || {};
     const pos = Array.isArray(line.by_position) ? line.by_position : [];
-    const poems = Array.isArray(line.by_poem) ? line.by_poem : [];
     const buckets = kin.buckets || {};
     return (
         <div className="space-y-2">
             {word.available ? (
                 <>
-                    <p className="train-panel-kicker">Last-word rhyme — dictionary vs desk</p>
+                    <p className="train-panel-kicker">Last-word rhyme</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-80">
-                        CMU rhyming-part of the last word agreed on {asPct(word.agreement)} of{" "}
-                        {word.n_pairs ?? "—"} marked end-rhyme pairs. That is the word, not
-                        retrieval, and not filling the famous second line.
+                        Dictionary agreed with the desk on {asPct(word.agreement)} of{" "}
+                        {word.n_pairs ?? "—"} marked end-rhyme pairs.
                     </p>
                 </>
             ) : null}
             {line.available ? (
                 <>
-                    <p className="train-panel-kicker">Line scansion — expected meter, then words</p>
+                    <p className="train-panel-kicker">Line scansion</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-80">
-                        Expected feet (the marked meter, all default):{" "}
-                        {asPct(line.always_default_accuracy)} of {line.n_gold_feet ?? "—"}{" "}
-                        positions. Dictionary-as-scanner: {asPct(line.cmu_accuracy)}.
-                        Live predictor (template, then a CMU disagreement only where
-                        the desk marked that foot):{" "}
+                        Always the default foot: {asPct(line.always_default_accuracy)}
+                        {" · live "}
                         {asPct(line.live_accuracy ?? line.same_form_prior_accuracy)}
-                        {typeof line.substitution_recall_live === "number"
-                            ? ` · recovered ${asPct(line.substitution_recall_live)} of ${line.n_substitutions ?? "—"} desk substitutions`
-                            : typeof line.n_substitutions === "number"
-                              ? ` · ${line.n_substitutions} desk substitutions`
-                              : ""}
-                        . {line.n_scanned_lines ?? 0} scanned lines.
+                        {" · dictionary "}
+                        {asPct(line.cmu_accuracy)}
+                        {typeof line.n_gold_feet === "number"
+                            ? ` · ${line.n_gold_feet} feet`
+                            : ""}
+                        {typeof line.n_scanned_lines === "number"
+                            ? ` · ${line.n_scanned_lines} lines`
+                            : ""}
+                        .
                     </p>
-                    {typeof line.cmu_accuracy_spondee_as_iamb === "number" ? (
-                        <p className="text-[0.72rem] leading-relaxed opacity-70">
-                            If every CMU spondee is read as the iamb you balanced it
-                            toward: {asPct(line.cmu_accuracy_spondee_as_iamb)}. A spondee
-                            you marked is still a spondee — this only asks how often the
-                            dictionary’s spondee was one you did not keep.
-                        </p>
-                    ) : null}
                     {Array.isArray(line.cmu_proposals) && line.cmu_proposals.length ? (
                         <p className="text-[0.72rem] leading-relaxed opacity-70">
-                            When CMU proposed a substitution, the desk kept the meter vs
-                            followed:{" "}
+                            When the dictionary proposed a break, you followed it:{" "}
                             {line.cmu_proposals
-                                .slice(0, 6)
+                                .slice(0, 4)
                                 .map(
                                     (r: {
                                         cmu_type?: string;
                                         n?: number;
                                         desk_followed?: number;
-                                        desk_kept_template?: number;
                                     }) =>
-                                        `${r.cmu_type} n=${r.n} followed ${asPct(r.desk_followed)} · kept meter ${asPct(r.desk_kept_template)}`,
+                                        `${r.cmu_type} ${asPct(r.desk_followed)}${typeof r.n === "number" ? ` of ${r.n}` : ""}`,
                                 )
                                 .join(" · ")}
+                            {typeof line.substitution_recall_live === "number"
+                                ? ` · live recovered ${asPct(line.substitution_recall_live)} of your substitutions`
+                                : ""}
+                            . The rest stayed the default foot.
                         </p>
-                    ) : null}
-                    {line.verdict ? (
-                        <p className="text-[0.72rem] leading-relaxed opacity-70">{line.verdict}</p>
                     ) : null}
                     {pos.length ? (
                         <p className="text-[0.72rem] leading-relaxed opacity-70">
-                            Substitution rate by foot:{" "}
+                            Variation by foot:{" "}
                             {pos
                                 .slice(0, 6)
                                 .map(
@@ -560,89 +544,88 @@ function ScansionExam({ exam }: { exam?: Record<string, any> | null }) {
                                 .join(" · ")}
                         </p>
                     ) : null}
-                    {poems.length ? (
-                        <ul className="space-y-1">
-                            {poems.map(
-                                (p: {
-                                    poem_id?: string;
-                                    form?: string;
-                                    cmu_accuracy?: number;
-                                    live_accuracy?: number;
-                                    n_feet?: number;
-                                }) => (
-                                    <li
-                                        key={p.poem_id || "poem"}
-                                        className="text-[0.72rem] leading-relaxed opacity-75"
-                                    >
-                                        {prettyPoem(p.poem_id || "")}
-                                        {p.form ? ` · ${p.form}` : ""}
-                                        {": live "}
-                                        {asPct(p.live_accuracy ?? p.cmu_accuracy)}
-                                        {" · dictionary "}
-                                        {asPct(p.cmu_accuracy)}
-                                        {typeof p.n_feet === "number" ? ` of ${p.n_feet} feet` : ""}
-                                    </li>
-                                ),
-                            )}
-                        </ul>
-                    ) : null}
                 </>
             ) : null}
             {chime.available ? (
                 <>
                     <p className="train-panel-kicker">Stressed chime</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-80">
-                        {chime.n_links} assonance / consonance / internal-rhyme marks
+                        {chime.n_links} in-line marks
                         {typeof chime.share_on_stress === "number"
-                            ? ` · ${asPct(chime.share_on_stress)} stronger on stressed syllables`
+                            ? ` · ${asPct(chime.share_on_stress)} stronger on stress`
                             : ""}
                         {typeof chime.share_with_substitution === "number"
-                            ? ` · ${asPct(chime.share_with_substitution)} sit with a foot variation`
+                            ? ` · ${asPct(chime.share_with_substitution)} with a foot variation`
                             : ""}
                         .
                     </p>
-                    {chime.verdict ? (
-                        <p className="text-[0.72rem] leading-relaxed opacity-70">{chime.verdict}</p>
-                    ) : null}
                 </>
             ) : null}
             {features.available ? (
                 <>
-                    <p className="train-panel-kicker">Prosody features — can they rank a mark?</p>
+                    <p className="train-panel-kicker">Which feature finds the mark</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-80">
-                        End-rhyme, in-line sound (assonance, consonance, internal rhyme
-                        equally), and desk meter vs treating every CMU spondee as a
-                        variation. Partner first of {features.n_queries ?? "—"} marked
-                        pairs (cap 40).
+                        Partner first of {features.n_queries ?? "—"}
+                        {": end-rhyme "}
+                        {asPct(features.by_policy?.end?.partner_first)}
+                        {" · in-line "}
+                        {asPct(features.by_policy?.inline?.partner_first)}
+                        {" · desk meter "}
+                        {asPct(features.by_policy?.meter_desk?.partner_first)}
+                        {" · dictionary meter "}
+                        {asPct(features.by_policy?.meter_cmu?.partner_first)}
+                        {" · all three "}
+                        {asPct(features.by_policy?.joint?.partner_first)}
+                        .
                     </p>
-                    {features.by_policy ? (
-                        <ul className="text-[0.72rem] leading-relaxed opacity-75 space-y-0.5">
-                            {(
-                                [
-                                    ["end", "End-rhyme only"],
-                                    ["inline", "In-line sound only"],
-                                    ["meter_desk", "Desk meter (your spondees)"],
-                                    ["meter_cmu", "CMU meter (every spondee)"],
-                                    ["joint", "All three together"],
-                                ] as const
-                            ).map(([key, label]) => {
-                                const row = features.by_policy[key] || {};
-                                return (
-                                    <li key={key}>
-                                        {label}: {asPct(row.partner_first)}
-                                        {typeof row.on_inline_marks === "number"
-                                            ? ` · on in-line marks ${asPct(row.on_inline_marks)}`
-                                            : ""}
-                                        {typeof row.on_end_marks === "number"
-                                            ? ` · on end-rhyme marks ${asPct(row.on_end_marks)}`
-                                            : ""}
-                                    </li>
-                                );
-                            })}
-                        </ul>
-                    ) : null}
-                    {features.verdict ? (
-                        <p className="text-[0.72rem] leading-relaxed opacity-70">{features.verdict}</p>
+                </>
+            ) : null}
+            {inv.available ? (
+                <>
+                    <p className="train-panel-kicker">Shared variation</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        Same unusual foot first {asPct(inv.partner_first)} of{" "}
+                        {inv.n_queries ?? "—"}
+                        {typeof inv.n_no_peer === "number" && inv.n_no_peer
+                            ? ` · ${inv.n_no_peer} had no peer`
+                            : ""}
+                        .
+                    </p>
+                </>
+            ) : null}
+            {intensity.available ? (
+                <>
+                    <p className="train-panel-kicker">Intensity</p>
+                    <p className="text-[0.72rem] leading-relaxed opacity-80">
+                        {intensity.n_marked ?? 0} of {intensity.n_lines ?? "—"} lines
+                        {intensity.rising ? ` · ↗ ${intensity.rising}` : ""}
+                        {intensity.falling ? ` · ↘ ${intensity.falling}` : ""}
+                        {intensity.arch ? ` · ∧ ${intensity.arch}` : ""}
+                        {intensity.punctuated ? ` · shout ${intensity.punctuated}` : ""}
+                        {intensity.carries ? ` · carries ${intensity.carries}` : ""}
+                        {intensity.chime_crest
+                            ? ` · ${intensity.chime_crest} were the couplet chime`
+                            : ""}
+                        .
+                    </p>
+                    {typeof intensity.n_queries === "number" && intensity.n_queries > 0 ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">
+                            Same emphasis first {asPct(intensity.partner_first)} of{" "}
+                            {intensity.n_queries}
+                            {typeof intensity.n_no_peer === "number" && intensity.n_no_peer
+                                ? ` · ${intensity.n_no_peer} had no peer`
+                                : ""}
+                            .
+                        </p>
+                    ) : intensity.n_no_peer ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">
+                            {intensity.n_no_peer} nuance line{intensity.n_no_peer === 1 ? "" : "s"} had
+                            no peer with that emphasis.
+                        </p>
+                    ) : intensity.chime_crest && !intensity.n_nuance ? (
+                        <p className="text-[0.72rem] leading-relaxed opacity-70">
+                            Marked crests are the couplet chime, not line nuance.
+                        </p>
                     ) : null}
                 </>
             ) : null}
@@ -650,17 +633,14 @@ function ScansionExam({ exam }: { exam?: Record<string, any> | null }) {
                 <>
                     <p className="train-panel-kicker">Work kinship</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-80">
-                        Same work {asPct(buckets.same_work?.mean)}
+                        Same poem {asPct(buckets.same_work?.mean)}
                         {typeof buckets.other_couplet_work?.mean === "number"
                             ? ` · other couplet works ${asPct(buckets.other_couplet_work.mean)}`
                             : ""}
                         {typeof buckets.couplet_vs_blank?.mean === "number"
-                            ? ` · couplet vs blank ${asPct(buckets.couplet_vs_blank.mean)}`
+                            ? ` · vs blank ${asPct(buckets.couplet_vs_blank.mean)}`
                             : ""}
-                        {typeof buckets.tangential_internal?.mean === "number"
-                            ? ` · internal across forms ${asPct(buckets.tangential_internal.mean)}`
-                            : ""}
-                        .
+                        . Random lines, not marked partners.
                     </p>
                     {kin.verdict ? (
                         <p className="text-[0.72rem] leading-relaxed opacity-70">{kin.verdict}</p>
@@ -771,6 +751,7 @@ export default function TrainFineTune({
     const [ingestError, setIngestError] = useState("");
     const [active, setActive] = useState<ActiveRound | null>(null);
     const [trainLive, setTrainLive] = useState("");
+    const [hiddenRounds, setHiddenRounds] = useState<string[]>([]);
     const fileRef = useRef<HTMLInputElement>(null);
 
     const mergeStats = useMemo(() => {
@@ -932,8 +913,21 @@ export default function TrainFineTune({
 
     useEffect(() => {
         setPrefs(loadTrainPrefs());
+        setHiddenRounds(loadHiddenRounds());
         refreshStatus();
     }, []);
+
+    const hideRound = (id: string) => {
+        setHiddenRounds((prev) => {
+            const next = Array.from(new Set([...prev, id]));
+            try {
+                localStorage.setItem(HIDDEN_ROUNDS_KEY, JSON.stringify(next));
+            } catch {
+                /* private mode */
+            }
+            return next;
+        });
+    };
 
     const applyRoundToPrefs = (round: ActiveRound) => {
         const w = round.sound_weights || {};
@@ -1100,12 +1094,9 @@ export default function TrainFineTune({
                     <p className="train-panel-kicker">Your file from Create Data</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-70">
                         The files in this list are enough — one bag download or several
-                        poem files. Try quiz runs three exams: Sound retrieval per poem,
-                        line scansion (meter template, then desk-gated word variation),
-                        and work kinship (same work first, other couplet works second,
-                        blank verse only tangentially). Save mix fits the Sound ranker
-                        to marked partners and writes the meter-and-words prior.
-                        Sense Ask stays MiniLM.
+                        poem files. Try quiz scores couplet retrieval per poem, line
+                        scansion, and whether poems share a Sound texture. Save mix
+                        fits the ranker to marked partners. Sense Ask stays MiniLM.
                     </p>
                     <input
                         ref={fileRef}
@@ -1139,11 +1130,13 @@ export default function TrainFineTune({
                                     </div>
                                     <button
                                         type="button"
-                                        className="train-chip shrink-0"
+                                        className="train-x"
                                         disabled={busy === "ingest"}
+                                        aria-label={`Remove ${p.name}`}
+                                        title="Remove from this list"
                                         onClick={() => removePart(p.key)}
                                     >
-                                        Remove
+                                        ×
                                     </button>
                                 </li>
                             ))}
@@ -1176,7 +1169,7 @@ export default function TrainFineTune({
                                 {busy === "dry" ? "Quizzing…" : "Try quiz"}
                             </button>
                             <span className="text-[0.68rem] opacity-55 leading-snug">
-                                Scores each poem, line scansion, and kinship. Does not save.
+                                Per poem, scansion, kinship. Does not save.
                             </span>
                         </div>
                         {mergeParts.length === 2 && mergeStats.collisions.length > 0 ? (
@@ -1281,59 +1274,28 @@ export default function TrainFineTune({
                         <p className="train-panel-kicker">Live in Research Sound</p>
                         <p className="text-[0.72rem] opacity-70">
                             {active.source_filename} · {active.positive_sound_pairs ?? "—"} sound
-                            pairs
+                            pairs · last Save, not this quiz
                         </p>
-                        <MixFromNote
-                            mixFrom={
-                                active.split?.mix_from ||
-                                active.eval_sound?.split?.mix_from
-                            }
-                            quizOnly={
-                                active.split?.quiz_only ||
-                                active.eval_sound?.split?.quiz_only
-                            }
-                        />
                         {active.sound_weights ? (
                             <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
-                        {active.eval_sound?.by_poem?.length ? (
-                            <PoemQuizList poems={active.eval_sound.by_poem} />
-                        ) : (
-                            <>
-                                <HoldoutNote
-                                    policy={
-                                        active.split?.policy ||
-                                        active.eval_sound?.split?.policy
-                                    }
-                                    nQueries={
-                                        active.eval_sound?.split?.n_test_queries ??
-                                        active.eval_sound?.policies?.calibrated?.n_queries
-                                    }
-                                    nTest={
-                                        active.split?.n_test ??
-                                        active.eval_sound?.split?.n_test_positives
-                                    }
-                                />
-                                {active.eval_sound?.headline?.ranked_by_MRR?.length ? (
-                                    <QuizTable
-                                        rows={active.eval_sound.headline.ranked_by_MRR}
-                                        nQueries={
-                                            active.eval_sound?.split?.n_test_queries ??
-                                            active.eval_sound?.policies?.calibrated?.n_queries
-                                        }
-                                    />
-                                ) : null}
-                            </>
-                        )}
                     </section>
                 ) : null}
 
-                {savedRounds.filter((r) => (r.positive_pairs ?? 0) >= 2).length > 0 ? (
+                {savedRounds.filter(
+                    (r) =>
+                        (r.positive_pairs ?? 0) >= 2 &&
+                        !hiddenRounds.includes(String(r.round_id)),
+                ).length > 0 ? (
                     <section className="train-panel space-y-2">
                         <p className="train-panel-kicker">Earlier mixes</p>
                         <ul className="space-y-1.5">
                             {savedRounds
-                                .filter((r) => (r.positive_pairs ?? 0) >= 2)
+                                .filter(
+                                    (r) =>
+                                        (r.positive_pairs ?? 0) >= 2 &&
+                                        !hiddenRounds.includes(String(r.round_id)),
+                                )
                                 .map((r) => (
                                 <li
                                     key={String(r.round_id)}
@@ -1371,6 +1333,15 @@ export default function TrainFineTune({
                                         onClick={() => activateSaved(String(r.round_id))}
                                     >
                                         Show this mix
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="train-x"
+                                        aria-label={`Hide ${r.round_id} from this list`}
+                                        title="Hide from this list"
+                                        onClick={() => hideRound(String(r.round_id))}
+                                    >
+                                        ×
                                     </button>
                                 </li>
                             ))}

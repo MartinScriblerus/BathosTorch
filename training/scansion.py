@@ -10,6 +10,7 @@ unique_rhythm uses. MiniLM is not in this job.
 
 from __future__ import annotations
 
+import random
 import re
 from collections import Counter, defaultdict
 from functools import lru_cache
@@ -1001,80 +1002,137 @@ def stressed_chime_exam(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
 
 
 def kinship_exam(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Same work first; same form (couplet) second; blank only tangentially."""
+    """Random verse-line Sound: same poem vs other couplet works vs blank."""
     recs = list(records)
     forms = classify_poem_forms(recs)
     try:
-        from training.pipeline import build_sound_pairs
         import prosody_analyzer
     except Exception as e:
         return {"available": False, "note": f"Could not score kinship ({e})."}
 
-    pairs = [
-        p
-        for p in build_sound_pairs(recs)
-        if p.get("pair_type") == "positive" and p.get("feature") in {"rhyme", "internal_rhyme", "partial_phone"}
-    ]
-    if len(pairs) < 2:
-        return {"available": False, "note": "Need Sound links to score work kinship."}
+    by_poem = _by_poem_lines(recs)
+    verse: dict[str, list[dict[str, Any]]] = {}
+    for pid, lines in by_poem.items():
+        kept = []
+        for ln in lines:
+            text = str(ln.get("text") or "").strip()
+            words = text.split()
+            if not text or len(words) > 28 or len(words) < 3:
+                continue
+            kept.append(ln)
+        if len(kept) >= 2:
+            verse[pid] = kept
+    couplet_poems = [p for p, f in forms.items() if f == "couplet" and p in verse]
+    blank_poems = [p for p, f in forms.items() if f == "blank" and p in verse]
+    if not couplet_poems:
+        return {"available": False, "note": "Need a couplet work with two verse lines."}
 
-    buckets: dict[str, list[float]] = defaultdict(list)
-    for p in pairs:
-        a, b = p.get("a") or {}, p.get("b") or {}
-        pa, pb = str(a.get("poem_id") or p.get("poem_id") or ""), str(b.get("poem_id") or p.get("poem_id") or "")
-        fa, fb = forms.get(pa) or "mixed", forms.get(pb) or "mixed"
+    rng = random.Random(7)
+    n_draw = 12
+    cache: dict[str, Any] = {}
+
+    def query(ln: dict[str, Any]) -> Any:
+        key = str(ln.get("id") or id(ln))
+        if key not in cache:
+            cache[key] = prosody_analyzer.analyze_prosody(
+                str(ln.get("text") or ""),
+                include_phoneme_sequence=True,
+            )
+        return cache[key]
+
+    def sim(a: dict[str, Any], b: dict[str, Any]) -> Optional[float]:
         ta, tb = str(a.get("text") or ""), str(b.get("text") or "")
-        if not ta.strip() or not tb.strip():
-            continue
+        if not ta.strip() or not tb.strip() or ta == tb:
+            return None
         try:
-            q = prosody_analyzer.analyze_prosody(ta, include_phoneme_sequence=True)
-            s = float(prosody_analyzer.phonetic_similarity(q, tb, poetic=True))
+            return float(prosody_analyzer.phonetic_similarity(query(a), tb))
         except Exception:
-            continue
-        feat = str(p.get("feature") or "")
-        if pa and pb and pa == pb:
-            buckets["same_work"].append(s)
-        elif fa == fb == "couplet" and pa != pb:
-            buckets["other_couplet_work"].append(s)
-        elif fa != fb and {"couplet", "blank"} <= {fa, fb}:
-            key = "tangential_internal" if feat == "internal_rhyme" else "couplet_vs_blank"
-            buckets[key].append(s)
-        elif fa == fb:
-            buckets["same_form_other_work"].append(s)
-        else:
-            buckets["other"].append(s)
+            return None
+
+    def sample_within(poems: list[str]) -> list[float]:
+        scores: list[float] = []
+        tries = 0
+        while len(scores) < n_draw and tries < n_draw * 16:
+            tries += 1
+            pid = rng.choice(poems)
+            lines = verse.get(pid) or []
+            if len(lines) < 2:
+                continue
+            a, b = rng.sample(lines, 2)
+            s = sim(a, b)
+            if s is not None:
+                scores.append(s)
+        return scores
+
+    def sample_across(left: list[str], right: list[str], *, distinct: bool) -> list[float]:
+        scores: list[float] = []
+        tries = 0
+        while len(scores) < n_draw and tries < n_draw * 16:
+            tries += 1
+            pa, pb = rng.choice(left), rng.choice(right)
+            if distinct and pa == pb:
+                continue
+            la, lb = verse.get(pa) or [], verse.get(pb) or []
+            if not la or not lb:
+                continue
+            a, b = rng.choice(la), rng.choice(lb)
+            if str(a.get("id") or "") == str(b.get("id") or ""):
+                continue
+            s = sim(a, b)
+            if s is not None:
+                scores.append(s)
+        return scores
 
     def pack(xs: list[float]) -> dict[str, Any]:
         return {"n": len(xs), "mean": round(sum(xs) / len(xs), 4) if xs else None}
 
-    summary = {k: pack(v) for k, v in buckets.items()}
-    same = (summary.get("same_work") or {}).get("mean")
-    couplet = (summary.get("other_couplet_work") or {}).get("mean")
-    blank = (summary.get("couplet_vs_blank") or {}).get("mean")
-    if same is not None and couplet is not None and same + 0.02 >= couplet:
-        if blank is None or couplet > blank:
-            verdict = (
-                "Same-work chime is strongest; other couplet works sit below that; "
-                "blank verse is farther still — the kinship the desk asked for."
-            )
+    same = sample_within(couplet_poems)
+    other = sample_across(couplet_poems, couplet_poems, distinct=True) if len(couplet_poems) >= 2 else []
+    vs_blank = sample_across(couplet_poems, blank_poems, distinct=True) if blank_poems else []
+    summary = {}
+    if same:
+        summary["same_work"] = pack(same)
+    if other:
+        summary["other_couplet_work"] = pack(other)
+    if vs_blank:
+        summary["couplet_vs_blank"] = pack(vs_blank)
+    if len(summary) < 2:
+        return {
+            "available": False,
+            "forms": forms,
+            "buckets": summary,
+            "note": "Need two couplet works, or a couplet work and blank verse, to compare.",
+        }
+
+    sm = (summary.get("same_work") or {}).get("mean")
+    oc = (summary.get("other_couplet_work") or {}).get("mean")
+    bl = (summary.get("couplet_vs_blank") or {}).get("mean")
+    verdict = ""
+    if sm is not None and oc is not None and bl is not None:
+        if sm > oc + 0.04 and oc > bl + 0.04:
+            verdict = "Same poem closer than other couplet works; blank farther still."
+        elif abs(sm - oc) <= 0.04 and (bl is None or oc > bl + 0.04):
+            verdict = "Couplet works share a texture; one poem is not a fingerprint."
+        elif bl is not None and abs((oc if oc is not None else sm) - bl) <= 0.04:
+            verdict = "Couplet vs blank is not separating on this file."
+        elif sm > oc + 0.04:
+            verdict = "Same poem closer than other couplet works."
+    elif sm is not None and bl is not None:
+        if sm > bl + 0.04:
+            verdict = "Same poem closer than couplet vs blank."
         else:
-            verdict = (
-                "Same-work is high, but couplet-vs-blank is not weaker — "
-                "the form split is not showing up in Sound scores yet."
-            )
-    else:
-        verdict = (
-            "Same-work is not clearly above other couplet works on this file."
-        )
+            verdict = "Couplet vs blank is not separating on this file."
+    elif sm is not None and oc is not None:
+        if abs(sm - oc) <= 0.04:
+            verdict = "Couplet works share a texture; one poem is not a fingerprint."
+        elif sm > oc + 0.04:
+            verdict = "Same poem closer than other couplet works."
     return {
         "available": True,
         "forms": forms,
         "buckets": summary,
         "verdict": verdict,
-        "note": (
-            "Pope's couplets should match Pope, then Addison's couplets; "
-            "Milton's blank verse, run-ons, and internal rhymes only tangentially."
-        ),
+        "note": "Random verse lines, not marked partners. Sound score only.",
     }
 
 
@@ -1115,6 +1173,18 @@ def evaluate_scansion(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     kin = kinship_exam(recs)
     prior = scansion_prior_payload(recs) if line.get("available") else None
     features = prosody_feature_exam(recs, scansion_prior=prior)
+    try:
+        from training.sound_tape import inversion_exam
+
+        inversions = inversion_exam(recs, scansion_prior=prior)
+    except Exception as e:
+        inversions = {"available": False, "error": str(e)}
+    try:
+        from training.sound_tape import intensity_exam
+
+        intensity = intensity_exam(recs)
+    except Exception as e:
+        intensity = {"available": False, "error": str(e)}
     n_feet = sum(1 for ln in _lines(recs) if gold_feet(ln))
     return {
         "available": bool(
@@ -1123,6 +1193,8 @@ def evaluate_scansion(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
             or chime.get("available")
             or kin.get("available")
             or features.get("available")
+            or inversions.get("available")
+            or intensity.get("available")
         ),
         "n_scanned_lines": n_feet,
         "word": words,
@@ -1130,6 +1202,8 @@ def evaluate_scansion(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "stressed_chime": chime,
         "kinship": kin,
         "features": features,
+        "inversions": inversions,
+        "intensity": intensity,
         "prior": prior,
     }
 
