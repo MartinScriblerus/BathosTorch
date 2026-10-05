@@ -178,18 +178,52 @@ export default function UIContainer() {
             );
             setSearchHits((prev) => {
                 if (askGenRef.current !== gen) return prev;
-                const nextKey = ranked
+                const prevResults = (prev.results || []) as any[];
+                // Merge by id — widen probe partials must not wipe earlier Matches.
+                const byKey = new Map<string, any>();
+                const keyOf = (h: any) =>
+                    h?.table != null && h?.id != null
+                        ? `${h.table}-${h.id}`
+                        : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
+                for (const h of prevResults) byKey.set(keyOf(h), h);
+                for (const h of ranked) {
+                    const k = keyOf(h);
+                    const old = byKey.get(k);
+                    if (
+                        !old ||
+                        (Number(h?.similarity) || 0) >= (Number(old?.similarity) || 0)
+                    ) {
+                        byKey.set(k, h);
+                    }
+                }
+                const merged = [...byKey.values()].sort(
+                    (a, b) =>
+                        (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
+                );
+                const approvedN =
+                    typeof ev.approved_n === "number" ? ev.approved_n : null;
+                // Stamped Matches snapshot — replace. Probe shortlists — merge.
+                const authoritative =
+                    approvedN != null &&
+                    approvedN > 0 &&
+                    ranked.length === approvedN;
+                const next = authoritative
+                    ? ranked
+                    : prevResults.length > 0
+                      ? merged
+                      : ranked;
+                const nextKey = next
                     .slice(0, 12)
-                    .map((h) => `${h?.table}-${h?.id}:${Number(h?.similarity) || 0}`)
+                    .map((h) => `${keyOf(h)}:${Number(h?.similarity) || 0}`)
                     .join("|");
-                const prevKey = (prev.results || [])
+                const prevKey = prevResults
                     .slice(0, 12)
-                    .map((h: any) => `${h?.table}-${h?.id}:${Number(h?.similarity) || 0}`)
+                    .map((h) => `${keyOf(h)}:${Number(h?.similarity) || 0}`)
                     .join("|");
                 if (nextKey === prevKey) return prev;
                 return {
                     query: ev.research_interest || ev.sense_query || prev.query,
-                    results: ranked,
+                    results: next,
                 };
             });
         }

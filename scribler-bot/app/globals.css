@@ -1639,11 +1639,10 @@ body {
 }
 
 .research-about-toggle {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  grid-template-rows: auto auto;
-  column-gap: 0.5rem;
-  row-gap: 0.12rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   width: 100%;
   text-align: left;
   padding: 0.55rem 0.7rem;
@@ -1670,25 +1669,12 @@ body {
   letter-spacing: 0.1em;
   text-transform: uppercase;
   opacity: 0.55;
-  grid-column: 1;
-  grid-row: 1;
-}
-
-.research-about-summary {
-  font-family: var(--font-garamond), Garamond, serif;
-  font-size: 0.95rem;
-  line-height: 1.25;
-  color: rgba(232, 236, 244, 0.88);
-  grid-column: 1;
-  grid-row: 2;
 }
 
 .research-about-chevron {
-  grid-column: 2;
-  grid-row: 1 / span 2;
-  align-self: center;
   opacity: 0.5;
   font-size: 0.75rem;
+  flex-shrink: 0;
 }
 
 .research-about[open] .research-about-toggle {
@@ -1767,17 +1753,35 @@ body {
   text-underline-offset: 2px;
 }
 
-/* Dynamic band: ask + works */
+/* Dynamic band: ask + works (grid so mobile can put Works above Ask) */
 .research-desk {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: flex-start;
-  gap: 0.85rem 1.15rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(11rem, 30%);
+  grid-template-areas:
+    "ask sources"
+    "ask feed";
+  align-items: start;
+  column-gap: 1.15rem;
+  row-gap: 0.65rem;
   width: 100%;
 }
 
+.research-desk:not(.has-aside-feed) {
+  grid-template-areas:
+    "ask sources"
+    "ask sources";
+}
+
 .research-desk-ask {
-  flex: 1 1 auto;
+  grid-area: ask;
+  min-width: 0;
+}
+
+.research-desk-sources {
+  grid-area: sources;
+  position: sticky;
+  top: 0.5rem;
+  align-self: start;
   min-width: 0;
 }
 
@@ -1790,21 +1794,19 @@ body {
 }
 
 .research-desk-works {
-  flex: 0 0 30%;
-  width: 30%;
-  position: sticky;
-  top: 0.5rem;
-  align-self: flex-start;
+  grid-area: feed;
+  align-self: start;
   padding: 0;
   border: none;
   background: transparent;
-  max-height: min(88vh, 52rem);
+  max-height: min(70vh, 36rem);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
+  min-width: 0;
 }
 
 .research-desk-aside-feed {
@@ -2146,18 +2148,23 @@ body {
 }
 
 @media (max-width: 900px) {
-  .research-desk {
-    flex-wrap: wrap;
+  /* One column for all narrow widths — Works above Ask, feed below.
+     Avoids the old wrap rule that put Works below mid-size and
+     beside the input again when width:30% still fit on xs. */
+  .research-desk,
+  .research-desk:not(.has-aside-feed) {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "sources"
+      "ask"
+      "feed";
   }
 
-  .research-desk-ask {
-    flex: 1 1 16rem;
-  }
-
+  .research-desk-sources,
   .research-desk-works {
-    flex: 1 1 100%;
     position: static;
     max-height: none;
+    width: 100%;
   }
 }
 
@@ -2176,10 +2183,6 @@ body {
   .research-lede {
     grid-column: 1;
     grid-row: 1;
-  }
-
-  .research-desk {
-    flex-direction: column;
   }
 
   .research-desk-actions {

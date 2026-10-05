@@ -1360,6 +1360,8 @@ export function ResearchLiveDesk({
 }) {
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
     const [workFilter, setWorkFilter] = useState<string | null>(null);
+    /** Strip never retreats within one Ask — widen/bear-down re-enter Sense at verse. */
+    const [stripHigh, setStripHigh] = useState(0);
     const askLabel =
         progress?.research_interest ||
         askResult?.research_interest ||
@@ -1379,6 +1381,17 @@ export function ResearchLiveDesk({
     useEffect(() => {
         setWorkFilter(null);
     }, [resultsSig]);
+    const livePhase = phaseIndex(progress?.phase);
+    useEffect(() => {
+        setStripHigh(0);
+    }, [sense]);
+    useEffect(() => {
+        if (!live) {
+            setStripHigh(0);
+            return;
+        }
+        setStripHigh((h) => Math.max(h, livePhase));
+    }, [live, livePhase]);
     const visibleResults = workFilter
         ? results.filter((h) => hitWorkTitle(h) === workFilter)
         : results;
@@ -1433,7 +1446,11 @@ export function ResearchLiveDesk({
     const relation = askResult?.relation || "similar";
     const showSoundBridges =
         !live && (relation === "orthogonal" || relation === "opposite") && results.length > 0 && Boolean(sense);
-    const stripPhase = phaseIndex(progress?.phase);
+    const stripPhase = live ? Math.max(stripHigh, livePhase) : livePhase;
+    const neighborPass =
+        live && typeof progress?.loop === "number" && progress.loop > 0
+            ? progress.loop
+            : 0;
 
     return (
         <div
@@ -1453,8 +1470,11 @@ export function ResearchLiveDesk({
                     ) : null}
                     <div className="min-w-0 flex-1">
                         <p className="research-ui-label">
-                            {/* {live ? `Search live desk · ${phaseLabel}` : "Matches under Search"} */}
-                            {live ? `Searching` : "Matches under Search"}
+                            {live
+                                ? neighborPass > 0
+                                    ? `Searching · neighbor ${neighborPass}`
+                                    : "Searching"
+                                : "Matches under Search"}
                         </p>
                         <p className="research-live-status" aria-live="polite">
                             {live
@@ -1464,18 +1484,6 @@ export function ResearchLiveDesk({
                                         {typeof progress?.approved_n === "number" && progress.approved_n > 0
                                             ? ` · ${progress.approved_n} matches`
                                             : ""}
-                                        {/* {typeof progress?.pass_n === "number" && progress.pass_n > 0
-                                            ? ` · ${progress.pass_n} this pass`
-                                            : ""}
-                                        {typeof progress?.scoring_n === "number" && progress.scoring_n > 0
-                                            ? ` · ${progress.scoring_n} scoring`
-                                            : ""}
-                                        {typeof progress?.unfollowed_n === "number" && progress.unfollowed_n > 0
-                                            ? ` · ${progress.unfollowed_n} aside`
-                                            : ""}
-                                        {typeof progress?.loop === "number" && progress.loop > 0
-                                            ? ` · widen ${progress.loop}`
-                                            : ""} */}
                                         {progress?.retrieval?.floor != null
                                             ? ` · floor ${progress.retrieval.floor.toFixed(2)}`
                                             : ""}
@@ -1483,9 +1491,6 @@ export function ResearchLiveDesk({
                                         (progress?.retrieval?.held_n || 0) > 0
                                             ? ` · mean ${progress.retrieval.mean_sim.toFixed(2)}`
                                             : ""}
-                                        {/* {progress?.retrieval?.on_target != null
-                                            ? ` · on-target ${progress.retrieval.on_target.toFixed(2)}`
-                                            : ""} */}
                                     </>
                                 )
                                 : (
@@ -1535,13 +1540,28 @@ export function ResearchLiveDesk({
                 </div>
 
                 {live ? (
-                    <div className="flex gap-0.5" aria-hidden>
+                    <div
+                        className="flex gap-0.5"
+                        aria-hidden
+                        title={
+                            neighborPass > 0
+                                ? `${phaseLabel} · neighbor pass ${neighborPass} (strip holds peak)`
+                                : phaseLabel
+                        }
+                    >
                         {PHASES.map((p, i) => {
                             const on = i <= stripPhase;
+                            const current = i === livePhase;
                             return (
                                 <div
                                     key={p}
-                                    className={`h-1 flex-1 rounded-sm ${on ? "bg-teal-500/80" : "bg-zinc-700/60"}`}
+                                    className={`h-1 flex-1 rounded-sm ${
+                                        on
+                                            ? current
+                                                ? "bg-teal-400"
+                                                : "bg-teal-500/80"
+                                            : "bg-zinc-700/60"
+                                    }`}
                                     title={PHASE_LABELS[p] || p}
                                 />
                             );

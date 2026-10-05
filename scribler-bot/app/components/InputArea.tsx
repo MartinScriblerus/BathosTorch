@@ -159,7 +159,7 @@ export default function InputArea(props: InputAreaProps) {
                 // Don't steal focus while selecting/copying held lines or using the aside.
                 if (
                     el.closest(
-                        "textarea, input, select, button, option, a, .research-live-desk, .research-desk-works, .research-about"
+                        "textarea, input, select, button, option, a, .research-live-desk, .research-desk-sources, .research-desk-works, .research-about"
                     )
                 ) {
                     return;
@@ -170,9 +170,6 @@ export default function InputArea(props: InputAreaProps) {
             <details className="research-about">
                 <summary className="research-about-toggle">
                     <span className="research-about-title">About this instrument</span>
-                    <span className="research-about-summary">
-                        Ask gathers by Sense. Sound fans out from those hits without mixing the two scores.
-                    </span>
                     <span className="research-about-chevron" aria-hidden>
                         ▾
                     </span>
@@ -181,30 +178,32 @@ export default function InputArea(props: InputAreaProps) {
                     <div className="research-static">
                         <div className="research-lede" id="textbar-instructions">
                             <p>
-                                Echo to the Sense is an early research instrument for reading a
-                                Scriblerian corpus (chiefly Pope, Swift, and Gay) with two engines
-                                that stay separate. Sense (MiniLM) retrieves. Sound (CMUdict +
-                                marked rhyme) then revises that list: it labels whether cadence
-                                locks, sits aside, or fails, and it groups a couplet or triplet when
-                                adjacent lines rhyme. The Sense score does not become a Sound score,
-                                and the two are not averaged into one rank.
+                                Echo to the Sense is an early research instrument for reading a corpus of works written
+                                by members of the famous eighteenth-century Scriblerus Club (chiefly Pope, Swift, and Gay). 
+                                The site uses two engines to analyze the works, yet it also keeps them separate.
+                              
+                                The initial Search Ask gathers text by Sense (similarity, opposition, orthogonality). 
+                                Sound fans out from those hits without mixing the two scores. Sense searches retrieves from 
+                                scraped text using MiniLM. Sound search uses CMUdict and a user-trainable prosody desk.
+                                The Sense score does not become a Sound score, and the two are not averaged into one rank.
                             </p>
                             <p>
-                                It is not a chatbot and not a{" "}
-                                <Link href="/issues">scholarly edition</Link>. Web-scraped texts are
-                                a deliberate tradeoff: one query surface across works rarely indexed
-                                together, at the cost of textual uncertainty. The point is
-                                methodological — watch sound echo, fail, or bridge sense — not to
-                                announce a finished language model of Augustan poetry.
+                                Note that this site is neither a chatbot nor a scholarly edition. Web-scraped texts are
+                                a deliberate tradeoff: one query surface across works rarely indexed together, at the cost of 
+                                textual uncertainty. The point is methodological — the site's goal is to explore new models for 
+                                hopping between sense and sound — not to provide a finished language model of Augustan poetry.
+
+                                Please help us improve the quality of the site and leave 
+                                observations on the internal {" "} <Link href="/issues">issues</Link> page. 
                             </p>
-                            <p>
+                            {/* <p>
                                 Create Dataset and Calibrate Sound only teach Sound (desk marks,
                                 adjacent end-rhyme harvest, a linear ranker on phonetic features).
                                 They do not retrain MiniLM. Ask a motif, set the semiotic-square
                                 axis (similar · contrary · orthogonal), scope Works if you want;
                                 hop labels appear on the Sense hits. Explore sound still fans
                                 neighbors from a held line.
-                            </p>
+                            </p> */}
                         </div>
 
                         <figure className="research-static-square">
@@ -226,7 +225,22 @@ export default function InputArea(props: InputAreaProps) {
                     </div>
             </details>
 
-            <div className="research-desk">
+            <div
+                className={
+                    showNotFollowedPane
+                        ? "research-desk has-aside-feed"
+                        : "research-desk"
+                }
+            >
+                <div className="research-desk-sources">
+                    <SourcesArea
+                        availableSources={availableSources}
+                        selectedWorks={selectedWorks}
+                        updateAvailableSources={updateAvailableSources}
+                        updateSelectedWorks={updateSelectedWorks}
+                    />
+                </div>
+
                 <div className="research-desk-ask">
                     <input
                         ref={textRef}
@@ -325,14 +339,8 @@ export default function InputArea(props: InputAreaProps) {
                     ) : null}
                 </div>
 
-                <aside className="research-desk-works" aria-label="Works scope">
-                    <SourcesArea
-                        availableSources={availableSources}
-                        selectedWorks={selectedWorks}
-                        updateAvailableSources={updateAvailableSources}
-                        updateSelectedWorks={updateSelectedWorks}
-                    />
-                    {showNotFollowedPane ? (
+                {showNotFollowedPane ? (
+                    <aside className="research-desk-works" aria-label="Not followed">
                         <div className="research-desk-aside-feed">
                             <NotFollowedFeed
                                 glances={feedGlances}
@@ -362,8 +370,8 @@ export default function InputArea(props: InputAreaProps) {
                                 />
                             ) : null}
                         </div>
-                    ) : null}
-                </aside>
+                    </aside>
+                ) : null}
             </div>
         </div>
     );
