@@ -127,6 +127,8 @@ def clean_display_text(text: str) -> str:
 
     cleaned = re.sub(r"[\u00ad¬∣]\n?", "", cleaned)
     cleaned = re.sub(r"(\w)∣(\w)", r"\1\2", cleaned)
+    # ECCO/TCP soft hyphen is often a plain ASCII pipe: Foun|dation → Foundation.
+    cleaned = re.sub(r"(?<=[A-Za-z])\|(?=[A-Za-z])", "", cleaned)
 
     cleaned = repair_newline_as_n(cleaned)
     # Stray "n The" after a soft wrap that lost its backslash.
@@ -140,3 +142,67 @@ def clean_display_text(text: str) -> str:
     lines = [re.sub(r" +", " ", line).strip(" \\") for line in cleaned.split("\n")]
     lines = [line for line in lines if line and not re.fullmatch(r"\[?\d{1,4}\]?", line)]
     return "\n".join(lines)
+
+
+_STRONG_VERSE_STOP = re.compile(r"[.!?…;:][\"'”’)\]]*\s*$")
+_DANGLING_LINE_END = re.compile(
+    r"(?i)\b(to|of|and|or|a|an|the|in|on|with|from|by|where|than|as|for|at|"
+    r"into|unto|upon|over|under|their|his|her|its|our|your|my)$"
+)
+# Soft max words for one coalesced pentameter-ish cell (allows alexandrines).
+_VERSE_CRUMB_MAX_WORDS = 14
+
+
+def _verse_word_count(line: str) -> int:
+    return len(re.findall(r"[A-Za-z']+", line or ""))
+
+
+def should_join_verse_crumb(left: str, right: str) -> bool:
+    """True when ``left`` + ``right`` look like one broken scrape line, not two verses."""
+    a = (left or "").strip()
+    b = (right or "").strip()
+    if not a or not b:
+        return False
+    if _STRONG_VERSE_STOP.search(a):
+        return False
+    if _verse_word_count(a) + _verse_word_count(b) > _VERSE_CRUMB_MAX_WORDS:
+        return False
+    if _DANGLING_LINE_END.search(a):
+        return True
+    if _verse_word_count(a) <= 3:
+        return True
+    if _verse_word_count(b) <= 2:
+        return True
+    # Continuation of an open line (enjambed lowercase start).
+    if b[:1].islower():
+        return True
+    return False
+
+
+def coalesce_verse_crumbs(lines: list[str]) -> list[str]:
+    """Join HTML-wrap shards into reading lines (Dunciad ``…dogs to`` + ``Thames,``)."""
+    out: list[str] = []
+    for raw in lines:
+        line = clean_display_text(raw or "").strip()
+        if not line:
+            continue
+        if out and should_join_verse_crumb(out[-1], line):
+            out[-1] = f"{out[-1].rstrip()} {line.lstrip()}"
+            out[-1] = re.sub(r" +", " ", out[-1]).strip()
+        else:
+            out.append(line)
+    return out
+
+
+def looks_like_index_blob(text: str | None) -> bool:
+    """True for TOC/index dump rows that landed in poem_nodes (Dunciad apparatus)."""
+    t = (text or "").strip()
+    if len(t) < 120:
+        return False
+    if re.search(r"(?i)its nymphs|\bibid\b|good sense grammar", t):
+        return True
+    # Dense page-number debris: many bare integers in one "line".
+    nums = re.findall(r"\b\d{2,4}\b", t)
+    if len(t) > 160 and len(nums) >= 4:
+        return True
+    return False

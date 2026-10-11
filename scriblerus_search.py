@@ -16,7 +16,12 @@ import json
 import os
 import re
 
-from text_clean import clean_display_text, is_apparatus_line, is_title_or_contents_line
+from text_clean import (
+    clean_display_text,
+    coalesce_verse_crumbs,
+    is_apparatus_line,
+    is_title_or_contents_line,
+)
 import literary_works
 
 if TYPE_CHECKING:
@@ -840,8 +845,21 @@ def expand_verse_rhyme_unit(
     )
     if seed_row:
         seed = seed_row
-    neighborhood = before + ([seed] if seed else []) + after
-    seed_i = len(before)
+    # HTML-wrap shards (…dogs to / Thames,) must join before rhyme cells.
+    raw_neighborhood = before + ([seed] if seed else []) + after
+    neighborhood = coalesce_verse_crumbs(raw_neighborhood)
+    if seed and neighborhood:
+        # Re-locate seed after coalesce (may have been absorbed into a longer line).
+        seed_i = 0
+        for i, L in enumerate(neighborhood):
+            if L == seed or seed in L or L in seed:
+                seed_i = i
+                seed = L
+                break
+        else:
+            seed_i = min(len(before), len(neighborhood) - 1)
+    else:
+        seed_i = len(before)
     if seed_i >= len(neighborhood):
         seed_i = max(0, len(neighborhood) - 1)
 

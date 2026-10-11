@@ -160,7 +160,7 @@ Live Ask is `POST /scriblerus/ask` → `research_graph.step_research()` → `_ru
 
 The product is **line cards**, not a topical essay. Specialists `_note` internally. The reader sees **Provide context** and **Explore sound** on a card. Distinctive Sense hits (`role: echo`) get a stronger Sound control.
 
-There is **no topic table**. The next Sense query is mined from **the last retrieve** (hit lines and content words in MiniLM space), then MiniLM-nearby words of the original motif. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
+There is **no topic table**. The next Sense query is a **typed widen fan-out**: curated motif synonyms → `period_vocab` (MiniLM neighbors ∩ ECCO attestation from `croqaz/vintage-words`) → semantic MiniLM cousins → aside-mined short motifs → Ollama period forks. Club Matches still come from **one** Postgres MiniLM retrieve; vintage-words never becomes a second corpus index. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
 
 Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). RiTa.js wraps the same dictionary; it does not improve corpus ranking. Provide context does **not** use NLTK POS. Sense stays **all-MiniLM-L6-v2** in Postgres — do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
 
@@ -244,7 +244,7 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 | `_reassess` order | thin→widen, then multi-path bear_down on peer tops, then scatter wait | peer band `BEAR_DOWN_PEER_BAND` (0.05); elite merge `MERGE_SCORE_BAND` |
 | Exact lexical hits | always held | if they exceed `target_n` / limit, `target_n` expands to fit them |
 | `_PREVIEW` | one label per node | spinner copy; `_preview_for` picks search vs search_wide vs search_hit |
-| `_next_sense_query` | last-hit texts, then `_lexical_synonym_queries` (MiniLM vocab) | next widen pebble |
+| `_next_sense_query` | curated_motif → period_vocab → semantic_cousin → aside cache | next widen pebble; trail stamps `relation` / `ecco_n` |
 | `_bear_down_seed` | unused approved line, echo then cosine | the “test what we have” query |
 | `_circle_out` | couplet=2, max_each=8 | language signs lines; Agent 4 cuts on the first span-score drop |
 

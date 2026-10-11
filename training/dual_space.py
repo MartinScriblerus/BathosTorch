@@ -167,7 +167,7 @@ S1_SIMILAR_MIN = 0.38          # N near Ask motif → similar echo
 S2_CONTRARY_MAX = 0.14         # N far from Ask → contrary echo candidate
 CONTRADICTORY_LO = 0.14        # band between contrary and similar
 CONTRADICTORY_HI = 0.38
-IRONIC_SOUND_MIN = 0.50
+IRONIC_SOUND_MIN = 0.46
 ORPHAN_SOUND_MAX = 0.42
 SEED_KIN_MIN = 0.40            # still near Sense seed line even if Ask drifts
 
@@ -620,20 +620,20 @@ def classify_sense_hit_sound(
             return "echo_contrary", "Opposite idea — still sounds alike"
         if weak:
             return "sense_only", "Opposite idea — cadence does not lock"
-        return "muted_sound", "Opposite idea — weak cadence kinship"
+        return "sense_only", "Opposite idea — weak cadence kinship"
 
     if rel in {"orthogonal", "~s1"}:
         if lock:
             return "bridge_out", "Idea sits aside — cadence still locks"
         if weak:
             return "sense_only", "Idea sits aside — cadence does not lock"
-        return "muted_sound", "Idea sits aside — weak cadence kinship"
+        return "sense_only", "Idea sits aside — weak cadence kinship"
 
     if lock:
         return "echo_fit", "Meaning matches — cadence also locks"
     if weak:
         return "sense_only", "Meaning matches — cadence does not"
-    return "muted_sound", "Meaning matches — weak cadence kinship"
+    return "sense_only", "Meaning matches — weak cadence kinship"
 
 
 def _active_sound_scorer() -> tuple[Any, Any, Any]:

@@ -11,6 +11,9 @@ from training.scansion import (
     overlay_meter_template,
     predict_feet_from_stress,
     predicted_substitution_map,
+    prosody_feature_exam,
+    span_inline_score,
+    syllable_at_position,
     stressed_chime_exam,
     variation_prior,
 )
@@ -429,6 +432,230 @@ def test_kinship_exam_compares_couplet_and_blank():
     assert "tangential_internal" not in k["buckets"]
 
 
+def _words(*pairs: tuple[str, list[str]]) -> list[dict]:
+    return [{"raw": raw, "syllables": syls} for raw, syls in pairs]
+
+
+def test_syllable_at_position_is_one_based():
+    line = {
+        "record_type": "line",
+        "id": "t1",
+        "text": "Bright pride",
+        "words": _words(("Bright", ["Bright"]), ("pride", ["pride"])),
+    }
+    a = syllable_at_position(line, 1)
+    b = syllable_at_position(line, 2)
+    assert a and b
+    assert a is not b
+    assert syllable_at_position(line, 0) is None
+    assert syllable_at_position(line, 9) is None
+    # Bright / pride share R + AY in CMU
+    assert set(a.get("vowels") or []) & set(b.get("vowels") or [])
+
+
+def test_span_inline_prefers_marked_partner_over_unrelated():
+    seed = {
+        "record_type": "line",
+        "id": "s1",
+        "poem_id": "demo",
+        "text": "Bright pride brings fear",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb"),
+        "words": _words(
+            ("Bright", ["Bright"]),
+            ("pride", ["pride"]),
+            ("brings", ["brings"]),
+            ("fear", ["fear"]),
+        ),
+    }
+    partner = {
+        "record_type": "line",
+        "id": "s2",
+        "poem_id": "demo",
+        "text": "Pride brightens broken brass",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb"),
+        "words": _words(
+            ("Pride", ["Pride"]),
+            ("brightens", ["brigh", "tens"]),
+            ("broken", ["bro", "ken"]),
+            ("brass", ["brass"]),
+        ),
+    }
+    distractor = {
+        "record_type": "line",
+        "id": "s3",
+        "poem_id": "demo",
+        "text": "Soft moon along the lake",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb"),
+        "words": _words(
+            ("Soft", ["Soft"]),
+            ("moon", ["moon"]),
+            ("along", ["a", "long"]),
+            ("the", ["the"]),
+            ("lake", ["lake"]),
+        ),
+    }
+    spans = [
+        {"line_id": "s1", "position": 1, "sound": "br"},
+        {"line_id": "s2", "position": 1, "sound": "br"},
+    ]
+    hit = span_inline_score(seed, partner, spans, "consonance", sound_hint="br")
+    miss = span_inline_score(seed, distractor, spans, "consonance", sound_hint="br")
+    assert hit > miss
+    assert hit >= 0.2
+
+
+def test_prosody_feature_exam_inline_uses_spans():
+    seed = {
+        "record_type": "line",
+        "id": "s1",
+        "poem_id": "demo",
+        "text": "Bright pride brings fear",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb"),
+        "words": _words(
+            ("Bright", ["Bright"]),
+            ("pride", ["pride"]),
+            ("brings", ["brings"]),
+            ("fear", ["fear"]),
+        ),
+    }
+    partner = {
+        "record_type": "line",
+        "id": "s2",
+        "poem_id": "demo",
+        "text": "Pride brightens broken brass",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb"),
+        "words": _words(
+            ("Pride", ["Pride"]),
+            ("brightens", ["brigh", "tens"]),
+            ("broken", ["bro", "ken"]),
+            ("brass", ["brass"]),
+        ),
+    }
+    distractor = {
+        "record_type": "line",
+        "id": "s3",
+        "poem_id": "demo",
+        "text": "Soft moon along the lake",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb"),
+        "words": _words(
+            ("Soft", ["Soft"]),
+            ("moon", ["moon"]),
+            ("along", ["a", "long"]),
+            ("the", ["the"]),
+            ("lake", ["lake"]),
+        ),
+    }
+    # end-rhyme path still present (regression: exam stays available)
+    end_a = {
+        "record_type": "line",
+        "id": "e1",
+        "poem_id": "couplet",
+        "text": "True ease in writing comes from art, not chance",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        "words": _words(
+            ("True", ["True"]),
+            ("ease", ["ease"]),
+            ("in", ["in"]),
+            ("writing", ["wri", "ting"]),
+            ("comes", ["comes"]),
+            ("from", ["from"]),
+            ("art", ["art"]),
+            ("not", ["not"]),
+            ("chance", ["chance"]),
+        ),
+    }
+    end_b = {
+        "record_type": "line",
+        "id": "e2",
+        "poem_id": "couplet",
+        "text": "As those move easiest who have learned to dance",
+        "meter": "iambic",
+        "feet": _feet("iamb", "iamb", "iamb", "iamb", "iamb"),
+        "words": _words(
+            ("As", ["As"]),
+            ("those", ["those"]),
+            ("move", ["move"]),
+            ("easiest", ["ea", "si", "est"]),
+            ("who", ["who"]),
+            ("have", ["have"]),
+            ("learned", ["learned"]),
+            ("to", ["to"]),
+            ("dance", ["dance"]),
+        ),
+    }
+    recs = [
+        seed,
+        partner,
+        distractor,
+        {
+            "record_type": "link",
+            "id": "c1",
+            "type": "consonance",
+            "spans": [
+                {"line_id": "s1", "position": 1, "sound": "br"},
+                {"line_id": "s2", "position": 1, "sound": "br"},
+            ],
+        },
+        end_a,
+        end_b,
+        _link("r1", "end_rhyme", "e1", "e2"),
+    ]
+    exam = prosody_feature_exam(recs, max_queries=40)
+    assert exam["available"]
+    inline = exam["by_policy"]["inline"]
+    assert inline["n_inline"] >= 1
+    assert (inline["on_inline_marks"] or 0) >= 0.99
+    # end-rhyme column still populated
+    assert exam["by_policy"]["end"]["n_end"] >= 1
+
+
+def test_stressed_chime_uses_span_positions():
+    a = {
+        "record_type": "line",
+        "id": "a1",
+        "poem_id": "demo",
+        "text": "Bright pride",
+        "meter": "iambic",
+        "feet": _feet("iamb"),
+        "words": _words(("Bright", ["Bright"]), ("pride", ["pride"])),
+    }
+    b = {
+        "record_type": "line",
+        "id": "a2",
+        "poem_id": "demo",
+        "text": "Brass proof",
+        "meter": "iambic",
+        "feet": _feet("iamb"),
+        "words": _words(("Brass", ["Brass"]), ("proof", ["proof"])),
+    }
+    recs = [
+        a,
+        b,
+        {
+            "record_type": "link",
+            "id": "c1",
+            "type": "consonance",
+            "spans": [
+                {"line_id": "a1", "position": 1, "sound": "br"},
+                {"line_id": "a2", "position": 1, "sound": "br"},
+            ],
+        },
+    ]
+    chime = stressed_chime_exam(recs)
+    assert chime["available"]
+    assert chime["n_links"] == 1
+    assert "span" in (chime.get("note") or "").lower() or "Desk link" in (
+        chime.get("note") or ""
+    )
+
+
 if __name__ == "__main__":
     tests = [
         test_cmu_chunk_names_iamb_and_trochee,
@@ -447,6 +674,10 @@ if __name__ == "__main__":
         test_evaluate_scansion_reports_live_predictor,
         test_kinship_exam_hides_when_only_one_work,
         test_kinship_exam_compares_couplet_and_blank,
+        test_syllable_at_position_is_one_based,
+        test_span_inline_prefers_marked_partner_over_unrelated,
+        test_prosody_feature_exam_inline_uses_spans,
+        test_stressed_chime_uses_span_positions,
     ]
     for fn in tests:
         fn()

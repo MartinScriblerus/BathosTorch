@@ -384,7 +384,8 @@ function HitCard({
         }
         return best;
     }, [soundHits, hit.sound_echoes]);
-    const strongEcho = echo || topSoundSim >= 0.48;
+    // const strongEcho = echo || topSoundSim >= 0.48;
+    const strongEcho = echo || topSoundSim >= 0.46 || hit.sound_role === "echo_fit";
 
     const runEchoLens = async (rows: SearchHit[]) => {
         const axes: string[] = [];
@@ -1447,6 +1448,8 @@ export function ResearchLiveDesk({
     const showSoundBridges =
         !live && (relation === "orthogonal" || relation === "opposite") && results.length > 0 && Boolean(sense);
     const stripPhase = live ? Math.max(stripHigh, livePhase) : livePhase;
+    // Prefer high-water for the “current” tick so a mid-search phase rewind
+    // (e.g. ranking mapped back to search) does not yank the highlight left.
     const neighborPass =
         live && typeof progress?.loop === "number" && progress.loop > 0
             ? progress.loop
@@ -1551,7 +1554,7 @@ export function ResearchLiveDesk({
                     >
                         {PHASES.map((p, i) => {
                             const on = i <= stripPhase;
-                            const current = i === livePhase;
+                            const current = i === stripPhase;
                             return (
                                 <div
                                     key={p}

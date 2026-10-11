@@ -316,6 +316,9 @@ DIRECT_FALLBACK = ASK_GUIDANCE
 
 # First Sense drop keeps neighbors; 0.56 is for calling a hit on-target, not for discarding ripples.
 RESEARCH_MIN_SIM = 0.56
+# Contrary Matches: Ask-cosine must be at or below this (more negative = stronger antithesis).
+# Near-zero noise (−0.04…) is unrelated text, not an opposite idea — park / off_target.
+RESEARCH_MAX_SIM_OPPOSITE = -0.10
 RESEARCH_RANGE_MIN = 0.35
 RESEARCH_ON_TARGET_MEAN = 0.60
 NEIGHBOR_PROBE_MIN = 0.12  # still MiniLM/torch; too weak to keep, used to seed synonym passes
@@ -772,6 +775,10 @@ def _widen_query_ok(
     # Full verse lines as Sense queries are how "faith…" latches from a weak neighbor.
     if len(cand.split()) > 5 or len(cand) > 48:
         return False
+    # Possessive / elided place crumbs (Tow'r's) are not motifs — steam→steams asides
+    # were mining these and stomping better Ask neighbors.
+    if re.search(r"['’]", cand):
+        return False
     tokens = [t.lower() for t in re.findall(r"[a-z]+(?:-[a-z]+)?", cand.lower())]
     if not tokens:
         return False
@@ -798,7 +805,10 @@ def _lexical_synonym_queries(
     min_sim: float = 0.45,
     limit: int = 8,
 ) -> list[str]:
-    """Sense queries from MiniLM nearby words — not WordNet/NLTK."""
+    """Sense queries from MiniLM nearby words — not WordNet/NLTK.
+
+    Typed widen label: ``semantic_cousin`` (no period attestation gate).
+    """
     q = _interest_label(query)
     terms = _content_words(q)
     nearby: list[str] = []
@@ -835,6 +845,81 @@ def _lexical_synonym_queries(
         if len(out) >= limit:
             break
     return out
+
+
+def _period_vocab_queries(
+    query: str,
+    *,
+    k: int = 12,
+    min_sim: float = STERILE_FANOUT_MIN_SIM,
+    limit: int = 8,
+) -> list[str]:
+    """MiniLM neighbors ∩ ECCO attestation — typed ``period_vocab`` widen bait.
+
+    Does not change Club Postgres retrieve; only which probe we try next.
+    """
+    q = _interest_label(query)
+    if not q:
+        return []
+    try:
+        from training import period_vocab
+    except ImportError:
+        return []
+    # Prefer local cache; never block Ask on a network fetch mid-loop.
+    period_vocab.ensure_cached(download=False)
+    neighbors = _hf_nearby_words(q, k=k, min_sim=min_sim)
+    if not neighbors:
+        return []
+    ranked = period_vocab.rank_period_candidates(neighbors, limit=max(limit * 2, 8))
+    out: list[str] = []
+    used: set[str] = set()
+    for row in ranked:
+        w = str(row.get("word") or "").strip()
+        if not w or w.lower() in used:
+            continue
+        if not _widen_query_ok(q, w, semantic=True):
+            continue
+        used.add(w.lower())
+        out.append(w)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _note_widen_meta(
+    state: ResearchState,
+    queries: list[str],
+    relation: str,
+    *,
+    ecco_n: dict[str, int] | None = None,
+) -> None:
+    """Stamp typed fan-out labels; first writer wins (higher-priority bucket)."""
+    meta = dict(state.get("_widen_meta") or {})
+    for q in queries:
+        key = (q or "").strip().lower()
+        if not key or key in meta:
+            continue
+        entry: dict[str, Any] = {"relation": relation}
+        if ecco_n and key in ecco_n:
+            entry["ecco_n"] = int(ecco_n[key])
+        elif relation == "period_vocab":
+            try:
+                from training import period_vocab
+
+                n = period_vocab.ecco_freq(q)
+                if n:
+                    entry["ecco_n"] = n
+            except Exception:
+                pass
+        meta[key] = entry
+    state["_widen_meta"] = meta
+
+
+def _widen_meta_for(state: ResearchState, query: str) -> dict[str, Any]:
+    key = (query or "").strip().lower()
+    if not key:
+        return {}
+    return dict((state.get("_widen_meta") or {}).get(key) or {})
 
 
 def node_guidance() -> str:
@@ -973,19 +1058,61 @@ def _keep_sense(item: dict[str, Any], *, min_sim: float = 0.0) -> bool:
     return scriblerus_search.is_searchable_sense_text(text)
 
 
-def _hit_claim_worthy(hit: dict[str, Any], *, floor: float = RESEARCH_MIN_SIM) -> bool:
+def _surface_phone_false_sense(ask: str, hit: dict[str, Any]) -> bool:
+    """True when Sound name-echo explains proximity without a lexical Ask token.
+
+    Uses live ``name_echo_score`` + ``lexical_match_score`` — no word lists.
+    High phone/surface kinship with no token motif is Sound leakage, not Sense.
+    """
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return False
+    if hit.get("exact_match") or _exact_claim_hit(ask0, hit):
+        return False
+    text = hit.get("match_text") or hit.get("full_text") or hit.get("text") or ""
+    if not text:
+        return False
+    try:
+        lex = float(scriblerus_search.lexical_match_score(ask0, str(text)))
+    except Exception:
+        lex = 0.0
+    if lex >= 0.5:
+        return False
+    try:
+        import prosody_analyzer
+
+        ne = float(prosody_analyzer.name_echo_score(ask0, str(text)))
+    except Exception:
+        return False
+    # Same floor Sound uses for name-echo ranking.
+    return ne >= 0.55
+
+
+def _hit_claim_worthy(
+    hit: dict[str, Any],
+    *,
+    ask: str = "",
+    floor: float = RESEARCH_MIN_SIM,
+) -> bool:
     """Ask lexical / Ask-cosine claim — probe token alone must not hijack.
 
     ``similarity`` is Ask-anchored on the desk. A fan-out word (scourge) may
     surface lines, but Sense % and claim require proximity to the original Ask.
-    Soft-fill nearest rows are desk bait, not a hard Ask claim.
+    Name-echo without a lexical motif is Sound leakage — not a Sense claim.
+    Below-claim soft-fill stamps never count.
     """
     if hit.get("soft_fill"):
+        return False
+    ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
+    if ask0 and _surface_phone_false_sense(ask0, hit):
         return False
     if hit.get("exact_match"):
         return True
     ask_sim = float(hit.get("similarity") or 0)
     if ask_sim >= floor:
+        return True
+    # Sterile desk: better Ask-cosine neighbor kept over a weaker probe hold.
+    if hit.get("sterile_ask_keep") and ask_sim >= PROBE_HOLD_ASK_FLOOR:
         return True
     probe = str(hit.get("widen_probe") or "").strip()
     if not probe:
@@ -998,8 +1125,27 @@ def _hit_claim_worthy(hit: dict[str, Any], *, floor: float = RESEARCH_MIN_SIM) -
     return ps is not None and float(ps) >= RESEARCH_MIN_SIM
 
 
-def _has_sense_claim(hits: list[dict[str, Any]]) -> bool:
-    return any(_hit_claim_worthy(h) for h in hits)
+def _hit_contrary_claim_worthy(
+    hit: dict[str, Any],
+    *,
+    ceiling: float = RESEARCH_MAX_SIM_OPPOSITE,
+) -> bool:
+    """Contrary Matches need a strongly *negative* Ask-cosine — not near-zero noise."""
+    if hit.get("soft_fill"):
+        return False
+    return float(hit.get("similarity") or 0) <= float(ceiling)
+
+
+def _has_sense_claim(
+    hits: list[dict[str, Any]],
+    *,
+    relation: str = "similar",
+    ask: str = "",
+) -> bool:
+    rel = (relation or "similar").lower()
+    if rel in {"opposite", "contrary"}:
+        return any(_hit_contrary_claim_worthy(h) for h in hits)
+    return any(_hit_claim_worthy(h, ask=ask) for h in hits)
 
 
 def _probe_claim_worthy(hit: dict[str, Any], probe: str) -> bool:
@@ -1044,8 +1190,61 @@ def _prepare_probe_claim_hits(
         ask_sim = float(tagged.get("similarity") or 0)
         if ask_sim < PROBE_HOLD_ASK_FLOOR and not tagged.get("exact_match"):
             continue
+        if ask0 and _surface_phone_false_sense(ask0, tagged):
+            continue
         out.append(tagged)
     return out
+
+
+def _sterile_ask_rivals(
+    state: ResearchState,
+    probe_hits: list[dict[str, Any]],
+    *,
+    ask: str,
+    floor: float = PROBE_HOLD_ASK_FLOOR,
+) -> list[dict[str, Any]]:
+    """Ask-cosine neighbors better than the probe holds — keep them on Matches.
+
+    Sterile widen (steam-carriage → Tow'r's via steams) must not replace a stronger
+    first-pass Trivia/carts hit with a weaker probe-exact line.
+    """
+    if not probe_hits:
+        return []
+    best_probe = max(float(h.get("similarity") or 0) for h in probe_hits)
+    ask0 = (ask or "").strip()
+    probe_keys = {_hit_key(h) for h in probe_hits}
+    pool = (
+        list(state.get("_unfollowed") or [])
+        + list(state.get("_sense_pool") or [])
+        + list(state.get("_pass_hits") or [])
+        + list(state.get("hits") or [])
+    )
+    rivals: list[dict[str, Any]] = []
+    seen: set[str] = set(probe_keys)
+    for h in pool:
+        key = _hit_key(h)
+        if key in seen:
+            continue
+        seen.add(key)
+        if h.get("legible") is False or h.get("valid") is False:
+            continue
+        sim = float(h.get("similarity") or 0)
+        if sim < floor or sim <= best_probe:
+            continue
+        if ask0 and _surface_phone_false_sense(ask0, h):
+            continue
+        text = str(h.get("match_text") or h.get("text") or h.get("full_text") or "")
+        if not scriblerus_search.is_searchable_sense_text(text):
+            continue
+        tagged = dict(h)
+        tagged["sterile_ask_keep"] = True
+        tagged.pop("widen_probe", None)
+        tagged.pop("probe_exact", None)
+        rivals.append(tagged)
+    rivals.sort(key=lambda h: float(h.get("similarity") or 0), reverse=True)
+    return scriblerus_search.diversify_by_source(
+        rivals, 8, max_share=0.45, min_cap=1
+    )
 
 
 def _park_as_unfollowed(
@@ -1087,17 +1286,38 @@ def _park_as_unfollowed(
 def _relinquish_unclaimed_holds(state: ResearchState) -> int:
     """Matches require a claim; collect-floor neighbors stay in Not followed."""
     relation = (state.get("relation") or "similar").lower()
-    if relation != "similar":
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    if relation == "similar":
+
+        def worthy(h: dict[str, Any]) -> bool:
+            return _hit_claim_worthy(h, ask=ask)
+
+    elif relation in {"opposite", "contrary"}:
+        worthy = _hit_contrary_claim_worthy
+    else:
         return 0
     approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
     if not approved:
         return 0
-    keep = [h for h in approved if _hit_claim_worthy(h)]
-    drop = [h for h in approved if not _hit_claim_worthy(h)]
-    if not drop:
+    keep: list[dict[str, Any]] = []
+    drop_echo: list[dict[str, Any]] = []
+    drop_claim: list[dict[str, Any]] = []
+    for h in approved:
+        if worthy(h):
+            keep.append(h)
+        elif relation == "similar" and ask and _surface_phone_false_sense(ask, h):
+            drop_echo.append(h)
+        else:
+            drop_claim.append(h)
+    if not drop_echo and not drop_claim:
         return 0
     state["approved_hits"] = _rank_hits_by_sense(keep, relation=relation) if keep else []
-    return _park_as_unfollowed(state, drop, reason="below_claim")
+    n = 0
+    if drop_echo:
+        n += _park_as_unfollowed(state, drop_echo, reason="name_echo_not_motif")
+    if drop_claim:
+        n += _park_as_unfollowed(state, drop_claim, reason="below_claim")
+    return n
 
 
 def _anchor_hits_to_ask(
@@ -1397,7 +1617,16 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         state["preview"] = msg
         # Advance the desk strip through corpus tables — otherwise phase stays
         # "search" for the whole Sense scan and the counter never leaves bar 2.
-        state["phase"] = _sense_scan_phase(str(info.get("table") or ""))
+        # Do not map post-scan steps (rank / enrich) back to "search" — that
+        # rewinds the strip's current highlight to Scan verse after prose.
+        table = str(info.get("table") or "").strip()
+        if table in {
+            "poem_nodes",
+            "play_nodes",
+            "short_general_nodes",
+            "chapter_prose_nodes",
+        }:
+            state["phase"] = _sense_scan_phase(table)
         _emit_custom_progress(
             state,
             step=info.get("step"),
@@ -1436,8 +1665,9 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         # Do not break early — finish the over-fetch so Not Followed has real asides.
 
     seed_q: list[str] = []
-    # Always cache motif synonyms for widen — not only when the first retrieve
-    # is empty (otherwise a mediocre MiniLM hit set never tries period cues).
+    # Always cache typed widen bait — not only when the first retrieve is empty
+    # (otherwise a mediocre MiniLM hit set never tries period cues).
+    # Order: curated_motif → period_vocab → semantic_cousin.
     if (
         relation == "similar"
         and int(state.get("loop_count") or 0) == 0
@@ -1446,7 +1676,13 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         )
     ):
         ask0 = str(state.get("research_interest") or query).strip()
-        seed_q = _motif_synonym_queries(ask0) + _lexical_synonym_queries(ask0)
+        motif_q = _motif_synonym_queries(ask0)
+        period_q = _period_vocab_queries(ask0)
+        cousin_q = _lexical_synonym_queries(ask0)
+        _note_widen_meta(state, motif_q, "curated_motif")
+        _note_widen_meta(state, period_q, "period_vocab")
+        _note_widen_meta(state, cousin_q, "semantic_cousin")
+        seed_q = motif_q + period_q + cousin_q
 
     if (
         not candidates
@@ -1455,7 +1691,13 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         and scriblerus_search.query_is_lexical_anchor(query)
     ):
         if not seed_q:
-            seed_q = _motif_synonym_queries(query) + _lexical_synonym_queries(query)
+            motif_q = _motif_synonym_queries(query)
+            period_q = _period_vocab_queries(query)
+            cousin_q = _lexical_synonym_queries(query)
+            _note_widen_meta(state, motif_q, "curated_motif")
+            _note_widen_meta(state, period_q, "period_vocab")
+            _note_widen_meta(state, cousin_q, "semantic_cousin")
+            seed_q = motif_q + period_q + cousin_q
         for hit in scriblerus_search.search_literature(
             db,
             query=query.strip(),
@@ -1476,15 +1718,18 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     # Ask-level synonyms always. With a claim, mine stem-related cues from hits.
     # Sterile Ask (no claim): still fan from range-floor neighbors, but only via
     # semantic short motifs + blocklist — not raw 0.12 probes, not faith dumps.
-    if _has_sense_claim(candidates):
-        nearby = seed_q + _queries_from_vector_hits(
+    if _has_sense_claim(candidates, ask=ask_for_nearby or query):
+        mined = _queries_from_vector_hits(
             neighbors, ask_for_nearby or query, semantic=False
         )
+        nearby = seed_q + mined
     else:
         mined = _queries_from_vector_hits(
             neighbors or candidates, ask_for_nearby or query, semantic=True
         )
         nearby = list(seed_q) + mined
+    if mined:
+        _note_widen_meta(state, mined, "aside_motif")
     prev = list(state.get("_nearby_queries") or [])
     state["_nearby_queries"] = _unused_queries(state, prev + nearby)
     state["_vector_backend"] = "postgres-minilm-torch"
@@ -1526,7 +1771,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         candidates = rescored
         rank_q = ask
         probe_fanout_retrieve = relation == "similar" and not _has_sense_claim(
-            candidates
+            candidates, ask=ask
         )
     else:
         rank_q = ask or query
@@ -1649,8 +1894,9 @@ def archive_graph_search(state: ResearchState) -> tuple[list[dict[str, Any]], li
     return nodes, sound_hits, umbrella
 
 
-DISTINCTIVE_MIN = {"similar": 0.60, "opposite": 0.10, "orthogonal": 0.05}
-ON_TARGET_GOODNESS = {"similar": 0.60, "opposite": 0.10, "orthogonal": 0.05}
+DISTINCTIVE_MIN = {"similar": 0.60, "opposite": 0.20, "orthogonal": 0.05}
+# Opposite goodness = −sim; claim bar −0.15 → goodness ≥ 0.15; on-target aims a bit higher.
+ON_TARGET_GOODNESS = {"similar": 0.60, "opposite": 0.20, "orthogonal": 0.05}
 
 def _unique_high_matches(
     hits: list[dict[str, Any]], *, relation: str = "similar", gap: float = 0.07
@@ -1801,19 +2047,27 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
     approved = list(state.get("approved_hits") or [])
     seen = {_hit_key(h) for h in approved}
     fresh: list[dict[str, Any]] = []
+    echo_drop: list[dict[str, Any]] = []
+    below_drop: list[dict[str, Any]] = []
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
     for h in hits:
         if not (h.get("legible") and h.get("valid")):
             continue
         sim = float(h.get("similarity") or 0)
-        # Never stamp below-floor widen leftovers as Matches (exact lexical excepted).
+        # Matches require claim — never stamp soft-fill or below-floor leftovers.
+        if h.get("soft_fill"):
+            below_drop.append(dict(h))
+            continue
         if (
             floor is not None
             and sim < floor
             and not h.get("exact_match")
-            and not h.get("soft_fill")
         ):
+            continue
+        if relation == "similar" and ask and _surface_phone_false_sense(ask, h):
+            echo_drop.append(dict(h))
             continue
         tagged = dict(h)
         tagged["approved"] = True
@@ -1828,100 +2082,33 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
                         existing["similarity"] = tagged.get("similarity")
                     if tagged.get("exact_match"):
                         existing["exact_match"] = True
-                    if tagged.get("soft_fill"):
-                        existing["soft_fill"] = True
                     break
             continue
         seen.add(key)
         approved.append(tagged)
         fresh.append(tagged)
     state["approved_hits"] = _rank_hits_by_sense(approved, relation=relation)
-    return fresh
-
-
-def _soft_fill_nearest_ask_hits(
-    state: ResearchState,
-    ask: str,
-    *,
-    want: int = SOFT_FILL_TARGET,
-    floor: float = SOFT_FILL_FLOOR,
-    min_n: int = SOFT_FILL_MIN_N,
-) -> int:
-    """When Matches are empty/thin: hold nearest Ask-scored neighbors (Ask-cosine).
-
-    Prefer ≥ ``floor`` (~0.20). If still under ``min_n``, take the next-best
-    Ask neighbors until ``want`` (3–5) so sterile modern Asks are not blank.
-    """
-    if (state.get("relation") or "similar").lower() != "similar":
-        return 0
-    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
-    if len(approved) >= min_n:
-        return 0
-    need = max(want - len(approved), 0)
-    if need <= 0:
-        return 0
-    seen = {_hit_key(h) for h in approved}
-    pool: list[dict[str, Any]] = []
-    for h in (
-        list(state.get("_unfollowed") or [])
-        + list(state.get("_sense_pool") or [])
-        + list(state.get("_pass_hits") or [])
-    ):
-        key = _hit_key(h)
-        if key in seen:
-            continue
-        if h.get("legible") is False or h.get("valid") is False:
-            continue
-        if not scriblerus_search.is_searchable_sense_text(
-            str(h.get("match_text") or h.get("text") or h.get("full_text") or "")
-        ):
-            continue
-        pool.append(h)
-        seen.add(key)
-    if not pool:
-        return 0
-    pool.sort(key=lambda h: float(h.get("similarity") or 0), reverse=True)
-    preferred = [h for h in pool if float(h.get("similarity") or 0) >= floor]
-    pick = list(preferred[:need])
-    if len(approved) + len(pick) < min_n:
-        # Still thin — take next-best Ask neighbors to reach a few cards.
-        have = {_hit_key(h) for h in pick}
-        for h in pool:
-            if _hit_key(h) in have:
-                continue
-            pick.append(h)
-            have.add(_hit_key(h))
-            if len(approved) + len(pick) >= want:
-                break
-    if not pick:
-        return 0
-    fair = scriblerus_search.diversify_by_source(
-        pick, max(want, min_n), max_share=0.45, min_cap=1
-    )
-    if len(approved) + len(fair) < min_n:
-        fair = pick[: max(want, min_n)]
-    stamped = []
-    for h in fair[:need]:
-        row = dict(h)
-        row["soft_fill"] = True
-        row["aside_reason"] = "soft_fill"
-        stamped.append(row)
-    fresh = _approve_hits(state, stamped)
-    # Pull soft-fills out of Not followed if they were parked there.
-    held = {_hit_key(h) for h in (state.get("approved_hits") or [])}
-    state["_unfollowed"] = [
-        h for h in (state.get("_unfollowed") or []) if _hit_key(h) not in held
-    ][-40:]
-    if fresh:
+    if echo_drop:
+        _park_as_unfollowed(state, echo_drop, reason="name_echo_not_motif")
         _note(
             state,
             "validator",
             (
-                f"Soft-filled {len(fresh)} nearest Ask neighbor(s) "
-                f"(prefer ≥ {floor:.2f}; Sense % still Ask-cosine)."
+                f"Parked {len(echo_drop)} name-echo hit(s) — Sound-shaped "
+                f"kinship without a Sense token motif."
             ),
         )
-    return len(fresh)
+    if below_drop:
+        _park_as_unfollowed(state, below_drop, reason="below_claim")
+    return fresh
+
+
+def _soft_fill_nearest_ask_hits(
+    *_args: Any,
+    **_kwargs: Any,
+) -> int:
+    """No-op: Matches require a Sense claim (no below-claim padding)."""
+    return 0
 
 
 def _prune_below_floor_holds(state: ResearchState) -> int:
@@ -1940,7 +2127,14 @@ def _prune_below_floor_holds(state: ResearchState) -> int:
     dropped: list[dict[str, Any]] = []
     for h in approved:
         sim = float(h.get("similarity") or 0)
-        if h.get("exact_match") or h.get("soft_fill") or sim >= floor:
+        if h.get("soft_fill"):
+            tagged = dict(h)
+            tagged["followed"] = False
+            tagged["aside_reason"] = "below_claim"
+            tagged.pop("approved", None)
+            dropped.append(tagged)
+            continue
+        if h.get("exact_match") or sim >= floor:
             keep.append(h)
             continue
         tagged = dict(h)
@@ -2182,12 +2376,17 @@ def _emit_custom_progress(
         score=False,
     )
     loops = int(state.get("loop_count") or 0)
+    relation = (state.get("relation") or "similar").lower()
     # Never paint a widen/bear-down probe shortlist as Matches — that overwrites
     # good first-pass cards when approved is still empty or mid-reassess.
+    # Contrary: also skip provisional near-zero noise (claim bar is negative cosine).
     if approved:
         held = approved
     elif partial and loops == 0 and pass_hits:
-        held = pass_hits  # provisional first retrieve only
+        if relation in {"opposite", "contrary"}:
+            held = [h for h in pass_hits if _hit_contrary_claim_worthy(h)]
+        else:
+            held = pass_hits  # provisional first retrieve only
     else:
         held = []
     want_partial = bool(held) and (bool(approved) or partial)
@@ -2198,7 +2397,11 @@ def _emit_custom_progress(
     }
     if want_partial and held:
         payload["citations"] = held
-        payload["approved_n"] = len(approved) if approved else len(held)
+        # Only stamp approved_n when Agent 4 has claimed — else the desk treats
+        # the provisional shortlist as authoritative Matches.
+        payload["approved_n"] = len(approved) if approved else 0
+        if not approved:
+            payload["pass_n"] = len(held)
     try:
         writer(payload)
     except Exception:
@@ -2360,10 +2563,11 @@ def _unused_queries(state: ResearchState, candidates: list[str]) -> list[str]:
 
 
 def _next_sense_query(state: ResearchState) -> str:
-    """Next Sense query: curated motif synonyms first, then related retrieve drift.
+    """Next Sense query by typed fan-out priority.
 
+    curated_motif → period_vocab → semantic_cousin / aside (from cache).
     Never latch onto an unrelated keyword dump (skepticism → faith) from hit text.
-    Lexical / cached HF neighbors may widen without stem overlap (semantic).
+    Lexical / period neighbors may widen without stem overlap (semantic).
     """
     orig = (state.get("research_interest") or state.get("focus") or "").strip()
     orig_forms = {
@@ -2371,6 +2575,8 @@ def _next_sense_query(state: ResearchState) -> str:
         for span in re.findall(r"[a-z]+(?:-[a-z]+)?", orig.lower())
         for f in scriblerus_search._english_inflection_variants(span)
     }
+    state.pop("_widen_pick_relation", None)
+    state.pop("_widen_pick_ecco_n", None)
 
     def usable(q: str, *, semantic: bool) -> bool:
         if not _widen_query_ok(orig, q, semantic=semantic):
@@ -2380,18 +2586,47 @@ def _next_sense_query(state: ResearchState) -> str:
             return False
         return True
 
+    def pick(q: str, relation: str) -> str:
+        meta = _widen_meta_for(state, q)
+        state["_widen_pick_relation"] = relation or meta.get("relation") or ""
+        if meta.get("ecco_n") is not None:
+            state["_widen_pick_ecco_n"] = meta.get("ecco_n")
+        elif relation == "period_vocab":
+            try:
+                from training import period_vocab
+
+                n = period_vocab.ecco_freq(q)
+                if n:
+                    state["_widen_pick_ecco_n"] = n
+            except Exception:
+                pass
+        return q
+
     curated = _unused_queries(
         state,
-        [
-            q
-            for q in (_motif_synonym_queries(orig) + _lexical_synonym_queries(orig))
-            if usable(q, semantic=True)
-        ],
+        [q for q in _motif_synonym_queries(orig) if usable(q, semantic=True)],
     )
     if curated:
-        return curated[0]
-    # Cached seed_q / HF neighbors — semantic ok. Hit-mined cues stay stem-gated
-    # because they were only inserted when a claim already existed.
+        _note_widen_meta(state, curated, "curated_motif")
+        return pick(curated[0], "curated_motif")
+
+    period = _unused_queries(
+        state,
+        [q for q in _period_vocab_queries(orig) if usable(q, semantic=True)],
+    )
+    if period:
+        _note_widen_meta(state, period, "period_vocab")
+        return pick(period[0], "period_vocab")
+
+    cousins = _unused_queries(
+        state,
+        [q for q in _lexical_synonym_queries(orig) if usable(q, semantic=True)],
+    )
+    if cousins:
+        _note_widen_meta(state, cousins, "semantic_cousin")
+        return pick(cousins[0], "semantic_cousin")
+
+    # Cached seed_q / aside-mined cues — relation from earlier stamp when present.
     from_cache = _unused_queries(
         state,
         [
@@ -2401,7 +2636,8 @@ def _next_sense_query(state: ResearchState) -> str:
         ],
     )
     if from_cache:
-        return from_cache[0]
+        meta = _widen_meta_for(state, from_cache[0])
+        return pick(from_cache[0], str(meta.get("relation") or "semantic_cousin"))
     return ""
 
 
@@ -2656,10 +2892,16 @@ def _reassess(state: ResearchState) -> ResearchState:
     target = int(state.get("target_n") or TARGET_HITS)
     ask_q = str(state.get("research_interest") or state.get("sense_query") or "")
     probe_q = str(state.get("sense_query") or "").strip()
-    # Collect floor ≠ claim bar: Matches need exact lexical or ≥ RESEARCH_MIN_SIM.
+    # Collect floor ≠ claim bar: Matches need exact lexical or ≥ RESEARCH_MIN_SIM
+    # (similar), or Ask-cosine ≤ RESEARCH_MAX_SIM_OPPOSITE (contrary).
     # Widen probes: if the Ask is sterile but the probe itself claimed archive
     # lines, keep those — do not re-score-wipe the offshoot.
-    claim_pass = _has_sense_claim(this_pass) if relation == "similar" else bool(this_pass)
+    if relation == "similar":
+        claim_pass = _has_sense_claim(this_pass, relation="similar", ask=ask_q)
+    elif relation in {"opposite", "contrary"}:
+        claim_pass = _has_sense_claim(this_pass, relation="opposite")
+    else:
+        claim_pass = bool(this_pass)
     probe_fanout = (
         relation == "similar"
         and bool(probe_q)
@@ -2667,7 +2909,36 @@ def _reassess(state: ResearchState) -> ResearchState:
         and probe_q.strip().lower() != ask_q.strip().lower()
         and int(state.get("loop_count") or 0) > 0
     )
-    if this_pass and (claim_pass or relation != "similar"):
+    if this_pass and relation in {"opposite", "contrary"}:
+        strong = [h for h in this_pass if _hit_contrary_claim_worthy(h)]
+        if strong:
+            _approve_hits(state, strong)
+            held_keys = {_hit_key(h) for h in strong}
+            rest = [h for h in this_pass if _hit_key(h) not in held_keys]
+            if rest:
+                _park_as_unfollowed(state, rest, reason="below_claim")
+            _note(
+                state,
+                "validator",
+                (
+                    f"Contrary claim: held {len(strong)} line(s) with Ask-cosine "
+                    f"≤ {RESEARCH_MAX_SIM_OPPOSITE:.2f}."
+                ),
+            )
+        else:
+            parked = _park_as_unfollowed(state, this_pass, reason="below_claim")
+            if parked:
+                best = min(float(h.get("similarity") or 0) for h in this_pass)
+                _note(
+                    state,
+                    "validator",
+                    (
+                        f"Parked {parked} weak contrary neighbor(s) in Not followed "
+                        f"(best {best:.2f} > {RESEARCH_MAX_SIM_OPPOSITE:.2f}; "
+                        f"near-zero is not an opposite idea)."
+                    ),
+                )
+    elif this_pass and (claim_pass or relation == "orthogonal"):
         _approve_hits(state, this_pass)
     elif this_pass and relation == "similar":
         probe_hits = (
@@ -2676,8 +2947,40 @@ def _reassess(state: ResearchState) -> ResearchState:
             else []
         )
         if probe_hits:
-            _approve_hits(state, probe_hits)
-            held_keys = {_hit_key(h) for h in probe_hits}
+            rivals = _sterile_ask_rivals(state, probe_hits, ask=ask_q)
+            if rivals:
+                best_rival = max(float(h.get("similarity") or 0) for h in rivals)
+                # Keep probes only when they stay competitive with better Ask hits.
+                probe_hits = [
+                    h
+                    for h in probe_hits
+                    if float(h.get("similarity") or 0) >= best_rival - 0.02
+                ]
+                hold = rivals + probe_hits
+                _approve_hits(state, hold)
+                held_keys = {_hit_key(h) for h in hold}
+                _note(
+                    state,
+                    "validator",
+                    (
+                        f"Kept {len(rivals)} stronger Ask neighbor(s) over weaker "
+                        f"probe hold(s) via {probe_q!r} "
+                        f"(best Ask {best_rival:.2f})."
+                    ),
+                )
+            else:
+                hold = probe_hits
+                _approve_hits(state, hold)
+                held_keys = {_hit_key(h) for h in hold}
+                _note(
+                    state,
+                    "validator",
+                    (
+                        f"Period fan-out via {probe_q!r}: held {len(probe_hits)} "
+                        f"line(s) with Ask-proximity ≥ {PROBE_HOLD_ASK_FLOOR:.2f} "
+                        f"(Ask {ask_q!r}; Sense % is Ask-cosine)."
+                    ),
+                )
             rest = [h for h in this_pass if _hit_key(h) not in held_keys]
             if rest:
                 _park_as_unfollowed(state, rest, reason="below_claim")
@@ -2685,15 +2988,6 @@ def _reassess(state: ResearchState) -> ResearchState:
             if probe_q and probe_q.lower() not in {t.lower() for t in tried}:
                 tried.append(probe_q)
                 state["_sterile_probes_tried"] = tried[-STERILE_FANOUT_MAX:]
-            _note(
-                state,
-                "validator",
-                (
-                    f"Period fan-out via {probe_q!r}: held {len(probe_hits)} "
-                    f"line(s) with Ask-proximity ≥ {PROBE_HOLD_ASK_FLOOR:.2f} "
-                    f"(Ask {ask_q!r}; Sense % is Ask-cosine)."
-                ),
-            )
         else:
             parked = _park_as_unfollowed(state, this_pass, reason="below_claim")
             if parked:
@@ -2745,7 +3039,11 @@ def _reassess(state: ResearchState) -> ResearchState:
             tagged["aside_reason"] = "unsigned"
         elif float(h.get("similarity") or 0) < _sense_floor(state):
             tagged["aside_reason"] = "below_floor"
-        elif relation == "similar" and not _hit_claim_worthy(h):
+        elif relation == "similar" and ask_q and _surface_phone_false_sense(ask_q, h):
+            tagged["aside_reason"] = "name_echo_not_motif"
+        elif relation == "similar" and not _hit_claim_worthy(h, ask=ask_q):
+            tagged["aside_reason"] = "below_claim"
+        elif relation in {"opposite", "contrary"} and not _hit_contrary_claim_worthy(h):
             tagged["aside_reason"] = "below_claim"
         else:
             tagged["aside_reason"] = "not_held"
@@ -2790,15 +3088,27 @@ def _reassess(state: ResearchState) -> ResearchState:
         if approved
         else 0.0
     )
-    has_claim = _has_sense_claim(approved) if relation == "similar" else bool(approved)
+    has_claim = (
+        _has_sense_claim(approved, relation=relation, ask=ask_q)
+        if relation in {"similar", "opposite", "contrary"}
+        else bool(approved)
+    )
     probe_held = any(str(h.get("widen_probe") or "").strip() for h in approved)
     # Hard Ask claim (exact or Ask-cosine ≥ bar) — soft probe holds must not
     # spend the whole sterile synonym budget on one fan-out.
+    # Name-echo without a lexical motif is not a hard claim.
     ask_hard_claim = any(
-        bool(h.get("exact_match"))
-        or float(h.get("similarity") or 0) >= RESEARCH_MIN_SIM
+        (
+            bool(h.get("exact_match"))
+            or float(h.get("similarity") or 0) >= RESEARCH_MIN_SIM
+        )
+        and not _surface_phone_false_sense(ask_q, h)
         for h in approved
-    ) if relation == "similar" else bool(approved)
+    ) if relation == "similar" else (
+        _has_sense_claim(approved, relation="opposite")
+        if relation in {"opposite", "contrary"}
+        else bool(approved)
+    )
     sterile_tried = list(state.get("_sterile_probes_tried") or [])
     sterile_budget = (
         relation == "similar"
@@ -2829,21 +3139,44 @@ def _reassess(state: ResearchState) -> ResearchState:
     # Dig still needs a claim — you cannot bear down on an empty hold.
     # Sterile Asks keep a 2–3 synonym budget; one probe must not freeze fan-out.
     want_widen = (not enough or chase_gold) and (sterile_budget or not probe_held)
-    # Sterile Ask: refresh a short list of quality synonym fans.
+    # Sterile Ask: refresh typed fans — period_vocab before aside glue / forks.
     if want_widen and not nxt and sterile_budget and loops < MAX_LOOPS:
-        refreshed = _unused_queries(
+        refreshed: list[str] = []
+        fan_relation = ""
+        period_q = _unused_queries(
             state,
             [
                 q
-                for q in _lexical_synonym_queries(
+                for q in _period_vocab_queries(
                     ask_q,
-                    k=STERILE_FANOUT_MAX + 2,
+                    k=STERILE_FANOUT_MAX + 4,
                     min_sim=STERILE_FANOUT_MIN_SIM,
                     limit=STERILE_FANOUT_MAX,
                 )
                 if _widen_query_ok(ask_q, q, semantic=True)
             ],
         )
+        if period_q:
+            refreshed = period_q[:STERILE_FANOUT_MAX]
+            fan_relation = "period_vocab"
+            _note_widen_meta(state, refreshed, "period_vocab")
+        if not refreshed:
+            refreshed = _unused_queries(
+                state,
+                [
+                    q
+                    for q in _lexical_synonym_queries(
+                        ask_q,
+                        k=STERILE_FANOUT_MAX + 2,
+                        min_sim=STERILE_FANOUT_MIN_SIM,
+                        limit=STERILE_FANOUT_MAX,
+                    )
+                    if _widen_query_ok(ask_q, q, semantic=True)
+                ],
+            )
+            if refreshed:
+                fan_relation = "semantic_cousin"
+                _note_widen_meta(state, refreshed, "semantic_cousin")
         if not refreshed:
             # Mine short motifs from Not followed / this-pass range-floor hits.
             pool = list(state.get("_unfollowed") or []) + list(this_pass)
@@ -2851,6 +3184,9 @@ def _reassess(state: ResearchState) -> ResearchState:
                 state,
                 _queries_from_vector_hits(pool, ask_q, semantic=True),
             )[:STERILE_FANOUT_MAX]
+            if refreshed:
+                fan_relation = "aside_motif"
+                _note_widen_meta(state, refreshed, "aside_motif")
         if not refreshed:
             # Last resort: Ollama period forks — auto Sense before giving up.
             forks = _period_sense_forks(ask_q)
@@ -2859,10 +3195,19 @@ def _reassess(state: ResearchState) -> ResearchState:
                 state,
                 [q for q in forks if _widen_query_ok(ask_q, q, semantic=True)],
             )[:STERILE_FANOUT_MAX]
+            if refreshed:
+                fan_relation = "period_fork"
+                _note_widen_meta(state, refreshed, "period_fork")
         if refreshed:
             prev_nb = list(state.get("_nearby_queries") or [])
             state["_nearby_queries"] = _unused_queries(state, prev_nb + refreshed)
             nxt = refreshed[0]
+            state["_widen_pick_relation"] = fan_relation or _widen_meta_for(
+                state, nxt
+            ).get("relation")
+            meta = _widen_meta_for(state, nxt)
+            if meta.get("ecco_n") is not None:
+                state["_widen_pick_ecco_n"] = meta.get("ecco_n")
     if want_widen and nxt and loops < MAX_LOOPS:
         state["_next_query"] = nxt
         state["loop_count"] = loops + 1
@@ -2880,11 +3225,19 @@ def _reassess(state: ResearchState) -> ResearchState:
                 f"widen toward {nxt!r} before settling."
             )
         )
+        meta = _widen_meta_for(state, nxt)
+        rel = str(
+            state.get("_widen_pick_relation") or meta.get("relation") or ""
+        ).strip()
+        if rel:
+            why = f"[{rel}] {why}"
         _record_decision(
             state,
             decision="widen",
             why=why,
             next_query=nxt,
+            relation=rel,
+            ecco_n=state.get("_widen_pick_ecco_n") or meta.get("ecco_n"),
         )
         return state
     if needs_dig and queue:
@@ -2965,24 +3318,26 @@ def _reassess(state: ResearchState) -> ResearchState:
             state["stats"]["unfollowed"] = len(state["_unfollowed"])
             _emit_custom_progress(state, step="elite-merge-asides", partial=True)
     # Settle: Matches require a claim; everything else stays Not followed.
-    if relation == "similar":
+    if relation in {"similar", "opposite", "contrary"}:
         dropped_claim = _relinquish_unclaimed_holds(state)
         approved = list(state.get("approved_hits") or [])
         state["hits"] = approved
         if dropped_claim:
+            bar = (
+                f"≤{RESEARCH_MAX_SIM_OPPOSITE:.2f}"
+                if relation in {"opposite", "contrary"}
+                else f"exact or ≥{RESEARCH_MIN_SIM:.2f}"
+            )
             _note(
                 state,
                 "validator",
-                (
-                    f"Relinquished {dropped_claim} below-claim hold(s) "
-                    f"(need exact or ≥{RESEARCH_MIN_SIM:.2f})."
-                ),
+                f"Relinquished {dropped_claim} below-claim hold(s) (need {bar}).",
             )
             state["stats"] = _stats(approved, target)
             state["stats"]["approved"] = len(approved)
             state["stats"]["unfollowed"] = len(state.get("_unfollowed") or [])
             _emit_custom_progress(state, step="claim-prune-asides", partial=True)
-        has_claim = _has_sense_claim(approved)
+        has_claim = _has_sense_claim(approved, relation=relation, ask=ask_q)
     if scatter and has_claim:
         state["verdict"] = "need_focus"
         state["phase"] = "need_focus"
@@ -3005,43 +3360,22 @@ def _reassess(state: ResearchState) -> ResearchState:
         )
         return state
     if not has_claim and relation == "similar":
-        # Sterile / far Ask: show a few nearest Ask-scored lines rather than a blank desk.
-        if len(approved) < SOFT_FILL_MIN_N:
-            _soft_fill_nearest_ask_hits(state, ask_q)
-            approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+        # Sterile / far Ask: Matches stay empty. Weak neighbors → Not followed.
+        # (No below-claim soft-fill — that exception painted nearest junk as Matches.)
+        approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+        if any(h.get("soft_fill") for h in approved):
+            soft_drop = [h for h in approved if h.get("soft_fill")]
+            keep = [h for h in approved if not h.get("soft_fill")]
+            state["approved_hits"] = keep
+            _park_as_unfollowed(state, soft_drop, reason="below_claim")
+            approved = keep
             state["hits"] = approved
             state["sense_hits"] = [h for h in approved if h.get("channel") == "sense"]
             state["stats"] = _stats(approved, target)
             state["stats"]["approved"] = len(approved)
             state["stats"]["unfollowed"] = len(state.get("_unfollowed") or [])
-        soft_n = sum(1 for h in approved if h.get("soft_fill"))
         forks = _period_sense_forks(ask_q)
         state["sense_forks"] = forks
-        if approved and soft_n:
-            note = (
-                f"Nearest available for “{ask_q or 'this Ask'}” "
-                f"({soft_n} weak Ask-neighbors; prefer ≥ {SOFT_FILL_FLOOR:.2f}). "
-                f"Sense % is still Ask-cosine — not a strong claim"
-                + (
-                    f". Try a period Sense: {', '.join(forks[:4])}."
-                    if forks
-                    else "."
-                )
-            )
-            state["verdict"] = "off_target"
-            state["phase"] = "brief"
-            state["qualitative"] = note
-            state["reply"] = note
-            state["awaiting_user"] = bool(forks)
-            _append(state, "framer", note)
-            _note(state, "validator", note)
-            _record_decision(
-                state,
-                decision="off_target",
-                why=note,
-                next_query=", ".join(forks[:4]) if forks else "",
-            )
-            return state
         if forks:
             note = (
                 f"No close Sense for “{ask_q or 'this Ask'}” "
@@ -3069,6 +3403,24 @@ def _reassess(state: ResearchState) -> ResearchState:
             next_query=", ".join(forks[:4]) if forks else "",
         )
         return state
+    if not has_claim and relation in {"opposite", "contrary"}:
+        # No soft-fill Matches for contrary — near-zero noise must not look like antithesis.
+        note = (
+            f"No strong contrary Sense for “{ask_q or 'this Ask'}” "
+            f"(need Ask-cosine ≤ {RESEARCH_MAX_SIM_OPPOSITE:.2f}). "
+            f"Near-zero neighbors are in Not followed — MiniLM rarely inverts "
+            f"abstract motifs into true antitheses."
+        )
+        state["verdict"] = "off_target"
+        state["phase"] = "brief"
+        state["qualitative"] = note
+        state["reply"] = note
+        state["sense_forks"] = []
+        state["awaiting_user"] = False
+        _append(state, "framer", note)
+        _note(state, "validator", note)
+        _record_decision(state, decision="off_target", why=note)
+        return state
     state["verdict"] = "bear_down" if approved else "off_target"
     state["phase"] = "brief"
     state["qualitative"] = f"{len(approved)} lines."
@@ -3093,12 +3445,14 @@ def _record_decision(
     decision: str,
     why: str,
     next_query: str = "",
+    relation: str = "",
+    ecco_n: Any = None,
 ) -> None:
     """Append one fork-point the reader can step through after the Ask."""
     approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
     sims = [float(h.get("similarity") or 0) for h in approved]
     works = _work_breakdown(approved, limit=4)
-    entry = {
+    entry: dict[str, Any] = {
         "i": len(state.get("decision_trail") or []) + 1,
         "loop": int(state.get("loop_count") or 0),
         "decision": decision,
@@ -3112,6 +3466,14 @@ def _record_decision(
         "works": [w.get("title") for w in works],
         "phase": str(state.get("phase") or ""),
     }
+    rel = (relation or "").strip()
+    if rel:
+        entry["relation"] = rel
+    if ecco_n is not None:
+        try:
+            entry["ecco_n"] = int(ecco_n)
+        except (TypeError, ValueError):
+            pass
     trail = list(state.get("decision_trail") or [])
     trail.append(entry)
     state["decision_trail"] = trail[-24:]
@@ -3690,22 +4052,33 @@ def _guide(state: ResearchState) -> ResearchState:
         tried = ", ".join(state.get("tried_queries") or []) or asked
         forks = [str(f).strip() for f in (state.get("sense_forks") or []) if str(f).strip()]
         prior = str(state.get("qualitative") or state.get("reply") or "").strip()
-        if forks:
-            note = prior or (
+        relation = (state.get("relation") or "similar").lower()
+        # Prefer reassess's off_target note (esp. contrary claim bar) over the
+        # generic “reply with a work” prompt.
+        if prior:
+            note = prior
+        elif forks:
+            note = (
                 f"No close Sense for “{asked}” "
                 f"(need exact or ≥{RESEARCH_MIN_SIM:.2f}). "
                 f"Weak neighbors are in Not followed. "
                 f"Try a period Sense: {', '.join(forks[:4])}."
             )
-            state["qualitative"] = note
-            state["reply"] = note
-            _append(state, "framer", note)
-            return state
-        _append(
-            state,
-            "framer",
-            f"No close lines for {tried!r} yet. Reply with a work, speaker, or a line from the archive.",
-        )
+        elif relation in {"opposite", "contrary"}:
+            note = (
+                f"No strong contrary Sense for “{asked}” "
+                f"(need Ask-cosine ≤ {RESEARCH_MAX_SIM_OPPOSITE:.2f}). "
+                f"Near-zero neighbors are in Not followed — MiniLM rarely inverts "
+                f"abstract motifs into true antitheses."
+            )
+        else:
+            note = (
+                f"No close lines for {tried!r} yet. "
+                f"Reply with a work, speaker, or a line from the archive."
+            )
+        state["qualitative"] = note
+        state["reply"] = note
+        _append(state, "framer", note)
         return state
     note = _quality_note(
         hits,
@@ -3746,6 +4119,10 @@ def _followup(state: ResearchState) -> ResearchState:
         state["approved_hits"] = []
         state["tried_queries"] = []
         state["_nearby_queries"] = []
+        state["_widen_meta"] = {}
+        state.pop("_widen_pick_relation", None)
+        state.pop("_widen_pick_ecco_n", None)
+        state.pop("_sterile_probes_tried", None)
         state["_pass_hits"] = []
         state["_sense_pool"] = []
         state["_unfollowed"] = []
@@ -3758,6 +4135,10 @@ def _followup(state: ResearchState) -> ResearchState:
         state["tried_queries"] = []
         state["_bore_down"] = False
         state["_nearby_queries"] = []
+        state["_widen_meta"] = {}
+        state.pop("_widen_pick_relation", None)
+        state.pop("_widen_pick_ecco_n", None)
+        state.pop("_sterile_probes_tried", None)
         state["_pass_hits"] = []
         state["_sense_pool"] = []
         state["_unfollowed"] = []
@@ -4127,6 +4508,7 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         decision_trail=[],
         _user_logged=False,
         _nearby_queries=[],
+        _widen_meta={},
         _vector_backend="",
         _next_query="",
         _bore_down=False,

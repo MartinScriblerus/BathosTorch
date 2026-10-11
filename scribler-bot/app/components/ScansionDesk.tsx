@@ -1190,8 +1190,97 @@ export default function ScansionDesk() {
     setFigures((prev:any) => prev.filter((_:any, i:any) => i !== idx));
   }
 
+  /** Desk link/figure spans are 0-based; JSONL (like feet / enjambment) is 1-based. */
+  function spansToExport(spans: any[]) {
+    return (spans || []).map((s: any) => {
+      const pos = Number(s?.position);
+      return {
+        ...s,
+        position: Number.isFinite(pos) ? pos + 1 : s?.position,
+      };
+    });
+  }
+
+  /** Import: 1-based JSONL → 0-based desk. Old bags with position 0 stay as-is. */
+  function spansToDesk(spans: any[]) {
+    const list = spans || [];
+    const alreadyZero = list.some((s: any) => Number(s?.position) === 0);
+    return list.map((s: any) => {
+      const pos = Number(s?.position);
+      if (!Number.isFinite(pos)) return s;
+      return { ...s, position: alreadyZero ? pos : Math.max(0, pos - 1) };
+    });
+  }
+
+  function uniqueExportLinkId(rawId: any, poemHint: string, used: Set<string>) {
+    let id = String(rawId || "");
+    const m = id.match(/^link_(\d+)$/);
+    if (m) id = `link_${poemHint || "poem"}_${m[1]}`;
+    if (!id) id = `link_${poemHint || "poem"}_x`;
+    let final = id;
+    let n = 2;
+    while (used.has(final)) {
+      final = `${id}__${n++}`;
+    }
+    used.add(final);
+    return final;
+  }
+
+  /** Heal bag rows already stored in export shape (may still be 0-based / bare ids). */
+  function normalizeCorpusExport(records: any[]) {
+    const syl = new Map<string, number>();
+    const poemOf = new Map<string, string>();
+    for (const r of records || []) {
+      if (r?.record_type !== "line") continue;
+      const n = (r.words || []).reduce(
+        (a: number, w: any) => a + (Array.isArray(w?.syllables) && w.syllables.length ? w.syllables.length : 1),
+        0,
+      );
+      syl.set(r.id, n);
+      poemOf.set(r.id, r.poem_id || "poem");
+    }
+    const isEnj = (r: any) => String(r?.type || "").toLowerCase().includes("enjamb");
+    let fileZeroBased = false;
+    for (const r of records || []) {
+      if (r?.record_type === "figurative_language" || (r?.record_type === "link" && !isEnj(r))) {
+        if ((r.spans || []).some((s: any) => s?.position === 0)) {
+          fileZeroBased = true;
+          break;
+        }
+      }
+    }
+    const used = new Set<string>();
+    return (records || []).map((r: any) => {
+      if (r?.record_type !== "link" && r?.record_type !== "figurative_language") return r;
+      const spansIn = r.spans || [];
+      const lift =
+        fileZeroBased &&
+        (r.record_type === "figurative_language" || !isEnj(r));
+      const poemHint = poemOf.get(spansIn[0]?.line_id) || "poem";
+      const spans = spansIn.map((s: any) => {
+        let pos = Number(s?.position);
+        if (!Number.isFinite(pos)) return s;
+        if (lift) pos += 1;
+        const n = syl.get(s.line_id);
+        if (n && pos > n) pos = n;
+        if (pos < 1) pos = 1;
+        return { ...s, position: pos };
+      });
+      const id =
+        r.record_type === "link"
+          ? uniqueExportLinkId(r.id, poemHint, used)
+          : (() => {
+              const fid = String(r.id || `figure_${poemHint}`);
+              used.add(fid);
+              return fid;
+            })();
+      return { ...r, id, spans };
+    });
+  }
+
   function buildExportObjects() {
     const out:any = [];
+    const usedLinkIds = new Set<string>();
     lines.forEach((line:any) => {
       const realFeet = computeFeet(line, footSize, dominantMeter);
       const syntheticFeet = (line.syntheticFeet || []).map((sf:any) => ({
@@ -1259,9 +1348,11 @@ export default function ScansionDesk() {
         oov_words,
       });
       if (line.enjambment && line.nextLineId) {
+        const enjId = "link_enj_" + line.id;
+        usedLinkIds.add(enjId);
         out.push({
           record_type: "link",
-          id: "link_enj_" + line.id,
+          id: enjId,
           type: "enjambment",
           spans: [
             { line_id: line.id, position: syllableCount, sound: null },
@@ -1271,7 +1362,16 @@ export default function ScansionDesk() {
         });
       }
     });
-    links.forEach((l:any) => out.push({ record_type: "link", ...l }));
+    links.forEach((l: any) => {
+      const poemHint =
+        lines.find((ln: any) => ln.id === l?.spans?.[0]?.line_id)?.poemId || poemId || "poem";
+      out.push({
+        record_type: "link",
+        ...l,
+        id: uniqueExportLinkId(l.id, poemHint, usedLinkIds),
+        spans: spansToExport(l.spans),
+      });
+    });
     // figurative-language entries: technique label plus an optional comparison —
     // a simple A > B mapping, or a parallel/extended A > A' || B > B' structure —
     // and the span(s) of text the figure covers.
@@ -1285,7 +1385,7 @@ export default function ScansionDesk() {
         a_prime: f.aPrime || null,
         b_prime: f.bPrime || null,
       },
-      spans: f.spans,
+      spans: spansToExport(f.spans),
       distance_lines: f.distance_lines,
     }));
     return out;
@@ -1476,7 +1576,9 @@ export default function ScansionDesk() {
       };
     });
 
-    const nonEnjLinks = linkRecords.filter((l:any) => l.type !== "enjambment");
+    const nonEnjLinks = linkRecords
+      .filter((l: any) => l.type !== "enjambment")
+      .map((l: any) => ({ ...l, spans: spansToDesk(l.spans || []) }));
     const importedFigures = figureRecords.map((f:any) => ({
       id: f.id,
       technique: f.technique || "",
@@ -1484,7 +1586,7 @@ export default function ScansionDesk() {
       b: f.comparison?.b || "",
       aPrime: f.comparison?.a_prime || "",
       bPrime: f.comparison?.b_prime || "",
-      spans: f.spans || [],
+      spans: spansToDesk(f.spans || []),
       distance_lines: f.distance_lines || 0,
     }));
 
@@ -1551,12 +1653,13 @@ export default function ScansionDesk() {
   }
 
   function exportCorpus() {
-    const all = Object.values(corpus).flat();
+    const all = normalizeCorpusExport(Object.values(corpus).flat());
     if (!all.length) {
       setCorpusStatus("Corpus is empty — add a poem first.");
       return;
     }
     downloadJsonl(all, "corpus.jsonl");
+    setCorpusStatus("Downloaded corpus.jsonl (1-based spans, unique link ids).");
   }
 
   const corpusPoemCount: number = Object.keys(corpus).length;

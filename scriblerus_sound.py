@@ -12,9 +12,18 @@ from sqlalchemy import text as sql_text
 
 
 def _resolve_sound_ranker(req) -> Optional[dict[str, Any]]:
+    """Active-round ranker for Ask-adjacent Sound — not Explore-from-line.
+
+    Explore (``from_line=True``) must stay on the legacy poetic scorer unless
+    the client passes an explicit ``sound_ranker`` (Train smoke-test). Auto-
+    applying a couplet-fit ranker collapses Explore into partial-phone dumps
+    the same way auto weights did.
+    """
     override = getattr(req, "sound_ranker", None)
     if isinstance(override, Mapping) and override.get("weights"):
         return dict(override)
+    if bool(getattr(req, "from_line", False)):
+        return None
     try:
         from training import round as train_round
 

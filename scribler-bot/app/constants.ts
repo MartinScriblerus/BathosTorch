@@ -64,6 +64,10 @@ export type SearchDecision = {
     why: string;
     sense_query?: string;
     next_query?: string;
+    /** Typed widen edge: curated_motif | period_vocab | semantic_cousin | … */
+    relation?: string;
+    /** ECCO attestation count when relation is period_vocab. */
+    ecco_n?: number;
     held_n?: number;
     aside_n?: number;
     mean_sim?: number;

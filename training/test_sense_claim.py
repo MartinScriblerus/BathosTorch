@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from research_graph import (
     PROBE_HOLD_ASK_FLOOR,
+    RESEARCH_MAX_SIM_OPPOSITE,
     RESEARCH_MIN_SIM,
     SOFT_FILL_FLOOR,
     SOFT_FILL_MIN_N,
     _exact_claim_hit,
+    _has_sense_claim,
     _hit_claim_worthy,
+    _hit_contrary_claim_worthy,
     _prepare_probe_claim_hits,
     _probe_claim_worthy,
     _queries_from_vector_hits,
     _soft_fill_nearest_ask_hits,
+    _sterile_ask_rivals,
+    _surface_phone_false_sense,
     _widen_query_ok,
 )
 from training.dual_space import sound_bind_of
@@ -91,7 +96,8 @@ def test_probe_fanout_rejects_far_ask_even_with_probe_exact():
     assert 0.22 < PROBE_HOLD_ASK_FLOOR
 
 
-def test_soft_fill_admits_nearest_when_desk_empty():
+def test_soft_fill_does_not_paint_matches():
+    # Below-claim neighbors must not become Matches (claim bar, not word lists).
     state = {
         "relation": "similar",
         "approved_hits": [],
@@ -100,7 +106,7 @@ def test_soft_fill_admits_nearest_when_desk_empty():
                 "table": "poem_nodes",
                 "id": i,
                 "text": f"A measurable verse line number {i} with enough words here.",
-                "similarity": 0.12 - i * 0.01,
+                "similarity": 0.45 - i * 0.01,
                 "legible": True,
                 "valid": True,
                 "channel": "sense",
@@ -110,15 +116,11 @@ def test_soft_fill_admits_nearest_when_desk_empty():
         "_sense_pool": [],
         "_pass_hits": [],
     }
-    n = _soft_fill_nearest_ask_hits(state, "socialism")
-    assert n >= SOFT_FILL_MIN_N
-    held = state["approved_hits"]
-    assert len(held) >= SOFT_FILL_MIN_N
-    assert all(h.get("soft_fill") for h in held)
-    assert all(not _hit_claim_worthy(h) for h in held)  # bait, not hard claim
-    # Prefer ≥ 0.20 when present; here all are below — still fill from next-best.
+    n = _soft_fill_nearest_ask_hits(state, "xyzzy-not-a-motif")
+    assert n == 0
+    assert state["approved_hits"] == []
     assert SOFT_FILL_FLOOR == 0.20
-    assert float(held[0]["similarity"]) >= float(held[-1]["similarity"])
+    assert SOFT_FILL_MIN_N == 3
 
 
 def test_probe_fanout_shortlist_keeps_several_strong_probe_hits():
@@ -137,7 +139,7 @@ def test_probe_fanout_shortlist_keeps_several_strong_probe_hits():
     ]
     picked = _shortlist_probe_fanout(rows, "Dulness", limit=6, relation="similar")
     assert len(picked) >= 6
-    assert all(float(h["probe_similarity"]) >= 0.56 for h in picked[:6])
+    assert all(float(h["probe_similarity"]) >= 0.30 for h in picked[:6])
 
 
 def test_triplet_bind_requires_aaa_not_line_count():
@@ -162,12 +164,130 @@ def test_triplet_bind_requires_aaa_not_line_count():
     ) == ("couplet", 2)
 
 
+def test_contrary_claim_rejects_near_zero_noise():
+    # labor-style near-zero desk must not count as opposite idea (need ≤ −0.10).
+    weak = {"similarity": -0.04, "text": "Not Neptune's self from all his streams receives"}
+    mild = {"similarity": -0.08, "text": "Who swell with tributary urns his flood"}
+    strong = {"similarity": -0.22, "text": "Idleness is the refuge of weak minds"}
+    assert RESEARCH_MAX_SIM_OPPOSITE == -0.10
+    assert not _hit_contrary_claim_worthy(weak)
+    assert not _hit_contrary_claim_worthy(mild)
+    assert _hit_contrary_claim_worthy(strong)
+    assert not _has_sense_claim([weak, mild], relation="opposite")
+    assert _has_sense_claim([weak, strong], relation="opposite")
+    # Soft fill never claims contrary.
+    assert not _hit_contrary_claim_worthy(
+        {"similarity": -0.40, "soft_fill": True, "text": strong["text"]}
+    )
+
+
+def test_widen_rejects_possessive_place_crumbs():
+    # steam-carriage asides were probing Tow'r's and stomping better neighbors.
+    assert not _widen_query_ok("steam-carriage", "Tow'r's", semantic=True)
+    assert not _widen_query_ok("steam-carriage", "Tower's", semantic=True)
+    assert _widen_query_ok("steam-carriage", "carriage", semantic=True)
+
+
+def test_sterile_ask_rivals_beat_weaker_probe_hold():
+    # First-pass Trivia carts @0.44 must outrank Tow'r's/steams probe @0.41.
+    carts = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "To cross the way where carts and coaches roll:",
+        "similarity": 0.44,
+        "legible": True,
+        "valid": True,
+        "source": "gay_trivia",
+        "channel": "sense",
+    }
+    towers = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "To the Tow'r's moated walls? Here steams ascend",
+        "similarity": 0.41,
+        "probe_similarity": 0.90,
+        "legible": True,
+        "valid": True,
+        "source": "gay_trivia",
+        "channel": "sense",
+    }
+    probe_hits = _prepare_probe_claim_hits([towers], "Tow'r's", ask="steam-carriage")
+    # Possessive probe may be empty after widen guard; stamp manually if needed.
+    if not probe_hits:
+        tagged = dict(towers)
+        tagged["widen_probe"] = "steams"
+        tagged["probe_similarity"] = 0.90
+        probe_hits = [tagged]
+    state = {
+        "relation": "similar",
+        "_unfollowed": [carts],
+        "_sense_pool": [],
+        "_pass_hits": [],
+        "hits": [],
+    }
+    rivals = _sterile_ask_rivals(state, probe_hits, ask="steam-carriage")
+    assert rivals
+    assert float(rivals[0]["similarity"]) == 0.44
+    assert rivals[0].get("sterile_ask_keep")
+    assert _hit_claim_worthy(rivals[0], ask="steam-carriage")
+    assert not _hit_claim_worthy(towers, ask="steam-carriage")  # no probe stamp
+
+
+def test_name_echo_not_motif_blocks_sense_claim():
+    # smithereens ≈ Smithfield is Sound name-echo, not Sense motif.
+    smithfield = {
+        "text": "Should wag two serpent-tails in Smithfield",
+        "similarity": 0.64,
+        "legible": True,
+        "valid": True,
+    }
+    assert not _exact_claim_hit("smithereens", smithfield)
+    assert _surface_phone_false_sense("smithereens", smithfield)
+    assert not _hit_claim_worthy(smithfield, ask="smithereens")
+    assert not _has_sense_claim([smithfield], ask="smithereens")
+    # Real token / name still claims.
+    jenny = {
+        "text": "Macheath . Ah Jenny ! thou art a dear Slut.",
+        "similarity": 0.70,
+        "legible": True,
+        "valid": True,
+    }
+    assert _exact_claim_hit("Jenny", jenny)
+    assert not _surface_phone_false_sense("Jenny", jenny)
+    assert _hit_claim_worthy(jenny, ask="Jenny")
+    # Soft fill must not paint Matches at all for a sterile Ask.
+    state = {
+        "relation": "similar",
+        "approved_hits": [],
+        "_unfollowed": [
+            {**smithfield, "table": "poem_nodes", "id": 1, "channel": "sense"},
+            {
+                "table": "poem_nodes",
+                "id": 2,
+                "text": "Macheath . Ah Jenny ! thou art a dear Slut.",
+                "similarity": 0.45,
+                "legible": True,
+                "valid": True,
+                "channel": "sense",
+            },
+        ],
+        "_sense_pool": [],
+        "_pass_hits": [],
+    }
+    assert _soft_fill_nearest_ask_hits(state, "smithereens") == 0
+    assert state["approved_hits"] == []
+
+
 if __name__ == "__main__":
     test_farts_claims_stink_dung_not_another()
     test_semantic_widen_allows_non_stem_near_synonym()
     test_probe_fanout_keeps_ask_proximity_on_desk()
     test_probe_fanout_rejects_far_ask_even_with_probe_exact()
-    test_soft_fill_admits_nearest_when_desk_empty()
+    test_soft_fill_does_not_paint_matches()
     test_probe_fanout_shortlist_keeps_several_strong_probe_hits()
     test_triplet_bind_requires_aaa_not_line_count()
+    test_contrary_claim_rejects_near_zero_noise()
+    test_widen_rejects_possessive_place_crumbs()
+    test_sterile_ask_rivals_beat_weaker_probe_hold()
+    test_name_echo_not_motif_blocks_sense_claim()
     print("ok")

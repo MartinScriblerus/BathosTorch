@@ -213,15 +213,28 @@ def ingest_round(
         pct=5,
     )
 
+    from training.desk_jsonl import heal_desk_jsonl_bytes
+
+    healed_bytes, heal_stats = heal_desk_jsonl_bytes(jsonl_bytes)
     raw_path = data_dir / "raw.jsonl"
-    raw_path.write_bytes(jsonl_bytes)
+    raw_path.write_bytes(healed_bytes)
     counts = _count_raw_records(raw_path)
+    heal_note = ""
+    if heal_stats.get("links_lifted_0based") or heal_stats.get("ids_rewritten"):
+        heal_note = (
+            f" · healed {heal_stats.get('links_lifted_0based', 0)} 0-based link(s), "
+            f"rewrote {heal_stats.get('ids_rewritten', 0)} id(s)"
+        )
     _emit(
         on_progress,
         step="saved",
         phase="save",
-        preview=f"Saved {counts['total']} records ({counts['lines']} lines, {counts['links']} links)",
+        preview=(
+            f"Saved {counts['total']} records "
+            f"({counts['lines']} lines, {counts['links']} links){heal_note}"
+        ),
         counts=counts,
+        heal=heal_stats,
         pct=15,
     )
 

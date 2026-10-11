@@ -648,6 +648,340 @@ def inline_sound_score(text_a: str, text_b: str) -> float:
     return round((internal + asson + cons) / 3.0, 4)
 
 
+def _split_phones_into_syllables(phone_str: str) -> list[list[str]]:
+    """Split ARPABET tokens into syllable groups (new syl at each vowel after the first)."""
+    syls: list[list[str]] = []
+    cur: list[str] = []
+    seen_vowel = False
+    for tok in str(phone_str or "").split():
+        is_vowel = bool(_VOWEL_TOK.match(tok))
+        if is_vowel and seen_vowel:
+            if cur:
+                syls.append(cur)
+            cur = [tok]
+        else:
+            cur.append(tok)
+            if is_vowel:
+                seen_vowel = True
+    if cur:
+        syls.append(cur)
+    return syls
+
+
+def _syl_features(phone_toks: list[str], *, text: str = "") -> dict[str, Any]:
+    vowels: list[str] = []
+    cons: list[str] = []
+    stress = 0
+    for tok in phone_toks:
+        m = _VOWEL_TOK.match(tok)
+        if m:
+            vowels.append(m.group(1))
+            stress = max(stress, int(m.group(2)))
+        else:
+            cons.append(re.sub(r"[0-2]$", "", tok))
+    return {
+        "phones": list(phone_toks),
+        "vowels": vowels,
+        "cons": cons,
+        "stress": stress,
+        "text": (text or "").lower(),
+    }
+
+
+def line_syllable_features(line: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """
+    Flat syllable features for a desk line (1-based position = index + 1).
+
+    Uses words[].syllables when present; phones from CMU / g2p per word,
+    split on vowel nuclei and aligned to the desk syllable count.
+    """
+    try:
+        import prosody_analyzer
+    except Exception:
+        return []
+
+    word_rows: list[tuple[str, list[str]]] = []
+    words = line.get("words") or []
+    if isinstance(words, list) and words:
+        for w in words:
+            if not isinstance(w, dict):
+                continue
+            raw = str(w.get("raw") or "").strip()
+            if not raw:
+                continue
+            syls = w.get("syllables")
+            if isinstance(syls, list) and syls:
+                word_rows.append((raw, [str(s) for s in syls]))
+            else:
+                word_rows.append((raw, [raw]))
+    else:
+        for w in re.findall(r"\b\w+\b", str(line.get("text") or "")):
+            word_rows.append((w, [w]))
+
+    out: list[dict[str, Any]] = []
+    for raw, desk_syls in word_rows:
+        key = re.sub(r"[^\w']", "", raw).lower()
+        phone_str = prosody_analyzer.phones_for_word_safe(key) if key else None
+        phone_syls = _split_phones_into_syllables(phone_str or "")
+        n = len(desk_syls)
+        if not phone_syls:
+            for text in desk_syls:
+                out.append(_syl_features([], text=text))
+            continue
+        if len(phone_syls) == n:
+            aligned = phone_syls
+        elif len(phone_syls) > n:
+            # merge extras into the last desk slot
+            aligned = phone_syls[: n - 1] + [
+                [t for group in phone_syls[n - 1 :] for t in group]
+            ]
+        else:
+            # fewer CMU syls than desk — pad empty tails
+            aligned = phone_syls + [[] for _ in range(n - len(phone_syls))]
+        for text, toks in zip(desk_syls, aligned):
+            out.append(_syl_features(toks, text=text))
+    return out
+
+
+def syllable_at_position(
+    line: Mapping[str, Any], position: Any
+) -> Optional[dict[str, Any]]:
+    """1-based flat syllable index → phone features, or None."""
+    try:
+        pos = int(position)
+    except (TypeError, ValueError):
+        return None
+    if pos < 1:
+        return None
+    feats = line_syllable_features(line)
+    if pos > len(feats):
+        return None
+    return feats[pos - 1]
+
+
+def _sound_hint_hit(feat: Mapping[str, Any], hint: str) -> bool:
+    """True only when the desk hint letters appear in the syllable spelling."""
+    raw = (hint or "").lower()
+    # desk sometimes stores "a / as" or "t/th"
+    parts = re.split(r"[\s/,|;]+", raw)
+    text = re.sub(r"[^a-z]", "", str(feat.get("text") or "").lower())
+    if not text:
+        return False
+    for part in parts:
+        h = re.sub(r"[^a-z]", "", part)
+        if len(h) >= 1 and h in text:
+            return True
+    return False
+
+
+def _onset(feat: Mapping[str, Any]) -> list[str]:
+    cons = list(feat.get("cons") or [])
+    phones = list(feat.get("phones") or [])
+    onset: list[str] = []
+    for tok in phones:
+        if _VOWEL_TOK.match(tok):
+            break
+        onset.append(re.sub(r"[0-2]$", "", tok))
+    return onset or cons[:1]
+
+
+def _syl_pair_score(
+    a: Mapping[str, Any], b: Mapping[str, Any], *, mode: str
+) -> float:
+    if mode in ("assonance", "internal_rhyme", "internal"):
+        va, vb = set(a.get("vowels") or []), set(b.get("vowels") or [])
+        if not va or not vb:
+            return 0.0
+        inter = len(va & vb)
+        union = len(va | vb) or 1
+        base = inter / union
+        if mode.startswith("internal"):
+            ca, cb = set(a.get("cons") or []), set(b.get("cons") or [])
+            if ca and cb:
+                base = 0.65 * base + 0.35 * (len(ca & cb) / (len(ca | cb) or 1))
+        if int(a.get("stress") or 0) > 0 and int(b.get("stress") or 0) > 0:
+            base = min(1.0, base + 0.08)
+        return float(base)
+    # consonance: onset overlap dominates (desk marks are usually head-chimes)
+    oa, ob = set(_onset(a)), set(_onset(b))
+    ca, cb = set(a.get("cons") or []), set(b.get("cons") or [])
+    if not oa and not ca:
+        return 0.0
+    if not ob and not cb:
+        return 0.0
+    onset_j = (
+        len(oa & ob) / (len(oa | ob) or 1) if oa and ob else 0.0
+    )
+    bag_j = (
+        len(ca & cb) / (len(ca | cb) or 1) if ca and cb else 0.0
+    )
+    base = 0.75 * onset_j + 0.25 * bag_j
+    if int(a.get("stress") or 0) > 0 and int(b.get("stress") or 0) > 0:
+        base = min(1.0, base + 0.05)
+    return float(base)
+
+
+def span_inline_score(
+    seed_line: Mapping[str, Any],
+    cand_line: Mapping[str, Any],
+    spans: Optional[Iterable[Any]],
+    link_type: str,
+    *,
+    sound_hint: Optional[str] = None,
+) -> float:
+    """
+    Score how well ``cand_line`` carries the in-line chime marked on ``seed_line``.
+
+    Uses 1-based desk span positions. Falls back to whole-line
+    ``inline_sound_score`` when spans are missing or unresolvable.
+    """
+    lt = str(link_type or "").lower()
+    if lt in SOUND_INTERNAL or lt == "internal_rhyme":
+        mode = "internal"
+    elif lt == "assonance":
+        mode = "assonance"
+    else:
+        mode = "consonance"
+
+    seed_id = str(seed_line.get("id") or "")
+    span_list = [s for s in (spans or []) if isinstance(s, dict)]
+    targets: list[dict[str, Any]] = []
+    for sp in span_list:
+        if str(sp.get("line_id") or "") != seed_id:
+            continue
+        feat = syllable_at_position(seed_line, sp.get("position"))
+        if feat:
+            targets.append(feat)
+        hint = sp.get("sound")
+        if hint and not sound_hint:
+            sound_hint = str(hint)
+
+    if not targets:
+        return inline_sound_score(
+            str(seed_line.get("text") or ""), str(cand_line.get("text") or "")
+        )
+
+    cand_feats = line_syllable_features(cand_line)
+    if not cand_feats:
+        return inline_sound_score(
+            str(seed_line.get("text") or ""), str(cand_line.get("text") or "")
+        )
+
+    bests: list[float] = []
+    for t in targets:
+        best = 0.0
+        for c in cand_feats:
+            sc = _syl_pair_score(t, c, mode=mode)
+            if sound_hint and _sound_hint_hit(c, sound_hint):
+                sc = min(1.0, sc + 0.05)
+            best = max(best, sc)
+        bests.append(best)
+    # Strict: every seed mark should find a home (geometric mean).
+    if not bests or any(x <= 0 for x in bests):
+        return 0.0
+    prod = 1.0
+    for x in bests:
+        prod *= max(1e-6, x)
+    geo = prod ** (1.0 / len(bests))
+    return round(float(geo), 4)
+
+
+def _line_index_in_poem(
+    line: Mapping[str, Any], poem_lines: list[Mapping[str, Any]]
+) -> int:
+    lid = str(line.get("id") or "")
+    for i, ln in enumerate(poem_lines):
+        if str(ln.get("id") or "") == lid:
+            return i
+    return -1
+
+
+def span_inline_score_local(
+    seed_line: Mapping[str, Any],
+    cand_line: Mapping[str, Any],
+    spans: Optional[Iterable[Any]],
+    link_type: str,
+    *,
+    sound_hint: Optional[str] = None,
+    poem_lines: Optional[list[Mapping[str, Any]]] = None,
+    locality_tau: float = 3.0,
+) -> float:
+    """
+    ``span_inline_score`` with a soft locality prior (in-line chimes are nearby).
+
+    Does not read gold partner identity — only seed/cand line order in the poem.
+    """
+    import math
+
+    base = span_inline_score(
+        seed_line, cand_line, spans, link_type, sound_hint=sound_hint
+    )
+    if not poem_lines or locality_tau <= 0:
+        return base
+    ia = _line_index_in_poem(seed_line, poem_lines)
+    ib = _line_index_in_poem(cand_line, poem_lines)
+    if ia < 0 or ib < 0:
+        return base
+    dist = abs(ia - ib)
+    # Keep some score at distance; peak at adjacent lines.
+    loc = math.exp(-dist / locality_tau)
+    return round(float(base * (0.25 + 0.75 * loc)), 4)
+
+
+def span_chime_stress_parts(
+    lines_by_id: Mapping[str, Mapping[str, Any]],
+    spans: Iterable[Any],
+    link_type: str,
+) -> Optional[tuple[float, float, bool]]:
+    """
+    Overlap of marked-span phones on stress vs off-stress.
+
+    Returns (stressed_overlap, unstressed_overlap, any_marked_syl_stressed)
+    or None if spans cannot be resolved.
+    """
+    lt = str(link_type or "").lower()
+    mode = (
+        "assonance"
+        if lt in SOUND_INTERNAL or lt in ("assonance", "internal_rhyme")
+        else "consonance"
+    )
+    feats: list[dict[str, Any]] = []
+    for sp in spans or []:
+        if not isinstance(sp, dict):
+            continue
+        ln = lines_by_id.get(str(sp.get("line_id") or ""))
+        if not ln:
+            continue
+        feat = syllable_at_position(ln, sp.get("position"))
+        if feat:
+            feats.append(feat)
+    if len(feats) < 2:
+        return None
+
+    # Pair first span with each later span (desk multi-point chimes).
+    seed = feats[0]
+    stressed_scores: list[float] = []
+    unstressed_scores: list[float] = []
+    any_stressed = int(seed.get("stress") or 0) > 0
+    for other in feats[1:]:
+        any_stressed = any_stressed or int(other.get("stress") or 0) > 0
+        sc = _syl_pair_score(seed, other, mode=mode)
+        if int(seed.get("stress") or 0) > 0 and int(other.get("stress") or 0) > 0:
+            stressed_scores.append(sc)
+        elif int(seed.get("stress") or 0) == 0 and int(other.get("stress") or 0) == 0:
+            unstressed_scores.append(sc)
+        else:
+            # mixed — credit half to each bucket
+            stressed_scores.append(0.5 * sc)
+            unstressed_scores.append(0.5 * sc)
+
+    s_mean = sum(stressed_scores) / len(stressed_scores) if stressed_scores else 0.0
+    u_mean = (
+        sum(unstressed_scores) / len(unstressed_scores) if unstressed_scores else 0.0
+    )
+    return float(s_mean), float(u_mean), any_stressed
+
+
 def _sub_overlap(a: Mapping[int, str], b: Mapping[int, str]) -> float:
     if not a or not b:
         return 0.0
@@ -693,7 +1027,8 @@ def prosody_feature_exam(
     except Exception as e:
         return {"available": False, "note": f"CMU unavailable ({e})."}
 
-    golds: list[tuple[str, str, str]] = []
+    # (seed_id, partner_id, kind, link_row)
+    golds: list[tuple[str, str, str, dict[str, Any]]] = []
     for lk in _links(recs):
         lt = _link_type(lk)
         if lt in SOUND_RHYME:
@@ -705,10 +1040,19 @@ def prosody_feature_exam(
         spans = lk.get("spans") or []
         if len(spans) < 2:
             continue
-        a = str((spans[0] or {}).get("line_id") or "")
-        b = str((spans[1] or {}).get("line_id") or "")
+        # Prefer first two *distinct* line ids in the span list (multi-point marks).
+        ids: list[str] = []
+        for s in spans:
+            if not isinstance(s, dict):
+                continue
+            lid = str(s.get("line_id") or "")
+            if lid and lid not in ids:
+                ids.append(lid)
+        if len(ids) < 2:
+            continue
+        a, b = ids[0], ids[1]
         if a in by_id and b in by_id and a != b:
-            golds.append((a, b, kind))
+            golds.append((a, b, kind, lk))
     if not golds:
         return {
             "available": False,
@@ -762,7 +1106,7 @@ def prosody_feature_exam(
     policies = ("end", "inline", "meter_cmu", "meter_desk", "joint")
     hits = {k: {"end": [0, 0], "inline": [0, 0]} for k in policies}
     n_used = 0
-    for aid, bid, kind in golds:
+    for aid, bid, kind, lk in golds:
         if n_used >= max_queries:
             break
         seed = by_id[aid]
@@ -775,11 +1119,28 @@ def prosody_feature_exam(
         scored: dict[str, list[tuple[float, str]]] = {k: [] for k in policies}
         seed_desk = desk_subs(seed)
         seed_cmu = cmu_keep_spondee(seed)
+        spans = lk.get("spans") or []
+        lt = _link_type(lk)
+        hint = None
+        for sp in spans:
+            if isinstance(sp, dict) and sp.get("sound"):
+                hint = str(sp.get("sound"))
+                break
         for cand in pool:
             cid = str(cand.get("id") or "")
             tb = str(cand.get("text") or "")
             e = end_sc(ta, tb)
-            inn = inline_sound_score(ta, tb)
+            if kind == "inline":
+                inn = span_inline_score_local(
+                    seed,
+                    cand,
+                    spans,
+                    lt,
+                    sound_hint=hint,
+                    poem_lines=by_poem.get(poem) or pool,
+                )
+            else:
+                inn = inline_sound_score(ta, tb)
             m_cmu = _sub_overlap(seed_cmu, cmu_keep_spondee(cand))
             m_desk = _sub_overlap(seed_desk, desk_subs(cand))
             scored["end"].append((e, cid))
@@ -837,9 +1198,9 @@ def prosody_feature_exam(
         )
     else:
         inline_note = (
-            "On in-line marks, last-word rhyme still outranks assonance / "
-            "consonance / internal — those marks are not yet in the score "
-            "the way end-rhyme is."
+            "On in-line marks, last-word rhyme still outranks span-aware "
+            "assonance / consonance / internal — check whether marked "
+            "syllables share a clear phone class."
         )
     return {
         "available": True,
@@ -847,10 +1208,12 @@ def prosody_feature_exam(
         "by_policy": by_policy,
         "verdict": f"{meter_note} {inline_note}",
         "note": (
-            "Joint = equal parts end-rhyme, in-line sonic interest "
-            "(assonance, consonance, and internal rhyme, each scored), "
-            "and desk meter. meter_cmu treats every dictionary spondee as "
-            "a substitution; meter_desk keeps a spondee only where you marked one."
+            "Joint = equal parts end-rhyme, span-aware in-line chime "
+            "(desk syllable positions + optional sound hint; whole-line "
+            "fallback if spans missing), and desk meter. meter_cmu treats "
+            "every dictionary spondee as a substitution; meter_desk keeps a "
+            "spondee only where you marked one. Explore Sound still uses "
+            "whole-line inline_sound until a later pass."
         ),
     }
 
@@ -946,17 +1309,35 @@ def stressed_chime_exam(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         a = lines.get(str((spans[0] or {}).get("line_id") or ""))
         b = lines.get(str((spans[1] or {}).get("line_id") or ""))
         if not a or not b:
+            # try second distinct line if first two spans share a line
+            ids: list[str] = []
+            for s in spans:
+                if not isinstance(s, dict):
+                    continue
+                lid = str(s.get("line_id") or "")
+                if lid and lid not in ids:
+                    ids.append(lid)
+            if len(ids) >= 2:
+                a = lines.get(ids[0])
+                b = lines.get(ids[1])
+        if not a or not b:
             continue
-        try:
-            pa, pb = _phone_bags(str(a.get("text") or "")), _phone_bags(str(b.get("text") or ""))
-        except Exception:
-            continue
-        if kind == "internal_rhyme" or lt == "assonance":
-            stressed = _overlap(pa["stressed_vowel"], pb["stressed_vowel"])
-            unstressed = _overlap(pa["unstressed_vowel"], pb["unstressed_vowel"])
+
+        parts = span_chime_stress_parts(lines, spans, lt)
+        if parts is not None:
+            stressed, unstressed, _any_st = parts
         else:
-            stressed = _overlap(pa["stressed_cons"], pb["stressed_cons"])
-            unstressed = _overlap(pa["unstressed_cons"], pb["unstressed_cons"])
+            try:
+                pa = _phone_bags(str(a.get("text") or ""))
+                pb = _phone_bags(str(b.get("text") or ""))
+            except Exception:
+                continue
+            if kind == "internal_rhyme" or lt == "assonance":
+                stressed = _overlap(pa["stressed_vowel"], pb["stressed_vowel"])
+                unstressed = _overlap(pa["unstressed_vowel"], pb["unstressed_vowel"])
+            else:
+                stressed = _overlap(pa["stressed_cons"], pb["stressed_cons"])
+                unstressed = _overlap(pa["unstressed_cons"], pb["unstressed_cons"])
         sub = any(f.get("substitution") for f in gold_feet(a) + gold_feet(b))
         rows.append(
             {
@@ -997,7 +1378,10 @@ def stressed_chime_exam(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "mean_stressed_overlap": mean_s,
         "mean_unstressed_overlap": mean_u,
         "verdict": verdict,
-        "note": "Desk links only. Does not change Sense Ask.",
+        "note": (
+            "Desk link spans (syllable positions) when present; whole-line "
+            "bags as fallback. Does not change Sense Ask or Explore Sound."
+        ),
     }
 
 
