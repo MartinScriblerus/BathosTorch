@@ -174,6 +174,12 @@ class ScriblerusSearchRequest(BaseModel):
     include_vectors: bool = False
     relation: str = "similar"  # similar | opposite | orthogonal
     max_syllables: int | None = None
+    # Sense · same from a Sound line: drop the seed + don't lexical-lock a verse dump.
+    exclude_table: str | None = None
+    exclude_id: int | None = None
+    name_lock: bool | None = None
+    lexical_strict: bool | None = None
+    drop_near_query: bool = False
 
 
 @app.post("/scriblerus/search")
@@ -193,17 +199,25 @@ def search_scriblerus(
     
     Returns ranked results with similarity scores and metadata.
     """
-    results = scriblerus_search.search_literature(
-        db=db,
-        query=req.query,
-        sources=req.sources,
-        categories=req.categories,
-        works=req.works,
-        limit=req.limit,
-        include_vectors=req.include_vectors,
-        relation=req.relation,
-        max_syllables=req.max_syllables,
-    )
+    kwargs: dict = {
+        "db": db,
+        "query": req.query,
+        "sources": req.sources,
+        "categories": req.categories,
+        "works": req.works,
+        "limit": req.limit,
+        "include_vectors": req.include_vectors,
+        "relation": req.relation,
+        "max_syllables": req.max_syllables,
+        "exclude_table": req.exclude_table,
+        "exclude_id": req.exclude_id,
+        "drop_near_query": req.drop_near_query,
+    }
+    if req.name_lock is not None:
+        kwargs["name_lock"] = req.name_lock
+    if req.lexical_strict is not None:
+        kwargs["lexical_strict"] = req.lexical_strict
+    results = scriblerus_search.search_literature(**kwargs)
     return {
         "query": req.query,
         "results": results,

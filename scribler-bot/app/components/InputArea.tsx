@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import Link from "next/link";
 import {
     InputAreaProps,
     AskQuery,
@@ -13,10 +12,6 @@ import { MotifHud, NotFollowedFeed, ResearchLiveDesk } from "./SimilarsArea";
 
 const DEFAULT_LIMIT = 20;
 type RelationMode = "similar" | "opposite" | "orthogonal";
-
-/** Greimas square — ResearchGate figure the desk was designed around (client-loaded; do not `import` https). */
-const GREIMAS_SQUARE_SRC =
-    "https://www.researchgate.net/profile/Eirini-Papadaki-8/publication/359891843/figure/fig1/AS:11431281090206508@1665993650760/The-Greimas-semiotic-square.png";
 
 export default function InputArea(props: InputAreaProps) {
     const {
@@ -44,6 +39,8 @@ export default function InputArea(props: InputAreaProps) {
     const textRef = useRef<HTMLInputElement>(null);
     const [relation, setRelation] = useState<RelationMode>("similar");
     const [soundActivity, setSoundActivity] = useState<SoundDeskActivity | null>(null);
+    /** Foldable about — closed by default so it does not eat the desk; auto-folds on Search. */
+    const [aboutOpen, setAboutOpen] = useState(false);
     const scope = buildSearchScope(availableSources, selectedWorks);
 
     const askPlaceholder = "Search by keyword, phrase, or quotation…";
@@ -120,6 +117,12 @@ export default function InputArea(props: InputAreaProps) {
     }, [showSpinner]);
 
     useEffect(() => {
+        if (liveSearching) {
+            setAboutOpen(false);
+        }
+    }, [liveSearching]);
+
+    useEffect(() => {
         textRef.current?.focus();
     }, []);
 
@@ -132,6 +135,17 @@ export default function InputArea(props: InputAreaProps) {
     const focusTextarea = () => {
         textRef.current?.focus();
     };
+
+    const sourcesPane = (
+        <div className="research-desk-sources">
+            <SourcesArea
+                availableSources={availableSources}
+                selectedWorks={selectedWorks}
+                updateAvailableSources={updateAvailableSources}
+                updateSelectedWorks={updateSelectedWorks}
+            />
+        </div>
+    );
 
     const runAsk = () => {
         const question = currentAskText.trim();
@@ -153,13 +167,13 @@ export default function InputArea(props: InputAreaProps) {
 
     return (
         <div
-            className="flex flex-col w-full shrink-0 p-4"
+            className="flex flex-col w-full shrink-0 px-4 pb-3"
             onMouseDown={(e) => {
                 const el = e.target as HTMLElement;
                 // Don't steal focus while selecting/copying held lines or using the aside.
                 if (
                     el.closest(
-                        "textarea, input, select, button, option, a, .research-live-desk, .research-desk-sources, .research-desk-works, .research-about"
+                        "textarea, input, select, button, option, a, .research-live-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
                     )
                 ) {
                     return;
@@ -167,62 +181,27 @@ export default function InputArea(props: InputAreaProps) {
                 requestAnimationFrame(focusTextarea);
             }}
         >
-            <details className="research-about">
+            <details
+                className="research-about"
+                open={aboutOpen}
+                onToggle={(e) => {
+                    setAboutOpen((e.target as HTMLDetailsElement).open);
+                }}
+            >
                 <summary className="research-about-toggle">
-                    <span className="research-about-title">About this instrument</span>
-                    <span className="research-about-chevron" aria-hidden>
-                        ▾
-                    </span>
+                    {aboutOpen ? "Hide about" : "About"}
                 </summary>
-
-                    <div className="research-static">
-                        <div className="research-lede" id="textbar-instructions">
-                            <p>
-                                Echo to the Sense is an early research instrument for reading a corpus of works written
-                                by members of the famous eighteenth-century Scriblerus Club (chiefly Pope, Swift, and Gay). 
-                                The site uses two engines to analyze the works, yet it also keeps them separate.
-                              
-                                The initial Search Ask gathers text by Sense (similarity, opposition, orthogonality). 
-                                Sound fans out from those hits without mixing the two scores. Sense searches retrieves from 
-                                scraped text using MiniLM. Sound search uses CMUdict and a user-trainable prosody desk.
-                                The Sense score does not become a Sound score, and the two are not averaged into one rank.
-                            </p>
-                            <p>
-                                Note that this site is neither a chatbot nor a scholarly edition. Web-scraped texts are
-                                a deliberate tradeoff: one query surface across works rarely indexed together, at the cost of 
-                                textual uncertainty. The point is methodological — the site's goal is to explore new models for 
-                                hopping between sense and sound — not to provide a finished language model of Augustan poetry.
-
-                                Please help us improve the quality of the site and leave 
-                                observations on the internal {" "} <Link href="/issues">issues</Link> page. 
-                            </p>
-                            {/* <p>
-                                Create Dataset and Calibrate Sound only teach Sound (desk marks,
-                                adjacent end-rhyme harvest, a linear ranker on phonetic features).
-                                They do not retrain MiniLM. Ask a motif, set the semiotic-square
-                                axis (similar · contrary · orthogonal), scope Works if you want;
-                                hop labels appear on the Sense hits. Explore sound still fans
-                                neighbors from a held line.
-                            </p> */}
-                        </div>
-
-                        <figure className="research-static-square">
-                            {/* eslint-disable-next-line @next/next/no-img-element -- ResearchGate figure; Next optimizer 403s the host */}
-                            <img
-                                src={GREIMAS_SQUARE_SRC}
-                                alt="Greimas semiotic square — similar, contrary, and orthogonal relations for Sense Ask and Sound fan-out"
-                                width={360}
-                                height={400}
-                                className="research-static-square-img"
-                                loading="lazy"
-                                referrerPolicy="no-referrer"
-                            />
-                            <figcaption>
-                                Semiotic square — Sense axis for Ask. Sound labels sit on those
-                                hits; Explore sound still fans neighbors from a held line.
-                            </figcaption>
-                        </figure>
-                    </div>
+                <div className="research-lede" id="textbar-instructions">
+                    <p>
+                        Echo to the Sense is a Mini Language Model trained on web-scraped text
+                        written by members of the eighteenth-century Scriblerus Club. The site
+                        serves as the testbed for an affiliated research project (under
+                        construction). It allows search across axes: &quot;Sense&quot; queries
+                        meaning on the basis of similarity, opposition, and orthogonality.
+                        &quot;Sound&quot; fan-outs from selected lines of poetry as well as hops
+                        between sense and sound.
+                    </p>
+                </div>
             </details>
 
             <div
@@ -232,73 +211,65 @@ export default function InputArea(props: InputAreaProps) {
                         : "research-desk"
                 }
             >
-                <div className="research-desk-sources">
-                    <SourcesArea
-                        availableSources={availableSources}
-                        selectedWorks={selectedWorks}
-                        updateAvailableSources={updateAvailableSources}
-                        updateSelectedWorks={updateSelectedWorks}
-                    />
-                </div>
-
                 <div className="research-desk-ask">
-                    <input
-                        ref={textRef}
-                        type="text"
-                        value={currentAskText}
-                        onChange={(e) => handleAskText(e.target.value)}
-                        onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) {
-                                e.preventDefault();
-                                runAsk();
-                            }
-                        }}
-                        placeholder={askPlaceholder}
-                        className="
-                            research-ask-input
-                            w-full
-                            h-16
-                            rounded-sm
-                            border border-zinc-600/50
-                            bg-zinc-950/50
-                            px-4
-                            py-4
-                            my-2
-                            text-base
-                            placeholder:text-zinc-500
-                            caret-teal-200
-                            focus:outline-none
-                            focus:ring-1
-                            focus:ring-teal-700/60
-                            focus:border-teal-700/40
-                        "
-                    />
-
-                    <div className="research-desk-actions ui">
-                        <label className="flex flex-col justify-left text-left gap-1.5 shrink-0">
-                            {/* <span className="research-ui-label">Sense axis</span> */}
-                            <select
-                                className="research-ui-select"
-                                value={relation}
-                                onChange={(e) => setRelation(e.target.value as RelationMode)}
+                    <div className="research-desk-ask-row">
+                        <input
+                            ref={textRef}
+                            type="text"
+                            value={currentAskText}
+                            onChange={(e) => handleAskText(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === "Enter" && !e.shiftKey) {
+                                    e.preventDefault();
+                                    runAsk();
+                                }
+                            }}
+                            placeholder={askPlaceholder}
+                            className="
+                                research-ask-input
+                                rounded-sm
+                                border border-zinc-600/50
+                                bg-zinc-950/50
+                                px-4
+                                py-4
+                                caret-teal-200
+                                focus:outline-none
+                                focus:ring-1
+                                focus:ring-teal-700/60
+                                focus:border-teal-700/40
+                            "
+                        />
+                        <div className="research-desk-actions ui">
+                            <label className="research-desk-relation shrink-0">
+                                <span className="sr-only">Sense relation</span>
+                                <select
+                                    className="research-ui-select"
+                                    value={relation}
+                                    onChange={(e) =>
+                                        setRelation(e.target.value as RelationMode)
+                                    }
+                                    aria-label="Sense relation"
+                                >
+                                    <option value="similar">
+                                        Similar — near your query
+                                    </option>
+                                    <option value="opposite">
+                                        Contrary — antithesis of the motif
+                                    </option>
+                                    <option value="orthogonal">
+                                        Orthogonal — neither motif nor antithesis
+                                    </option>
+                                </select>
+                            </label>
+                            <button
+                                type="button"
+                                className="research-ask-btn px-4 min-h-[34px] shrink-0"
+                                disabled={showSpinner && !currentAskText.trim()}
+                                onClick={runAsk}
                             >
-                                <option value="similar">Similar — near your query</option>
-                                <option value="opposite">
-                                    Contrary — antithesis of the motif
-                                </option>
-                                <option value="orthogonal">
-                                    Orthogonal — neither motif nor antithesis
-                                </option>
-                            </select>
-                        </label>
-                        <button
-                            type="button"
-                            className="research-ask-btn px-4 min-h-[34px] shrink-0"
-                            disabled={showSpinner && !currentAskText.trim()}
-                            onClick={runAsk}
-                        >
-                            {askButton}
-                        </button>
+                                {askButton}
+                            </button>
+                        </div>
                     </div>
 
                     {showSpinner ||
@@ -340,38 +311,46 @@ export default function InputArea(props: InputAreaProps) {
                 </div>
 
                 {showNotFollowedPane ? (
-                    <aside className="research-desk-works" aria-label="Not followed">
-                        <div className="research-desk-aside-feed">
-                            <NotFollowedFeed
-                                glances={feedGlances}
-                                onTuneAsk={handleAskText}
-                                paceMs={
-                                    feedMode === "sound"
-                                        ? 900
-                                        : liveSearching
-                                          ? 1200
-                                          : 2000
-                                }
-                                windowSize={liveSearching || feedMode === "sound" ? 5 : 8}
-                                live={liveSearching || feedMode === "sound"}
-                                mode={feedMode}
-                            />
-                            {liveSearching || feedMode === "sound" ? (
-                                <MotifHud
-                                    ask={asideSense}
-                                    glances={
-                                        feedMode === "sound" && soundActivity?.glances?.length
-                                            ? soundActivity.glances
-                                            : asideGlances.length
-                                              ? asideGlances
-                                              : scoringGlances
-                                    }
+                    <aside className="research-desk-rail" aria-label="Works and not followed">
+                        {sourcesPane}
+                        <div className="research-desk-works">
+                            <div className="research-desk-aside-feed">
+                                <NotFollowedFeed
+                                    glances={feedGlances}
                                     onTuneAsk={handleAskText}
+                                    paceMs={
+                                        feedMode === "sound"
+                                            ? 900
+                                            : liveSearching
+                                              ? 1200
+                                              : 2000
+                                    }
+                                    windowSize={
+                                        liveSearching || feedMode === "sound" ? 5 : 8
+                                    }
+                                    live={liveSearching || feedMode === "sound"}
+                                    mode={feedMode}
                                 />
-                            ) : null}
+                                {liveSearching || feedMode === "sound" ? (
+                                    <MotifHud
+                                        ask={asideSense}
+                                        glances={
+                                            feedMode === "sound" &&
+                                            soundActivity?.glances?.length
+                                                ? soundActivity.glances
+                                                : asideGlances.length
+                                                  ? asideGlances
+                                                  : scoringGlances
+                                        }
+                                        onTuneAsk={handleAskText}
+                                    />
+                                ) : null}
+                            </div>
                         </div>
                     </aside>
-                ) : null}
+                ) : (
+                    sourcesPane
+                )}
             </div>
         </div>
     );

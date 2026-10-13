@@ -743,12 +743,17 @@ def phonetic_similarity(
     sound_ranker: Optional[Mapping[str, Any]] = None,
     scansion_prior: Optional[Mapping[str, Any]] = None,
     return_parts: bool = False,
+    defer_inline: bool = False,
 ) -> Any:
     """
     Composite sound similarity in [0, 1].
 
     Four families when weights are set: end-rhyme, internal-rhyme,
     shared phones (assonance/consonance), unique rhythm (not “both iambic”).
+
+    ``defer_inline=True`` (Pass A / frame): leave assonance /
+    consonance / internal out of the blend so they cannot admit hits.
+    Parts still include ``inline_sound`` for a later Pass B re-rank.
     """
     cand_stress = _parse_stress_notation(candidate_stress_notation)
     if not cand_stress:
@@ -892,6 +897,9 @@ def phonetic_similarity(
         + 0.06 * repeat_score
     )
     inline_sound = float((internal_score + stressed_vowel + cons_overlap) / 3.0)
+    # Pass A: measure the frame without letting mid-line chime admit candidates.
+    blend_inline = 0.0 if defer_inline else inline_sound
+    blend_internal = 0.0 if defer_inline else internal_score
     parts = {
         "end_rhyme": float(rhyme_score),
         "internal_rhyme": float(internal_score),
@@ -908,16 +916,23 @@ def phonetic_similarity(
         "rhyme_family": float(rhyme_family),
         "partial_family": float(partial_family),
         "inline_sound": inline_sound,
+        "defer_inline": bool(defer_inline),
     }
     if return_parts:
         return parts
     if sound_ranker is not None:
-        return _score_sound_ranker(parts, sound_ranker)
+        rank_parts = dict(parts)
+        if defer_inline:
+            rank_parts["inline_sound"] = 0.0
+            rank_parts["internal_rhyme"] = 0.0
+            rank_parts["assonance"] = 0.0
+            rank_parts["consonance"] = 0.0
+        return _score_sound_ranker(rank_parts, sound_ranker)
 
     if cascade_mode:
         score = _blend_with_weights(
             rhyme=rhyme_family,
-            internal=inline_sound,
+            internal=blend_inline,
             partial=float(
                 0.40 * onset_score
                 + 0.30 * repeat_score
@@ -935,10 +950,21 @@ def phonetic_similarity(
         if sound_weights is not None:
             score = _blend_with_weights(
                 rhyme=rhyme_family,
-                internal=inline_sound,
+                internal=blend_inline,
                 partial=partial_family,
                 meter=meter_family,
                 weights=sound_weights,
+            )
+        elif defer_inline:
+            # Redistribute the usual 0.16 inline slot into frame cues.
+            score = (
+                0.26 * bigram_score
+                + 0.14 * coverage
+                + 0.14 * onset_score
+                + 0.20 * rhyme_score
+                + 0.10 * phone_score
+                + 0.08 * vowel_score
+                + 0.08 * meter_family
             )
         else:
             score = (
@@ -954,7 +980,7 @@ def phonetic_similarity(
     else:
         score = _blend_with_weights(
             rhyme=rhyme_family,
-            internal=internal_score,
+            internal=blend_internal,
             partial=partial_family,
             meter=meter_family,
             weights=sound_weights,
@@ -968,14 +994,18 @@ def phonetic_similarity(
     elif poetic:
         distinctive = max(
             rhyme_score,
-            internal_score,
+            0.0 if defer_inline else internal_score,
             bigram_score,
             onset_score,
             coverage if rare_q else 0.0,
         )
         if distinctive < 0.22:
             score *= 0.35
-        if bigram_score < 0.10 and rhyme_score < 1.0 and internal_score < 0.45:
+        if (
+            bigram_score < 0.10
+            and rhyme_score < 1.0
+            and (defer_inline or internal_score < 0.45)
+        ):
             score *= 0.55
     else:
         if bigram_score < 0.12:
@@ -1152,6 +1182,7 @@ def windowed_phonetic_match(
     rhyme_prior: Optional[Mapping[str, Any]] = None,
     sound_ranker: Optional[Mapping[str, Any]] = None,
     scansion_prior: Optional[Mapping[str, Any]] = None,
+    defer_inline: bool = False,
 ) -> tuple[float, str]:
     """
     Score the whole candidate. Windowing is only for name-in-paragraph
@@ -1169,6 +1200,7 @@ def windowed_phonetic_match(
         rhyme_prior=rhyme_prior,
         sound_ranker=sound_ranker,
         scansion_prior=scansion_prior,
+        defer_inline=defer_inline,
     )
     if not allow_windows:
         return float(whole), text
@@ -1192,6 +1224,7 @@ def windowed_phonetic_match(
             rhyme_prior=rhyme_prior,
             sound_ranker=sound_ranker,
             scansion_prior=scansion_prior,
+            defer_inline=defer_inline,
         )
         if score > best:
             best = score

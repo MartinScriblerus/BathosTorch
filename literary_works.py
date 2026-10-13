@@ -75,7 +75,7 @@ CATEGORY_TITLES: dict[str, str] = {
     "horatian_satires_advertisement": "Horace imitations",
     "cannot_rain": "It Cannot Rain but It Pours",
     "modest_proposal": "A Modest Proposal",
-    "origin_of_sciences": "Origin of Sciences",
+    "origin_of_sciences": "Pope & Arbuthnot: Origin of Sciences",
     # Tub section keys (avoid generic "preface"/"advertisement" — those collide with other sources)
     "dedication_somers": "A Tale of a Tub — Dedication to Somers",
     "dedication_posterity": "A Tale of a Tub — Dedication to Posterity",
@@ -304,7 +304,7 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
     },
     "origin_of_sciences": {
         "id": "origin_of_sciences",
-        "title": "Origin of Sciences",
+        "title": "Pope & Arbuthnot: Origin of Sciences",
         "source": "miscellanies",
         "categories": ["origin_of_sciences"],
     },

@@ -8,11 +8,13 @@ import InputArea from "./InputArea";
 import PreviewArea from "./PreviewArea";
 import PostsArea from "./PostsArea";
 import ScansionDesk from "./ScansionDesk";
+import SensePad from "./SensePad";
 import TrainFineTune from "./TrainFineTune";
 import ResearchFigures from "./ResearchFigures";
 import "../../app/globals.css";
 
 type AppMode = "research" | "dataset" | "finetune";
+type CreateDataTab = "sound" | "sense";
 
 const HERO_IMAGE = "/research/st-james-palace.jpg";
 
@@ -23,7 +25,8 @@ export default function UIContainer() {
     const [posts, setPosts] = useState<Post[]>([]);    
     const [sources,setSources] = useState<string[]>([]);
     const [appMode, setAppMode] = useState<AppMode>("research");
-    
+    const [createDataTab, setCreateDataTab] = useState<CreateDataTab>("sound");
+
 
     const [currentText, setCurrentText] = useState<string>("");
     const [currentStory, setCurrentStory] = useState<string>("");
@@ -48,10 +51,7 @@ export default function UIContainer() {
     const [searchPreview, setSearchPreview] = useState("");
     const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
     const [figuresOpen, setFiguresOpen] = useState(false);
-    const [figuresInitial, setFiguresInitial] = useState<
-        "held" | "dual" | "paths" | "prefs" | null
-    >(null);
-    const [feedbackEpoch, setFeedbackEpoch] = useState(0);
+    const [figuresInitial, setFiguresInitial] = useState<"held" | "dual" | null>(null);
     const [hopStack, setHopStack] = useState<HopFrame[]>([]);
     const [hopIndex, setHopIndex] = useState(0);
     const askAbortRef = useRef<AbortController | null>(null);
@@ -124,6 +124,7 @@ export default function UIContainer() {
             return {
                 preview: preview || prev?.preview || "Working",
                 phase: ev.phase ?? prev?.phase,
+                relation: prev?.relation,
                 motive: ev.motive ?? prev?.motive,
                 scope: ev.scope ?? prev?.scope,
                 sense_query: ev.sense_query ?? prev?.sense_query,
@@ -328,8 +329,6 @@ export default function UIContainer() {
                 });
             } catch (e) {
                 console.error("sense feedback failed", e);
-            } finally {
-                setFeedbackEpoch((n) => n + 1);
             }
         },
         [searchHits.query, askResult?.research_interest, currentAskText]
@@ -402,8 +401,6 @@ export default function UIContainer() {
                 });
             } catch (e) {
                 console.error("sense rank feedback failed", e);
-            } finally {
-                setFeedbackEpoch((n) => n + 1);
             }
         },
         [
@@ -494,8 +491,9 @@ export default function UIContainer() {
     ]);
 
     /**
-     * Bridge only: Sense retrieve from a Sound neighbor.
-     * Does not touch widen/bear-down. Ask frame stays intact underneath.
+     * Bridge only: new Ask from a Sound neighbor’s meaning.
+     * Parent Ask stays on the hop trail; seed row + near-copies dropped;
+     * verse dumps are not lexical-locked (avoid drink/priest token gravity).
      */
     const bridgeSense = useCallback(
         async (
@@ -503,10 +501,14 @@ export default function UIContainer() {
             relation: "similar" | "opposite" | "orthogonal",
             seed?: SearchHit
         ) => {
-            const zLine = (neighbor.match_text || neighbor.text || "")
-                .split("\n")[0]
-                .trim();
-            if (!zLine) return;
+            const raw = (neighbor.match_text || neighbor.text || "").trim();
+            const lines = raw
+                .split("\n")
+                .map((ln) => ln.trim())
+                .filter(Boolean);
+            // Prefer couplet (or short unit) so MiniLM sees the whole Sound hit.
+            const zAsk = (lines.slice(0, 2).join("\n") || raw).trim();
+            if (!zAsk) return;
             const scopeSources = Array.from(availableSources || [])
                 .filter(([, on]) => on)
                 .map(([name]) => name);
@@ -516,9 +518,18 @@ export default function UIContainer() {
             try {
                 setShowSpinner(true);
                 const res = await fetchData("scriblerus/search", POST, {
-                    query: zLine,
+                    query: zAsk,
                     relation,
                     limit: 12,
+                    name_lock: false,
+                    lexical_strict: false,
+                    drop_near_query: true,
+                    ...(neighbor.table
+                        ? { exclude_table: neighbor.table }
+                        : {}),
+                    ...(neighbor.id != null
+                        ? { exclude_id: Number(neighbor.id) }
+                        : {}),
                     ...(scopeSources.length ? { sources: scopeSources } : {}),
                     ...(scopeWorks.length ? { works: scopeWorks } : {}),
                 });
@@ -548,7 +559,7 @@ export default function UIContainer() {
                     label: `Sense · ${relation}`,
                     askText: ask.askText,
                     relation,
-                    seedLine: zLine,
+                    seedLine: zAsk,
                     seedHit: neighbor,
                     results: rows,
                 };
@@ -556,7 +567,7 @@ export default function UIContainer() {
                 setHopStack(next);
                 setHopIndex(next.length - 1);
                 setSearchHits({
-                    query: zLine,
+                    query: zAsk,
                     results: rows,
                 });
             } catch (e) {
@@ -628,6 +639,7 @@ export default function UIContainer() {
         setSearchProgress({
             preview: "Starting…",
             phase: "intent",
+            relation: data.relation || "similar",
             log: [],
             glances: [],
             scoring: [],
@@ -851,24 +863,13 @@ export default function UIContainer() {
                             setFiguresInitial(null);
                         }}
                         initialFigure={figuresInitial}
-                        feedbackEpoch={feedbackEpoch}
+                        relation={askResult?.relation || "similar"}
                         hits={
                             searchHits.results.length
                                 ? searchHits.results
                                 : (askResult?.citations as any[]) || []
                         }
                         unfollowed={askResult?.unfollowed || []}
-                        trail={
-                            searchProgress?.decision_trail?.length
-                                ? searchProgress.decision_trail
-                                : askResult?.decision_trail || []
-                        }
-                        triedQueries={
-                            searchProgress?.tried_queries?.length
-                                ? searchProgress.tried_queries
-                                : askResult?.tried_queries || []
-                        }
-                        onTuneAsk={handleAskText}
                         query={
                             searchHits.query ||
                             askResult?.research_interest ||
@@ -879,35 +880,56 @@ export default function UIContainer() {
                 </div>
                 ) : appMode === "dataset" ? (
                     <div
-                        className="flex flex-col h-full min-h-0"
+                        className="flex flex-col h-full min-h-0 desk-workspace"
                         style={{ background: "#0c1220", color: "#e8ecf4" }}
                     >
-                        <div
-                            className="shrink-0 flex items-center px-5 py-2"
-                            style={{
-                                borderBottom: "1px solid rgba(30, 176, 185, 0.25)",
-                                fontFamily: "'IBM Plex Mono', monospace",
-                                fontSize: 12,
-                            }}
-                        >
+                        <div className="desk-workspace-nav shrink-0">
                             <button
                                 type="button"
+                                className="desk-workspace-back"
                                 onClick={() => setAppMode("research")}
-                                style={{
-                                    background: "none",
-                                    border: "none",
-                                    color: "rgba(232, 236, 244, 0.72)",
-                                    cursor: "pointer",
-                                    padding: 0,
-                                    textDecoration: "underline",
-                                    textUnderlineOffset: 3,
-                                }}
                             >
                                 ← Research
                             </button>
                         </div>
-                        <div className="desk-scroll flex-1 min-h-0">
-                            <ScansionDesk />
+                        <div className="desk-scroll flex-1 min-h-0 px-3 sm:px-5 pt-2">
+                            <div className="create-data-tabs" role="tablist" aria-label="Create Data">
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={createDataTab === "sound"}
+                                    className={
+                                        createDataTab === "sound"
+                                            ? "create-data-tab is-active"
+                                            : "create-data-tab"
+                                    }
+                                    onClick={() => setCreateDataTab("sound")}
+                                >
+                                    Sound desk
+                                </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={createDataTab === "sense"}
+                                    className={
+                                        createDataTab === "sense"
+                                            ? "create-data-tab is-active"
+                                            : "create-data-tab"
+                                    }
+                                    onClick={() => setCreateDataTab("sense")}
+                                >
+                                    Sense pad
+                                </button>
+                            </div>
+                            {createDataTab === "sound" ? (
+                                <ScansionDesk
+                                    onGoCalibrate={() => setAppMode("finetune")}
+                                />
+                            ) : (
+                                <SensePad
+                                    onGoResearch={() => setAppMode("research")}
+                                />
+                            )}
                         </div>
                     </div>
                 ) : (

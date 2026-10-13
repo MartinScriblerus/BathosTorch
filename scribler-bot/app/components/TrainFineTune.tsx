@@ -10,26 +10,28 @@ import { CircularProgress } from "@mui/material";
 import { API_BASE_URL } from "../constants";
 import { streamTrainIngest, type TrainProgressEvent } from "../utils/utils";
 import { MarksBars, MixBars, mergeLinkTypes } from "./CalibrateCharts";
+import {
+    loadTrainPrefs,
+    recordLastMix,
+    type TrainPrefs,
+} from "./trainPrefs";
 
-export type TrainChannel = "sense" | "sound" | "both";
+export type {
+    TrainChannel,
+    SoundWeightKey,
+    SoundWeights,
+    LastMixSnapshot,
+    TrainPrefs,
+} from "./trainPrefs";
+export {
+    TRAIN_PREFS_KEY,
+    loadTrainPrefs,
+    saveTrainPrefs,
+    recordLastMix,
+    markLastMixSeen,
+    formatLastMixNote,
+} from "./trainPrefs";
 
-export type TrainPrefs = {
-    channel: TrainChannel;
-    axes: Record<string, boolean>;
-    soundWeights: {
-        rhyme: number;
-        internal_rhyme: number;
-        partial_phone: number;
-        meter: number;
-    };
-    exposeInResearch: boolean;
-    ollamaMotifHud: boolean;
-    /** Last ingested round id from the API */
-    activeRoundId?: string;
-    lastUpdated?: string;
-};
-
-export const TRAIN_PREFS_KEY = "scribler:train:prefs";
 const HIDDEN_ROUNDS_KEY = "scribler:train:hiddenRounds";
 
 function loadHiddenRounds(): string[] {
@@ -40,38 +42,6 @@ function loadHiddenRounds(): string[] {
     } catch {
         return [];
     }
-}
-
-/** Legacy axis keys may still sit in localStorage; UI no longer edits them here. */
-const DEFAULT_PREFS: TrainPrefs = {
-    channel: "sound",
-    axes: {},
-    soundWeights: { rhyme: 40, internal_rhyme: 25, partial_phone: 20, meter: 15 },
-    exposeInResearch: true,
-    ollamaMotifHud: true,
-};
-
-export function loadTrainPrefs(): TrainPrefs {
-    if (typeof window === "undefined") return DEFAULT_PREFS;
-    try {
-        const raw = localStorage.getItem(TRAIN_PREFS_KEY);
-        if (!raw) return DEFAULT_PREFS;
-        const parsed = JSON.parse(raw);
-        return {
-            ...DEFAULT_PREFS,
-            ...parsed,
-            axes: { ...DEFAULT_PREFS.axes, ...(parsed.axes || {}) },
-            soundWeights: { ...DEFAULT_PREFS.soundWeights, ...(parsed.soundWeights || {}) },
-        };
-    } catch {
-        return DEFAULT_PREFS;
-    }
-}
-
-function saveTrainPrefs(prefs: TrainPrefs) {
-    const next = { ...prefs, lastUpdated: new Date().toISOString() };
-    localStorage.setItem(TRAIN_PREFS_KEY, JSON.stringify(next));
-    return next;
 }
 
 type QuizRow = {
@@ -565,7 +535,9 @@ function ScansionExam({ exam }: { exam?: Record<string, any> | null }) {
                 <>
                     <p className="train-panel-kicker">Which feature finds the mark</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-80">
-                        Partner first of {features.n_queries ?? "—"}
+                        Frame cues first (end-rhyme, desk meter); in-line among
+                        survivors (desk syllable spans). Partner first of{" "}
+                        {features.n_queries ?? "—"}
                         {": end-rhyme "}
                         {asPct(features.by_policy?.end?.partner_first)}
                         {" · in-line "}
@@ -741,7 +713,7 @@ export default function TrainFineTune({
     onBack: () => void;
     onTryInResearch?: (seed: string) => void;
 }) {
-    const [, setPrefs] = useState<TrainPrefs>(DEFAULT_PREFS);
+    const [, setPrefs] = useState<TrainPrefs>(() => loadTrainPrefs());
     const [mergeParts, setMergeParts] = useState<MergePart[]>([]);
     const [busy, setBusy] = useState<"ingest" | "dry" | "compare" | "kinds" | null>(null);
     const [inspectReport, setInspectReport] = useState<Record<string, any> | null>(null);
@@ -930,23 +902,11 @@ export default function TrainFineTune({
     };
 
     const applyRoundToPrefs = (round: ActiveRound) => {
-        const w = round.sound_weights || {};
-        setPrefs((prev) => {
-            const next: TrainPrefs = {
-                ...prev,
-                activeRoundId: round.round_id,
-                soundWeights: {
-                    rhyme: Number(w.rhyme ?? prev.soundWeights.rhyme),
-                    internal_rhyme: Number(
-                        w.internal_rhyme ?? prev.soundWeights.internal_rhyme ?? 0,
-                    ),
-                    partial_phone: Number(w.partial_phone ?? prev.soundWeights.partial_phone),
-                    meter: Number(w.meter ?? prev.soundWeights.meter),
-                },
-                exposeInResearch: true,
-            };
-            return saveTrainPrefs(next);
-        });
+        const next = recordLastMix(
+            round.sound_weights || {},
+            String(round.round_id || "active"),
+        );
+        setPrefs(next);
     };
 
     const applyProgress = (ev: TrainProgressEvent) => {
@@ -1093,10 +1053,9 @@ export default function TrainFineTune({
                 <section className="train-panel space-y-3">
                     <p className="train-panel-kicker">Your file from Create Data</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-70">
-                        The files in this list are enough — one bag download or several
-                        poem files. Try quiz scores couplet retrieval per poem, line
-                        scansion, and whether poems share a Sound texture. Save mix
-                        fits the ranker to marked partners. Sense Ask stays MiniLM.
+                        Upload <code>corpus.jsonl</code> (or poem JSONLs) from the Sound
+                        desk. Try quiz does not save. Save mix writes the Sound ranker
+                        used in Research Explore sound.
                     </p>
                     <input
                         ref={fileRef}
@@ -1279,6 +1238,17 @@ export default function TrainFineTune({
                         {active.sound_weights ? (
                             <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
+                        <p className="text-[0.72rem] opacity-65 leading-snug">
+                            Next Explore sound will show which mix tracks moved. Sense Ask
+                            order is unchanged.
+                        </p>
+                        <button
+                            type="button"
+                            className="train-save"
+                            onClick={onBack}
+                        >
+                            Open Research →
+                        </button>
                     </section>
                 ) : null}
 

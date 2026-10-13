@@ -5,6 +5,7 @@ from __future__ import annotations
 from text_clean import (
     clean_display_text,
     coalesce_verse_crumbs,
+    ends_with_abbrev_period,
     looks_like_index_blob,
     should_join_verse_crumb,
 )
@@ -47,8 +48,27 @@ def test_index_blob_detector():
     assert not looks_like_index_blob("Rolls the large tribute of dead dogs to Thames,")
 
 
+def test_cent_abbrev_period_not_crumb_barrier():
+    """Sir Balaam: ``cent.`` must not amputate ``per cent.``."""
+    assert ends_with_abbrev_period("In one abundant shower of cent.")
+    assert not ends_with_abbrev_period("In one abundant shower of rain.")
+    assert should_join_verse_crumb(
+        "In one abundant shower of cent.",
+        "per cent.,",
+    )
+    joined = coalesce_verse_crumbs(
+        [
+            "'Till all the demon makes his full descent",
+            "In one abundant shower of cent.",
+            "per cent.,",
+        ]
+    )
+    assert any("cent. per cent" in L for L in joined)
+
+
 if __name__ == "__main__":
     test_ascii_pipe_soft_hyphen()
     test_coalesce_dunciad_fleet_ditch_crumbs()
     test_index_blob_detector()
+    test_cent_abbrev_period_not_crumb_barrier()
     print("ok")

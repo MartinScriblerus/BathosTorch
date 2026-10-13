@@ -120,11 +120,13 @@ function SenseHist({
     bins,
     /** When false, skip the axis title (desk inset uses an HTML caption instead). */
     showAxisLabel = true,
+    axisLabel = "Ask cosine to your Motif",
 }: {
     width: number;
     height: number;
     bins: { label: string; n: number }[];
     showAxisLabel?: boolean;
+    axisLabel?: string;
 }) {
     const margin = {
         top: 8,
@@ -187,7 +189,7 @@ function SenseHist({
                     })}
                     {...(showAxisLabel
                         ? {
-                              label: "How close to your Ask",
+                              label: axisLabel,
                               labelOffset: 28,
                               labelProps: {
                                   fill: mute,
@@ -269,11 +271,13 @@ export default function HeldAskCharts({
     hits,
     unfollowed = [],
     query = "",
+    relation = "similar",
     compact = false,
 }: {
     hits: SearchHit[];
     unfollowed?: SearchGlance[];
     query?: string;
+    relation?: "similar" | "opposite" | "orthogonal";
     /** Desk inset: charts only, no essay copy. */
     compact?: boolean;
 }) {
@@ -293,7 +297,63 @@ export default function HeldAskCharts({
             .slice(0, 8);
     }, [hits]);
 
-    const bins = useMemo(() => {
+    const { bins, histCaption, histAxis } = useMemo(() => {
+        if (relation === "opposite") {
+            const edges = [-1.01, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 1.01];
+            const labels = [
+                "≤−.3",
+                "−.3–−.2",
+                "−.2–−.1",
+                "−.1–0",
+                "0–.1",
+                ".1–.2",
+                ">.2",
+            ];
+            const counts = labels.map((label) => ({ label, n: 0 }));
+            for (const h of hits) {
+                const s = Number(h.similarity) || 0;
+                for (let i = 0; i < edges.length - 1; i++) {
+                    if (s >= edges[i] && s < edges[i + 1]) {
+                        counts[i].n += 1;
+                        break;
+                    }
+                }
+            }
+            return {
+                bins: counts,
+                histCaption:
+                    "Ask cosine for Matches — contrary keeps ≤ −0.10; lower is stronger opposition. Near-zero / positive scores belong in Not followed.",
+                histAxis: "Ask cosine (contrary: lower is better)",
+            };
+        }
+        if (relation === "orthogonal") {
+            const edges = [-0.5, -0.2, -0.1, -0.05, 0.05, 0.1, 0.2, 0.5];
+            const labels = [
+                "<−.2",
+                "−.2–−.1",
+                "−.1–−.05",
+                "±.05",
+                ".05–.1",
+                ".1–.2",
+                ">.2",
+            ];
+            const counts = labels.map((label) => ({ label, n: 0 }));
+            for (const h of hits) {
+                const s = Number(h.similarity) || 0;
+                for (let i = 0; i < edges.length - 1; i++) {
+                    if (s >= edges[i] && s < edges[i + 1]) {
+                        counts[i].n += 1;
+                        break;
+                    }
+                }
+            }
+            return {
+                bins: counts,
+                histCaption:
+                    "Ask cosine for Matches — neither aims near zero (not Similar, not Contrary).",
+                histAxis: "Ask cosine (neither: near zero)",
+            };
+        }
         const edges = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01];
         const labels = [".2–.3", ".3–.4", ".4–.5", ".5–.6", ".6–.7", ".7–.8", ".8+"];
         const counts = labels.map((label) => ({ label, n: 0 }));
@@ -306,8 +366,13 @@ export default function HeldAskCharts({
                 }
             }
         }
-        return counts;
-    }, [hits]);
+        return {
+            bins: counts,
+            histCaption:
+                "Ask cosine for Matches — a useful Similar Ask spikes high (.6+); a weak one piles near the floor (.3–.5).",
+            histAxis: "Ask cosine (similar: higher is better)",
+        };
+    }, [hits, relation]);
 
     if (!hits.length) {
         return (
@@ -351,13 +416,11 @@ export default function HeldAskCharts({
                                     height={height}
                                     bins={bins}
                                     showAxisLabel={false}
+                                    axisLabel={histAxis}
                                 />
                             )}
                         </ChartFrame>
-                        <p className="ask-desk-hist-caption">
-                            Histogram: score bands for Matches only — a useful Ask
-                            spikes high (.6+); a weak one piles near the floor (.3–.5).
-                        </p>
+                        <p className="ask-desk-hist-caption">{histCaption}</p>
                     </div>
                 </div>
             </div>
@@ -372,9 +435,13 @@ export default function HeldAskCharts({
                 {query ? ` · Ask “${query}”` : ""}
             </p>
             <p className="lab-panel-body" style={{ marginTop: 0, opacity: 0.7, fontSize: "0.78rem" }}>
-                Left: how many lines stayed on Matches vs went to Not followed. Right: how close
-                each Match is to your Ask. Below: how many Matches came from each work (bar length
-                = count of lines, not a quality score).
+                Left: Matches vs Not followed. Right: Ask cosine for Matches only
+                {relation === "opposite"
+                    ? " (contrary: lower is better)."
+                    : relation === "orthogonal"
+                      ? " (neither: near zero)."
+                      : " (similar: higher is better)."}{" "}
+                Below: Matches per work (count, not quality).
             </p>
             <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
                 <ChartFrame height={160}>
@@ -390,13 +457,15 @@ export default function HeldAskCharts({
                 <div className="ask-desk-hist">
                     <ChartFrame height={160}>
                         {({ width, height }) => (
-                            <SenseHist width={width} height={height} bins={bins} />
+                            <SenseHist
+                                width={width}
+                                height={height}
+                                bins={bins}
+                                axisLabel={histAxis}
+                            />
                         )}
                     </ChartFrame>
-                    <p className="ask-desk-hist-caption">
-                        Histogram: score bands for Matches only — a useful Ask spikes
-                        high (.6+); a weak one piles near the floor (.3–.5).
-                    </p>
+                    <p className="ask-desk-hist-caption">{histCaption}</p>
                 </div>
             </div>
             {works.length > 0 ? (

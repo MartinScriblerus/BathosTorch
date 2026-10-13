@@ -162,7 +162,8 @@ The product is **line cards**, not a topical essay. Specialists `_note` internal
 
 There is **no topic table**. The next Sense query is a **typed widen fan-out**: curated motif synonyms → `period_vocab` (MiniLM neighbors ∩ ECCO attestation from `croqaz/vintage-words`) → semantic MiniLM cousins → aside-mined short motifs → Ollama period forks. Club Matches still come from **one** Postgres MiniLM retrieve; vintage-words never becomes a second corpus index. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
 
-Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). RiTa.js wraps the same dictionary; it does not improve corpus ranking. Provide context does **not** use NLTK POS. Sense stays **all-MiniLM-L6-v2** in Postgres — do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
+
+Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). We are not using RiTa.js -- it wraps the same dictionary and does not improve corpus ranking. Provide context also does **not** use NLTK POS. Sense stays **all-MiniLM-L6-v2** in Postgres. Finally, we do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
 
 ### Topology
 
@@ -284,6 +285,23 @@ Sense and Ask use **Postgres MiniLM FLOAT[]** + PyTorch cosine. Hugging Face her
 
 `postgres_vectors.embedded` should be tens of thousands if the dump/backfill ran. If it is 0, restore the dump or run `python backfill_embeddings.py`.
 
+---
+
+## Create Data (Sound desk + Sense pad)
+
+In the app: **Create Data** has two tabs. Method detail lives in [`TOOL_METHODS.md`](TOOL_METHODS.md).
+
+| Tab | Component | Export | Purpose |
+|---|---|---|---|
+| **Sound desk** | `ScansionDesk` | `corpus.jsonl` | Hand-marked meter, links, intensity → Calibrate Sound → Try quiz → Save mix |
+| **Sense pad** | `SensePad` | `sense_pad.jsonl` | Hermetic Ask↔passage gold on Greimas **Similar / Contrary / Orthogonal**; stance × register spaces; train/dev/test |
+
+**Sense pad defaults to the shared file** `sense_pad.jsonl` (repo root + `scribler-bot/public/sense_pad.jsonl` for the UI fetch). Marks in the browser grow a **local overlay** on top of that baseline — research origin can expand without a server write path. Download the full bag and commit both copies when promoting shared gold. Quality gates in the UI light when Method thresholds are met (distinct Asks, per-axis counts, hermetic test holdout, reportable space, figurative).
+
+Sense pad does **not** change live MiniLM ranking, claim bars, or Sound Save-mix. Sound and Sense bags stay separate.
+
+Running methods (hops, tape, Sense ranking proposal, quality gates): **`TOOL_METHODS.md`**.  
+Product locks (sentence-sound, pandemonium, Dunciad notes / exact-text reuse, ablation phases): **`PRODUCT_PLAN_SENSE_SOUND.md`**.
 
 <!-- EARLY METHODS IDEAS
 
@@ -300,7 +318,7 @@ Symbolic prosody (CMU + stress/meter features; ScansionDesk links). Ranking blen
 Sense and Sound stay separate. Hops are attributed (sense hit → sound neighbors), not collapsed into one embedding. That separation is the design claim.
 
 5. Human supervision
-Create Dataset: hand-marked prosodic structure and links. Calibrate Sound: reweight rhyme / partial / meter from those pairs—not neural fine-tuning of MiniLM, not “training an LLM.” Holdout Sound@k reports MRR / Recall@10 / MAP (poem-held-out when possible); Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate; Sense-gold fusion lift needs Ask↔line `sense_pairs`.
+Create Data → Sound desk: hand-marked prosodic structure and links; Calibrate Sound reweights rhyme / partial / meter — not neural fine-tuning of MiniLM. Create Data → Sense pad: Ask↔passage gold on similar / contrary / orthogonal (`sense_pad.jsonl`, shared + local); hermetic Sense@k when gates are met — not Save-mix, not a snap MiniLM fine-tune. Holdout Sound@k reports MRR / Recall@10 / MAP; Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate.
 
 **Sense vector smoke (assurance):** long Asks are compressed to a short motif before MiniLM embed (Ollama if up, else a content-word heuristic). To verify vectors are live and ranked correctly:
 

@@ -25,7 +25,8 @@ from training.scansion import (
 
 BOX_LABELS = {
     "shared_break": "Shared variation",
-    "shared_spine": "Shared beat kept against the dictionary",
+    # Short: long copy read as filler when it fires on most Explore neighbors.
+    "shared_spine": "Beat vs dictionary",
     "shared_crest": "Shared emphasis shape",
     "shared_join": "Shared run-on or mid-line cut",
     "carried_chime": "In-line sound carried",
@@ -276,8 +277,17 @@ def _jaccard(a: set, b: set) -> float:
     return len(a & b) / len(union)
 
 
-def tape_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, float]:
-    """Channel-wise kinship. Zero when both tapes are unmarked regular iambs."""
+def tape_overlap(
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    *,
+    defer_inline: bool = False,
+) -> dict[str, float]:
+    """Channel-wise kinship. Zero when both tapes are unmarked regular iambs.
+
+    ``defer_inline=True`` (Pass A): keep computing ``inline`` for boxes / Pass B,
+    but do not let it enter the poetic blend that admits neighbors.
+    """
     ba = {int(k): str(v) for k, v in (a.get("breaks") or {}).items()}
     bb = {int(k): str(v) for k, v in (b.get("breaks") or {}).items()}
     exact = sum(1 for p, t in ba.items() if bb.get(p) == t)
@@ -323,14 +333,24 @@ def tape_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, float]
         "syntax": round(syntax, 4),
         "inline": round(inline, 4),
     }
-    weighed = (
-        0.28 * inversion
-        + 0.24 * dem
-        + 0.16 * contour
-        + 0.16 * syntax
-        + 0.16 * inline
-    )
+    if defer_inline:
+        # Redistribute the usual 0.16 inline share across frame tracks.
+        weighed = (
+            0.32 * inversion
+            + 0.28 * dem
+            + 0.20 * contour
+            + 0.20 * syntax
+        )
+    else:
+        weighed = (
+            0.28 * inversion
+            + 0.24 * dem
+            + 0.16 * contour
+            + 0.16 * syntax
+            + 0.16 * inline
+        )
     parts["poetic"] = round(float(weighed), 4)
+    parts["defer_inline"] = 1.0 if defer_inline else 0.0
     return parts
 
 
@@ -342,10 +362,13 @@ def poetic_similarity(
     line_b: Optional[Mapping[str, Any]] = None,
     scansion_prior: Optional[dict[str, Any]] = None,
     meter: str = "iambic",
+    defer_inline: bool = False,
 ) -> float:
     ta = line_tape(line_a, text=text_a, meter=meter, scansion_prior=scansion_prior)
     tb = line_tape(line_b, text=text_b, meter=meter, scansion_prior=scansion_prior)
-    return float(tape_overlap(ta, tb).get("poetic") or 0.0)
+    return float(
+        tape_overlap(ta, tb, defer_inline=defer_inline).get("poetic") or 0.0
+    )
 
 
 def tension_boxes(
@@ -371,14 +394,8 @@ def tension_boxes(
         boxes.append("shared_join")
     if float(overlap.get("inline") or 0) >= 0.35:
         boxes.append("carried_chime")
-    role = str(sound_role or "")
-    lock = float(sound_score or 0) >= 0.52 or role in {
-        "echo_fit",
-        "echo_contrary",
-        "bridge_out",
-    }
-    if lock and role in {"echo_contrary", "bridge_out"}:
-        boxes.append("cadence_against_sense")
+    # No cadence_against_sense — that gloss templatizes Irony; reader judges.
+    _ = sound_role, sound_score
     return boxes
 
 

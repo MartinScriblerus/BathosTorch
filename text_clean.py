@@ -152,6 +152,46 @@ _DANGLING_LINE_END = re.compile(
 # Soft max words for one coalesced pentameter-ish cell (allows alexandrines).
 _VERSE_CRUMB_MAX_WORDS = 14
 
+# Period after these tokens is abbreviation, not a Sense/verse sentence stop.
+# ``cent.`` (per cent.) is the Sir Balaam / Moral Essays case.
+_ABBREV_BEFORE_DOT = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "st",
+        "prof",
+        "rev",
+        "hon",
+        "gen",
+        "col",
+        "sgt",
+        "viz",
+        "etc",
+        "vol",
+        "&c",
+        "cent",
+        "esq",
+        "jr",
+        "sr",
+    }
+)
+_ABBREV_PERIOD_TAIL = re.compile(
+    r"([A-Za-z&]+)\.[\s\"'\u201c\u201d\u2018\u2019)\]]*$"
+)
+
+
+def ends_with_abbrev_period(text: str | None) -> bool:
+    """True when the line's final ``.`` is ``Mr.`` / ``cent.`` / ``&c.`` &c., not a stop."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    m = _ABBREV_PERIOD_TAIL.search(t)
+    if not m:
+        return False
+    return m.group(1).lower() in _ABBREV_BEFORE_DOT
+
 
 def _verse_word_count(line: str) -> int:
     return len(re.findall(r"[A-Za-z']+", line or ""))
@@ -163,7 +203,11 @@ def should_join_verse_crumb(left: str, right: str) -> bool:
     b = (right or "").strip()
     if not a or not b:
         return False
-    if _STRONG_VERSE_STOP.search(a):
+    # ``…cent.`` + ``per cent.,`` — abbrev period is not a crumb barrier.
+    if ends_with_abbrev_period(a):
+        if _verse_word_count(a) + _verse_word_count(b) <= _VERSE_CRUMB_MAX_WORDS:
+            return True
+    elif _STRONG_VERSE_STOP.search(a):
         return False
     if _verse_word_count(a) + _verse_word_count(b) > _VERSE_CRUMB_MAX_WORDS:
         return False

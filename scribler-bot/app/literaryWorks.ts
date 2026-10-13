@@ -63,6 +63,10 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
         ],
     },
     { id: "dunciad", title: "Pope: Dunciad" },
+    { id: "peri_bathous", title: "Pope: Peri Bathous" },
+    { id: "memoirs_scriblerus", title: "Pope et. al.: Scriblerus's Memoirs" },
+    { id: "pope_letters", title: "Pope: Letters" },
+    { id: "three_hours", title: "Pope, Gay, Arbuthnot: Three Hours After Marriage" },
     { id: "gulliver", title: "Swift: Gulliver's Travels" },
     { id: "tale_of_a_tub", title: "Swift: A Tale of a Tub" },
     { id: "battle_of_the_books", title: "Swift: Battle of the Books" },
@@ -70,20 +74,19 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
     { id: "parnell_hermit", title: "Parnell: The Hermit" },
     { id: "gay_trivia", title: "Gay: Trivia" },
     { id: "gay_shepherds_week", title: "Gay: The Shepherd's Week" },
-    { id: "peri_bathous", title: "Pope: Peri Bathous" },
-    { id: "memoirs_scriblerus", title: "Pope et. al.: Scriblerus's Memoirs" },
-    { id: "pope_letters", title: "Pope: Letters" },
+    { id: "beggars_opera", title: "Gay: Beggar's Opera" },
     {
         id: "miscellanies",
         title: "Miscellanies",
         works: [
             { id: "cannot_rain", title: "Arbuthnot: It Cannot Rain but It Pours" },
             { id: "modest_proposal", title: "Swift: A Modest Proposal" },
-            { id: "origin_of_sciences", title: "Pope et. al.: Origin of Sciences" },
+            {
+                id: "origin_of_sciences",
+                title: "Pope & Arbuthnot: Origin of Sciences",
+            },
         ],
     },
-    { id: "beggars_opera", title: "Gay: Beggar's Opera" },
-    { id: "three_hours", title: "Pope, Gay, Arbuthnot: Three Hours After Marriage" },
 ];
 
 export const DEFAULT_COLLECTION_IDS = SOURCE_COLLECTIONS.map((c) => c.id);
@@ -209,7 +212,7 @@ const CATEGORY_TITLES: Record<string, string> = {
     horatian_satires_advertisement: "Horace imitations",
     cannot_rain: "It Cannot Rain but It Pours",
     modest_proposal: "A Modest Proposal",
-    origin_of_sciences: "Origin of Sciences",
+    origin_of_sciences: "Pope & Arbuthnot: Origin of Sciences",
     hermit: "The Hermit",
     trivia_1: "Trivia, Book I",
     trivia_2: "Trivia, Book II",

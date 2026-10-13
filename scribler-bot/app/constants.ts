@@ -79,6 +79,8 @@ export type SearchDecision = {
 export type SearchProgress = {
     preview: string;
     phase?: string;
+    /** Greimas axis for this live Ask (similar / opposite / orthogonal). */
+    relation?: "similar" | "opposite" | "orthogonal";
     motive?: string;
     scope?: string;
     sense_query?: string;
@@ -192,7 +194,7 @@ export type SearchHit = {
     display_unit?: HitDisplayUnit;
     /** Sound vs Ask (prosody). Does not replace Sense similarity. */
     sound_to_ask?: number;
-    /** echo_fit | sense_only | echo_contrary | bridge_out | muted_sound */
+    /** echo_fit | sense_only | echo_contrary | bridge_out */
     sound_role?: string;
     /** Plain-English hop label on Ask hits (not only after Explore sound). */
     sound_label?: string;
@@ -202,6 +204,10 @@ export type SearchHit = {
     /** Plain-English Sound tape kinship (variation, spine, join) — not Sense. */
     sound_boxes?: string[];
     poetic?: number;
+    /** Explore-from-line Pass A frame score (before in-line re-rank). */
+    pass_a?: number;
+    /** Explore-from-line Pass B in-line chime among Pass A survivors. */
+    inline?: number;
 };
 
 /** One step on the Research hop stack (Ask → Sound → Sense bridge). */
@@ -241,7 +247,7 @@ export type InputAreaProps = {
     updateSelectedWorks: (nextMap: Map<string, boolean>) => void;
     askResult?: AskResult | null;
     liveResults?: SearchHit[];
-    onOpenFigures?: (figure?: "held" | "dual" | "paths" | "prefs") => void;
+    onOpenFigures?: (figure?: "held" | "dual") => void;
     onDismissHit?: (hit: SearchHit) => void;
     onRankFeedback?: (
         hit: SearchHit,

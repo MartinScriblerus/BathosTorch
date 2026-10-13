@@ -182,6 +182,8 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 rhyme_prior=rhyme_prior,
                 sound_ranker=sound_ranker,
                 scansion_prior=scansion_prior,
+                # Explore Pass A: frame first; in-line chime re-ranks later.
+                defer_inline=from_line,
             )
             phonetics.append(phonetic)
             if phonetic > best_ph:
@@ -203,13 +205,13 @@ def run_sound_search(db, req) -> dict[str, Any]:
                         text_content,
                         scansion_prior=scansion_prior,
                         meter=str(meter or "iambic"),
+                        defer_inline=True,
                     )
                 )
             except Exception:
                 poetic = 0.0
         if from_line:
-            # Exploring from a known line: phonetic score plus tape overlap
-            # (shared variation, demoted stomps, joins, in-line chime).
+            # Pass A: frame (rhyme / phones / meter tape) — not mid-line chime.
             score = (0.70 * phonetic + 0.30 * poetic) if poetic else phonetic
         else:
             score = scriblerus_search.blend_sound_score(phonetic, lexical, name_echo)
@@ -366,6 +368,15 @@ def run_sound_search(db, req) -> dict[str, Any]:
             and (r.get("table"), r.get("id")) != exclude_key
             and scriblerus_search.text_overlap_ratio(req.query, r.get("text") or "") < 0.75
         ]
+        # Pass B: in-line chime as evidence among Pass A survivors only.
+        try:
+            from training.sound_passes import apply_inline_pass_b
+
+            scored_results = apply_inline_pass_b(
+                scored_results, str(req.query or "")
+            )
+        except Exception:
+            pass
     else:
         scored_results = [
             r for r in scored_results
@@ -428,6 +439,11 @@ def run_sound_search(db, req) -> dict[str, Any]:
         ne = float(r.get("_name_echo") or 0)
         poetic = float(r.get("_poetic") or 0)
         r["phonetic"] = round(ph, 4)
+        if from_line:
+            if r.get("_pass_a") is not None:
+                r["pass_a"] = float(r.get("_pass_a") or 0)
+            if r.get("_inline") is not None:
+                r["inline"] = float(r.get("_inline") or 0)
         if from_line and poetic:
             r["poetic"] = round(poetic, 4)
             try:
@@ -462,6 +478,8 @@ def run_sound_search(db, req) -> dict[str, Any]:
         r.pop("_lexical", None)
         r.pop("_name_echo", None)
         r.pop("_poetic", None)
+        r.pop("_pass_a", None)
+        r.pop("_inline", None)
     # Strict score order before dedupe/cluster (rank is the contract).
     ranked.sort(
         key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
@@ -475,9 +493,19 @@ def run_sound_search(db, req) -> dict[str, Any]:
         reverse=True,
     )
     take = req.limit if not from_line else min(req.limit or 8, 8)
+    # Explore-from-line: adjacent couplet mates often both score, then expand to the
+    # same rhyme round — pull a wider pool, enrich, then collapse identical display units.
+    pool_n = min(len(clustered), take * 3 if from_line else take)
     final_results = scriblerus_search.enrich_results_with_sentence_context(
-        db, clustered[:take], query=req.query
+        db, clustered[:pool_n], query=req.query
     )
+    if from_line:
+        final_results = scriblerus_search.dedupe_results(final_results)
+        final_results.sort(
+            key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+            reverse=True,
+        )
+        final_results = final_results[:take]
     for i, r in enumerate(final_results, start=1):
         r["rank"] = i
         r["sound_score"] = round(float(r.get("similarity") or 0), 4)
@@ -492,7 +520,15 @@ def run_sound_search(db, req) -> dict[str, Any]:
         "results": final_results,
         "count": len(final_results),
         "total_candidates": total_candidates,
-        "ranked_by": "sound_score",
+        "ranked_by": "sound_score_pass_b" if from_line else "sound_score",
+        "sound_passes": (
+            {
+                "pass_a": "frame (end-rhyme, distinctive phones, meter tape)",
+                "pass_b": "in-line chime re-rank among Pass A survivors",
+            }
+            if from_line
+            else None
+        ),
         "sound_weights": weights_display if sound_weights is not None else None,
         "sound_weights_round_id": weights_round_id,
         "sound_weights_source": (

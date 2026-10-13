@@ -33,14 +33,14 @@ def test_desk_spondee_is_a_break_not_a_demotion():
     assert 2 not in tape["demotions"]
 
 
-def test_tension_box_when_cadence_locks_on_contrary_sense():
+def test_tension_boxes_are_tape_evidence_not_irony_gloss():
     boxes = tension_boxes(
         {"inversion": 0.6, "demotion": 0, "contour": 0, "syntax": 0, "inline": 0},
         sound_role="echo_contrary",
         sound_score=0.7,
     )
     assert "shared_break" in boxes
-    assert "cadence_against_sense" in boxes
+    assert "cadence_against_sense" not in boxes
 
 
 def test_last_word_arch_is_chime_crest_not_nuance():

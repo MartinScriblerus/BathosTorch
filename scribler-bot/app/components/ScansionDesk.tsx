@@ -640,7 +640,11 @@ function extractJsonObjects(text: string): { results: any[]; errors: { message: 
   return { results, errors };
 }
 
-export default function ScansionDesk() {
+export default function ScansionDesk({
+  onGoCalibrate,
+}: {
+  onGoCalibrate?: () => void;
+} = {}) {
   const [poemIdInput, setPoemIdInput] = useState("");
   const [poemTextInput, setPoemTextInput] = useState("");
   const [dominantMeter, setDominantMeter] = useState("iamb");
@@ -1719,7 +1723,7 @@ export default function ScansionDesk() {
   };
 
   return (
-    <div style={styles.wrap}>
+    <div style={styles.wrap} className="create-data-pane">
       {lines.length > 0 && (
         <div style={styles.panelFixed}>
           <p >Annotation mode 
@@ -1765,23 +1769,51 @@ export default function ScansionDesk() {
       <p style={styles.subhead}>
         {corpusPoemCount > 0 ? (
           <>
-            The bag at the bottom already has {corpusPoemCount} poem
+            Bag has {corpusPoemCount} poem
             {corpusPoemCount === 1 ? "" : "s"}
             {Object.keys(corpus).length
               ? ` (${Object.keys(corpus).join(", ")})`
               : ""}
-            . The desk can stay empty. Download corpus.jsonl is the file for
-            Calibrate Sound. Load a poem only if you are marking another.
+            . Download corpus.jsonl for Calibrate — you do not need a poem open
+            here unless you are marking another one.
           </>
         ) : (
           <>
-            Create Data is this desk. Load one, draw Link sound pairs, add it to
-            the bag at the bottom, then load the next. One Download corpus.jsonl
-            is what Calibrate wants — not a trip there after each poem.
+            Load a poem, mark feet and sound links, add it to the bag, then the
+            next. When the bag is ready, download corpus.jsonl once for Calibrate.
           </>
         )}
       </p>
-      <button style={{background: "black", color: "white", fontSize: 11, padding: "8px 12px", cursor: "pointer"}} onClick={viewCurrentJson}>View Curr JSON</button>
+      <div className="desk-export-strip" role="region" aria-label="Export to Calibrate">
+        <span className="desk-export-strip-status">
+          Bag · {corpusPoemCount} poem{corpusPoemCount === 1 ? "" : "s"}
+        </span>
+        <button
+          type="button"
+          className="desk-export-strip-btn"
+          onClick={exportCorpus}
+          disabled={!corpusPoemCount}
+          title="Downloads corpus.jsonl"
+        >
+          Download corpus.jsonl
+        </button>
+        {onGoCalibrate ? (
+          <button
+            type="button"
+            className="desk-export-strip-btn desk-export-strip-btn--go"
+            onClick={onGoCalibrate}
+          >
+            Calibrate Sound →
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="desk-export-strip-btn desk-export-strip-btn--quiet"
+          onClick={viewCurrentJson}
+        >
+          View JSON
+        </button>
+      </div>
 
       <div style={styles.panel}>
         <p style={styles.panelTitle}>New poem</p>
@@ -2439,14 +2471,12 @@ export default function ScansionDesk() {
         <p style={styles.panelTitle}>Corpus bag</p>
         {corpusPoemCount > 0 ? (
           <p style={styles.modeHint}>
-            Already in the bag. Download corpus.jsonl — that one file is what
-            Calibrate wants. You do not need a poem on the desk.
+            Poems below are in the bag. Download corpus.jsonl for Calibrate.
           </p>
         ) : (
           <p style={styles.modeHint}>
-            After you mark Link sound pairs, add this poem to the bag. Load the next
-            poem (that clears the desk, not the bag). When the bag has the works you
-            want, download corpus.jsonl and take that one file to Calibrate Sound.
+            Mark links, add this poem to the bag, then load the next (bag keeps;
+            open poem clears). Download corpus.jsonl when ready for Calibrate.
           </p>
         )}
         {corpusPoemCount > 0 ? (
@@ -2565,7 +2595,7 @@ const CSS_VARS = `
 `;
 
 const styles:any = {
-  wrap: { overflow: "visible", maxWidth: 880, margin: "0 auto", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#e8ecf4", padding: "12px 20px 88px", background: "#0c1220", colorScheme: "dark" },
+  wrap: { overflow: "visible", maxWidth: "56rem", width: "100%", margin: "0 auto", boxSizing: "border-box", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#e8ecf4", padding: "12px 0 88px", background: "#0c1220", colorScheme: "dark" },
   h1: { fontFamily: "'Lora', serif", fontWeight: 600, fontSize: 26, margin: "0 0 4px", color: "#1EB0B9" },
   subhead: { color: "rgba(232, 236, 244, 0.72)", fontSize: 13, margin: "0 0 28px", maxWidth: "62ch" },
   panel: { border: "1px solid rgba(30, 176, 185, 0.28)", borderTop: "2px solid #233b74", padding: "18px 20px", marginBottom: 20, background: "rgba(18, 26, 43, 0.72)" },

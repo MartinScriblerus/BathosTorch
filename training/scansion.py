@@ -1212,8 +1212,9 @@ def prosody_feature_exam(
             "(desk syllable positions + optional sound hint; whole-line "
             "fallback if spans missing), and desk meter. meter_cmu treats "
             "every dictionary spondee as a substitution; meter_desk keeps a "
-            "spondee only where you marked one. Explore Sound still uses "
-            "whole-line inline_sound until a later pass."
+            "spondee only where you marked one. Explore Sound: Pass A admits "
+            "by frame (defer_inline); Pass B re-ranks survivors with whole-line "
+            "in-line chime. Calibrate in-line column uses desk spans."
         ),
     }
 

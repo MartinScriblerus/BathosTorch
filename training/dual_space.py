@@ -599,23 +599,46 @@ def bind_sense_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def ask_supports_sound_probe(ask: str) -> bool:
+    """True when Ask↔hit phonetic/tape is meaningful (verse line, not Motif keyword)."""
+    motif = (ask or "").strip()
+    if not motif:
+        return False
+    if "\n" in motif:
+        return True
+    # Short Motif Asks (wit, dunce) are Sense probes — not Sound seeds.
+    return len(motif.split()) >= 4
+
+
 def classify_sense_hit_sound(
     *,
     relation: str,
     sense_to_ask: float,
     sound_score: float,
+    exact_match: bool = False,
+    claim_form: str = "",
+    sound_probe: bool = True,
 ) -> tuple[str, str]:
     """Sound reads a Sense-retrieved hit. Does not change Sense rank.
 
     Returns (role, plain-English label).
+
+    On Similar, do **not** say “Meaning matches” when Ask-cosine is weak unless
+    a lexical/period motif claim held the line (exact_match / claim_form).
+
+    Motif-keyword Asks skip cadence claims — Greimas axis is enough until
+    Explore sound / a verse-line Ask makes Sound meaningful.
     """
     rel = (relation or "similar").lower()
     sound = float(sound_score)
-    lock = sound >= IRONIC_SOUND_MIN
+    lock = sound >= IRONIC_SOUND_MIN and sound_probe
     weak = sound < ORPHAN_SOUND_MAX
-    _ = sense_to_ask  # Sense score stays on the card; labels follow the Ask axis.
+    sense = float(sense_to_ask)
+    motif_near = sense >= S1_SIMILAR_MIN
 
     if rel in {"opposite", "contrary"}:
+        if not sound_probe:
+            return "sense_only", "Opposite idea"
         if lock:
             return "echo_contrary", "Opposite idea — still sounds alike"
         if weak:
@@ -623,17 +646,32 @@ def classify_sense_hit_sound(
         return "sense_only", "Opposite idea — weak cadence kinship"
 
     if rel in {"orthogonal", "~s1"}:
+        if not sound_probe:
+            return "sense_only", "Idea sits aside"
         if lock:
             return "bridge_out", "Idea sits aside — cadence still locks"
         if weak:
             return "sense_only", "Idea sits aside — cadence does not lock"
         return "sense_only", "Idea sits aside — weak cadence kinship"
 
+    # Similar axis — label honesty tracks Ask proximity (and motif claims).
+    if motif_near:
+        head = "Meaning matches"
+    elif exact_match or claim_form:
+        form = (claim_form or "").strip()
+        head = f"Motif on the line ({form})" if form else "Motif on the line"
+    else:
+        if lock:
+            return "sense_only", "Weak Ask kinship — cadence locks"
+        if weak:
+            return "sense_only", "Weak Ask kinship — cadence does not lock"
+        return "sense_only", "Weak Ask kinship — weak cadence"
+
     if lock:
-        return "echo_fit", "Meaning matches — cadence also locks"
+        return "echo_fit", f"{head} — cadence also locks"
     if weak:
-        return "sense_only", "Meaning matches — cadence does not"
-    return "sense_only", "Meaning matches — weak cadence kinship"
+        return "sense_only", f"{head} — cadence does not"
+    return "sense_only", f"{head} — weak cadence kinship"
 
 
 def _active_sound_scorer() -> tuple[Any, Any, Any]:
@@ -687,7 +725,7 @@ def annotate_sense_hits_with_sound(
     except Exception:
         return bound
 
-    verse_ask = len(motif.split()) <= 30
+    sound_probe = ask_supports_sound_probe(motif)
     tapes: list[Any] = []
     out: list[dict[str, Any]] = []
     for i, hit in enumerate(bound):
@@ -699,86 +737,46 @@ def annotate_sense_hits_with_sound(
         if not text:
             out.append(row)
             continue
-        try:
-            sound = float(
-                prosody_analyzer.phonetic_similarity(
-                    q_pros,
-                    text,
-                    poetic=True,
-                    sound_weights=weights,
-                    rhyme_prior=prior,
-                    sound_ranker=ranker,
-                    scansion_prior=scan_prior,
+        sound = 0.0
+        if sound_probe:
+            try:
+                sound = float(
+                    prosody_analyzer.phonetic_similarity(
+                        q_pros,
+                        text,
+                        poetic=True,
+                        sound_weights=weights,
+                        rhyme_prior=prior,
+                        sound_ranker=ranker,
+                        scansion_prior=scan_prior,
+                    )
                 )
-            )
-        except Exception:
-            sound = 0.0
-        role, label = classify_sense_hit_sound(
+            except Exception:
+                sound = 0.0
+        claim_form = str(row.get("sense_claim_form") or "").strip()
+        exact = bool(row.get("exact_match"))
+        if not claim_form and not exact:
+            # Recover motif form when graph admitted via synonym but forgot stamp.
+            try:
+                from research_graph import _matched_motif_form, _stamp_sense_claim_meta
+
+                _stamp_sense_claim_meta(row, motif)
+                claim_form = str(row.get("sense_claim_form") or "").strip()
+                exact = bool(row.get("exact_match"))
+            except Exception:
+                pass
+        role, _label = classify_sense_hit_sound(
             relation=relation,
             sense_to_ask=float(row.get("similarity") or 0.0),
             sound_score=sound,
+            exact_match=exact,
+            claim_form=claim_form,
+            sound_probe=sound_probe,
         )
         row["sound_to_ask"] = round(sound, 3)
         row["sound_role"] = role
-        row["sound_label"] = label
-        if verse_ask:
-            try:
-                from training.sound_tape import (
-                    box_labels,
-                    line_tape,
-                    tape_overlap,
-                    tension_boxes,
-                )
-
-                seed_t = line_tape(
-                    text=motif, meter="iambic", scansion_prior=scan_prior
-                )
-                hit_t = line_tape(
-                    text=text,
-                    meter=str(row.get("meter") or "iambic"),
-                    scansion_prior=scan_prior,
-                )
-                ov = tape_overlap(seed_t, hit_t)
-                keys = tension_boxes(ov, sound_role=role, sound_score=sound)
-                labs = box_labels(keys)
-                if labs:
-                    row["sound_boxes"] = labs
-                tapes.append((row, hit_t))
-            except Exception:
-                tapes.append((row, None))
+        # No canned gloss — desk shows scores / Explore evidence; reader judges.
+        row.pop("sound_label", None)
+        row.pop("sound_boxes", None)
         out.append(row)
-
-    # Among Sense hits, shared tape with a peer that sits on another axis
-    # is the opportunity: same cadence structure, different implication.
-    if len(tapes) >= 2:
-        try:
-            from training.sound_tape import box_labels, tape_overlap, tension_boxes
-
-            for i, (row_i, t_i) in enumerate(tapes):
-                if t_i is None:
-                    continue
-                best = 0.0
-                for j, (row_j, t_j) in enumerate(tapes):
-                    if i == j or t_j is None:
-                        continue
-                    ov = tape_overlap(t_i, t_j)
-                    best = max(best, float(ov.get("poetic") or 0))
-                    if (
-                        row_i.get("sound_role") != row_j.get("sound_role")
-                        and float(ov.get("poetic") or 0) >= 0.35
-                    ):
-                        keys = tension_boxes(
-                            ov,
-                            sound_role="bridge_out",
-                            sound_score=float(row_i.get("sound_to_ask") or 0),
-                        )
-                        extra = box_labels(keys)
-                        have = list(row_i.get("sound_boxes") or [])
-                        for lab in extra:
-                            if lab not in have:
-                                have.append(lab)
-                        if have:
-                            row_i["sound_boxes"] = have
-        except Exception:
-            pass
     return out
