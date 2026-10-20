@@ -15,7 +15,9 @@ _MAX_EMBEDDING_CACHE = 512
 def load_model():
     global _model
     if _model is None:
-        _model = SentenceTransformer("all-MiniLM-L6-v2")
+        # CPU only. MPS copy on 8GB Apple Silicon has segfaulted the API
+        # worker twice; uvicorn --reload then holds :8000 with no worker.
+        _model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
     return _model
 
 def embed(texts: list[str]) -> torch.Tensor:

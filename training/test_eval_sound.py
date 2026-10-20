@@ -158,3 +158,71 @@ def test_hidden_dance_does_not_score_ants_as_the_answer():
     assert exam["n_with_partner_in_pool"] == 0
     assert exam["chime_beats_nonrhyme"] is None
     assert exam["this_couplet_first_among_chimes"] is None
+
+
+def test_paired_bootstrap_resamples_poems_when_asked():
+    from training.eval_sound import paired_bootstrap
+
+    # Eight queries in two poems. Every query in poem x gains, every query in poem y is flat.
+    a = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    b = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    poems = ["x"] * 4 + ["y"] * 4
+    by_query = paired_bootstrap(a, b)
+    by_poem = paired_bootstrap(a, b, clusters=poems)
+    assert by_query["resampled"] == "queries"
+    assert by_poem["resampled"] == "poems"
+    assert by_poem["n_poems"] == 2
+    # Two poems cannot support a gap that rests on one of them.
+    assert by_query["significant"] is True
+    assert by_poem["significant"] is False
+
+
+def _three_poems():
+    pairs = []
+    for poem in ("p1", "p2", "p3"):
+        for i in range(2):
+            a = _line(f"{poem}-a{i}", poem, f"line {poem} {i} flame")
+            b = _line(f"{poem}-b{i}", poem, f"line {poem} {i} same")
+            pairs.append(_pair(a, b))
+    return pairs
+
+
+def test_leave_one_poem_out_never_fits_on_the_test_poem(monkeypatch):
+    import training.sound_ranker as sr
+
+    fitted_on: list[set[str]] = []
+
+    def fake_fit(train, **_):
+        fitted_on.append({es.poem_id_of(p) for p in train})
+        return None
+
+    seen_test: list[str] = []
+    real = es.compare_policies
+
+    def spy(train, test, **kw):
+        # What the calibrated policy learned from must not include the test poem.
+        seen_test.append(es.poem_id_of(test[0]))
+        assert es.poem_id_of(test[0]) not in {es.poem_id_of(p) for p in train}
+        return real(train, test, **kw)
+
+    monkeypatch.setattr(sr, "fit_sound_ranker", fake_fit)
+    monkeypatch.setattr(es, "compare_policies", spy)
+    pairs = _three_poems()
+    corpus = [s for p in pairs for s in (p["a"], p["b"])]
+    out = es.leave_one_poem_out(pairs, corpus_lines=corpus, max_queries=10)
+    assert out["n_poems"] == 3
+    assert sorted(seen_test) == ["p1", "p2", "p3"]
+    assert all(len(f) == 2 for f in fitted_on)
+    assert {r["poem_id"] for r in out["by_poem"]} == {"p1", "p2", "p3"}
+    assert set(out["summary"]) == set(es.LOO_POLICIES)
+
+
+def test_query_cap_samples_across_the_poem_not_the_first_lines():
+    lines = {f"l{i}": _line(f"l{i}", "p", f"word {i} rhyme") for i in range(30)}
+    qrels = {f"l{i}": {f"l{(i + 1) % 30}"} for i in range(30)}
+    out = es.evaluate_policy(
+        qrels, lines, pool_mode="same_poem", max_queries=8, with_sense_strata=False
+    )
+    ids = [int(q["seed_id"][1:]) for q in out["per_query"]]
+    assert len(ids) == 8
+    assert max(ids) > 8  # first-8 truncation would stop at l7

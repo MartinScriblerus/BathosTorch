@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from scriblerus_search import _strong_verse_stop, ensure_sentence_unit
+from scriblerus_search import (
+    _strong_verse_stop,
+    _verse_image_span,
+    ensure_sentence_unit,
+)
 
 
 def test_cent_not_strong_verse_stop():
@@ -11,6 +15,21 @@ def test_cent_not_strong_verse_stop():
     assert _strong_verse_stop("Universal Darkness buries All.")
     assert not _strong_verse_stop("Said Mr.")
     assert _strong_verse_stop("Gore;")  # closed-couplet stop
+
+
+def test_semicolon_line_keeps_the_picture_through_the_period():
+    """A couplet pause is not the end of the description."""
+    lines = [
+        "First, dire Chimaera's conquest was enjoin'd;",
+        "A mingled monster of no mortal kind!",
+        "Behind, a dragon's fiery tail was spread;",
+        "A goat's rough body bore a lion's head;",
+        "Her pitchy nostrils flaky flames expire;",
+        "Her gaping throat emits infernal fire.",
+        '"This pest he slaughter\'d, (for he read the skies,',
+    ]
+    assert _verse_image_span(lines, 2) == (1, 6)
+    assert _verse_image_span(["The feast was done."], 0) is None
 
 
 def test_ensure_sentence_skips_cent_abbrev():
@@ -26,5 +45,6 @@ def test_ensure_sentence_skips_cent_abbrev():
 
 if __name__ == "__main__":
     test_cent_not_strong_verse_stop()
+    test_semicolon_line_keeps_the_picture_through_the_period()
     test_ensure_sentence_skips_cent_abbrev()
     print("ok")

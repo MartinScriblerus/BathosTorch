@@ -10,8 +10,23 @@ import { buildSearchScope } from "../utils/utils";
 import SourcesArea from "./SourcesArea";
 import { MotifHud, NotFollowedFeed, ResearchLiveDesk } from "./SimilarsArea";
 
-const DEFAULT_LIMIT = 20;
 type RelationMode = "similar" | "opposite" | "orthogonal";
+
+const SIMILAR_DEFAULT = 0.56;
+const CONTRARY_DEFAULT = 0.14;
+
+const RELATION_LABEL: Record<RelationMode, string> = {
+    similar: "Similar",
+    opposite: "Contrary",
+    orthogonal: "Orthogonal",
+};
+
+/** Tab target after a search. Orthogonal offers Similar; the other two swap. */
+function ghostRelation(from: RelationMode): RelationMode {
+    if (from === "opposite") return "similar";
+    if (from === "similar") return "opposite";
+    return "similar";
+}
 
 export default function InputArea(props: InputAreaProps) {
     const {
@@ -38,6 +53,14 @@ export default function InputArea(props: InputAreaProps) {
 
     const textRef = useRef<HTMLInputElement>(null);
     const [relation, setRelation] = useState<RelationMode>("similar");
+    const [similarMin, setSimilarMin] = useState(SIMILAR_DEFAULT);
+    const [contraryMax, setContraryMax] = useState(CONTRARY_DEFAULT);
+    const [resultLimit, setResultLimit] = useState(0);
+    /** Last submitted Ask. Shown in the empty box until a character replaces it. */
+    const [pendingAsk, setPendingAsk] = useState<{
+        text: string;
+        relation: RelationMode;
+    } | null>(null);
     const [soundActivity, setSoundActivity] = useState<SoundDeskActivity | null>(null);
     /** Foldable about — closed by default so it does not eat the desk; auto-folds on Search. */
     const [aboutOpen, setAboutOpen] = useState(false);
@@ -147,21 +170,48 @@ export default function InputArea(props: InputAreaProps) {
         </div>
     );
 
+    const ghost =
+        pendingAsk && !currentAskText
+            ? {
+                  text: pendingAsk.text,
+                  relation: ghostRelation(pendingAsk.relation),
+              }
+            : null;
+
+    const acceptGhost = (next: RelationMode) => {
+        if (!pendingAsk) return;
+        setRelation(next);
+        setPendingAsk(null);
+        handleAskText(pendingAsk.text);
+    };
+
+    const testNoDoubleAsk = useRef(false);
+
     const runAsk = () => {
         const question = currentAskText.trim();
         if (!question) return;
+        setPendingAsk({ text: question, relation });
         handleAskText("");
         const data: AskQuery = {
             question,
             sense_query: question,
             relation,
-            limit: DEFAULT_LIMIT,
+            similar_min: similarMin,
+            contrary_max: contraryMax === 0 ? 0 : -contraryMax,
+            result_limit: resultLimit > 0 ? resultLimit : null,
             sources: scope.sources,
             works: scope.works,
             // Always a new Search — never continue the prior thread (no stale holds).
             continue_thread: false,
         };
-        getByAsk(data);
+        if (testNoDoubleAsk.current === false) {
+            console.log("getting by ask!")
+            testNoDoubleAsk.current = true;
+            Promise.all([getByAsk(data)]).then(() => testNoDoubleAsk.current = false);
+        } else {
+            // getByAsk(data);
+            console.log("NOT getting by ask");
+        }
         requestAnimationFrame(focusTextarea);
     };
 
@@ -173,7 +223,7 @@ export default function InputArea(props: InputAreaProps) {
                 // Don't steal focus while selecting/copying held lines or using the aside.
                 if (
                     el.closest(
-                        "textarea, input, select, button, option, a, .research-live-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
+                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
                     )
                 ) {
                     return;
@@ -213,41 +263,74 @@ export default function InputArea(props: InputAreaProps) {
             >
                 <div className="research-desk-ask">
                     <div className="research-desk-ask-row">
-                        <input
-                            ref={textRef}
-                            type="text"
-                            value={currentAskText}
-                            onChange={(e) => handleAskText(e.target.value)}
-                            onKeyDown={(e) => {
-                                if (e.key === "Enter" && !e.shiftKey) {
-                                    e.preventDefault();
-                                    runAsk();
-                                }
-                            }}
-                            placeholder={askPlaceholder}
-                            className="
-                                research-ask-input
-                                rounded-sm
-                                border border-zinc-600/50
-                                bg-zinc-950/50
-                                px-4
-                                py-4
-                                caret-teal-200
-                                focus:outline-none
-                                focus:ring-1
-                                focus:ring-teal-700/60
-                                focus:border-teal-700/40
-                            "
-                        />
+                        <div className="research-ask-field">
+                            <input
+                                ref={textRef}
+                                type="text"
+                                value={currentAskText}
+                                onChange={(e) => {
+                                    const next = e.target.value;
+                                    if (pendingAsk && next.length > 0) {
+                                        setPendingAsk(null);
+                                    }
+                                    handleAskText(next);
+                                }}
+                                onKeyDown={(e) => {
+                                    if (
+                                        e.key === "Tab" &&
+                                        ghost &&
+                                        !e.shiftKey
+                                    ) {
+                                        e.preventDefault();
+                                        acceptGhost(ghost.relation);
+                                        return;
+                                    }
+                                    if (e.key === "Enter" && !e.shiftKey) {
+                                        e.preventDefault();
+                                        runAsk();
+                                    }
+                                }}
+                                placeholder={ghost ? "" : askPlaceholder}
+                                aria-describedby={ghost ? "ask-ghost" : undefined}
+                                className="
+                                    research-ask-input
+                                    rounded-sm
+                                    border border-zinc-600/50
+                                    bg-zinc-950/50
+                                    px-4
+                                    py-4
+                                    caret-teal-200
+                                    focus:outline-none
+                                    focus:ring-1
+                                    focus:ring-teal-700/60
+                                    focus:border-teal-700/40
+                                "
+                            />
+                            {ghost ? (
+                                <span id="ask-ghost" className="research-ask-ghost">
+                                    <span className="research-ask-ghost-text">
+                                        {ghost.text}
+                                    </span>
+                                    <span className="research-ask-ghost-hint">
+                                        Press <kbd>Tab</kbd> for {RELATION_LABEL[ghost.relation]}
+                                    </span>
+                                </span>
+                            ) : null}
+                        </div>
                         <div className="research-desk-actions ui">
                             <label className="research-desk-relation shrink-0">
                                 <span className="sr-only">Sense relation</span>
                                 <select
                                     className="research-ui-select"
                                     value={relation}
-                                    onChange={(e) =>
-                                        setRelation(e.target.value as RelationMode)
-                                    }
+                                    onChange={(e) => {
+                                        const next = e.target.value as RelationMode;
+                                        if (pendingAsk && !currentAskText) {
+                                            acceptGhost(next);
+                                            return;
+                                        }
+                                        setRelation(next);
+                                    }}
                                     aria-label="Sense relation"
                                 >
                                     <option value="similar">
@@ -261,6 +344,70 @@ export default function InputArea(props: InputAreaProps) {
                                     </option>
                                 </select>
                             </label>
+                            <details className="ask-tune">
+                                <summary className="ask-tune-summary">Tune</summary>
+                                <div className="ask-tune-panel">
+                                    <p className="ask-tune-note">
+                                        {relation === "opposite"
+                                            ? "The number is how far below zero a line must sit. 0.14 means cosine −0.14 or lower. A line kept by its cue words stays."
+                                            : relation === "orthogonal"
+                                              ? "Orthogonal ignores both bars."
+                                              : "This search uses the Similar bar as a floor. A line at 0.99 still clears 0.56 or 0.70. An exact wording still counts."}
+                                    </p>
+                                    <label className="ask-tune-row">
+                                        <span>Similar bar</span>
+                                        <input
+                                            type="range"
+                                            min={0.25}
+                                            max={0.7}
+                                            step={0.01}
+                                            value={similarMin}
+                                            aria-label="Similar bar"
+                                            onChange={(e) => setSimilarMin(Number(e.target.value))}
+                                        />
+                                        <span className="ask-tune-value">{similarMin.toFixed(2)}</span>
+                                    </label>
+                                    <label className="ask-tune-row">
+                                        <span>Contrary bar</span>
+                                        <input
+                                            type="range"
+                                            min={0}
+                                            max={0.4}
+                                            step={0.01}
+                                            value={contraryMax}
+                                            aria-label="Contrary bar"
+                                            onChange={(e) => setContraryMax(Number(e.target.value))}
+                                        />
+                                        <span className="ask-tune-value">{contraryMax.toFixed(2)}</span>
+                                    </label>
+                                    <label className="ask-tune-row">
+                                        <span>Max results</span>
+                                        <input
+                                            type="range"
+                                            min={0}
+                                            max={80}
+                                            step={4}
+                                            value={resultLimit}
+                                            aria-label="Max results"
+                                            onChange={(e) => setResultLimit(Number(e.target.value))}
+                                        />
+                                        <span className="ask-tune-value">
+                                            {resultLimit > 0 ? resultLimit : "No max"}
+                                        </span>
+                                    </label>
+                                    <button
+                                        type="button"
+                                        className="ask-tune-reset"
+                                        onClick={() => {
+                                            setSimilarMin(SIMILAR_DEFAULT);
+                                            setContraryMax(CONTRARY_DEFAULT);
+                                            setResultLimit(0);
+                                        }}
+                                    >
+                                        Reset to 0.56, 0.14, no max
+                                    </button>
+                                </div>
+                            </details>
                             <button
                                 type="button"
                                 className="research-ask-btn px-4 min-h-[34px] shrink-0"

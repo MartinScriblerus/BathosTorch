@@ -288,6 +288,60 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
     return `${title}${fitness}${cue}${locus}${scheme}`;
 }
 
+function vocabChip(hit: SearchHit): string | null {
+    if (hit.vocab_lane !== "period") return null;
+    const probe = (hit.widen_probe || "").trim();
+    return probe ? `Period · ${probe}` : "Period";
+}
+
+/** Why a Contrary Match is held — opposing concept + quoted evidence, or the honest fallback. */
+function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
+    const tier = hit.contrary_tier;
+    if (!tier) return null;
+    if (tier === "geometric") {
+        return { text: "Contrary · Ask-cosine only — no opposing-concept evidence in the line" };
+    }
+    const concept = (hit.contrary_concept || "").trim();
+    if (!concept) return null;
+    if (tier === "association") {
+        return { text: `Near “${concept}” only — association, not a validated contrary` };
+    }
+    if (tier === "semantic") {
+        const fit =
+            typeof hit.probe_similarity === "number"
+                ? ` · concept ${hit.probe_similarity.toFixed(2)}`
+                : "";
+        return {
+            text: `Contrary · other value of “${concept}”${fit}`,
+            title: hit.contrary_sense || hit.contrary_rationale || undefined,
+        };
+    }
+    const relation =
+        hit.contrary_relation && !["unspecified", "curated"].includes(hit.contrary_relation)
+            ? ` (${hit.contrary_relation})`
+            : "";
+    const label = tier === "strong" ? "Contrary" : "Interpretive contrary";
+    const evidence = (hit.contrary_evidence || []).filter(Boolean);
+    const evidenceLabel =
+        hit.contrary_evidence_kind === "cues" ? "model-suggested cue words" : "evidence";
+    const quoted = evidence.length
+        ? ` · ${evidenceLabel}: ${evidence.map((w) => `“${w}”`).join(", ")}`
+        : "";
+    const fit =
+        typeof hit.probe_similarity === "number" ? ` · concept ${hit.probe_similarity.toFixed(2)}` : "";
+    const others = (hit.contrary_concepts || []).filter(
+        (c) => c && c.toLowerCase() !== concept.toLowerCase()
+    );
+    const also = others.length ? ` · also via ${others.map((c) => `“${c}”`).join(", ")}` : "";
+    const title = [hit.contrary_sense ? `Opposes: ${hit.contrary_sense}` : "", hit.contrary_rationale || ""]
+        .filter(Boolean)
+        .join(" — ");
+    return {
+        text: `${label} · opposes via “${concept}”${relation}${quoted}${fit}${also}`,
+        title: title || undefined,
+    };
+}
+
 function foldSoundDisplay(s: string): string {
     return s
         .toLowerCase()
@@ -584,7 +638,7 @@ function HitCard({
             }
             if (res?.sound_passes) {
                 setPassNote(
-                    "Pass A admits by frame (end-rhyme · phones · meter); Pass B reorders survivors by in-line chime (~82% frame / ~18% in-line).",
+                    "Pass A admits by frame (end-rhyme · phones · meter); Pass B reorders survivors by in-line chime (~75% frame / ~25% in-line).",
                 );
             } else {
                 setPassNote("");
@@ -634,6 +688,8 @@ function HitCard({
         }
     };
 
+    const contrary = contraryNote(hit);
+    const lane = vocabChip(hit);
     const bindLabel =
         hit.sound_bind === "triplet"
             ? "Triplet"
@@ -659,6 +715,14 @@ function HitCard({
                     <p className="hit-meta-secondary">
                         {hitMeta(hit)}
                     </p>
+                    {lane ? (
+                        <p className="vocab-chip vocab-chip--period">{lane}</p>
+                    ) : null}
+                    {contrary ? (
+                        <p className="hit-meta-secondary hit-contrary-note" title={contrary.title}>
+                            {contrary.text}
+                        </p>
+                    ) : null}
                         </div>
                     </div>
                     <div className="hit-card-actions">
@@ -1195,6 +1259,7 @@ function statusWithoutAsk(preview: string, sense: string): string {
     const p = (preview || "").trim();
     if (!p) return "Assessing search needs";
     if (!sense) return p;
+    console.log("sense??? ", sense);
     const folded = foldAsk(sense);
     // Strip trailing · "query" / for 'query' echoes from backend previews
     let cleaned = p
@@ -1222,7 +1287,7 @@ export function MotifHud({
 }) {
     const [motifs, setMotifs] = useState<string[]>([]);
     const [available, setAvailable] = useState<boolean | null>(null);
-    const [enabled, setEnabled] = useState(true);
+    const [enabled, setEnabled] = useState(false);
     const lastKey = useRef("");
     const glancesKey = useMemo(
         () =>
@@ -1355,6 +1420,7 @@ export function NotFollowedFeed({
         return () => window.clearInterval(id);
     }, [live, unique.length, windowSize, paceMs]);
 
+    const listRef = useRef<HTMLUListElement>(null);
     const rows = useMemo(() => {
         if (!unique.length) return [];
         // Settled Ask: full aside list (scroll). Live: rotating window.
@@ -1423,20 +1489,28 @@ export function NotFollowedFeed({
                         ? "not-followed-feed not-followed-feed--scoring"
                         : "not-followed-feed"
                 }
+                onClick={() => listRef.current?.focus()}
             >
                 <>
-                <div className="not-followed-feed-head">
+                <button
+                    type="button"
+                    className="not-followed-feed-head"
+                    onClick={() => listRef.current?.focus()}
+                >
                     <p className="not-followed-feed-title">
                         {title}
                         {unique.length > 0 ? ` · ${unique.length}` : ""}
                         {live ? " · live" : ""}
                     </p>
-                    {/* <p className="not-followed-feed-hint">{hint}</p> */}
-                </div>
+                </button>
 
-                
                 {rows.length ? (
-                    <ul className="not-followed-feed-list">
+                    <ul
+                        ref={listRef}
+                        className="not-followed-feed-list"
+                        tabIndex={0}
+                        aria-label={title}
+                    >
                         {rows.map((g) => (
                             <li key={`${g.key}-${cursor}`} className="not-followed-row-enter">
                                 <button
@@ -1650,8 +1724,8 @@ export function ResearchLiveDesk({
                         <p className="research-ui-label">
                             {live
                                 ? neighborPass > 0
-                                    ? `Searching ${greimasLabel} · neighbor ${neighborPass}`
-                                    : `Searching ${greimasLabel}`
+                                    ? `Searching ${greimasLabel} · considering neighbor ${neighborPass}`
+                                    : `Searching  ${greimasLabel}`
                                 : "Matches under Search"}
                         </p>
                         <p className="research-live-status" aria-live="polite">
@@ -1845,7 +1919,7 @@ export function ResearchLiveDesk({
                 {!live && askResult?.answer && results.length === 0 ? (
                     <div className="rounded border border-teal-800/60 px-3 py-2 space-y-2">
                         <p className="text-sm leading-relaxed whitespace-pre-wrap">{askResult.answer}</p>
-                        {(askResult.sense_forks?.length ?? 0) > 0 ? (
+                        {relation !== "opposite" && (askResult.sense_forks?.length ?? 0) > 0 ? (
                             <div className="sense-forks" aria-label="Period Sense forks">
                                 <p className="research-ui-label">Period Sense — choose one</p>
                                 <div className="sense-forks-chips">
@@ -1868,6 +1942,7 @@ export function ResearchLiveDesk({
                 {!live &&
                 !askResult?.answer &&
                 results.length === 0 &&
+                relation !== "opposite" &&
                 (askResult?.sense_forks?.length ?? 0) > 0 ? (
                     <div className="sense-forks px-1" aria-label="Period Sense forks">
                         <p className="research-ui-label">Period Sense — choose one</p>
@@ -1932,6 +2007,11 @@ export function ResearchLiveDesk({
                                         unfollowed={settledUnfollowed}
                                         query={sense}
                                         relation={relation}
+                                        claimSim={
+                                            askResult?.retrieval?.claim_sim != null
+                                                ? Number(askResult.retrieval.claim_sim)
+                                                : undefined
+                                        }
                                         compact
                                     />
                                     {trail.length > 1 ? (

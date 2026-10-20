@@ -49,9 +49,9 @@ def test_pass_ab_sensitivity_reports_ranks_for_betas():
     ]
     report = pass_ab_sensitivity_report(seed, survivors, gold_id="bright")
     assert "0.0" in report["by_beta"]
-    assert "0.18" in report["by_beta"]
+    assert "0.25" in report["by_beta"]
     assert report["by_beta"]["0.0"]["gold_rank"] is not None
-    assert report["live_beta"] == 0.18
+    assert report["live_beta"] == 0.25
 
 
 def test_eoc_micro_set_ajax_peer_beats_smooth_control():

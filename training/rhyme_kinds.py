@@ -329,6 +329,7 @@ def summarize_proposals(proposals: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+
 def apply_to_records(
     records: Iterable[dict[str, Any]],
     *,

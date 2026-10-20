@@ -6,9 +6,6 @@ from research_graph import (
     PROBE_HOLD_ASK_FLOOR,
     RESEARCH_MAX_SIM_OPPOSITE,
     RESEARCH_MIN_SIM,
-    RESEARCH_RANGE_MIN,
-    SOFT_FILL_FLOOR,
-    SOFT_FILL_MIN_N,
     _exact_claim_hit,
     _has_sense_claim,
     _hit_claim_worthy,
@@ -98,6 +95,59 @@ def test_multiword_motif_no_stem_latch_to_exact_one():
     both = "the tribal horde advances on the plain"
     assert lexical_match_score("tribal horde", both) >= 0.92
     assert _exact_claim_hit("tribal horde", {"text": both})
+    # Two-word prompt, period hyphen compound of the first word.
+    paper = "Blest paper-credit! last and best supply!"
+    assert lexical_match_score("paper money", paper) >= 0.5
+    assert lexical_match_score("paper money", "This Paper is a sort of bill of complaint") < 0.5
+    from scriblerus_search import lexical_search_patterns
+    assert "paper-" in lexical_search_patterns("paper money")
+    assert "paper-" not in lexical_search_patterns("paper")
+    # Later-word hyphen (head-ache) is not the Motif. The phrase itself is.
+    assert lexical_match_score("brazen head", "Underp. Violent head-ach, ah! ah!") < 0.5
+    assert lexical_match_score(
+        "brazen head", "Or discomposed the head-dress of a prude,"
+    ) < 0.5
+    assert lexical_match_score(
+        "brazen head", "And Bacon trembling for his brazen head;"
+    ) >= 0.92
+    assert lexical_match_score(
+        "brazen head", "The brazen head falls sounding on the plain."
+    ) >= 0.92
+    pats = lexical_search_patterns("brazen head")
+    assert "brazen head" in pats
+    assert "brazen-" in pats
+    assert "head-" not in pats
+    assert not _exact_claim_hit(
+        "brazen head", {"text": "Underp. Violent head-ach, ah! ah!"}
+    )
+    assert _exact_claim_hit(
+        "brazen head", {"text": "And Bacon trembling for his brazen head;"}
+    )
+
+
+def test_brazen_head_lexical_fetch_keeps_dunciad_phrase():
+    """Head-ache must not fill the inject quota before Bacon's brazen head."""
+    import pytest
+
+    try:
+        from db import SessionLocal
+        from scriblerus_search import fetch_lexical_hits, lexical_match_score
+    except Exception as exc:
+        pytest.skip(f"search stack unavailable: {exc}")
+    db = SessionLocal()
+    try:
+        hits = fetch_lexical_hits(db, "brazen head")
+    except Exception as exc:
+        pytest.skip(f"archive unavailable: {exc}")
+    finally:
+        db.close()
+    texts = " ".join(h.get("text") or "" for h in hits).lower()
+    assert "brazen head" in texts
+    assert any(h.get("source") == "dunciad" for h in hits)
+    assert all(
+        lexical_match_score("brazen head", h.get("text") or "") >= 0.5 for h in hits
+    )
+    assert not any("head-ach" in (h.get("text") or "").lower() for h in hits)
 
 
 def test_semantic_widen_allows_non_stem_near_synonym():
@@ -196,6 +246,22 @@ def test_short_exact_horror_verse_is_admitted():
     )
 
 
+def test_desunt_lacuna_is_not_a_sense_line():
+    """A starred 'Desunt cœtera' gap is the rest missing, not a neighbor."""
+    from scriblerus_search import is_searchable_sense_text
+
+    gap = (
+        "And, now * * * * * * * * * * * * * * * * * * * * * * * * * "
+        "Desunt cœtera ."
+    )
+    assert not is_searchable_sense_text(gap)
+    narrative = (
+        "They bore the wounded aga on their shields to his chariot, "
+        "and the fight went on after the torn page."
+    )
+    assert is_searchable_sense_text(narrative)
+
+
 def test_probe_fanout_keeps_ask_proximity_on_desk():
     # Probe surfaces the line; desk Sense % stays Ask-cosine (not probe 1.00).
     hit = {
@@ -234,9 +300,262 @@ def test_probe_fanout_rejects_far_ask_even_with_probe_exact():
     assert 0.22 < PROBE_HOLD_ASK_FLOOR
 
 
-def test_mid_cosine_neighbor_stays_on_matches():
-    """0.37–0.45 Motif neighbors are holdable — claim bar must not strip them."""
-    assert RESEARCH_RANGE_MIN <= 0.37
+def test_period_exact_line_holds_under_probe_floor():
+    """A near period word keeps the line even when the sentence cosine is ~0."""
+    import research_graph as rg
+
+    hit = {
+        "text": "Wit proceeds from a Concurrence of regular and exalted Ferments",
+        "similarity": 0.005,
+        "probe_similarity": 1.0,
+        "legible": True,
+        "valid": True,
+    }
+    assert _probe_claim_worthy(hit, "concurrence")
+    orig = rg._text_cosine
+    rg._text_cosine = lambda a, b: 0.37
+    try:
+        prepared = rg._prepare_probe_claim_hits(
+            [hit], "concurrence", ask="convergence", period_word=True
+        )
+    finally:
+        rg._text_cosine = orig
+    assert len(prepared) == 1
+    assert prepared[0].get("period_exact_hold")
+    assert float(prepared[0]["similarity"]) == 0.005
+    assert not prepared[0].get("exact_match")
+    assert _hit_hold_worthy(prepared[0], ask="convergence")
+    assert not _hit_claim_worthy(prepared[0], ask="convergence")
+    rg._text_cosine = lambda a, b: 0.20
+    try:
+        far = rg._prepare_probe_claim_hits(
+            [dict(hit, similarity=0.22)], "scourge", ask="Fascism"
+        )
+    finally:
+        rg._text_cosine = orig
+    assert far == []
+
+
+def test_cousin_limit_is_not_a_sense_of_convergence():
+    """“No laws can limit” is not the period word and not a Match."""
+    import research_graph as rg
+
+    row = {
+        "text": "No laws can limit the soul in this verse of the poem.",
+        "similarity": 0.16,
+        "probe_similarity": 0.9,
+        "legible": True,
+        "valid": True,
+    }
+    prepared = rg._prepare_probe_claim_hits(
+        [row], "limit", ask="convergence", period_word=False
+    )
+    assert prepared == []
+    assert not rg._vocab_lane_hold(
+        {"sense_split": True, "vocab_lane": "modern", "similarity": 0.16}
+    )
+
+
+def test_settle_drops_cousin_and_keeps_the_period_line():
+    """Closing the desk keeps concurrence and drops a limit line."""
+    period = {
+        "table": "short_general_nodes",
+        "id": 1,
+        "text": "Wit proceeds from a Concurrence of regular and exalted Ferments",
+        "similarity": 0.005,
+        "approved": True,
+        "period_exact_hold": True,
+        "vocab_lane": "period",
+        "widen_probe": "concurrence",
+        "legible": True,
+        "valid": True,
+    }
+    cousin = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "No laws can limit the soul in this verse.",
+        "similarity": 0.16,
+        "approved": True,
+        "widen_probe": "limit",
+        "legible": True,
+        "valid": True,
+    }
+    assert _hit_hold_worthy(period, ask="convergence")
+    assert not _hit_hold_worthy(cousin, ask="convergence")
+    state = {
+        "relation": "similar",
+        "research_interest": "convergence",
+        "approved_hits": [period, cousin],
+        "_unfollowed": [],
+    }
+    assert _relinquish_unclaimed_holds(state) == 1
+    assert len(state["approved_hits"]) == 1
+    assert state["approved_hits"][0].get("period_exact_hold")
+
+
+def test_approve_keeps_period_word_when_line_cosine_is_near_zero():
+    """Naming the period word is a hold. Shared sound with the Ask is not leakage."""
+    import research_graph as rg
+
+    state = {
+        "relation": "similar",
+        "research_interest": "convergence",
+        "loop_count": 1,
+        "approved_hits": [],
+    }
+    hit = {
+        "table": "short_general_nodes",
+        "id": 9,
+        "text": "Wit proceeds from a Concurrence of regular and exalted Ferments",
+        "similarity": 0.005,
+        "period_exact_hold": True,
+        "widen_probe": "concurrence",
+        "legible": True,
+        "valid": True,
+    }
+    orig = rg._surface_phone_false_sense
+    rg._surface_phone_false_sense = lambda ask, h: True
+    try:
+        rg._approve_hits(state, [hit])
+    finally:
+        rg._surface_phone_false_sense = orig
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert len(held) == 1
+    assert held[0].get("period_exact_hold")
+
+
+def test_prune_keeps_period_exact_hold_under_ask_floor():
+    """A line that names the period word stays after the Ask-floor prune."""
+    from research_graph import _prune_below_floor_holds
+
+    state = {
+        "relation": "similar",
+        "loop_count": 1,
+        "approved_hits": [
+            {
+                "table": "short_general_nodes",
+                "id": 1,
+                "text": "Wit proceeds from a Concurrence of regular and exalted Ferments",
+                "similarity": 0.005,
+                "approved": True,
+                "period_exact_hold": True,
+                "widen_probe": "concurrence",
+                "legible": True,
+                "valid": True,
+            }
+        ],
+        "_unfollowed": [],
+    }
+    assert _prune_below_floor_holds(state) == 0
+    assert state["approved_hits"][0].get("approved")
+
+
+def test_next_query_prefers_period_spelling_over_modern_cousins():
+    import research_graph as rg
+    from training import period_vocab
+
+    period_vocab.set_freq_dicts({"concurrence": 1837, "convenience": 1876})
+    rg._period_spelling_cache.pop("convergence", None)
+    orig = rg._text_cosine
+    rg._text_cosine = lambda a, b: 0.37 if str(b).lower() == "concurrence" else 0.05
+    state = {
+        "relation": "similar",
+        "research_interest": "convergence",
+        "tried_queries": ["convergence"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+    }
+    try:
+        nxt = rg._next_sense_query(state)
+    finally:
+        rg._text_cosine = orig
+        period_vocab.reset_cache()
+        rg._period_spelling_cache.pop("convergence", None)
+    assert nxt == "concurrence"
+    assert state.get("_widen_pick_relation") == "period_spelling"
+
+
+def test_period_spelling_keeps_near_archive_form():
+    """Edit distance finds the period form; cosine drops lookalikes."""
+    import research_graph as rg
+    from training import period_vocab
+
+    period_vocab.set_freq_dicts(
+        {
+            "concurrence": 1837,
+            "convenience": 1876,
+            "consequence": 17315,
+            "converging": 82,
+        }
+    )
+    rg._period_spelling_cache.pop("convergence", None)
+    orig = rg._text_cosine
+    rg._text_cosine = lambda a, b: {
+        "concurrence": 0.37,
+        "convenience": 0.07,
+        "consequence": 0.19,
+        "converging": 0.66,
+    }.get(b, 0.0)
+    try:
+        got = [w.lower() for w in rg._period_spelling_queries("convergence")]
+    finally:
+        rg._text_cosine = orig
+        period_vocab.reset_cache()
+        rg._period_spelling_cache.pop("convergence", None)
+    assert got == ["concurrence"]
+    assert "convenience" not in got
+    assert "consequence" not in got
+    assert "converging" not in got
+
+
+def test_sterile_close_searches_period_fork_instead_of_chipping_it():
+    """Empty Similar desk must Sense the period word, not only name it."""
+    import research_graph as rg
+
+    pool = [
+        {
+            "table": "poem_nodes",
+            "id": i,
+            "text": f"A weak neighbor line {i} with enough words to be a verse.",
+            "similarity": 0.06,
+            "legible": True,
+            "valid": True,
+            "channel": "sense",
+        }
+        for i in range(4)
+    ]
+    state = {
+        "relation": "similar",
+        "research_interest": "convergence",
+        "sense_query": "divergence",
+        "hits": list(pool),
+        "_pass_hits": list(pool),
+        "_sense_pool": list(pool),
+        "approved_hits": [],
+        "_unfollowed": [],
+        "loop_count": 3,
+        "target_n": 12,
+        "decision_trail": [],
+        "specialist_notes": [],
+        "tried_queries": ["convergence", "divergence"],
+        "_nearby_queries": [],
+    }
+    orig = rg._period_sense_forks
+    orig_near = rg._period_fork_near_ask
+    rg._period_sense_forks = lambda ask, state=None: ["concurrence"]
+    rg._period_fork_near_ask = lambda ask, fork: True
+    try:
+        out = rg._reassess(state)
+    finally:
+        rg._period_sense_forks = orig
+        rg._period_fork_near_ask = orig_near
+    assert out.get("phase") == "widen"
+    assert out.get("_next_query") == "concurrence"
+    assert "Try a period Sense below" not in (out.get("reply") or "")
+
+
+def test_mid_cosine_neighbor_is_not_a_match():
+    """0.37–0.45 neighbors are Not Followed. The claim bar is the Match gate."""
     mid = {
         "table": "poem_nodes",
         "id": 7,
@@ -248,21 +567,33 @@ def test_mid_cosine_neighbor_stays_on_matches():
         "channel": "sense",
     }
     assert not _hit_claim_worthy(mid, ask="hallucination")
-    assert _hit_hold_worthy(mid, ask="hallucination")
-    low = dict(mid, id=8, similarity=0.37)
-    assert _hit_hold_worthy(low, ask="hallucination")
+    assert not _hit_hold_worthy(mid, ask="hallucination")
+    low = dict(
+        mid,
+        id=8,
+        similarity=0.37,
+        text="A second weak neighbor with different words enough to stand alone.",
+    )
+    assert not _hit_hold_worthy(low, ask="hallucination")
+    claimed = dict(
+        mid,
+        id=9,
+        similarity=0.60,
+        text="A claimed line whose Ask cosine clears the bar with room to spare.",
+    )
+    assert _hit_hold_worthy(claimed, ask="hallucination")
     state = {
         "relation": "similar",
         "research_interest": "hallucination",
-        "approved_hits": [mid, low],
+        "approved_hits": [mid, low, claimed],
         "_unfollowed": [],
     }
-    assert _relinquish_unclaimed_holds(state) == 0
-    assert len(state["approved_hits"]) == 2
+    assert _relinquish_unclaimed_holds(state) == 2
+    assert [h["id"] for h in state["approved_hits"]] == [9]
 
 
-def test_hold_floor_pool_not_labeled_below_claim():
-    """Pool neighbors at ~0.40 must promote to Matches — never 'below claim' asides."""
+def test_hold_floor_pool_stays_in_not_followed():
+    """Pool neighbors at ~0.40 are not Matches."""
     from research_graph import _reassess
 
     pool = [
@@ -297,23 +628,13 @@ def test_hold_floor_pool_not_labeled_below_claim():
     }
     out = _reassess(state)
     held = [h for h in (out.get("approved_hits") or []) if h.get("approved")]
-    held_sims = {round(float(h["similarity"]), 2) for h in held}
-    assert {0.41, 0.40, 0.39} <= held_sims
+    assert held == []
     asides = out.get("_unfollowed") or []
-    assert not any(
-        float(h.get("similarity") or 0) >= 0.39
-        and str(h.get("aside_reason") or "") == "below_claim"
-        for h in asides
-    )
-    assert all(
-        float(h.get("similarity") or 0) < RESEARCH_RANGE_MIN
-        or str(h.get("aside_reason") or "") != "below_claim"
-        for h in asides
-    )
+    aside_sims = {round(float(h["similarity"]), 2) for h in asides}
+    assert {0.41, 0.40, 0.39} <= aside_sims
 
 
-def test_soft_fill_admits_neighbors_at_or_above_floor():
-    # Sterile Ask: ≥ 0.40 neighbors land on Matches; weaker asides stay out.
+def test_soft_fill_does_not_admit_neighbors_under_the_claim_bar():
     state = {
         "relation": "similar",
         "approved_hits": [],
@@ -333,13 +654,8 @@ def test_soft_fill_admits_neighbors_at_or_above_floor():
         "_pass_hits": [],
     }
     n = _soft_fill_nearest_ask_hits(state, "hallucination")
-    assert n >= SOFT_FILL_MIN_N
-    held = state["approved_hits"]
-    assert len(held) >= SOFT_FILL_MIN_N
-    assert all(h.get("soft_fill") for h in held)
-    assert all(float(h["similarity"]) >= SOFT_FILL_FLOOR for h in held)
-    assert all(not _hit_claim_worthy(h, ask="hallucination") for h in held)
-    assert SOFT_FILL_FLOOR == 0.40
+    assert n == 0
+    assert state["approved_hits"] == []
 
 
 def test_probe_fanout_shortlist_keeps_several_strong_probe_hits():
@@ -384,17 +700,23 @@ def test_triplet_bind_requires_aaa_not_line_count():
 
 
 def test_contrary_claim_rejects_near_zero_noise():
-    # Mild negatives (−0.07…) are unrelated prose, not antithesis of the Motif.
+    # Mild negatives under the ceiling are unrelated tails, not Motif antithesis.
+    # Live fail: Ask “bubble” kept plantations / Murray @ −0.11…−0.13 under −0.10.
     weak = {"similarity": -0.04, "text": "Not Neptune's self from all his streams receives"}
     slop = {"similarity": -0.07, "text": "Both must alike from heav'n derive their light"}
-    border = {"similarity": -0.10, "text": "Who swell with tributary urns his flood"}
+    bubble_noise = {
+        "similarity": -0.13,
+        "text": "Great numbers of his works were yearly sold into the plantations.",
+    }
+    border = {"similarity": -0.14, "text": "Who swell with tributary urns his flood"}
     strong = {"similarity": -0.22, "text": "Idleness is the refuge of weak minds"}
-    assert RESEARCH_MAX_SIM_OPPOSITE == -0.10
+    assert RESEARCH_MAX_SIM_OPPOSITE == -0.14
     assert not _hit_contrary_claim_worthy(weak)
     assert not _hit_contrary_claim_worthy(slop)
+    assert not _hit_contrary_claim_worthy(bubble_noise)
     assert _hit_contrary_claim_worthy(border)
     assert _hit_contrary_claim_worthy(strong)
-    assert not _has_sense_claim([weak, slop], relation="opposite")
+    assert not _has_sense_claim([weak, slop, bubble_noise], relation="opposite")
     assert _has_sense_claim([weak, border], relation="opposite")
     # Soft fill never claims contrary.
     assert not _hit_contrary_claim_worthy(
@@ -402,31 +724,89 @@ def test_contrary_claim_rejects_near_zero_noise():
     )
 
 
-def test_scary_contrary_probe_does_not_bypass_ask_ceiling():
-    """Antonym Motif probes retrieve; near-zero Ask cosine still fails claim."""
+def test_bubble_contrary_has_period_antithesis_probes():
     from research_graph import _motif_antonym_queries
+
+    ants = {a.lower() for a in _motif_antonym_queries("bubble")}
+    assert "substance" in ants or "solidity" in ants or "land" in ants
+    assert "honesty" in ants or "thrift" in ants
+
+
+def test_filter_contrary_poles_rejects_minilm_cousins():
+    """butterfly→moth/bird are cousins; giant can pass as an antithesis pole."""
+    from research_graph import _filter_contrary_poles
+
+    kept = _filter_contrary_poles(
+        "butterfly",
+        ["moth", "bird", "giant", "elephant"],
+        cousin_block={"moth", "bird", "insect"},
+    )
+    assert "moth" not in {k.lower() for k in kept}
+    assert "bird" not in {k.lower() for k in kept}
+    assert "giant" in {k.lower() for k in kept}
+
+
+def test_scary_contrary_motif_pole_claims_without_deep_ask_negation():
+    """Period antithesis poles claim contrary; naked near-zero Ask does not."""
+    from research_graph import (
+        RESEARCH_ANTITHESIS_ASK_MAX,
+        _motif_antonym_queries,
+    )
 
     ants = {a.lower() for a in _motif_antonym_queries("scary")}
     assert "courage" in ants or "boldness" in ants or "calm" in ants
-    # courage-on-line + positive Ask ≠ contrary Match
-    probe_slop = {
+    # One pole word above −0.14 is not a hold. Two evidence words still are.
+    pole = {
         "similarity": 0.03,
         "probe_similarity": 0.72,
         "probe_query": "courage",
         "contrary_via": "antithesis_probe",
+        "table": "poem_nodes",
         "text": "With courage fir'd, and with a thirst of blood",
     }
-    assert not _hit_contrary_claim_worthy(probe_slop)
+    paired = {
+        **pole,
+        "contrary_concepts": ["courage"],
+        "contrary_cue_map": {"courage": ["bold", "calm"]},
+        "contrary_target": "scary",
+        "text": "With courage fir'd, the bold and calm stood fast",
+    }
+    assert 0.03 < RESEARCH_ANTITHESIS_ASK_MAX
+    assert not _hit_contrary_claim_worthy(pole)
+    assert _hit_contrary_claim_worthy(paired)
+    # Same line without Motif stamp — geometric noise, not contrary
     assert not _hit_contrary_claim_worthy(
-        {"similarity": -0.08, "text": probe_slop["text"]}
+        {"similarity": -0.08, "text": pole["text"]}
     )
-    # Real Ask negation still claims (probe optional).
+    # Probe strong but Ask looks Similar → not contrary
+    assert not _hit_contrary_claim_worthy(
+        {**pole, "similarity": 0.55}
+    )
+    # Deep Ask negation still claims (probe optional).
     assert _hit_contrary_claim_worthy(
         {
-            **probe_slop,
-            "similarity": -0.18,
+            **pole,
+            "similarity": -0.16,
         }
     )
+
+
+def test_bubble_antithesis_pole_claims_land_not_plantations():
+    """Motif land/honesty poles claim; naked plantations cosine does not."""
+    plantations = {
+        "similarity": -0.13,
+        "text": "Great numbers of his works were yearly sold into the plantations.",
+    }
+    land_pole = {
+        "similarity": -0.01,
+        "probe_similarity": 0.70,
+        "probe_query": "land",
+        "contrary_via": "antithesis_probe",
+        "table": "poem_nodes",
+        "text": "Solid and sure the rural virtues rest on land",
+    }
+    assert not _hit_contrary_claim_worthy(plantations)
+    assert not _hit_contrary_claim_worthy(land_pole)
 
 
 def test_widen_rejects_possessive_place_crumbs():
@@ -503,7 +883,7 @@ def test_name_echo_not_motif_blocks_sense_claim():
     assert _exact_claim_hit("Jenny", jenny)
     assert not _surface_phone_false_sense("Jenny", jenny)
     assert _hit_claim_worthy(jenny, ask="Jenny")
-    # Soft fill may hold ≥0.40 neighbors, but not name-echo false Sense.
+    # Neighbors under the claim bar stay in Not Followed, including name-echo.
     state = {
         "relation": "similar",
         "approved_hits": [],
@@ -523,10 +903,8 @@ def test_name_echo_not_motif_blocks_sense_claim():
         "_pass_hits": [],
     }
     n = _soft_fill_nearest_ask_hits(state, "smithereens")
-    assert n >= 1
-    held = state["approved_hits"]
-    assert all(not _surface_phone_false_sense("smithereens", h) for h in held)
-    assert all(float(h["similarity"]) >= SOFT_FILL_FLOOR for h in held)
+    assert n == 0
+    assert state["approved_hits"] == []
 
 
 if __name__ == "__main__":
@@ -535,7 +913,12 @@ if __name__ == "__main__":
     test_semantic_widen_allows_non_stem_near_synonym()
     test_probe_fanout_keeps_ask_proximity_on_desk()
     test_probe_fanout_rejects_far_ask_even_with_probe_exact()
-    test_soft_fill_admits_neighbors_at_or_above_floor()
+    test_period_exact_line_holds_under_probe_floor()
+    test_prune_keeps_period_exact_hold_under_ask_floor()
+    test_approve_keeps_period_word_when_line_cosine_is_near_zero()
+    test_period_spelling_keeps_near_archive_form()
+    test_sterile_close_searches_period_fork_instead_of_chipping_it()
+    test_soft_fill_does_not_admit_neighbors_under_the_claim_bar()
     test_probe_fanout_shortlist_keeps_several_strong_probe_hits()
     test_triplet_bind_requires_aaa_not_line_count()
     test_contrary_claim_rejects_near_zero_noise()

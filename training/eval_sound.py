@@ -390,6 +390,7 @@ def paired_bootstrap(
     n_resamples: int = 2000,
     seed: int = 7,
     alpha: float = 0.05,
+    clusters: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
     """
     Paired bootstrap on per-query scores: is policy A really above policy B?
@@ -412,11 +413,25 @@ def paired_bootstrap(
     rng = random.Random(seed)
     means: list[float] = []
     n_at_or_below_zero = 0
+    # Both ends of a couplet are seeds, and seeds from one poem share a style.
+    # With clusters, whole poems are resampled so the interval is not too tight.
+    groups: Optional[list[list[float]]] = None
+    if clusters is not None and len(clusters) >= n:
+        by_cluster: dict[str, list[float]] = {}
+        for i in range(n):
+            by_cluster.setdefault(str(clusters[i]), []).append(diffs[i])
+        if len(by_cluster) >= 2:
+            groups = list(by_cluster.values())
     for _ in range(n_resamples):
-        total = 0.0
-        for _ in range(n):
-            total += diffs[rng.randrange(n)]
-        m = total / n
+        if groups is not None:
+            drawn = [groups[rng.randrange(len(groups))] for _ in groups]
+            flat = [d for block in drawn for d in block]
+            m = sum(flat) / len(flat)
+        else:
+            total = 0.0
+            for _ in range(n):
+                total += diffs[rng.randrange(n)]
+            m = total / n
         means.append(m)
         if (observed > 0 and m <= 0) or (observed < 0 and m >= 0):
             n_at_or_below_zero += 1
@@ -431,6 +446,8 @@ def paired_bootstrap(
         "delta": round(observed, 4),
         "ci95": [round(ci_low, 4), round(ci_high, 4)],
         "p_value": round(p_value, 4),
+        "resampled": "poems" if groups is not None else "queries",
+        "n_poems": len(groups) if groups is not None else None,
         "significant": bool(significant),
         "note": (
             "95% CI of the paired difference excludes 0 — the gap survives resampling."
@@ -585,6 +602,9 @@ def _gold_rhyme_rarity(
         return "unknown"
 
 
+QUERY_SAMPLE_SEED = 20261020
+
+
 def evaluate_policy(
     qrels: Mapping[str, set[str]],
     lines: Mapping[str, Mapping[str, Any]],
@@ -605,7 +625,13 @@ def evaluate_policy(
     A marked partner missing from the poem file is hidden — skip, not Recall=0.
     """
     seeds = [sid for sid in qrels if sid in lines and _is_verse_line(lines[sid])]
-    seeds = seeds[:max_queries]
+    if len(seeds) > max_queries:
+        # Not seeds[:max_queries]: that takes the first lines of the poem and
+        # nothing from the rest. A fixed-seed random draw, kept in poem order.
+        import random
+
+        keep = set(random.Random(QUERY_SAMPLE_SEED).sample(seeds, max_queries))
+        seeds = [sid for sid in seeds if sid in keep]
     if not seeds:
         return {
             "n_queries": 0,
@@ -787,6 +813,7 @@ def compare_policies(
     pool_modes: Sequence[str] = ("same_poem",),
     sound_ranker: Optional[Mapping[str, Any]] = None,
     scansion_prior: Optional[Mapping[str, Any]] = None,
+    max_queries: int = 80,
 ) -> dict[str, Any]:
     """
     Rank test pairs under defaults / equal / Chicago couplet / calibrated.
@@ -829,6 +856,7 @@ def compare_policies(
                 with_sense_strata=False,
                 sound_ranker=use_ranker,
                 scansion_prior=scansion_prior,
+                max_queries=max_queries,
             )
         by_pool[pool_mode] = {
             "policies": results,
@@ -889,23 +917,24 @@ def _headline(results: Mapping[str, Any]) -> dict[str, Any]:
 
     # A raw MRR lead means nothing on 12 couplets. Test calibrated vs defaults
     # (and vs the top rival) on the seeds both policies actually scored.
-    def _aligned(name_a: str, name_b: str) -> tuple[list[float], list[float]]:
+    def _aligned(name_a: str, name_b: str) -> tuple[list[float], list[float], list[str]]:
         pa = {r["seed_id"]: r for r in ((results.get(name_a) or {}).get("per_query") or [])}
         pb = {r["seed_id"]: r for r in ((results.get(name_b) or {}).get("per_query") or [])}
         shared = [s for s in pa if s in pb]
         return (
             [float(pa[s].get("MRR") or 0) for s in shared],
             [float(pb[s].get("MRR") or 0) for s in shared],
+            [str(pa[s].get("poem_id") or "") for s in shared],
         )
 
     significance: dict[str, Any] = {}
     if results.get("calibrated") and results.get("defaults"):
-        a, b = _aligned("calibrated", "defaults")
-        significance["calibrated_vs_defaults_MRR"] = paired_bootstrap(a, b)
+        a, b, poems = _aligned("calibrated", "defaults")
+        significance["calibrated_vs_defaults_MRR"] = paired_bootstrap(a, b, clusters=poems)
     runner_up = next((r["policy"] for r in rows if r["policy"] != winner), None)
     if winner and runner_up:
-        a, b = _aligned(winner, runner_up)
-        significance[f"{winner}_vs_{runner_up}_MRR"] = paired_bootstrap(a, b)
+        a, b, poems = _aligned(winner, runner_up)
+        significance[f"{winner}_vs_{runner_up}_MRR"] = paired_bootstrap(a, b, clusters=poems)
 
     top_test = significance.get(f"{winner}_vs_{runner_up}_MRR") if runner_up else None
     winner_is_real = bool((top_test or {}).get("significant"))
@@ -975,6 +1004,8 @@ def run_eval_from_sound_pairs(
     sound_ranker: Optional[Mapping[str, Any]] = None,
     corpus_lines: Optional[Sequence[Mapping[str, Any]]] = None,
     scansion_prior: Optional[Mapping[str, Any]] = None,
+    leave_one_out: bool = False,
+    loo_max_queries: int = 200,
 ) -> dict[str, Any]:
     """
     Score each poem against every verse line in that poem (JSONL), not only
@@ -1081,4 +1112,235 @@ def run_eval_from_sound_pairs(
     }
     out["by_poem"] = by_poem_rows
     out["chicago_prior_pairs"] = len(chicago_prior_pairs or [])
+    if leave_one_out:
+        try:
+            out["leave_one_poem_out"] = leave_one_poem_out(
+                sound_pairs,
+                corpus_lines=records,
+                rhyme_prior=rhyme_prior,
+                scansion_prior=scansion_prior,
+                max_queries=loo_max_queries,
+            )
+        except Exception as e:  # the main quiz is still worth keeping
+            out["leave_one_poem_out"] = {"ok": False, "error": str(e)}
     return out
+
+
+LOO_POLICIES = ("defaults", "equal", "chicago_couplet_prior", "calibrated")
+LOO_COMPARISONS = (
+    ("calibrated", "equal"),
+    ("calibrated", "defaults"),
+    ("equal", "defaults"),
+    ("chicago_couplet_prior", "defaults"),
+)
+
+
+def leave_one_poem_out(
+    sound_pairs: Sequence[Mapping[str, Any]],
+    *,
+    corpus_lines: Optional[Sequence[Mapping[str, Any]]] = None,
+    rhyme_prior: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+    max_queries: int = 200,
+    ks: Sequence[int] = DEFAULT_KS,
+) -> dict[str, Any]:
+    """
+    Hold out each mix poem in turn; fit the calibrated policy on the others.
+
+    Uses only the gold already marked. The calibrated weights and the fitted
+    Sound ranker are refit WITHOUT the test poem, so \"calibrated\" is never
+    scored on a poem it learned from (the by_poem rows of the ordinary quiz
+    fit on all mix poems, test poem included). The other three policies have
+    nothing to fit and are scored on the same queries.
+
+    The interval resamples poems (one block per poem), so it is as wide as
+    the number of poems allows. With six poems that is wide, and it should be.
+    """
+    from training.round import calibrate_sound_weights
+    from training.sound_ranker import display_weights, fit_sound_ranker
+
+    positives = [p for p in sound_pairs if p.get("pair_type") == "positive"]
+    mix_pairs, mix_poems, _ = positives_for_sound_mix(positives)
+    by_poem: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in mix_pairs:
+        row = dict(p)
+        row["poem_id"] = poem_id_of(row)
+        by_poem[row["poem_id"]].append(row)
+    records = list(corpus_lines or [])
+
+    poem_rows: list[dict[str, Any]] = []
+    # (poem, seed) -> policy -> MRR, so every policy is compared on the same query
+    pooled: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
+    for poem in sorted(by_poem):
+        test = by_poem[poem]
+        train = [r for q, rows in by_poem.items() if q != poem for r in rows]
+        if not train or not test:
+            continue
+        weights = calibrate_sound_weights(train)
+        ranker = None
+        try:
+            ranker = fit_sound_ranker(train, scansion_prior=scansion_prior)
+            if ranker:
+                weights = display_weights(ranker)
+        except Exception:
+            ranker = None
+        cmp = compare_policies(
+            train,
+            test,
+            calibrated_weights=weights,
+            all_pairs_for_index=test,
+            corpus_lines=records,
+            rhyme_prior=rhyme_prior,
+            pool_modes=("same_poem",),
+            sound_ranker=ranker,
+            scansion_prior=scansion_prior,
+            ks=ks,
+            max_queries=max_queries,
+        )
+        results = cmp.get("policies") or {}
+        row: dict[str, Any] = {
+            "poem_id": poem,
+            "n_train_positives": len(train),
+            "n_test_positives": len(test),
+            "n_queries": (results.get("calibrated") or {}).get("n_queries", 0),
+            "ranker_fitted": bool(ranker),
+            "calibrated_weights": weights,
+            "policies": {},
+        }
+        for name in LOO_POLICIES:
+            block = results.get(name) or {}
+            m = block.get("metrics") or {}
+            row["policies"][name] = {
+                "MRR": m.get("MRR"),
+                "Recall@1": m.get("Recall@1"),
+                "Recall@3": m.get("Recall@3"),
+            }
+            for q in block.get("per_query") or []:
+                pooled[(poem, str(q.get("seed_id")))][name] = float(q.get("MRR") or 0.0)
+        poem_rows.append(row)
+
+    complete = {
+        key: vals
+        for key, vals in pooled.items()
+        if all(name in vals for name in LOO_POLICIES)
+    }
+    keys = sorted(complete)
+    clusters = [k[0] for k in keys]
+    series = {name: [complete[k][name] for k in keys] for name in LOO_POLICIES}
+
+    summary: dict[str, Any] = {}
+    for name in LOO_POLICIES:
+        poem_means = [
+            r["policies"][name]["MRR"]
+            for r in poem_rows
+            if r["policies"][name]["MRR"] is not None
+        ]
+        summary[name] = {
+            "MRR_pooled_queries": (
+                round(sum(series[name]) / len(series[name]), 4) if keys else None
+            ),
+            "MRR_mean_of_poems": (
+                round(sum(poem_means) / len(poem_means), 4) if poem_means else None
+            ),
+            "poems_best": sum(
+                1
+                for r in poem_rows
+                if r["policies"][name]["MRR"] is not None
+                and r["policies"][name]["MRR"]
+                >= max(
+                    (v["MRR"] or 0.0) for v in r["policies"].values()
+                )
+            ),
+        }
+
+    tests: dict[str, Any] = {}
+    for a, b in LOO_COMPARISONS:
+        if keys:
+            tests[f"{a}_vs_{b}_MRR"] = paired_bootstrap(
+                series[a], series[b], clusters=clusters
+            )
+    return {
+        "ok": bool(poem_rows),
+        "method": (
+            "Leave one poem out: each mix poem is the test set once; the calibrated "
+            "weights and ranker are refit on the other poems only. Same gold as the "
+            "ordinary quiz, no new marking."
+        ),
+        "n_poems": len(poem_rows),
+        "n_queries": len(keys),
+        "max_queries_per_poem": max_queries,
+        "by_poem": poem_rows,
+        "summary": summary,
+        "significance": tests,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run leave-one-poem-out on a saved round (needs its sound_pairs + corpus)."""
+    import argparse
+    import json
+    from pathlib import Path
+
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    ap.add_argument("round_id", help="e.g. corpus-6-20261010T144659Z")
+    ap.add_argument("--max-queries", type=int, default=200)
+    ap.add_argument(
+        "--write",
+        action="store_true",
+        help="save eval_sound_loo.json and add it to the round's eval_sound.json",
+    )
+    args = ap.parse_args(argv)
+
+    root = Path(__file__).resolve().parent
+    out_dir = root / "out" / args.round_id
+    data_dir = root / "data" / args.round_id
+
+    def read_jsonl(path: Path) -> list[dict[str, Any]]:
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    pairs = read_jsonl(out_dir / "sound_pairs.jsonl")
+    corpus = read_jsonl(data_dir / "annotated.jsonl")
+    scansion_path = out_dir / "scansion_prior.json"
+    scansion = (
+        json.loads(scansion_path.read_text(encoding="utf-8"))
+        if scansion_path.exists()
+        else None
+    )
+    from training.chicago_rhyme import load_chicago_prior
+
+    prior = load_chicago_prior(author="pope", limit=400).get("rhyme_prior") or {}
+    report = leave_one_poem_out(
+        pairs,
+        corpus_lines=corpus,
+        rhyme_prior=prior if prior.get("ok") else None,
+        scansion_prior=scansion,
+        max_queries=args.max_queries,
+    )
+    print(f"{report['n_poems']} poems, {report['n_queries']} queries")
+    for row in report["by_poem"]:
+        cells = " ".join(
+            f"{n[:9]}={row['policies'][n]['MRR']}" for n in LOO_POLICIES
+        )
+        print(f"  {row['poem_id']:<22} q={row['n_queries']:<4} {cells}")
+    for n, s in report["summary"].items():
+        print(f"  {n:<22} pooled {s['MRR_pooled_queries']}  mean-of-poems {s['MRR_mean_of_poems']}")
+    for k, t in report["significance"].items():
+        print(f"  {k}: delta {t.get('delta')} CI {t.get('ci95')} ({t.get('resampled')})")
+    if args.write:
+        (out_dir / "eval_sound_loo.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        saved = out_dir / "eval_sound.json"
+        if saved.exists():
+            data = json.loads(saved.read_text(encoding="utf-8"))
+            data["leave_one_poem_out"] = report
+            saved.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

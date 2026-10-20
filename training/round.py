@@ -384,6 +384,7 @@ def ingest_round(
             sound_ranker=ranker,
             corpus_lines=_read_jsonl(annotated_path),
             scansion_prior=scansion_prior,
+            leave_one_out=True,
         )
         (out_dir / "eval_sound.json").write_text(
             json.dumps(eval_report, indent=2), encoding="utf-8"

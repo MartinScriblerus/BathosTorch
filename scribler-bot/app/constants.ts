@@ -102,6 +102,7 @@ export type SearchProgress = {
     log?: SearchLogEntry[];
     unfollowed_n?: number;
     decision_trail?: SearchDecision[];
+    contrary_fan?: ContraryFanReceipt | null;
 };
 
 export type PreviewAreaProps = {
@@ -208,6 +209,27 @@ export type SearchHit = {
     pass_a?: number;
     /** Explore-from-line Pass B in-line chime among Pass A survivors. */
     inline?: number;
+    /** Contrary: cosine to the opposing concept that retrieved this line (not to the Ask). */
+    probe_similarity?: number;
+    /** Contrary: "antithesis_probe" when an opposing concept retrieved the line. */
+    contrary_via?: string;
+    /** Contrary: concept the evidence matched (or that retrieved the line). */
+    contrary_concept?: string;
+    /** Contrary: every concept that retrieved this passage. */
+    contrary_concepts?: string[];
+    contrary_relation?: string;
+    contrary_sense?: string;
+    contrary_rationale?: string;
+    /** strong | plausible | semantic (line reading) · geometric · association */
+    contrary_tier?: "strong" | "plausible" | "semantic" | "geometric" | "association";
+    /** Words quoted from this passage that express the opposing concept. */
+    contrary_evidence?: string[];
+    /** "concept" = the concept's own word; "cues" = model-suggested cue words only. */
+    contrary_evidence_kind?: "concept" | "cues" | "";
+    /** Widen word that retrieved this line, when it is a period spelling. */
+    widen_probe?: string;
+    /** Archive spelling of the Ask. A MiniLM cousin is not a lane. */
+    vocab_lane?: "period";
 };
 
 /** One step on the Research hop stack (Ask → Sound → Sense bridge). */
@@ -319,6 +341,8 @@ export type AskResult = {
     /** Works among Not followed asides — separate from Matches. */
     aside_works?: SearchWorkCount[];
     sense_query?: string;
+    /** This Contrary run: lines read, words ignored, paths and caps. Session proof. */
+    contrary_fan?: ContraryFanReceipt | null;
     stats?: {
         count?: number;
         target?: number;
@@ -330,6 +354,24 @@ export type AskResult = {
         backend?: string;
         nearby_queries?: number;
     };
+};
+
+export type ContraryFanPath = {
+    factor: string;
+    pole: string;
+    cap: number | null;
+    held: number;
+    capped: boolean;
+};
+
+/** Visible receipt of one Contrary rendering. Session-only; not gold. */
+export type ContraryFanReceipt = {
+    ask: string;
+    uses: string[];
+    neighbors: string[];
+    ignored: string[];
+    paths: ContraryFanPath[];
+    dropped: string[];
 };
 
 export type AskQuery = {
@@ -345,6 +387,18 @@ export type AskQuery = {
     min_syllables?: number;
     max_syllables?: number;
     limit?: number;
+    /** Similar claim bar. Default 0.56 when omitted. */
+    similar_min?: number;
+    /** Geometric contrary ceiling. Default −0.14 when omitted. */
+    contrary_max?: number;
+    /** Cap on Matches. Omit for no cap. */
+    result_limit?: number | null;
+    /** Session Contrary Ignore bag. Applied only to this user's next Contrary run. */
+    contrary_ignore?: string[];
+    /** Max passages to keep from one pole or factor. */
+    contrary_caps?: Record<string, number>;
+    /** Poles already on this rendering. Searched as-is. */
+    contrary_poles?: string[];
 };
 
 export type Story = {

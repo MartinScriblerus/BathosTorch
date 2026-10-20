@@ -636,19 +636,12 @@ function UploadPlain({ report }: { report: Record<string, any> }) {
     const policy = quiz?.split?.policy;
     const rows: QuizRow[] = quiz?.headline?.ranked_by_MRR || [];
     const byPoem: PoemQuiz[] = quiz?.by_poem || [];
-    const kinds = inv.rhyme_kind_proposals;
     const mixFrom = quiz?.split?.mix_from;
     const quizOnly = quiz?.split?.quiz_only;
 
     return (
         <div className="space-y-2 pt-2 border-t border-[rgba(30,176,185,0.15)]">
-            <p className="train-panel-kicker">{isDry ? "Quiz — not saved" : "Count — not saved"}</p>
-            {kinds?.n ? (
-                <p className="text-[0.72rem] leading-relaxed opacity-80">
-                    CMU would rename {kinds.n} end-rhyme mark(s). Download proposed kinds
-                    writes a new file; this upload stays as marked.
-                </p>
-            ) : null}
+            <p className="train-panel-kicker">{isDry ? "Sound@k — not saved" : "Count — not saved"}</p>
             {sound === 0 ? (
                 <p className="text-[0.72rem] leading-relaxed opacity-75">
                     No sound pairs. Mark end-rhyme or internal rhyme in Create Data, then
@@ -709,16 +702,17 @@ function TrainLiveDesk({ live }: { live: string }) {
 
 export default function TrainFineTune({
     onBack,
+    backLabel = "← Research",
 }: {
     onBack: () => void;
+    backLabel?: string;
     onTryInResearch?: (seed: string) => void;
 }) {
     const [, setPrefs] = useState<TrainPrefs>(() => loadTrainPrefs());
     const [mergeParts, setMergeParts] = useState<MergePart[]>([]);
-    const [busy, setBusy] = useState<"ingest" | "dry" | "compare" | "kinds" | null>(null);
+    const [busy, setBusy] = useState<"ingest" | "dry" | "compare" | null>(null);
     const [inspectReport, setInspectReport] = useState<Record<string, any> | null>(null);
     const [compareReport, setCompareReport] = useState<Record<string, any> | null>(null);
-    const [kindSummary, setKindSummary] = useState<Record<string, any> | null>(null);
     const [savedRounds, setSavedRounds] = useState<Record<string, any>[]>([]);
     const [ingestError, setIngestError] = useState("");
     const [active, setActive] = useState<ActiveRound | null>(null);
@@ -808,7 +802,6 @@ export default function TrainFineTune({
         setIngestError("");
         setCompareReport(null);
         setInspectReport(null);
-        setKindSummary(null);
         if (fileRef.current) fileRef.current.value = "";
     };
 
@@ -820,43 +813,6 @@ export default function TrainFineTune({
         a.download = mergedFile.name;
         a.click();
         URL.revokeObjectURL(url);
-    };
-
-    const downloadProposedKinds = async () => {
-        if (!mergedFile) {
-            setIngestError("Add one or more corpus.jsonl exports from Create Dataset.");
-            return;
-        }
-        setBusy("kinds");
-        setIngestError("");
-        try {
-            const body = new FormData();
-            body.append("file", mergedFile);
-            const res = await fetch("/api/scriblerus/train/rhyme-kinds", {
-                method: "POST",
-                body,
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-                throw new Error(
-                    typeof data?.detail === "string"
-                        ? data.detail
-                        : `Request failed (${res.status})`,
-                );
-            }
-            setKindSummary(data.summary || null);
-            const blob = new Blob([data.jsonl || ""], { type: "application/jsonl" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = data.filename || "corpus.kinds.jsonl";
-            a.click();
-            URL.revokeObjectURL(url);
-        } catch (e: any) {
-            setIngestError(e?.message || "Kind backfill failed — is the API running?");
-        } finally {
-            setBusy(null);
-        }
     };
 
     const refreshStatus = async () => {
@@ -1044,7 +1000,7 @@ export default function TrainFineTune({
         <div className="train-shell desk-scroll text-sm">
             <div className="train-shell-nav">
                 <button type="button" onClick={onBack}>
-                    ← Research
+                    {backLabel}
                 </button>
                 <h1 className="train-shell-title">Calibrate Sound</h1>
             </div>
@@ -1171,15 +1127,6 @@ export default function TrainFineTune({
                             <button
                                 type="button"
                                 className="train-chip"
-                                disabled={!mergedFile || busy !== null}
-                                onClick={downloadProposedKinds}
-                                title="Writes a new JSONL. End-rhyme rows CMU can name (identical, feminine, semi, eye, slant) get a finer type. Original type is kept as type_was. Load the new file on the scansion desk to correct guesses."
-                            >
-                                {busy === "kinds" ? "Proposing…" : "Download proposed kinds"}
-                            </button>
-                            <button
-                                type="button"
-                                className="train-chip"
                                 disabled={!mergeParts.length || busy === "ingest"}
                                 onClick={clearParts}
                             >
@@ -1189,18 +1136,6 @@ export default function TrainFineTune({
                     </div>
                     {ingestError ? (
                         <p className="text-xs text-red-300/90">{ingestError}</p>
-                    ) : null}
-                    {kindSummary ? (
-                        <p className="text-[0.72rem] leading-relaxed opacity-80">
-                            Proposed kinds: {kindSummary.n_applied ?? 0} renamed
-                            {kindSummary.applied
-                                ? ` (${Object.entries(kindSummary.applied)
-                                      .map(([k, n]) => `${k.replace(/_/g, " ")} ${n}`)
-                                      .join(", ")})`
-                                : ""}
-                            . Original type kept as type_was. Load the new file in Create Data
-                            to correct guesses — this list is unchanged.
-                        </p>
                     ) : null}
                     {inspectReport ? <UploadPlain report={inspectReport} /> : null}
                     {compareReport &&
@@ -1239,15 +1174,14 @@ export default function TrainFineTune({
                             <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
                         <p className="text-[0.72rem] opacity-65 leading-snug">
-                            Next Explore sound will show which mix tracks moved. Sense Ask
-                            order is unchanged.
+                            Sound@k for this mix is on Figures, next to Sense@k.
                         </p>
                         <button
                             type="button"
                             className="train-save"
                             onClick={onBack}
                         >
-                            Open Research →
+                            Back to Sound desk
                         </button>
                     </section>
                 ) : null}

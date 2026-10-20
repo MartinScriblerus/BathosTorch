@@ -4,8 +4,41 @@ import { useEffect, useState } from "react";
 import type { SearchGlance, SearchHit } from "../constants";
 import DualSpaceChart from "../lab/DualSpaceChart";
 import HeldAskCharts from "../lab/HeldAskCharts";
+import SoundAtKFigure from "./SoundAtKFigure";
+import SoundSenseFigure from "./SoundSenseFigure";
+import { loadLastSenseCheck } from "./SenseCheck";
+import { loadTrainPrefs } from "./trainPrefs";
 
-type FigureId = "held" | "dual";
+type FigureId = "held" | "dual" | "sound-sense" | "sound-k";
+
+function FiguresChannelNote() {
+    const [note, setNote] = useState("");
+    useEffect(() => {
+        const mix = loadTrainPrefs().lastMix;
+        const sense = loadLastSenseCheck();
+        const soundOk = Boolean(mix?.savedAt || mix?.roundId);
+        const senseOk = Boolean(sense?.at && sense.similarMrr != null);
+        if (soundOk && senseOk) {
+            setNote(
+                `Channels checked · Sound mix saved · Sense@k Similar MRR ${sense!.similarMrr}. Richer figure ideas can build on both.`
+            );
+        } else if (soundOk) {
+            setNote(
+                "Sound mix is saved. Run Check Sense on the pad so Motif gold is measured before inventing denser figures."
+            );
+        } else if (senseOk) {
+            setNote(
+                `Sense@k ran (Similar MRR ${sense!.similarMrr}). Save a Sound mix from the Sound desk so both channels are trustworthy.`
+            );
+        } else {
+            setNote(
+                "Richer figures wait on two checks: Sound desk → Calibrate Sound → Save mix, and Check Sense (measure only)."
+            );
+        }
+    }, []);
+    if (!note) return null;
+    return <p className="research-figures-channel-note">{note}</p>;
+}
 
 type FigureDef = {
     id: FigureId;
@@ -37,6 +70,28 @@ const FIGURES: FigureDef[] = [
             "After Explore sound, a Meaning × Sound scatter joins the same points — separate channels, not a fused score.",
         ],
     },
+    {
+        id: "sound-sense",
+        kicker: "Archive · verse",
+        title: "Sound neighbors and sense",
+        blurb: "Run the bar sweep or the couplet test, or read the thirty highest stored couplet pairs.",
+        detail: [
+            "A couplet is two end words. The test asks whether another instance is closer in meaning, including when the match sits on either line.",
+            "The highest pairs are couplets the same printing says again. A second edition is left off. The Similar bar is a floor, so a cosine near 1 still clears 0.56 and 0.70.",
+            "Real poem lines and stored MiniLM vectors. Nothing here changes Search. The reserved fifth is not scored.",
+        ],
+    },
+    {
+        id: "sound-k",
+        kicker: "Measure",
+        title: "Sound@k",
+        blurb: "Partner rank on the saved mix. Open a work or a quiz line.",
+        detail: [
+            "The marked partner should land near the top of the sound list for that line.",
+            "Each mix is scored on the same quiz lines. Open a work or a line to see the rank.",
+            "This reads the saved Calibrate Sound mix. It does not change Sense Ask order.",
+        ],
+    },
 ];
 
 /**
@@ -50,6 +105,7 @@ export default function ResearchFiguresDialog({
     query = "",
     relation = "similar",
     initialFigure = null,
+    onOpenSenseCheck,
 }: {
     open: boolean;
     onClose: () => void;
@@ -57,7 +113,8 @@ export default function ResearchFiguresDialog({
     unfollowed?: SearchGlance[];
     query?: string;
     relation?: "similar" | "opposite" | "orthogonal";
-    initialFigure?: FigureId | null;
+    initialFigure?: "held" | "dual" | null;
+    onOpenSenseCheck?: () => void;
 }) {
     const [active, setActive] = useState<FigureId | null>(null);
     const hasLive = hits.length > 0 || unfollowed.length > 0;
@@ -110,9 +167,9 @@ export default function ResearchFiguresDialog({
                                 Figures
                             </h2>
                             <p className="research-figures-lede">
-                                Live match graphs for this Ask. Sound scatter joins after
-                                Explore sound on a card.
+                                Live match graphs, the couplet test, Sound@k, and Sense@k.
                             </p>
+                            <FiguresChannelNote />
                         </div>
                         <button
                             type="button"
@@ -127,9 +184,12 @@ export default function ResearchFiguresDialog({
                     <div className="research-figures-popup-body">
                         <div className="research-figures-catalog">
                             {FIGURES.map((f) => {
-                                const pill = hasLive
-                                    ? `${hits.length} matches`
-                                    : "needs Ask";
+                                const isTest = f.id === "sound-sense" || f.id === "sound-k";
+                                const pill = isTest
+                                    ? "run"
+                                    : hasLive
+                                      ? `${hits.length} matches`
+                                      : "needs Ask";
                                 return (
                                     <button
                                         key={f.id}
@@ -141,7 +201,7 @@ export default function ResearchFiguresDialog({
                                             {f.kicker}
                                             <span
                                                 className={
-                                                    hasLive
+                                                    isTest || hasLive
                                                         ? "research-figure-pill on"
                                                         : "research-figure-pill"
                                                 }
@@ -158,6 +218,22 @@ export default function ResearchFiguresDialog({
                                     </button>
                                 );
                             })}
+                            {onOpenSenseCheck ? (
+                                <button
+                                    type="button"
+                                    className="research-figure-card"
+                                    onClick={onOpenSenseCheck}
+                                >
+                                    <span className="research-figure-card-kicker">
+                                        Measure
+                                        <span className="research-figure-pill on">pad</span>
+                                    </span>
+                                    <span className="research-figure-card-title">Check Sense</span>
+                                    <span className="research-figure-card-blurb">
+                                        Sense@k on the pad gold. Measure only. The pad still has this too.
+                                    </span>
+                                </button>
+                            ) : null}
                         </div>
                     </div>
 
@@ -165,7 +241,11 @@ export default function ResearchFiguresDialog({
                 </div>
             ) : (
                 <div
-                    className="research-figures-popup research-figures-popup--figure"
+                    className={
+                        fig.id === "sound-sense" || fig.id === "sound-k"
+                            ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
+                            : "research-figures-popup research-figures-popup--figure"
+                    }
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="research-figure-active-title"
@@ -210,7 +290,7 @@ export default function ResearchFiguresDialog({
                                         {p}
                                     </p>
                                 ))}
-                                {!hasLive ? (
+                                {fig.id === "sound-sense" || fig.id === "sound-k" ? null : !hasLive ? (
                                     <p className="lab-panel-body research-figure-live-gap">
                                         No matches yet — run Search on the desk, then reopen.
                                     </p>
@@ -225,7 +305,11 @@ export default function ResearchFiguresDialog({
                                 )}
                             </div>
                             <div className="research-figure-detail-chart">
-                                {fig.id === "held" ? (
+                                {fig.id === "sound-sense" ? (
+                                    <SoundSenseFigure />
+                                ) : fig.id === "sound-k" ? (
+                                    <SoundAtKFigure />
+                                ) : fig.id === "held" ? (
                                     <HeldAskCharts
                                         hits={hits}
                                         unfollowed={unfollowed}

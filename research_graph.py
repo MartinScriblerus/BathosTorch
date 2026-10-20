@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, Literal, Optional, TypedDict
@@ -22,8 +24,28 @@ import scriblerus_search
 import scriblerus_sound
 import literary_works
 
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1")
+# ~1.9 GB Q4 — fits beside MiniLM + Next on an 8 GB Apple Silicon Mac.
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+
+_SEARCH_MARK = "scribler:search"
+
+
+def _clip_trace(value: Any, n: int = 100) -> str:
+    text = " ".join(str("" if value is None else value).split())
+    if len(text) <= n:
+        return text
+    return text[: n - 1] + "…"
+
+
+def _search_trace(step: str, **fields: Any) -> None:
+    """One greppable line per search step. Each field is at most 100 characters."""
+    parts = [f"{_SEARCH_MARK} step={_clip_trace(step, 40)}"]
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        parts.append(f"{key}={_clip_trace(value)}")
+    print(" ".join(parts), flush=True)
 TARGET_HITS = 12
 MAX_LOOPS = 3  # extra Sense passes when the first retrieve is thin or scattershot
 # Sterile Ask: up to N quality synonym fans — never freeze after one probe (scourge).
@@ -31,6 +53,12 @@ STERILE_FANOUT_MAX = 3
 STERILE_FANOUT_MIN_SIM = 0.52  # tighter MiniLM bar for those synonym fans
 # Probe-held lines must still be near the *Ask*; desk Sense stays Ask-cosine.
 PROBE_HOLD_ASK_FLOOR = 0.38
+# A line that names the period probe often re-anchors near zero: the word is
+# one token in a long sentence. Keep that line when the probe *word* is this
+# close to the Ask. Far probes (scourge for Fascism, ~0.22) stay out.
+PERIOD_FORK_WORD_MIN = 0.32
+# Mid-line Ask cosine for a period-exact hit whose probe word is not that near.
+PERIOD_EXACT_ASK_FLOOR = 0.26
 # Empty Matches: admit nearest Ask-scored neighbors ≥ this bar (Ask-cosine on desk).
 # 0.40 ≈ “pretty good” modern-Ask neighbors; below that stays Not followed (not junk padding).
 SOFT_FILL_FLOOR = 0.40
@@ -90,6 +118,8 @@ class ResearchState(TypedDict, total=False):
     verdict: str
     loop_count: int
     target_n: int
+    # None: show every claim-worthy line in the fetched neighborhood.
+    result_cap: int | None
     tried_queries: list[str]
     emphasize: list[str]
     # Explicit period Sense candidates when the Ask has no archive claim.
@@ -98,6 +128,9 @@ class ResearchState(TypedDict, total=False):
     decision_trail: list[dict[str, Any]]
     _user_logged: bool
     _nearby_queries: list[str]
+    # Typed fan-out labels (period_spelling, period_fork, …). Must stay on
+    # this schema or LangGraph drops them before the next node reads them.
+    _widen_meta: dict[str, Any]
     _vector_backend: str
     _next_query: str
     _bore_down: bool
@@ -107,9 +140,30 @@ class ResearchState(TypedDict, total=False):
     _bear_down_paths: int
     preview: str
     _preview_i: int
+    # Contrary: invent status + opposing-concept records driving pole retrieve.
+    _contrary_invent: str
+    _contrary_concepts: list[dict[str, Any]]
+    # Session steering for this Ask only (sent with the request; not gold).
+    _contrary_ignore: list[str]
+    _contrary_caps: dict[str, int]
+    _contrary_uses: list[str]
+    _contrary_neighbors: list[str]
+    _contrary_dropped: list[str]
+    _contrary_poles: list[str]
+    # Poles this Contrary pass already searched. Must be a state field:
+    # LangGraph drops keys that are not on this schema before the note is written.
+    _contrary_exhausted: list[str]
+    # True while this search can still ask Ollama for another set of poles.
+    # The desk must not close while it is set.
+    _contrary_retries_open: bool
+    _contrary_reinvents: int
 
 
 _threads: dict[str, ResearchState] = {}
+
+
+def _model_matches(name: str) -> bool:
+    return OLLAMA_MODEL in name or name.startswith(OLLAMA_MODEL)
 
 
 def _ollama_ok() -> bool:
@@ -117,14 +171,176 @@ def _ollama_ok() -> bool:
         r = httpx.get(f"{OLLAMA_BASE}/api/tags", timeout=2.0)
         r.raise_for_status()
         names = [m.get("name", "") for m in r.json().get("models", [])]
-        return any(OLLAMA_MODEL in n or n.startswith(OLLAMA_MODEL) for n in names)
+        return any(_model_matches(n) for n in names)
     except Exception:
         return False
 
 
-def _chat(system: str, user: str, *, json_mode: bool = False, timeout: float = 45.0) -> str:
-    if not _ollama_ok():
+# Invent stays on for unmapped Contrary Motifs (on demand only — never at
+# API startup). Short ctx / short keep_alive: enough for a cousin-retry without
+# parking the model in Metal all day.
+_OLLAMA_INVENT_TIMEOUT = float(os.environ.get("OLLAMA_INVENT_TIMEOUT", "25"))
+_OLLAMA_INVENT_NUM_PREDICT = int(os.environ.get("OLLAMA_INVENT_NUM_PREDICT", "64"))
+_OLLAMA_INVENT_NUM_CTX = int(os.environ.get("OLLAMA_INVENT_NUM_CTX", "512"))
+_OLLAMA_DEFAULT_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "1024"))
+# Brief residency after an invent so a same-Ask cousin-retry does not cold-load
+# twice. Override with OLLAMA_KEEP_ALIVE=0 to unload immediately.
+_OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "5m")
+# Metal buffers are wired (unswappable) on Apple Silicon. A load that pushes
+# wired memory past physical RAM freezes or reboots the machine, so refuse a
+# cold load unless this much non-wired memory remains after the weights.
+_OLLAMA_MIN_HEADROOM_GB = float(os.environ.get("OLLAMA_MIN_HEADROOM_GB", "2.0"))
+
+# Concepts the last invent pass named, including ones later filtered.
+_last_contrary_tried: list[str] = []
+
+
+def _remember_contrary_tried(names: list[str]) -> None:
+    for name in names:
+        t = " ".join(str(name or "").split()).strip()
+        if t and t.lower() not in {x.lower() for x in _last_contrary_tried}:
+            _last_contrary_tried.append(t)
+
+
+# Last Ollama outcome for honest desk copy (not "no opposite exists").
+# ok | down | low_memory | timeout | metal | server | empty | http
+_last_ollama_status: str = "ok"
+_last_ollama_detail: str = ""
+_ollama_chat_lock = threading.Lock()
+
+
+def _mac_memory() -> tuple[int, int] | None:
+    """(total_bytes, wired_bytes) on macOS; None elsewhere or on read failure."""
+    import sys
+    if sys.platform != "darwin":
+        return None
+    try:
+        import subprocess
+        total = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        out = subprocess.run(
+            ["vm_stat"], capture_output=True, text=True, timeout=2
+        ).stdout
+        pm = re.search(r"page size of (\d+) bytes", out)
+        wm = re.search(r"Pages wired down:\s+(\d+)", out)
+        if not wm:
+            return None
+        page = int(pm.group(1)) if pm else 16384
+        return total, int(wm.group(1)) * page
+    except Exception:
+        return None
+
+
+def _ollama_model_state() -> tuple[int | None, bool]:
+    """(pulled size in bytes or None if not pulled, already resident in /api/ps)."""
+    size: int | None = None
+    try:
+        r = httpx.get(f"{OLLAMA_BASE}/api/tags", timeout=2.0)
+        r.raise_for_status()
+        for m in r.json().get("models", []) or []:
+            if _model_matches(str(m.get("name") or "")):
+                size = int(m.get("size") or 0)
+                break
+    except Exception as exc:
+        _last_ollama_detail = str(exc)
+        return None, False
+    if size is None:
+        return None, False
+    loaded = False
+    try:
+        r = httpx.get(f"{OLLAMA_BASE}/api/ps", timeout=2.0)
+        if r.status_code < 400:
+            loaded = any(
+                _model_matches(str(m.get("name") or ""))
+                for m in r.json().get("models", []) or []
+            )
+    except Exception:
+        pass
+    return size, loaded
+
+
+def _ollama_preflight() -> str:
+    """Decide whether a chat may run without loading weights we cannot hold.
+
+    Returns ``ok``, ``down`` (not serving / model not pulled), or
+    ``low_memory`` (a cold load would leave under the headroom floor).
+    Never loads weights.
+    """
+    global _last_ollama_status, _last_ollama_detail
+    size, loaded = _ollama_model_state()
+    if size is None:
+        _last_ollama_status = "down"
+        return "down"
+    if loaded:
+        return "ok"
+    mem = _mac_memory()
+    if mem is None or size <= 0:
+        return "ok"
+    total, wired = mem
+    headroom = total - wired - size
+    floor = _OLLAMA_MIN_HEADROOM_GB * 2**30
+    if headroom < floor:
+        _last_ollama_status = "low_memory"
+        _last_ollama_detail = (
+            f"{OLLAMA_MODEL} needs ~{size / 2**30:.1f} GB; "
+            f"{(total - wired) / 2**30:.1f} GB of {total / 2**30:.0f} GB is not wired "
+            f"(floor {_OLLAMA_MIN_HEADROOM_GB:.1f} GB after load)"
+        )
+        return "low_memory"
+    return "ok"
+
+
+def _classify_ollama_error(body: str, *, http_status: int | None = None) -> str:
+    """Map Ollama error text to a desk status code."""
+    low = (body or "").lower()
+    if (
+        "failed to create library" in low
+        or "mtlcompiler" in low
+        or "ggml_metal" in low
+        or "metal" in low
+    ):
+        return "metal"
+    if http_status and http_status >= 500:
+        return "server"
+    if http_status:
+        return "http"
+    return "server"
+
+
+def _chat(
+    system: str,
+    user: str,
+    *,
+    json_mode: bool = False,
+    json_schema: dict[str, Any] | None = None,
+    timeout: float = 45.0,
+    temperature: float = 0.3,
+    num_predict: int | None = None,
+    num_ctx: int | None = None,
+) -> str:
+    """Local Ollama round-trip. Never raises — empty string on miss/timeout.
+
+    Sets ``_last_ollama_status`` / ``_last_ollama_detail`` for honest invent copy.
+    Serialized so two Asks do not double-load the model.
+    """
+    global _last_ollama_status, _last_ollama_detail
+    _last_ollama_detail = ""
+    started = time.perf_counter()
+    pre = _ollama_preflight()
+    if pre != "ok":
+        _search_trace(
+            "ollama",
+            status=pre,
+            model=OLLAMA_MODEL,
+            base=OLLAMA_BASE,
+            detail=_last_ollama_detail,
+        )
         return ""
+    options: dict[str, Any] = {
+        "temperature": float(temperature),
+        "num_ctx": int(num_ctx if num_ctx is not None else _OLLAMA_DEFAULT_NUM_CTX),
+    }
+    if num_predict is not None:
+        options["num_predict"] = int(num_predict)
     payload: dict[str, Any] = {
         "model": OLLAMA_MODEL,
         "stream": False,
@@ -132,14 +348,299 @@ def _chat(system: str, user: str, *, json_mode: bool = False, timeout: float = 4
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "options": {"temperature": 0.3},
+        "options": options,
+        "keep_alive": _OLLAMA_KEEP_ALIVE,
     }
-    if json_mode:
+    if json_schema is not None:
+        payload["format"] = json_schema
+    elif json_mode:
         payload["format"] = "json"
-    r = httpx.post(f"{OLLAMA_BASE}/api/chat", json=payload, timeout=timeout)
-    r.raise_for_status()
-    msg = r.json().get("message") or {}
-    return str(msg.get("content") or "").strip()
+    with _ollama_chat_lock:
+        http_status = ""
+        try:
+            r = httpx.post(
+                f"{OLLAMA_BASE}/api/chat", json=payload, timeout=timeout
+            )
+            http_status = str(r.status_code)
+            if r.status_code >= 400:
+                try:
+                    err_body = str((r.json() or {}).get("error") or r.text or "")
+                except Exception:
+                    err_body = (r.text or "")[:300]
+                _last_ollama_detail = err_body.strip()[:240]
+                _last_ollama_status = _classify_ollama_error(
+                    err_body, http_status=r.status_code
+                )
+                return ""
+            msg = r.json().get("message") or {}
+            text = str(msg.get("content") or "").strip()
+            _last_ollama_status = "ok" if text else "empty"
+            return text
+        except httpx.TimeoutException:
+            _last_ollama_status = "timeout"
+            return ""
+        except Exception as e:
+            _last_ollama_status = "http"
+            _last_ollama_detail = str(e)[:240]
+            return ""
+        finally:
+            _search_trace(
+                "ollama",
+                status=_last_ollama_status,
+                http=http_status,
+                ms=int((time.perf_counter() - started) * 1000),
+                model=OLLAMA_MODEL,
+                base=OLLAMA_BASE,
+                detail=_last_ollama_detail,
+            )
+
+
+def _contrary_invent_fail_note(ask: str, status: str) -> str:
+    """Honest copy when Motif invent did not produce usable poles."""
+    a = ask or "this Ask"
+    detail = (_last_ollama_detail or "").strip()
+    if status == "low_memory":
+        return (
+            f"No contrary hold for “{a}” — invent skipped before loading "
+            f"{OLLAMA_MODEL}: not enough free memory to load it safely. "
+            f"Close heavy apps and retry, or use a smaller model "
+            f"(OLLAMA_MODEL=qwen2.5:3b). Not “no opposite exists”."
+            + (f" Detail: {detail}" if detail else "")
+        )
+    if status == "timeout":
+        return (
+            f"No contrary hold for “{a}” — Ollama invent timed out after "
+            f"{_OLLAMA_INVENT_TIMEOUT:.0f}s (first load of {OLLAMA_MODEL} can be "
+            f"slow; not “no opposite exists”). The load continues in the "
+            f"background — retry Contrary in a moment."
+        )
+    if status == "down":
+        return (
+            f"No contrary hold for “{a}” — Ollama is not ready "
+            f"(need serve + {OLLAMA_MODEL}). MiniLM still ranked near-zeros "
+            f"into Not followed; invent was skipped."
+        )
+    if status == "metal":
+        return (
+            f"No contrary hold for “{a}” — Ollama cannot load the model on Metal "
+            f"(GPU compiler crashed; often after a forced reboot). "
+            f"Quit Ollama fully (menu bar app too), then ./run_api.sh "
+            f"--restart-ollama — then retry Contrary. Tags can look fine while "
+            f"/api/chat is dead."
+            + (f" Detail: {detail}" if detail else "")
+        )
+    if status == "server":
+        return (
+            f"No contrary hold for “{a}” — Ollama /api/chat returned an error "
+            f"(invent did not run). Restart ollama serve and retry."
+            + (f" Detail: {detail}" if detail else "")
+        )
+    if status == "cousins_only":
+        tried = ", ".join(_last_contrary_tried[:6])
+        return (
+            f"No contrary hold for “{a}” — Ollama invent returned only "
+            f"MiniLM same-category cousins (filtered out)."
+            + (f" Tried: {tried}." if tried else "")
+            + " Cross out a tried word in the rendering and run Contrary again."
+        )
+    if status == "malformed":
+        tried = ", ".join(_last_contrary_tried[:6])
+        return (
+            f"No contrary hold for “{a}” — Ollama answered, but no opposing "
+            f"concept was clear enough to search."
+            + (f" Tried: {tried}." if tried else "")
+            + (f" Model said: {detail}" if detail and not tried else "")
+            + " Near-zeros stay in Not followed."
+        )
+    if status in {"empty", "http"}:
+        return (
+            f"No contrary hold for “{a}” — Ollama invent returned nothing "
+            f"usable ({status})."
+            + (f" Detail: {detail}" if detail else "")
+            + " Near-zeros stay in Not followed."
+        )
+    if status in {"ok", "cached", "curated", "session"}:
+        tried = ", ".join(_last_contrary_tried[:6])
+        if tried:
+            return (
+                f"No contrary hold for “{a}”. "
+                f"Reinvented after {tried} held no passage."
+            )
+        return (
+            f"No contrary hold for “{a}”. "
+            f"Invent marked {status}, and no pole name was left to search."
+        )
+    return (
+        f"No contrary hold for “{a}” "
+        f"(need Ask-cosine ≤ {contrary_ceiling():.2f}; "
+        f"no usable antithesis pole yet). "
+        f"Near-zeros stay in Not followed."
+    )
+
+
+def _contrary_tried_names(state: "ResearchState | None") -> list[str]:
+    """Poles this search actually named, even if a later round cleared the list."""
+    names: list[str] = []
+    seen: set[str] = set()
+    bags: list[list[str]] = [
+        [
+            str(p).strip()
+            for p in ((state or {}).get("_contrary_exhausted") or [])
+        ],
+        [
+            str(c.get("concept") or "").strip()
+            for c in ((state or {}).get("_contrary_concepts") or [])
+        ],
+        list(_last_contrary_tried),
+    ]
+    for bag in bags:
+        for raw in bag:
+            t = " ".join(str(raw or "").split()).strip()
+            if not t or t.lower() in seen:
+                continue
+            seen.add(t.lower())
+            names.append(t)
+    return names
+
+
+def _contrary_pre_close_invent(
+    state: "ResearchState",
+    ask: str,
+    hits: list[dict[str, Any]],
+) -> bool:
+    """Reinvent poles before an empty Contrary desk closes.
+
+    ``_contrary_close_note`` never calls the model. This does, and only
+    from reassess, when another antonym round is still allowed. Uses the
+    retry prompt (exhausted poles stay in the user message). True when a
+    fresh pole was named and search should run again.
+    """
+    reinvents = int(state.get("_contrary_reinvents") or 0)
+    if not _contrary_retries_open(state, hits, ask=ask, reinvents=reinvents):
+        return False
+    key = _interest_label(ask).strip().lower() + _ignore_cache_key(state)
+    _contrary_pole_cache.pop(key, None)
+    n_bar = sum(1 for h in hits if _clears_contrary_cosine_bar(h))
+    if n_bar:
+        state["preview"] = (
+            f"Contrary · {n_bar} cosine hold(s) for “{ask}” — reinventing poles…"
+        )
+    else:
+        state["preview"] = f"Contrary · no hold for “{ask}” — reinventing poles…"
+    _emit_custom_progress(state, step="contrary-reinvent", partial=False)
+    state["_contrary_force_retry"] = True
+    try:
+        poles = _contrary_pole_queries(ask, state=state)
+    finally:
+        state["_contrary_force_retry"] = False
+    exhausted = {
+        str(p).strip().lower()
+        for p in (state.get("_contrary_exhausted") or [])
+        if str(p).strip()
+    }
+    fresh = [p for p in poles if p.strip().lower() not in exhausted]
+    state["_contrary_reinvents"] = reinvents + 1
+    if not fresh:
+        return False
+    state["_contrary_retries_open"] = True
+    neighbors = list(state.get("_contrary_neighbor_poles") or [])
+    _contrary_pole_cache[key] = (list(fresh), [], neighbors)
+    return True
+
+
+def _clears_contrary_cosine_bar(hit: dict[str, Any]) -> bool:
+    """True when Ask-cosine is already at or below the contrary ceiling."""
+    if hit.get("soft_fill"):
+        return False
+    from text_clean import is_editor_prose_in_verse
+
+    body = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    if is_editor_prose_in_verse(body):
+        return False
+    return float(hit.get("similarity") or 0) <= contrary_ceiling()
+
+
+def _preserve_contrary_cosine_holds(state: "ResearchState") -> int:
+    """Keep every cosine-bar line on Matches. Reinvent must not drop them.
+
+    A failed line-reading, or a park into Not followed, does not erase a
+    passage that already cleared Ask-cosine ≤ the contrary ceiling.
+    """
+    pool: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    for h in (
+        list(state.get("approved_hits") or [])
+        + list(state.get("hits") or [])
+        + list(state.get("_pass_hits") or [])
+        + list(state.get("_sense_pool") or [])
+        + list(state.get("_unfollowed") or [])
+    ):
+        key = _hit_key(h)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not _clears_contrary_cosine_bar(h):
+            continue
+        if h.get("legible") is False or h.get("valid") is False:
+            continue
+        tagged = dict(h)
+        tagged.setdefault("legible", True)
+        tagged.setdefault("valid", True)
+        pool.append(tagged)
+    if not pool:
+        return 0
+    fresh = _approve_hits(state, pool)
+    kept = {_hit_key(h) for h in (state.get("approved_hits") or [])}
+    kept_fp = {
+        _text_fingerprint(h)
+        for h in (state.get("approved_hits") or [])
+        if _text_fingerprint(h)
+    }
+    prior = []
+    for h in state.get("_unfollowed") or []:
+        if _hit_key(h) in kept:
+            continue
+        fp = _text_fingerprint(h)
+        if fp and fp in kept_fp:
+            continue
+        prior.append(h)
+    state["_unfollowed"] = prior
+    return len(fresh)
+
+
+def _contrary_close_note(ask: str, state: "ResearchState | None") -> str:
+    """Empty Contrary desk copy. Never calls Ollama.
+
+    Reinvent lives in ``_contrary_pre_close_invent``, run from reassess
+    before this note is written. The cosine fallback is only for a status
+    this function does not know. A pole that was named must not disappear
+    into “no usable pole yet”.
+    """
+    names = _contrary_tried_names(state)
+    a = ask or "this Ask"
+    invent = str((state or {}).get("_contrary_invent") or "")
+    # Cousins were named and filtered, not searched as antithesis poles.
+    if invent == "cousins_only" and not (state or {}).get("_contrary_exhausted"):
+        return _contrary_invent_fail_note(a, invent)
+    exhausted = [
+        " ".join(str(p).split()).strip()
+        for p in ((state or {}).get("_contrary_exhausted") or [])
+        if str(p).strip()
+    ]
+    if names:
+        if exhausted:
+            # Only poles that were actually searched. Filtered cousins sit in
+            # _last_contrary_tried and must not be reported as a passage search.
+            lead = f"Reinvented after {', '.join(exhausted[:6])} held no passage."
+        else:
+            lead = (
+                f"Every opposing path was measured against this Ask. "
+                f"Tried: {', '.join(names[:6])}."
+            )
+        return f"No contrary hold for “{a}”. {lead}"
+    return _contrary_invent_fail_note(
+        a, invent or "empty"
+    )
 
 
 def _append(state: ResearchState, agent: str, text: str) -> None:
@@ -315,17 +816,86 @@ ASK_GUIDANCE = (
 
 DIRECT_FALLBACK = ASK_GUIDANCE
 
-# On-target / dig bar — not a discard gate. Holdable Matches use SOFT_FILL_FLOOR
-# (~0.40): MiniLM mid-0.4 Motif neighbors are literarily real; do not strip them.
+# Claim bar for Similar Matches: exact, or Ask cosine at or above this.
+# Neighbors in the mid-0.4s stay in Not Followed.
 RESEARCH_MIN_SIM = 0.56
 # Contrary Matches: Ask-cosine must be at or below this (more negative = stronger antithesis).
-# Near-zero noise (−0.04…−0.09) is unrelated text, not an opposite idea — park it.
-# Abstract Motifs (scary) rarely go deeply negative in MiniLM; use antithesis
-# probes (_MOTIF_ANTONYMS) for real contrary holds rather than easing this bar.
-RESEARCH_MAX_SIM_OPPOSITE = -0.10
-# Antithesis-probe claim: strong hit on a period opposite, while Ask-cosine is
-# *not* a Similar claim (MiniLM almost never goes deeply negative on abstracts).
-RESEARCH_ANTITHESIS_PROBE_MIN = RESEARCH_MIN_SIM
+# Geometric contrary is weak (MiniLM ≠ antonymy) — −0.10 kept bubble→plantations noise;
+# −0.14 parks that without requiring a hand antonym map. Optional `_MOTIF_ANTONYMS`
+# probes can also claim (see `_hit_contrary_claim_worthy`); pad Motif pairs are gold.
+RESEARCH_MAX_SIM_OPPOSITE = -0.14
+# Tune popout range. Defaults stay the two constants above.
+SIMILAR_BAR_LO = 0.25
+SIMILAR_BAR_HI = 0.70
+CONTRARY_BAR_LO = -0.40
+CONTRARY_BAR_HI = 0.0
+# Ranked neighborhood when the reader sets no result cap.
+UNCAPPED_FETCH = 80
+
+_bar_override: dict[str, float | None] = {"similar": None, "contrary": None}
+
+
+def claim_sim() -> float:
+    """Similar claim bar for this Ask. 0.56 unless the tune popout moved it."""
+    value = _bar_override["similar"]
+    return RESEARCH_MIN_SIM if value is None else float(value)
+
+
+def contrary_ceiling() -> float:
+    """Geometric contrary ceiling for this Ask. −0.14 unless the tune popout moved it."""
+    value = _bar_override["contrary"]
+    return RESEARCH_MAX_SIM_OPPOSITE if value is None else float(value)
+
+
+def _clamp_bar(value: Any, lo: float, hi: float) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:
+        return None
+    return max(lo, min(hi, number))
+
+
+def result_cap_of(value: Any) -> int | None:
+    """Positive cap, or None when the reader asked for no max."""
+    if value is None or value == "":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return max(1, min(UNCAPPED_FETCH, number))
+
+
+def bind_ask_bars(payload: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Apply this Ask's tune popout for the rest of the request."""
+    previous = (_bar_override["similar"], _bar_override["contrary"])
+    similar = _clamp_bar(payload.get("similar_min"), SIMILAR_BAR_LO, SIMILAR_BAR_HI)
+    contrary = _clamp_bar(payload.get("contrary_max"), CONTRARY_BAR_LO, CONTRARY_BAR_HI)
+    if similar is not None:
+        _bar_override["similar"] = similar
+    if contrary is not None:
+        _bar_override["contrary"] = contrary
+    return previous
+
+
+def release_ask_bars(previous: tuple[float | None, float | None]) -> None:
+    _bar_override["similar"], _bar_override["contrary"] = previous
+
+
+# Motif-pole claim (MiniLM-only probes — no lexical land@1.0 flood):
+# · probe ≥ 0.56 → strong enough without verse shape
+# · probe ≥ SOFT_FILL_FLOOR (0.40) + couplet/poem shape → Club Motif lines
+#   (e.g. bubble→substance “proves the substance true” ~0.45)
+RESEARCH_ANTITHESIS_PROBE_MIN = SOFT_FILL_FLOOR
+RESEARCH_ANTITHESIS_ASK_MAX = SOFT_FILL_FLOOR
+# Cap Motif-pole contrary holds so one pole ("land") cannot flood Matches.
+RESEARCH_ANTITHESIS_HOLD_MAX = 8
 RESEARCH_RANGE_MIN = 0.35
 RESEARCH_ON_TARGET_MEAN = 0.60
 NEIGHBOR_PROBE_MIN = 0.12  # still MiniLM/torch; too weak to keep, used to seed synonym passes
@@ -366,6 +936,25 @@ _MOTIF_ANTONYMS: dict[str, tuple[str, ...]] = {
     "beauty": ("ugliness", "deformity"),
     "order": ("chaos", "confusion", "anarchy"),
     "nature": ("art", "affectation"),
+    # Speculative bubble (South Sea / paper-credit) → solid worth, land, honesty.
+    "bubble": (
+        "substance",
+        "solidity",
+        "land",
+        "honesty",
+        "thrift",
+        "solid worth",
+        "reality",
+    ),
+    "bubbles": (
+        "substance",
+        "solidity",
+        "land",
+        "honesty",
+        "thrift",
+        "solid worth",
+        "reality",
+    ),
     # Fear / scary Motif → period calm, courage, ease (not near-zero prose noise).
     "scary": (
         "courage",
@@ -620,20 +1209,226 @@ def _motif_antonym_queries(query: str) -> list[str]:
 
 
 _PERIOD_FORK_PROMPT = (
-    "You suggest Sense search motifs for an 18th-century Scriblerus Club archive "
-    "(Pope, Swift, Gay, Arbuthnot). The reader's Ask has no close archive match. "
-    "Return 2–4 short period words or phrases they might Sense instead — "
-    "concrete period nouns (automaton, machine, clock-work, dulness, vanity…). "
-    "No modern words. No commentary. JSON only: {\"forks\":[\"...\"]}"
+    "You name 18th-century English for one Ask. "
+    "Return 2–4 words an essayist of that century would write for the SAME meaning. "
+    "Use the period word, not a later scientific or technical term. "
+    "Each one must be a real synonym of the Ask. "
+    "Do not return a stock satire noun or a different topic. "
+    "If you cannot name a true synonym, return {\"forks\":[]}. "
+    "JSON only: {\"forks\":[\"...\"]}"
+)
+
+# Discover opposing concepts when no hand map — not MiniLM cousins (moth/bird).
+_CONTRARY_CONCEPT_FIELDS = (
+    "Steps, in order. JSON only. "
+    "1. synonym: a period word that MEANS the target (a true synonym). "
+    "Empty string if none is compelling. A loose trait is not a synonym. "
+    "2. senses: when the target is both a verb and a noun, one entry for "
+    "each (pos verb|noun, synonym, antonym, cues). Keep both. Do not choose "
+    "a part of speech. direct_antonym: only when there is one part of "
+    "speech, a period word whose natural opposite IS the target or that "
+    "synonym. Empty if none is compelling. A side adjective is not an "
+    "antonym. A word for the target's own condition is not an antonym. "
+    "3. If there is no direct antonym and no second part of speech, name "
+    "at least three primary characteristics the target actually has (not a "
+    "paraphrase of the whole term). For each, one period antonym. "
+    "4. poles: the sense antonyms, then the best of the other antonyms from "
+    "different characteristics. Leave out the target's own condition. "
+    "Each pole: concept "
+    "(1–2 period words, never a modern -lessness/-ization coinage), quality "
+    "(the characteristic it reverses), relation (antonym | contrary), "
+    "rationale (≤12 words), cues (2–5 period synonyms of THAT antonym — "
+    "not the target, not the characteristic's other pole)."
+)
+_CONTRARY_USE_N = 5
+_CONTRARY_POLE_FORK_PROMPT = (
+    "You invent Contrary Motif poles for an 18th-century English archive. "
+    "Decide from the target term. "
+    "A few Similar lines may be listed afterward. They are a weak check: "
+    "most do not use the target. Do not build poles from their category, "
+    "their neighbors, or their scenery. "
+    "A pole is wrong if it is the same kind as the target, a near-synonym, "
+    "a part, or a habitat; if it is a related species or same-class living "
+    "thing; if it is a stock satire word that does not "
+    "reverse the target; or if it only opposes a word the target is not. "
+    "The opposite of a characteristic is not the opposite of the target "
+    "unless that characteristic is a real trait of the target. "
+    "A verb sense and a noun sense are both poles. Do not choose between "
+    "them. A side trait does not stand in for either sense. "
+    "A word for the target's own condition is the same kind, not a pole. "
+    "A later material or device is not a period opposite. "
+    "When there is no compelling direct antonym, the target is inverted "
+    "by a representation that combines several reversed characteristics, "
+    "not by one incidental word. Compare antonyms from several "
+    "primary characteristics of the target. "
+    "A word whose ordinary opposite is some other word is not a contrast "
+    "unless that other word is a primary trait of the target. "
+    + _CONTRARY_CONCEPT_FIELDS
+)
+_CONTRARY_POLE_RETRY_PROMPT = (
+    "Prior poles were unusable: one incidental trait, a same-kind cousin, "
+    "a related species, or a word whose real opposite is not the target. "
+    "A same-class living thing is not an opposite. One incidental word "
+    "is not the opposite of the target. If a compelling synonym or "
+    "direct antonym exists, use that. Otherwise name antonyms of several "
+    "primary characteristics — the inversion is their combination. "
+    + _CONTRARY_CONCEPT_FIELDS
+)
+_CONTRARY_RELATIONS = ("antonym", "contrary")
+_CONTRARY_CONCEPT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "synonym": {"type": "string"},
+        "direct_antonym": {"type": "string"},
+        "senses": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pos": {"type": "string", "enum": ["verb", "noun"]},
+                    "synonym": {"type": "string"},
+                    "antonym": {"type": "string"},
+                    "cues": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["pos", "antonym"],
+            },
+        },
+        "characteristics": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "quality": {"type": "string"},
+                    "antonym": {"type": "string"},
+                    "cues": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["quality", "antonym"],
+            },
+        },
+        "poles": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "concept": {"type": "string"},
+                    "quality": {"type": "string"},
+                    "relation": {"type": "string", "enum": list(_CONTRARY_RELATIONS)},
+                    "rationale": {"type": "string"},
+                    "cues": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["concept", "quality", "cues"],
+            },
+        },
+    },
+}
+_CONTRARY_VERIFY_PROMPT = (
+    "You check proposed Contrary poles for a target term. For each candidate "
+    "set same_kind true if it is the same kind as the target, a near-synonym, "
+    "a related species or same-class living thing, "
+    "or a word for the target's own condition or a stage of the same event. "
+    "same_kind is false for an opposing being or quality "
+    "(war against peace). "
+    "A pole may oppose one part of speech and leave the other alone. "
+    "primary = true only if the named quality is a primary characteristic of "
+    "the target, not a substitute identity (the target is not a synonym for "
+    "that quality's opposite). opposes_quality = true only if the concept is "
+    "the antonym of that quality. opposite_of = the ordinary opposite of the "
+    "concept itself (the word it reverses), not the target pasted back. "
+    "If that opposite is a different word from the target and from the "
+    "synonym, the concept does not oppose the target unless primary and "
+    "opposes_quality are both true. "
+    "later_sense = true only when the opposition uses a meaning an "
+    "18th-century writer did not have for that word. "
+    "period_term = the period word to search instead, or empty when "
+    "later_sense is false or no period word exists. "
+    "In cues keep only given words that are synonyms of the concept. JSON only."
+)
+_CONTRARY_VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "concept": {"type": "string"},
+                    "same_kind": {"type": "boolean"},
+                    "primary": {"type": "boolean"},
+                    "opposes_quality": {"type": "boolean"},
+                    "opposite_of": {"type": "string"},
+                    "later_sense": {"type": "boolean"},
+                    "period_term": {"type": "string"},
+                    "cues": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": [
+                    "concept",
+                    "same_kind",
+                    "primary",
+                    "opposes_quality",
+                    "later_sense",
+                    "period_term",
+                    "cues",
+                ],
+            },
+        }
+    },
+    "required": ["verdicts"],
+}
+_CONTRARY_CONCEPT_MAX = 4
+_CONTRARY_CUE_MAX = 5
+# Structured concepts need more output than bare fork strings.
+_OLLAMA_CONCEPT_NUM_PREDICT = int(os.environ.get("OLLAMA_CONCEPT_NUM_PREDICT", "320"))
+_OLLAMA_CONCEPT_TIMEOUT = float(os.environ.get("OLLAMA_CONCEPT_TIMEOUT", "40"))
+
+# MiniLM neighbor of the Ask ⇒ same-category cousin, not an antonym.
+_CONTRARY_COUSIN_MIN_SIM = 0.42
+# Invent names (dragonfly) are not always in the HF word bank; unverified
+# poles above this Ask↔pole cosine sit in the same MiniLM band as cousins.
+_CONTRARY_UNVERIFIED_POLE_MAX = 0.44
+
+
+# Ask spinner — only when we are about to call Ollama (not curated / cache hits).
+_OLLAMA_WAIT_POLES = (
+    "Ollama inventing Motif poles — expect a short wait…"
+)
+_OLLAMA_WAIT_FORK = (
+    "Ollama suggesting period Motifs — expect a short wait…"
+)
+_OLLAMA_WAIT_COMPRESS = (
+    "Long Ask · Ollama compressing Motif — expect a short wait…"
 )
 
 
-def _llm_period_forks(ask: str) -> list[str]:
+def _emit_ollama_wait(
+    state: "ResearchState | None",
+    message: str,
+    *,
+    step: str,
+) -> None:
+    """Surface a wait cue on the Ask desk before a blocking Ollama round-trip."""
+    if state is None:
+        return
+    state["preview"] = message
+    _emit_custom_progress(state, step=step, partial=False)
+
+
+def _llm_period_forks(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
     """Optional Ollama period motifs when the hand map has nothing for this Ask."""
     q = _interest_label(ask).strip()
     if not q or len(q) > 64:
         return []
-    raw = _chat(_PERIOD_FORK_PROMPT, q, json_mode=True, timeout=20.0)
+    if _ollama_preflight() == "ok":
+        _emit_ollama_wait(state, _OLLAMA_WAIT_FORK, step="ollama-period-fork")
+    raw = _chat(
+        _PERIOD_FORK_PROMPT,
+        q,
+        json_mode=True,
+        timeout=_OLLAMA_INVENT_TIMEOUT,
+        num_predict=_OLLAMA_INVENT_NUM_PREDICT,
+        num_ctx=_OLLAMA_INVENT_NUM_CTX,
+    )
     data = _parse_json(raw)
     forks = data.get("forks") if isinstance(data, dict) else None
     if not isinstance(forks, list):
@@ -657,12 +1452,1336 @@ def _llm_period_forks(ask: str) -> list[str]:
     return out
 
 
-def _period_sense_forks(ask: str) -> list[str]:
+# Process cache — Ollama poles are non-deterministic; reuse within a session.
+_contrary_pole_cache: dict[str, list[str]] = {}
+# Non-empty period forks only. An empty Ollama reply is not cached.
+_period_fork_cache: dict[str, list[str]] = {}
+# ask (lower) → concept (lower) → validated concept record (sense, relation, cues…).
+_contrary_concept_meta: dict[str, dict[str, dict[str, Any]]] = {}
+
+_EVIDENCE_STOP = {
+    "that", "this", "with", "from", "have", "were", "been", "their", "them",
+    "which", "when", "what", "your", "into", "then", "than", "some", "upon",
+    "the", "and", "but", "for", "not", "nor", "all", "his", "her", "its",
+    "our", "who", "you", "she", "was", "are", "has", "had", "one", "yet",
+    "now", "how", "why", "may", "can", "thy", "thee", "thou", "doth", "hath",
+}
+
+
+def _evidence_tokens(text: str) -> list[str]:
+    """Lowercase word tokens (≥3 letters, not function words) for evidence checks."""
+    return [
+        t for t in re.findall(r"[a-z]+", (text or "").lower())
+        if len(t) >= 3 and t not in _EVIDENCE_STOP
+    ]
+
+
+def _short_field(value: Any, limit: int) -> str:
+    if not isinstance(value, (str, int, float)):
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()[:limit]
+
+
+def _contrary_items_from_payload(data: dict[str, Any]) -> tuple[list[Any], str, str]:
+    """Normalize invent JSON to (items, synonym, mode).
+
+    mode ``poles`` is the compared shortlist (must span qualities unless a
+    direct antonym is present). ``concepts`` / ``forks`` is the legacy list.
     """
-    Explicit period Sense candidates for the reader — not auto-widened, not a
-    per-Ask hard map. Ask Ollama for period motifs when the archive has no claim.
+    synonym = _short_field(data.get("synonym"), 40)
+    direct = _short_field(data.get("direct_antonym"), 40)
+    poles = data.get("poles")
+    chars = data.get("characteristics")
+    senses = data.get("senses")
+    if (
+        isinstance(poles, list)
+        or direct
+        or isinstance(chars, list)
+        or isinstance(senses, list)
+    ):
+        items: list[Any] = []
+        if isinstance(senses, list):
+            for sense in senses:
+                if not isinstance(sense, dict):
+                    continue
+                ant = _short_field(sense.get("antonym") or sense.get("concept"), 40)
+                if not ant:
+                    continue
+                pos = _short_field(sense.get("pos"), 16).lower()
+                syn = _short_field(sense.get("synonym"), 40)
+                items.append(
+                    {
+                        "concept": ant,
+                        "sense": syn or pos,
+                        "pos": pos,
+                        "via": "direct",
+                        "relation": "antonym",
+                        "rationale": f"{pos} sense" if pos else "one sense",
+                        "cues": sense.get("cues") or [],
+                        "ask_synonym": syn,
+                    }
+                )
+        if direct:
+            items.append(
+                {
+                    "concept": direct,
+                    "sense": synonym or "the term",
+                    "via": "direct",
+                    "relation": "antonym",
+                    "rationale": "direct antonym of the term",
+                    "cues": [],
+                }
+            )
+        if isinstance(poles, list) and poles:
+            for pole in poles:
+                if isinstance(pole, dict):
+                    row = dict(pole)
+                    pos = _short_field(row.get("pos"), 16).lower()
+                    if pos in {"verb", "noun"}:
+                        row["pos"] = pos
+                    # Compared poles stay characteristics. Verb/noun *senses*
+                    # are via=direct above. Stamping noun on an incidental
+                    # word (bustle) must not make it a one-word antonym.
+                    row["via"] = "characteristic"
+                    row["sense"] = row.get("sense") or row.get("quality") or ""
+                    items.append(row)
+        elif isinstance(chars, list):
+            for ch in chars:
+                if not isinstance(ch, dict):
+                    continue
+                ant = ch.get("antonym") or ch.get("concept")
+                if not ant:
+                    continue
+                items.append(
+                    {
+                        "concept": ant,
+                        "sense": ch.get("quality") or ch.get("sense") or "",
+                        "via": "characteristic",
+                        "relation": "antonym",
+                        "rationale": ch.get("rationale") or "",
+                        "cues": ch.get("cues") or [],
+                    }
+                )
+        return items, synonym, "poles"
+    items = data.get("concepts")
+    if items is None:
+        items = data.get("forks")
+    if not isinstance(items, list):
+        items = []
+    mode = "forks" if data.get("concepts") is None and data.get("forks") is not None else "concepts"
+    return items, synonym, mode
+
+
+def _parse_contrary_concepts(raw: str, ask: str) -> list[dict[str, Any]]:
+    """Validate Ollama's opposing-concept JSON. Malformed or empty → [].
+
+    Preferred shape: synonym, optional direct antonym, then poles compared
+    across several characteristics. Also accepts legacy ``concepts`` / ``forks``.
+    Drops target restatements, duplicates, modern coinages, and — on the
+    compared-pole path — a shortlist that all reverses one characteristic.
     """
-    return _llm_period_forks(ask)
+    data = _parse_json(raw)
+    if not isinstance(data, dict):
+        return []
+    items, synonym, mode = _contrary_items_from_payload(data)
+    if not isinstance(items, list) or not items:
+        return _salvage_contrary_concepts(data, ask, synonym)
+    q = _interest_label(ask).strip()
+    ask_l = q.lower()
+    ask_stems = {_stem_bucket(t) for t in _evidence_tokens(q)}
+    out: list[dict[str, Any]] = []
+    seen_heads: set[frozenset[str]] = set()
+    pos_count = {
+        _short_field(item.get("pos"), 16).lower()
+        for item in items
+        if isinstance(item, dict)
+        and _short_field(item.get("pos"), 16).lower() in {"verb", "noun"}
+    }
+    # Both parts of speech stay in the search. The line rank sorts them.
+    concept_limit = _CONTRARY_CONCEPT_MAX if len(pos_count) < 2 else 6
+    for item in items:
+        bare_fork = isinstance(item, str)
+        if bare_fork:
+            item = {"concept": item}
+        if not isinstance(item, dict):
+            continue
+        concept = " ".join(str(item.get("concept") or "").split()).strip(" .,;:\"'")
+        if not concept or len(concept) > 40 or len(concept.split()) > 4:
+            continue
+        if not re.fullmatch(r"[A-Za-z][A-Za-z' -]*", concept):
+            continue
+        # Modern abstract coinages rarely appear in Club verse — unsearchable poles.
+        if re.search(r"(?i)lessness$|izations?$|isations?$", concept):
+            continue
+        head = frozenset(_stem_bucket(t) for t in _evidence_tokens(concept))
+        if concept.lower() == ask_l or not head or head & ask_stems:
+            continue
+        if head in seen_heads:
+            continue
+        seen_heads.add(head)
+        relation = _short_field(item.get("relation"), 24).lower()
+        if relation not in _CONTRARY_RELATIONS:
+            relation = "unspecified"
+        cues: list[str] = []
+        cue_stems: set[str] = set()
+        raw_cues = item.get("cues")
+        for c in raw_cues if isinstance(raw_cues, list) else []:
+            w = _short_field(c, 24).lower()
+            if not re.fullmatch(r"[a-z]{3,20}", w) or w in _EVIDENCE_STOP:
+                continue
+            if re.search(r"lessness$|izations?$|isations?$", w):
+                continue
+            s = _stem_bucket(w)
+            if s in ask_stems or s in head or s in cue_stems:
+                continue
+            cue_stems.add(s)
+            cues.append(w)
+            if len(cues) >= _CONTRARY_CUE_MAX:
+                break
+        pos = _short_field(item.get("pos"), 16).lower()
+        if pos not in {"verb", "noun"}:
+            pos = ""
+        out.append(
+            {
+                "concept": concept,
+                "sense": _short_field(item.get("sense") or item.get("quality"), 80),
+                "pos": pos,
+                "relation": relation,
+                "rationale": _short_field(item.get("rationale"), 140),
+                "cues": cues,
+                "via": "direct" if item.get("via") == "direct" else "characteristic",
+                "ask_synonym": _short_field(item.get("ask_synonym") or synonym, 40),
+                "origin": "ollama",
+                "verified": False,
+            }
+        )
+        if len(out) >= concept_limit:
+            break
+    if out:
+        return out
+    # Strict fields missed. Still search any concept-like strings the model named.
+    return _salvage_contrary_concepts(data, ask, synonym)
+
+
+def _salvage_contrary_concepts(
+    data: dict[str, Any], ask: str, synonym: str
+) -> list[dict[str, Any]]:
+    """Pull concept names out of an off-shape invent payload so they are searched."""
+    found: list[str] = []
+
+    def take(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        t = " ".join(value.split()).strip(" .,;:\"'")
+        if t and t.lower() not in {x.lower() for x in found}:
+            found.append(t)
+
+    def walk(node: Any, key: str = "") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in {"concept", "antonym", "direct_antonym", "pole", "fork"}:
+                    take(v)
+                else:
+                    walk(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                if key in {"forks", "concepts", "poles", "characteristics"}:
+                    take(v)
+                walk(v, key)
+
+    walk(data)
+    ask_l = _interest_label(ask).strip().lower()
+    ask_stems = {_stem_bucket(t) for t in _evidence_tokens(ask)}
+    out: list[dict[str, Any]] = []
+    for concept in found:
+        if len(concept) > 40 or len(concept.split()) > 4:
+            continue
+        if not re.fullmatch(r"[A-Za-z][A-Za-z' -]*", concept):
+            continue
+        if re.search(r"(?i)lessness$|izations?$|isations?$", concept):
+            continue
+        head = {_stem_bucket(t) for t in _evidence_tokens(concept)}
+        if concept.lower() == ask_l or not head or head & ask_stems:
+            continue
+        out.append(
+            {
+                "concept": concept,
+                "sense": "",
+                "relation": "unspecified",
+                "rationale": "",
+                "cues": [],
+                "via": "characteristic",
+                "ask_synonym": synonym,
+                "origin": "ollama",
+                "verified": False,
+            }
+        )
+        if len(out) >= _CONTRARY_CONCEPT_MAX:
+            break
+    return out
+
+
+def _parse_contrary_fork_list(raw: str, ask: str) -> list[str]:
+    return [c["concept"] for c in _parse_contrary_concepts(raw, ask)]
+
+
+def _remember_contrary_concepts(ask: str, concepts: list[dict[str, Any]]) -> None:
+    key = _interest_label(ask).strip().lower()
+    if not key:
+        return
+    bucket = _contrary_concept_meta.setdefault(key, {})
+    for c in concepts:
+        bucket[str(c.get("concept") or "").lower()] = dict(c)
+
+
+def _contrary_concept_record(ask: str, concept: str) -> dict[str, Any]:
+    """Stored concept record, or a bare one (curated map / legacy fork)."""
+    key = _interest_label(ask).strip().lower()
+    rec = (_contrary_concept_meta.get(key) or {}).get((concept or "").lower())
+    if rec:
+        return dict(rec)
+    curated = {p.lower() for p in _motif_antonym_queries(ask)}
+    return {
+        "concept": concept,
+        "sense": "",
+        "relation": "curated" if concept.lower() in curated else "unspecified",
+        "rationale": "",
+        "cues": [],
+        "origin": "curated" if concept.lower() in curated else "ollama",
+    }
+
+
+def _collect_contrary_uses(db, state: ResearchState, ask: str) -> list[str]:
+    """Top MiniLM Similar lines for the Ask — the only passages invent may use.
+
+    Five, not a long list. Rank is not quality: often only a couple of the
+    five actually use the target. The model is told to ignore the others.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    try:
+        hits = scriblerus_search.search_literature(
+            db,
+            query=ask,
+            sources=state.get("sources") or None,
+            works=state.get("works") or None,
+            limit=_CONTRARY_USE_N,
+            relation="similar",
+            min_similarity=NEIGHBOR_PROBE_MIN,
+            name_lock=False,
+            lexical_strict=False,
+        )
+    except Exception:
+        return []
+    ask_stems = {_stem_bucket(t) for t in _evidence_tokens(ask)}
+    for hit in hits:
+        line = " ".join(_first_line(_sense_item(hit, channel="sense", role="node")).split())
+        if not line:
+            continue
+        # Invent copies category words from a MiniLM neighbor that never
+        # names the Ask (moth lines under Butterfly). Only a line that
+        # uses the target is a weak check.
+        if ask_stems and not (
+            ask_stems & {_stem_bucket(t) for t in _evidence_tokens(line)}
+        ):
+            continue
+        key = line.lower()[:180]
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(line[:180])
+        if len(lines) >= _CONTRARY_USE_N:
+            break
+    return lines
+
+
+def _contrary_invent_user(ask: str, state: "ResearchState | None") -> str:
+    """Target first. Archive lines, if any, are a weak check — not the poles."""
+    uses: list[str] = []
+    if state is not None:
+        uses = [str(x).strip() for x in (state.get("_contrary_uses") or []) if str(x).strip()]
+        uses = uses[:_CONTRARY_USE_N]
+    parts = [f"Target term: {ask}"]
+    ignored = [
+        str(w).strip()
+        for w in ((state or {}).get("_contrary_ignore") or [])
+        if str(w).strip()
+    ]
+    if ignored:
+        parts.append(
+            "Ignored connotations and poles — do not oppose along these, "
+            "and do not return them: " + ", ".join(ignored[:12])
+        )
+    exhausted = [
+        str(w).strip()
+        for w in ((state or {}).get("_contrary_exhausted") or [])
+        if str(w).strip()
+    ]
+    if exhausted:
+        parts.append(
+            "Poles already searched that held no passage showing the opposition. "
+            "Do not return them: " + ", ".join(exhausted[:12])
+        )
+    exhausted_l = {w.lower() for w in exhausted}
+    ignored_l = {w.lower() for w in ignored}
+    rejected = [
+        t
+        for t in _last_contrary_tried
+        if t and t.lower() not in exhausted_l and t.lower() not in ignored_l
+    ]
+    if rejected:
+        parts.append(
+            "Names already rejected as same-kind cousins — do not return them: "
+            + ", ".join(rejected[:12])
+        )
+    if uses:
+        parts.append(
+            "Optional Similar lines. Weak check only. Do not choose poles from "
+            "their category or their neighbors."
+        )
+        parts.extend(f"{i}. {line}" for i, line in enumerate(uses, 1))
+    return "\n".join(parts)
+
+
+def _llm_contrary_concepts(
+    ask: str,
+    state: "ResearchState | None" = None,
+    *,
+    retry: bool = False,
+) -> list[dict[str, Any]]:
+    """Ollama opposing concepts (structured) — invent without a Motif hardcode map.
+
+    Sets ``_last_ollama_status`` to ``malformed`` when the model answered but
+    nothing validated.
+    """
+    global _last_ollama_status
+    q = _interest_label(ask).strip()
+    if not q or len(q) > 64:
+        return []
+    if _ollama_preflight() == "ok":
+        _emit_ollama_wait(
+            state,
+            (
+                "Ollama invent · retry (avoid cousins)…"
+                if retry
+                else _OLLAMA_WAIT_POLES
+            ),
+            step="ollama-poles-retry" if retry else "ollama-poles",
+        )
+    system = _CONTRARY_POLE_RETRY_PROMPT if retry else _CONTRARY_POLE_FORK_PROMPT
+    raw = _chat(
+        system,
+        _contrary_invent_user(q, state),
+        json_mode=True,
+        json_schema=_CONTRARY_CONCEPT_SCHEMA,
+        timeout=_OLLAMA_CONCEPT_TIMEOUT,
+        temperature=0.2 if retry else 0.1,
+        num_predict=_OLLAMA_CONCEPT_NUM_PREDICT,
+        num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+    )
+    concepts = _parse_contrary_concepts(raw, q)
+    _remember_contrary_tried([c["concept"] for c in concepts])
+    if concepts and state is not None:
+        names = ", ".join(c["concept"] for c in concepts[:4])
+        _emit_ollama_wait(
+            state,
+            f"Contrary · trying {names}…",
+            step="contrary-trying",
+        )
+    print("in research graph ** concepts: ", concepts)
+    if raw and not concepts and _last_ollama_status == "ok":
+        _last_ollama_status = "malformed"
+        _last_ollama_detail = " ".join(raw.split())[:240]
+    _remember_contrary_concepts(q, concepts)
+    return concepts
+
+
+def _llm_contrary_pole_forks(
+    ask: str,
+    state: "ResearchState | None" = None,
+    *,
+    retry: bool = False,
+) -> list[str]:
+    """Concept names only — the pole list the retrieve loop iterates."""
+    return [
+        c["concept"] for c in _llm_contrary_concepts(ask, state=state, retry=retry)
+    ]
+
+
+def _pole_repeats_ask(ask: str, pole: str) -> bool:
+    """True when a pole word contains the Ask (monochromatic contains chromatic).
+
+    The 7-character stem bucket misses this: chromatic → chromat, monochromatic → monochr.
+    """
+    ask_words = [w for w in _evidence_tokens(ask) if len(w) >= 5]
+    if not ask_words:
+        return False
+    for pole_word in _evidence_tokens(pole):
+        for ask_word in ask_words:
+            if ask_word != pole_word and ask_word in pole_word:
+                return True
+    return False
+
+
+def _text_cosine(a: str, b: str) -> float | None:
+    """MiniLM cosine, or None when the model is unavailable."""
+    left = " ".join((a or "").split())
+    right = " ".join((b or "").split())
+    if not left or not right:
+        return None
+    try:
+        import torch
+        import ml
+
+        vecs = ml.embed([left, right]).detach().cpu()
+        return float(torch.nn.functional.cosine_similarity(vecs[0], vecs[1], dim=0))
+    except Exception:
+        return None
+
+
+def _poles_in_ask_sense(ask: str, poles: list[str]) -> list[str]:
+    """Drop a far pole when another pole is the Ask word with an affix.
+
+    That near pole shows which sense the Ask vector has. A far pole is a
+    different sense, not the contrary of this one. With no such anchor, far
+    poles stay — a real antonym is often not near the Ask.
+    """
+    named = [" ".join(str(p).split()) for p in poles if str(p).strip()]
+    if len(named) < 2:
+        return named
+    sims = {p: _text_cosine(ask, p) for p in named}
+    if any(v is None for v in sims.values()):
+        return named
+    anchors = [
+        p
+        for p, sim in sims.items()
+        if _pole_repeats_ask(ask, p) and float(sim) >= 0.55
+    ]
+    if not anchors:
+        return named
+    return [p for p, sim in sims.items() if p in anchors or float(sim) >= 0.32]
+
+
+def _contrary_queries_for_pole(ask: str, pole: str, record: dict[str, Any]) -> list[str]:
+    """Search string for one pole. A pole that contains the Ask is not a query.
+
+    Period names of the other value are searched instead, and only then.
+    """
+    if not _pole_repeats_ask(ask, pole):
+        return [pole]
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in record.get("cues") or []:
+        term = " ".join(str(raw).split()).strip()
+        key = term.lower()
+        if (
+            not term
+            or key in seen
+            or key == ask.strip().lower()
+            or _pole_repeats_ask(ask, term)
+        ):
+            continue
+        seen.add(key)
+        terms.append(term)
+        if len(terms) >= 4:
+            break
+    return terms
+
+
+def _pole_replaces_ask_word(ask: str, pole: str) -> bool:
+    """True when a phrase keeps one Ask word and replaces another.
+
+    common interest → private interest is the contrary. The word interest
+    alone is the Ask repeated, not an opposite.
+    """
+    ask_stems = {_stem_bucket(t) for t in _content_words(ask)}
+    pole_stems = {_stem_bucket(t) for t in _content_words(pole)}
+    if len(ask_stems) < 2 or len(pole_stems) < 2:
+        return False
+    return bool(ask_stems & pole_stems) and bool(pole_stems - ask_stems)
+
+
+def _filter_contrary_poles(
+    ask: str,
+    poles: list[str],
+    *,
+    cousin_block: set[str] | None = None,
+) -> list[str]:
+    """Drop MiniLM same-category cousins (butterfly→moth); keep real antitheses."""
+    q = _interest_label(ask).strip()
+    if not q or not poles:
+        return []
+    block = {c.lower() for c in (cousin_block or set())}
+    if cousin_block is None:
+        try:
+            block = {
+                w.lower()
+                for w in _hf_nearby_words(
+                    q, k=16, min_sim=_CONTRARY_COUSIN_MIN_SIM
+                )
+            }
+        except Exception:
+            block = set()
+    ask_l = q.lower()
+    ask_stems = {_stem_bucket(t) for t in _content_words(q)}
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in poles:
+        t = " ".join((raw or "").split()).strip()
+        if not t:
+            continue
+        low = t.lower()
+        if low == ask_l or low in seen:
+            continue
+        if low in block:
+            continue
+        # A shared stem is a restatement (interest for common interest) unless
+        # the phrase also replaces another Ask word (private interest).
+        pole_stems = {_stem_bucket(w) for w in _content_words(t)}
+        if ask_stems & pole_stems and not _pole_replaces_ask_word(q, t):
+            continue
+        if not _widen_query_ok(q, t, semantic=True):
+            continue
+        seen.add(low)
+        out.append(t)
+    return out
+
+
+def _scrub_concept_cues(ask: str, poles: list[str]) -> None:
+    """Drop evidence cues that are MiniLM cousins of the target (wings for butterfly)."""
+    key = _interest_label(ask).strip().lower()
+    bucket = _contrary_concept_meta.get(key)
+    if not bucket or not poles:
+        return
+    try:
+        block = {
+            _stem_bucket(w)
+            for w in _hf_nearby_words(key, k=16, min_sim=_CONTRARY_COUSIN_MIN_SIM)
+        }
+    except Exception:
+        block = set()
+    if not block:
+        return
+    for p in poles:
+        rec = bucket.get(p.lower())
+        if rec:
+            rec["cues"] = [c for c in rec.get("cues") or [] if _stem_bucket(c) not in block]
+
+
+def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
+    """One batched Ollama check: drop cousins and non-opposites; prune cues.
+
+    MiniLM cannot separate cousins from antonyms (dragonfly↔butterfly and
+    war↔peace both sit near 0.6), so kind *and* opposition are classification
+    questions to the model. A candidate is kept only when ``same_kind`` is
+    false and ``opposes`` is true — a stock Motif that does not reverse the
+    named quality must be dropped. On parse failure the poles are returned
+    unchanged and records stay ``verified: False``.
+    """
+    key = _interest_label(ask).strip().lower()
+    bucket = _contrary_concept_meta.get(key) or {}
+    recs = [bucket[p.lower()] for p in poles if p.lower() in bucket]
+    if not recs or _ollama_preflight() != "ok":
+        return poles
+    user = json.dumps(
+        {
+            "target": key,
+            "candidates": [
+                {
+                    "concept": r["concept"],
+                    "sense": r.get("sense") or "",
+                    "pos": r.get("pos") or "",
+                    "relation": r.get("relation") or "",
+                    "rationale": r.get("rationale") or "",
+                    "cues": list(r.get("cues") or []),
+                }
+                for r in recs
+            ],
+        }
+    )
+    raw = _chat(
+        _CONTRARY_VERIFY_PROMPT,
+        user,
+        json_mode=True,
+        json_schema=_CONTRARY_VERIFY_SCHEMA,
+        timeout=_OLLAMA_CONCEPT_TIMEOUT,
+        temperature=0.0,
+        num_predict=_OLLAMA_CONCEPT_NUM_PREDICT,
+        num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+    )
+    data = _parse_json(raw)
+    verdicts = data.get("verdicts") if isinstance(data, dict) else None
+    if not isinstance(verdicts, list):
+        return poles
+    by_concept: dict[str, dict[str, Any]] = {}
+    ask_stems = {_stem_bucket(t) for t in _evidence_tokens(key)}
+    for v in verdicts:
+        if isinstance(v, dict) and isinstance(v.get("same_kind"), bool):
+            by_concept[_short_field(v.get("concept"), 40).lower()] = v
+    kept: list[str] = []
+    for p in poles:
+        rec = bucket.get(p.lower())
+        v = by_concept.get(p.lower())
+        if rec is None:
+            continue
+        # Invented record without a usable verdict → drop (fail closed).
+        if v is None:
+            continue
+        if v["same_kind"]:
+            continue
+        synonym = str(rec.get("ask_synonym") or "")
+        allow = ask_stems | {_stem_bucket(t) for t in _evidence_tokens(synonym)}
+        opposite = _short_field(v.get("opposite_of"), 40)
+        opp_stems = {_stem_bucket(t) for t in _evidence_tokens(opposite)}
+        sense_pair = rec.get("pos") in {"verb", "noun"} and bool(
+            str(rec.get("ask_synonym") or "").strip()
+        )
+        # opposite_of echoing the Ask is the model pasting the target back.
+        # That is not evidence of a contrast (dull is not the antonym of butterfly).
+        pasted_target = bool(opp_stems) and not (opp_stems - allow)
+        if rec.get("via") == "direct":
+            # Verb and noun senses (collapse → build) stay direct. Any other
+            # direct stamp is a side trait: one word cannot hold the line.
+            if sense_pair and not pasted_target:
+                rec["one_word_ok"] = True
+            else:
+                rec["via"] = "characteristic"
+                rec["one_word_ok"] = False
+        if pasted_target and not sense_pair:
+            continue
+        quality = str(rec.get("sense") or "").strip().lower()
+        if rec.get("via") != "direct" and quality == "the term":
+            continue
+        if rec.get("via") != "direct":
+            # Legacy verdicts only have ``opposes``. New verdicts must say the
+            # quality is primary AND the concept reverses that quality.
+            if "primary" in v or "opposes_quality" in v:
+                if v.get("primary") is not True or v.get("opposes_quality") is not True:
+                    continue
+            elif v.get("opposes") is not True:
+                continue
+            # Concept whose stated opposite is some other word, and that word
+            # is not the target: only keep when the quality itself was primary.
+            if opposite and opp_stems and not (opp_stems & allow):
+                if v.get("primary") is not True:
+                    continue
+        given = list(rec.get("cues") or [])
+        returned = v.get("cues")
+        if isinstance(returned, list):
+            keep = {_short_field(c, 24).lower() for c in returned}
+            pruned = [c for c in given if c in keep]
+            # Never wipe invent cues to empty — empty cues cannot retrieve or evidence.
+            rec["cues"] = pruned if len(pruned) >= 2 else given
+        rec["verified"] = True
+        replacement = _period_replacement(p, v, ask_stems)
+        if replacement is None:
+            rec["period_blocked"] = True
+            continue
+        if replacement:
+            kept.append(_install_period_pole(key, rec, replacement, v))
+        else:
+            kept.append(p)
+    out: list[str] = []
+    seen_kept: set[str] = set()
+    for name in kept:
+        low = name.strip().lower()
+        if not low or low in seen_kept:
+            continue
+        seen_kept.add(low)
+        out.append(name)
+    return out
+
+
+def _period_replacement(
+    pole: str, verdict: dict[str, Any], ask_stems: set[str]
+) -> str | None:
+    """Empty string keeps the pole. None drops a later sense. A word converts it.
+
+    Runs before any line search. A meaning the period did not have is not searched.
+    """
+    if verdict.get("later_sense") is not True:
+        return ""
+    term = _short_field(verdict.get("period_term"), 40)
+    if not term or len(term.split()) > 2:
+        # A two-word later prompt is still a search (paper money → paper-credit).
+        # A one-word later material with no period word is not (plastic).
+        if len(_evidence_tokens(pole)) >= 2:
+            return ""
+        return None
+    if term.lower() == pole.strip().lower():
+        return ""
+    if term.lower() in ask_stems or _stem_bucket(term) in ask_stems:
+        return None
+    return term
+
+
+def _install_period_pole(
+    ask_key: str,
+    rec: dict[str, Any],
+    term: str,
+    verdict: dict[str, Any],
+) -> str:
+    """Point the record at the period word. The later word is not searched."""
+    rec["period_blocked"] = True
+    new = dict(rec)
+    new["concept"] = term
+    new["converted_from"] = rec.get("concept") or ""
+    new["period_blocked"] = False
+    returned = verdict.get("cues")
+    if isinstance(returned, list):
+        cues = []
+        seen: set[str] = set()
+        for raw in returned:
+            cue = _short_field(raw, 24)
+            if not cue or cue.lower() in seen or cue.lower() == term.lower():
+                continue
+            seen.add(cue.lower())
+            cues.append(cue)
+        if cues:
+            new["cues"] = cues
+    bucket = _contrary_concept_meta.setdefault(ask_key, {})
+    bucket[term.lower()] = new
+    return term
+
+
+def _pole_period_blocked(pole: str) -> bool:
+    low = (pole or "").strip().lower()
+    if not low:
+        return False
+    for bucket in _contrary_concept_meta.values():
+        rec = bucket.get(low)
+        if rec and rec.get("period_blocked"):
+            return True
+    return False
+
+
+def _pole_in_ask_cousin_band(ask: str, pole: str) -> bool:
+    """True when the pole, or any word in it, sits with the Ask.
+
+    The whole phrase "stagnant insect" can score under 0.44 while "insect"
+    does not. That phrase is still a cousin pole.
+    """
+    ask_stems = {_stem_bucket(t) for t in _content_words(ask)}
+    if _pole_replaces_ask_word(ask, pole):
+        # The shared head ("interest") is near the Ask by construction.
+        # Only the replacement word can be a cousin.
+        texts = [
+            t
+            for t in _evidence_tokens(pole)
+            if _stem_bucket(t) not in ask_stems
+        ]
+    else:
+        texts = [pole]
+        texts.extend(t for t in _evidence_tokens(pole) if t.lower() != pole.lower())
+    for text in texts:
+        sim = _text_cosine(ask, text)
+        if sim is not None and sim >= float(_CONTRARY_UNVERIFIED_POLE_MAX):
+            return True
+    return False
+
+
+def _pole_stems_already_seen(stems: set[str], seen: set[str]) -> bool:
+    """True when this pole repeats a stem already kept (stagnate / stagnant)."""
+    if stems <= seen:
+        return True
+    for stem in stems:
+        for prev in seen:
+            if len(stem) >= 5 and len(prev) >= 5 and stem[:5] == prev[:5]:
+                return True
+    return False
+
+
+def _prune_unverified_ask_cousin_poles(ask: str, poles: list[str]) -> list[str]:
+    """Drop poles MiniLM places with the Ask, verified or not.
+
+    A kind-check label of antonym does not make moth, dragonfly, spider, or
+    bird a contrary. A phrase that contains one of those words is the same
+    failure. Hand-list pairs (war/peace) never reach this prune.
+    """
+    out: list[str] = []
+    seen_stems: set[str] = set()
+    for raw in poles:
+        p = " ".join(str(raw or "").split()).strip()
+        if not p:
+            continue
+        if _pole_in_ask_cousin_band(ask, p):
+            _remember_contrary_tried([p])
+            continue
+        stems = {_stem_bucket(t) for t in _evidence_tokens(p)}
+        if stems and _pole_stems_already_seen(stems, seen_stems):
+            continue
+        seen_stems |= stems
+        out.append(p)
+    return out
+
+
+def _vet_invented_poles(ask: str, forks: list[str]) -> list[str]:
+    """MiniLM cousins out first (butterfly→moth), then the kind check.
+
+    TOOL_METHODS probe order: invent, minus MiniLM cousins, then verify.
+    A kind-check 'antonym' must not put moth back on the desk.
+    """
+    kept = _filter_contrary_poles(ask, forks)
+    if kept:
+        kept = _verify_contrary_concepts(ask, kept)
+    if kept:
+        kept = _prune_unverified_ask_cousin_poles(ask, kept)
+    if kept:
+        _scrub_concept_cues(ask, kept)
+    return kept
+
+
+def _note_unsearched_neighbors(
+    state: "ResearchState | None",
+    named: list[str],
+    kept: list[str],
+) -> None:
+    """Record MiniLM cousins so invent can avoid them. They are not search poles.
+
+    TOOL_METHODS: neighbor words are not offered as follow paths.
+    """
+    if state is None:
+        return
+    kept_l = {k.lower() for k in kept}
+    extra: list[str] = []
+    seen: set[str] = set()
+    for raw in named:
+        t = " ".join(str(raw or "").split()).strip()
+        if not t or t.lower() in kept_l or t.lower() in seen:
+            continue
+        if _pole_period_blocked(t):
+            continue
+        seen.add(t.lower())
+        extra.append(t)
+    state["_contrary_neighbor_poles"] = extra[:4]
+
+
+def _contrary_search_poles(ant_q: list[str], neighbor_poles: list[str]) -> list[str]:
+    """Vetted antitheses only. MiniLM cousins are not follow paths.
+
+    butterfly→moth is blocked at invent. Searching moth beside a surviving
+    pole (bustle) still fills the desk with moth lines tagged as antonyms.
+    """
+    return list(dict.fromkeys(ant_q))
+
+
+def _set_contrary_invent_status(
+    state: "ResearchState | None", status: str
+) -> None:
+    if state is None:
+        return
+    state["_contrary_invent"] = status
+
+
+_INVENT_ABORT_STATUSES = frozenset(
+    {"timeout", "down", "low_memory", "metal", "server", "http"}
+)
+
+
+def _reject_cousin_only_poles(
+    ask: str, state: "ResearchState | None", named: list[str]
+) -> bool:
+    """True when invent named only same-kind cousins — do not search them.
+
+    Invent often answers moth/dragonfly/spider for an insect Ask. Searching
+    those as the only Contrary paths parks the real holds in Not Followed.
+    """
+    usable = [p for p in named if p and not _pole_period_blocked(p)]
+    if not usable:
+        return False
+    survivors = _filter_contrary_poles(ask, usable)
+    survivors = _prune_unverified_ask_cousin_poles(ask, survivors)
+    if survivors:
+        _remember_contrary_tried(usable)
+        return False
+    _remember_contrary_tried(usable)
+    _set_contrary_invent_status(state, "cousins_only")
+    return True
+
+
+def _discover_contrary_poles(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """Find antithesis poles without a Motif hardcode (LLM − MiniLM cousins).
+
+    One sharper retry when the first invent is empty after the cousin filter —
+    small models often emit moth/bird first for insect Asks.
+    Reassess sets ``_contrary_force_retry`` so the close path reinvent
+    uses the retry prompt, not a first invent.
+    Cousin-only invent is not searched as antithesis.
+    """
+    if (state or {}).get("_contrary_force_retry"):
+        second = _llm_contrary_pole_forks(ask, state=state, retry=True)
+        second_status = _last_ollama_status
+        kept2 = _vet_invented_poles(ask, second)
+        if kept2:
+            _note_unsearched_neighbors(state, second, kept2)
+            _set_contrary_invent_status(state, "ok")
+            return kept2
+        if second_status in _INVENT_ABORT_STATUSES and not second:
+            _set_contrary_invent_status(state, second_status)
+            return []
+        if _reject_cousin_only_poles(ask, state, second):
+            return []
+        _set_contrary_invent_status(
+            state, "malformed" if second_status == "malformed" else (second_status or "empty")
+        )
+        return []
+    first = _llm_contrary_pole_forks(ask, state=state)
+    first_status = _last_ollama_status
+    kept = _vet_invented_poles(ask, first)
+    if kept:
+        _note_unsearched_neighbors(state, first, kept)
+        _set_contrary_invent_status(state, "ok")
+        return kept
+    # Timeout/down only abort when invent returned nothing to filter.
+    # Cousin-only forks still get one sharper retry.
+    # Do not retry when the runner itself is dead (Metal / server) — doubles pain.
+    if not first and first_status in _INVENT_ABORT_STATUSES:
+        _set_contrary_invent_status(state, first_status)
+        return []
+    second = _llm_contrary_pole_forks(ask, state=state, retry=True)
+    second_status = _last_ollama_status
+    kept2 = _vet_invented_poles(ask, second)
+    if kept2:
+        _note_unsearched_neighbors(state, list(first) + list(second), kept2)
+        _set_contrary_invent_status(state, "ok")
+        return kept2
+    if second_status in _INVENT_ABORT_STATUSES and not second:
+        _set_contrary_invent_status(state, second_status)
+        return []
+    if _reject_cousin_only_poles(ask, state, list(second or first)):
+        return []
+    if "malformed" in {first_status, second_status}:
+        _set_contrary_invent_status(state, "malformed")
+    else:
+        _set_contrary_invent_status(state, first_status or "empty")
+    return []
+
+
+def _contrary_ignore_stems(state: "ResearchState | None") -> set[str]:
+    stems: set[str] = set()
+    if state is None:
+        return stems
+    for raw in state.get("_contrary_ignore") or []:
+        for tok in _evidence_tokens(str(raw)):
+            stem = _stem_bucket(tok)
+            if len(stem) >= 3:
+                stems.add(stem)
+    return stems
+
+
+def _contrary_word_blocked(word: str, state: "ResearchState | None") -> bool:
+    """True when a session Ignore word is this word, its stem, or its longer form.
+
+    ``small`` must block ``smallness``. The shared stemmer strips a trailing
+    ``s`` (``small`` → ``mall``), so prefix match on the clicked word is required.
+    """
+    raw_ignore = [
+        t
+        for raw in ((state or {}).get("_contrary_ignore") or [])
+        for t in _evidence_tokens(str(raw))
+        if len(t) >= 3
+    ]
+    if not raw_ignore and not _contrary_ignore_stems(state):
+        return False
+    tokens = [t for t in _evidence_tokens(word) if len(t) >= 3]
+    for tok in tokens:
+        for ign in raw_ignore:
+            if tok == ign:
+                return True
+            # Longer form only: "small" blocks "smallness". A 3-letter word
+            # does not prefix-block ("war" must not drop "warm").
+            short, long = (ign, tok) if len(ign) <= len(tok) else (tok, ign)
+            if len(short) >= 4 and long.startswith(short) and len(long) > len(short):
+                return True
+    blocked = _contrary_ignore_stems(state)
+    stems = {_stem_bucket(t) for t in tokens if len(_stem_bucket(t)) >= 3}
+    return bool(blocked and stems & blocked)
+
+
+_CONTRARY_REINVENT_MAX = 6
+_CONTRARY_HOLD_MIN = 3
+# One pool for every contrary concept in this search. Each concept is a
+# Similar scan; the heap keeps the best of those scans together. Fifty
+# lines, so a real keep is not cut off. Lexical hits sit at the top of that scan.
+_CONTRARY_HEAP = 50
+
+
+def _contrary_evidenced_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lines that show the opposition. A low Ask cosine alone is not one."""
+    held: list[dict[str, Any]] = []
+    for hit in hits:
+        if hit.get("contrary_read") and _hit_contrary_claim_worthy(hit):
+            verdict = _evaluate_contrary_hit(hit)
+            # Cosine-bar keeps are Matches. They are not a reason to stop reinventing.
+            if verdict["tier"] in {"strong", "plausible"}:
+                held.append(hit)
+            continue
+        if hit.get("contrary_via") != "antithesis_probe":
+            continue
+        verdict = _evaluate_contrary_hit(hit)
+        evidence = list(verdict.get("evidence") or [])
+        # A verified direct antonym written in the line (improvement for
+        # degeneration) is the opposition. A side trait still needs two words.
+        direct_word = (
+            verdict["tier"] == "strong"
+            and bool(evidence)
+            and not _keep_needs_two_evidence(hit)
+        )
+        if (
+            verdict["tier"] in {"strong", "plausible", "semantic"}
+            and (len(evidence) >= 2 or direct_word)
+            and _hit_contrary_claim_worthy(hit)
+        ):
+            held.append(hit)
+    return held
+
+
+def _contrary_evidenced_hold(hits: list[dict[str, Any]]) -> bool:
+    """True when a line shows the opposition, not merely a low Ask cosine.
+
+    A geometric line (Ask ≤ −0.14, no opposing words) is not a reason to
+    stop reinventing.
+    """
+    return bool(_contrary_evidenced_hits(hits))
+
+
+def _contrary_search_satisfied(hits: list[dict[str, Any]]) -> bool:
+    """One kept line is not a full Contrary desk.
+
+    The clay couplet is a hold. It is not a reason to leave credit and
+    barter unread. Three evidenced lines that can stay on the desk end
+    the extra rounds. An illegible line does not.
+    """
+    held = [h for h in _contrary_evidenced_hits(hits) if _heuristic_legible(h)]
+    return len(held) >= _CONTRARY_HOLD_MIN
+
+
+def _contrary_retries_open(
+    state: "ResearchState | None",
+    hits: list[dict[str, Any]],
+    *,
+    ask: str,
+    reinvents: int,
+) -> bool:
+    """True when this search can still ask Ollama for another set of poles.
+
+    The desk must not close while a retry is in process or still a possible
+    result of this pass. Closed only when the desk already has its holds,
+    the retry budget is spent, Ollama has aborted, or the poles were not
+    invented (a hand list, or poles the session forced).
+    """
+    if reinvents >= _CONTRARY_REINVENT_MAX:
+        return False
+    if _contrary_search_satisfied(hits):
+        return False
+    if (state or {}).get("_contrary_invent") in _INVENT_ABORT_STATUSES:
+        return False
+    if (state or {}).get("_contrary_poles"):
+        return False
+    if _motif_antonym_queries(ask):
+        return False
+    return True
+
+
+def _contrary_another_round(
+    state: "ResearchState | None",
+    hits: list[dict[str, Any]],
+    *,
+    ask: str,
+    reinvents: int,
+    fresh_poles: list[str],
+) -> bool:
+    """Whether to invent again after this round.
+
+    ``fresh_poles`` empty means the model repeated poles already searched.
+    That spends one try. It does not close the rest of the six.
+    """
+    del fresh_poles
+    return _contrary_retries_open(state, hits, ask=ask, reinvents=reinvents)
+
+
+def _drop_exhausted_poles(
+    poles: list[str], state: "ResearchState | None"
+) -> list[str]:
+    """Poles from a Contrary pass that held nothing. Do not search them again."""
+    banned = {
+        str(p).strip().lower()
+        for p in ((state or {}).get("_contrary_exhausted") or [])
+        if str(p).strip()
+    }
+    if not banned:
+        return list(poles)
+    return [p for p in poles if p.strip().lower() not in banned]
+
+
+def _drop_ignored_poles(
+    ask: str, poles: list[str], state: "ResearchState | None"
+) -> list[str]:
+    """Session Ignore bag: drop a pole whose name, factor, or cues were clicked off."""
+    if not _contrary_ignore_stems(state):
+        return list(poles)
+    kept: list[str] = []
+    for pole in poles:
+        rec = _contrary_concept_record(ask, pole)
+        blob = " ".join(
+            [pole, str(rec.get("sense") or ""), " ".join(rec.get("cues") or [])]
+        )
+        if _contrary_word_blocked(blob, state):
+            continue
+        kept.append(pole)
+    return kept
+
+
+def _contrary_path_cap(state: "ResearchState | None", pole: str, factor: str) -> int | None:
+    """Session cap for one stream. None means the built-in per-path quota."""
+    if state is None:
+        return None
+    caps = state.get("_contrary_caps") or {}
+    for key in (pole, factor, pole.lower(), factor.lower()):
+        if key and key in caps:
+            try:
+                return max(1, min(8, int(caps[key])))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _ignore_cache_key(state: "ResearchState | None") -> str:
+    words = sorted(
+        {
+            str(w).strip().lower()
+            for w in ((state or {}).get("_contrary_ignore") or [])
+            if str(w).strip()
+        }
+    )
+    return "|" + ",".join(words)
+
+
+def _contrary_pole_queries(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """Research Contrary poles — small path first, Ollama only when that fails.
+
+    1. Curated Club poles (`_MOTIF_ANTONYMS`) when present — deterministic.
+    2. Else Ollama invents antitheses (− MiniLM cousins) — non-deterministic,
+       probe invention only (never Matches / gold).
+
+    Keeps the rhetorical + real smallness claim: MiniLM spine; llama only when
+    there is no clear deterministic antonym. Session-cached (non-empty only).
+    """
+    q = _interest_label(ask).strip().lower()
+    if not q:
+        return []
+    cache_key = q + _ignore_cache_key(state)
+    global _last_contrary_tried
+    if _contrary_pole_cache.get(cache_key) is None and not _motif_antonym_queries(ask):
+        _last_contrary_tried = []
+
+    def done(poles: list[str], cousins: list[str] | None = None) -> list[str]:
+        kept = _drop_exhausted_poles(_drop_ignored_poles(ask, poles, state), state)
+        if state is not None:
+            # A later round that only repeats exhausted poles must not wipe
+            # the names the desk still has to report.
+            if kept or not state.get("_contrary_concepts"):
+                state["_contrary_concepts"] = [
+                    _contrary_concept_record(ask, p) for p in kept
+                ]
+            state["_contrary_dropped"] = [p for p in poles if p not in kept] + list(
+                cousins or []
+            )
+        return list(kept)
+
+    # Poles the researcher already has on the rendering. Search these;
+    # do not invent a new set and discard them.
+    forced: list[str] = []
+    forced_seen: set[str] = set()
+    for raw in ((state or {}).get("_contrary_poles") or []):
+        t = " ".join(str(raw).split()).strip()
+        if not t or t.lower() == q or t.lower() in forced_seen:
+            continue
+        forced_seen.add(t.lower())
+        forced.append(t)
+    if forced:
+        _set_contrary_invent_status(state, "session")
+        return done(forced[:8])
+
+    cached = _contrary_pole_cache.get(cache_key)
+    if cached is not None:
+        _set_contrary_invent_status(state, "cached")
+        if isinstance(cached, tuple) and len(cached) >= 3:
+            poles, cousins, neighbors = cached[0], cached[1], cached[2]
+        elif isinstance(cached, tuple):
+            poles, cousins, neighbors = cached[0], cached[1], []
+        else:
+            poles, cousins, neighbors = cached, [], []
+        if state is not None:
+            state["_contrary_neighbor_poles"] = list(neighbors or [])
+        return done(list(poles), list(cousins))
+    raw_curated = _motif_antonym_queries(ask)
+    curated = _filter_contrary_poles(ask, raw_curated)
+    kept_l = {c.lower() for c in curated}
+    cousins = [p for p in raw_curated if p.lower() not in kept_l]
+    if curated:
+        merged = curated[:8]
+        _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
+        _set_contrary_invent_status(state, "curated")
+        return done(merged, cousins)
+    discovered = _discover_contrary_poles(ask, state=state)
+    merged = (discovered or [])[:8]
+    kept_poles = done(merged, cousins)
+    # Never cache an empty invent — a cold/timeout Ollama would poison the Motif.
+    # Cache only poles that survived the exhausted-pole filter.
+    if kept_poles:
+        neighbors = list((state or {}).get("_contrary_neighbor_poles") or [])
+        _contrary_pole_cache[cache_key] = (list(kept_poles), list(cousins), neighbors)
+    return kept_poles
+
+
+def _period_contrary_pole_forks(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """UI forks when Contrary is empty — same discovery, for Similar-on-pole."""
+    return _contrary_pole_queries(ask, state=state)
+
+
+def _period_sense_forks(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """
+    Period Sense candidates when the archive has no claim on the modern Ask.
+
+    Non-empty replies are reused for this process so a later pass does not
+    invent a fresh list and search forever. An empty reply is not cached.
+    """
+    key = _interest_label(ask).strip().lower()
+    if key and key in _period_fork_cache:
+        return list(_period_fork_cache[key])
+    forks = _llm_period_forks(ask, state=state)
+    if key and forks:
+        _period_fork_cache[key] = list(forks)
+    return forks
+
+
+def _period_fork_near_ask(ask: str, fork: str) -> bool:
+    """True when the period word itself is a MiniLM neighbor of the Ask.
+
+    Whole-line cosine is the wrong test: one period token inside a long
+    sentence often re-anchors near zero. The word-to-word score does not.
+    """
+    sim = _text_cosine(ask, fork)
+    return sim is not None and sim >= PERIOD_FORK_WORD_MIN
+
+
+def _untried_period_forks(state: "ResearchState", ask: str) -> list[str]:
+    """Period words for this Ask that this search has not Sensed yet."""
+    forks = [
+        q
+        for q in _period_sense_forks(ask, state=state)
+        if _widen_query_ok(ask, q, semantic=True) and _period_fork_near_ask(ask, q)
+    ]
+    return _unused_queries(state, forks)
 
 
 _STOP_EMPHASIS = {
@@ -773,7 +2892,9 @@ def _motif_heuristic(text: str) -> str:
     return " ".join(picks[:_MOTIF_MAX_WORDS]).strip()
 
 
-def _compress_to_sense_motif(text: str) -> tuple[str, str]:
+def _compress_to_sense_motif(
+    text: str, state: "ResearchState | None" = None
+) -> tuple[str, str]:
     """
     Return (motif, how) where how is 'as-is' | 'ollama' | 'heuristic'.
     Short Asks pass through; long pastes compress before MiniLM embed.
@@ -783,8 +2904,18 @@ def _compress_to_sense_motif(text: str) -> tuple[str, str]:
         return "", "as-is"
     if not _ask_is_long(label):
         return label, "as-is"
-    if _ollama_ok():
-        raw = _chat(_MOTIF_COMPRESS, label, json_mode=True, timeout=20.0)
+    if _ollama_preflight() == "ok":
+        _emit_ollama_wait(
+            state, _OLLAMA_WAIT_COMPRESS, step="ollama-compress"
+        )
+        raw = _chat(
+            _MOTIF_COMPRESS,
+            label,
+            json_mode=True,
+            timeout=_OLLAMA_INVENT_TIMEOUT,
+            num_predict=_OLLAMA_INVENT_NUM_PREDICT,
+            num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+        )
         data = _parse_json(raw)
         motif = re.sub(r"\s+", " ", str(data.get("motif") or "")).strip().strip("\"'")
         words = motif.split()
@@ -814,7 +2945,6 @@ _GREETING_ONLY = re.compile(
 def classify_intent(message: str) -> tuple[IntentKind, str]:
     """Greetings and 'how does this work' are chat. Everything else is a corpus search."""
     msg = (message or "").strip()
-    print("message is... ", message)
     if not msg:
         return "direct", ""
     if _GREETING_ONLY.match(msg) or _META_QUESTION.search(msg):
@@ -1037,6 +3167,94 @@ def _lexical_synonym_queries(
             push(nb)
         if len(out) >= limit:
             break
+    return out
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a or not b:
+        return max(len(a), len(b))
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(cur[-1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+_period_spelling_cache: dict[str, list[str]] = {}
+
+
+def _period_spelling_queries(ask: str, *, limit: int = 3) -> list[str]:
+    """ECCO spellings of the Ask that MiniLM still treats as the same idea.
+
+    The word bank often lacks the period form (it is not a modern neighbor at
+    0.52). A short edit distance plus a word-to-word cosine keeps the period
+    form and drops lookalikes such as convenience / consequence.
+    """
+    q = _interest_label(ask).strip().lower()
+    if not q or " " in q or len(q) < 6:
+        return []
+    if q in _period_spelling_cache:
+        return list(_period_spelling_cache[q])
+    try:
+        from training import period_vocab
+
+        period_vocab.ensure_cached(download=False)
+        ecco = period_vocab._get_ecco()
+    except Exception:
+        ecco = {}
+    if not ecco:
+        _period_spelling_cache[q] = []
+        return []
+    inflections = {
+        f.lower() for f in scriblerus_search._english_inflection_variants(q)
+    }
+
+    def same_family(word: str) -> bool:
+        if word in inflections:
+            return True
+        # converging / convergency share the stem; concurrence does not.
+        n = 0
+        for ca, cb in zip(q, word):
+            if ca != cb:
+                break
+            n += 1
+        return n >= max(len(q) - 4, 5)
+
+    rough: list[tuple[int, str]] = []
+    for word, count in ecco.items():
+        w = (word or "").strip().lower()
+        if not w.isalpha() or same_family(w):
+            continue
+        if abs(len(w) - len(q)) > 1 or not w.startswith(q[:3]):
+            continue
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            continue
+        if n < 20:
+            continue
+        dist = _levenshtein(q, w)
+        if dist <= 3:
+            rough.append((dist, w))
+    rough.sort()
+    ranked: list[tuple[float, str]] = []
+    embed_miss = False
+    for _, w in rough[:40]:
+        sim = _text_cosine(q, w)
+        if sim is None:
+            embed_miss = True
+            continue
+        if sim >= PERIOD_FORK_WORD_MIN:
+            ranked.append((sim, w))
+    if embed_miss and not ranked:
+        return []
+    ranked.sort(reverse=True)
+    out = [w for _, w in ranked[:limit]]
+    _period_spelling_cache[q] = out
     return out
 
 
@@ -1295,13 +3513,15 @@ def _hit_claim_worthy(
     hit: dict[str, Any],
     *,
     ask: str = "",
-    floor: float = RESEARCH_MIN_SIM,
+    floor: float | None = None,
 ) -> bool:
-    """Hard claim / on-target — dig & Sense % labels, not Match membership.
+    """Similar Match: exact, a period spelling, or Ask cosine at the claim bar.
 
-    Soft-fill stamps never count as a hard claim. Match retention uses
-    ``_hit_hold_worthy`` (hold floor = RESEARCH_RANGE_MIN).
+    A stamped soft-fill never counts. Probe holds that clear their own
+    floor still count, via the probe branch below.
     """
+    if floor is None:
+        floor = claim_sim()
     if hit.get("soft_fill"):
         return False
     ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
@@ -1323,46 +3543,417 @@ def _hit_claim_worthy(
     if _exact_claim_hit(probe, hit) or _exact_sense_hit(probe, hit):
         return True
     ps = hit.get("probe_similarity")
-    return ps is not None and float(ps) >= RESEARCH_MIN_SIM
+    return ps is not None and float(ps) >= floor
 
 
 def _hit_hold_worthy(
     hit: dict[str, Any],
     *,
     ask: str = "",
-    floor: float = RESEARCH_RANGE_MIN,
+    floor: float | None = None,
 ) -> bool:
-    """May stay on Matches — Motif neighbors at/above the range hold floor.
+    """May stay on Similar Matches.
 
-    MiniLM ~0.35–0.50 is often a real period Motif neighbor for a modern Ask.
-    The 0.56 claim bar is for on-target dig, not for stripping those lines.
+    Exact lines, a period spelling of the Ask, and Ask cosine at the claim
+    bar. A neighbor in the 0.35–0.55 band is Not Followed.
     """
+    if floor is None:
+        floor = claim_sim()
     ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
+    # The period word is in the line. A cousin such as "limit" is not.
+    if _vocab_lane_hold(hit):
+        return True
     if ask0 and _surface_phone_false_sense(ask0, hit):
         return False
     if hit.get("exact_match"):
         return True
-    if _hit_claim_worthy(hit, ask=ask0):
-        return True
-    ask_sim = float(hit.get("similarity") or 0)
-    return ask_sim >= float(floor)
+    return _hit_claim_worthy(hit, ask=ask0, floor=floor)
+
+
+_PROSE_SENTENCE_MAX = 1100
+
+
+def _split_prose_sentences(text: str) -> list[str]:
+    """Split on . ! ? …, leaving abbreviation periods inside the sentence."""
+    from text_clean import ends_with_abbrev_period
+
+    t = " ".join((text or "").split())
+    if not t:
+        return []
+    parts: list[str] = []
+    start = 0
+    i = 0
+    closers = "\"'”’)”"
+    while i < len(t):
+        if t[i] in ".!?…":
+            end = i + 1
+            while end < len(t) and t[end] in closers:
+                end += 1
+            chunk = t[start:end]
+            if t[i] == "." and ends_with_abbrev_period(chunk):
+                i += 1
+                continue
+            if end == len(t) or t[end].isspace():
+                piece = chunk.strip()
+                if piece:
+                    parts.append(piece)
+                while end < len(t) and t[end].isspace():
+                    end += 1
+                start = end
+                i = end
+                continue
+        i += 1
+    tail = t[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _prose_claim_sentence(
+    text: str, evidence: list[str], *, min_words: int = 2
+) -> str | None:
+    """The one sentence that holds the evidence words, if it is short enough.
+
+    A paragraph where the words fall in different sentences is not a hold.
+    The pole's own word can be that sentence by itself. Cues still need two.
+    """
+    words = [w for w in evidence if str(w).strip()]
+    if len(words) < min_words:
+        return None
+    for sent in _split_prose_sentences(text):
+        if len(sent) > _PROSE_SENTENCE_MAX:
+            continue
+        low = sent.lower()
+        found = {
+            w.lower()
+            for w in words
+            if re.search(rf"\b{re.escape(w.lower())}\b", low)
+        }
+        if len(found) >= min_words:
+            return sent
+    return None
 
 
 def _hit_contrary_claim_worthy(
     hit: dict[str, Any],
     *,
-    ceiling: float = RESEARCH_MAX_SIM_OPPOSITE,
+    ceiling: float | None = None,
 ) -> bool:
-    """Contrary Matches require Ask-cosine ≤ ceiling (real opposition).
+    """Contrary Matches: Ask-cosine ≤ ceiling, or optional Motif-pole probe.
 
-    Antithesis Motif probes (courage for scary) only *retrieve* candidates;
-    they must not claim on near-zero / positive Ask cosine just because the
-    probe token is on the line — that hardcodes Motif theatre, not contrary Sense.
+    Does **not** require `_MOTIF_ANTONYMS` — pad Motif pairs / unmapped Asks still
+    claim on deep Ask negation. Curated poles are an additive retrieve/claim path
+    when present. MiniLM cousins (butterfly→moth) are never antonyms.
     """
+    if ceiling is None:
+        ceiling = contrary_ceiling()
     if hit.get("soft_fill"):
         return False
+    from text_clean import is_editor_prose_in_verse
+
+    body = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    # A footnote ("Ver . 473. … ] This relates") is not a contrary passage.
+    if is_editor_prose_in_verse(body):
+        return False
     ask_sim = float(hit.get("similarity") or 0)
-    return ask_sim <= float(ceiling)
+    # The line reading is the retain bar. It does not keep a same-kind scale
+    # (penny against pound) or one word of a multi-word pole.
+    if hit.get("contrary_read"):
+        reading_keep = False
+        if not (
+            _contrary_phrase_fragment(hit)
+            or _keep_is_only_ask_cousins(hit)
+            or _keep_latched_other_word(hit)
+            or _pole_bound_to_other_object(hit)
+        ):
+            # A keep with none of the opposing word is not a match. The Iliad
+            # reprisal couplet, the Dunciad tongue couplet, and the Criticism
+            # stanza are that failure: Ask above −0.14 and no pole word.
+            verdict = _evaluate_contrary_hit(hit)
+            evidence = list(verdict.get("evidence") or [])
+            two_ok = not (
+                _keep_needs_two_evidence(hit)
+                and len(evidence) < 2
+                and not _hit_names_pole_compound(hit)
+            )
+            if two_ok and verdict["tier"] == "strong":
+                reading_keep = True
+            elif two_ok and verdict["tier"] == "plausible" and len(evidence) >= 2:
+                reading_keep = True
+            elif (
+                _keep_needs_two_evidence(hit)
+                and _contrary_combination_hits(hit) >= 2
+            ):
+                # Several reversed characteristics in one line — not one
+                # incidental word standing in for the target.
+                reading_keep = True
+        if reading_keep:
+            return True
+        # A failed reading does not drop a line that already cleared the cosine bar.
+        return ask_sim <= float(ceiling)
+    if ask_sim <= float(ceiling):
+        return True
+    if hit.get("contrary_via") == "antithesis_probe":
+        probe_sim = float(hit.get("probe_similarity") or 0)
+        # A phrase such as "diminished stature" sits near a line about a tall
+        # figure. MiniLM scores that neighborhood above the ask ceiling, so
+        # the ceiling must not erase a verse line that writes the pole.
+        # A one-word Ask still stops here (idle, open, plastic).
+        phrase_ask = (
+            len(_evidence_tokens(str(hit.get("contrary_target") or ""))) >= 2
+        )
+        verse_table = str(hit.get("table") or "") in {"poem_nodes", "play_nodes"}
+        if ask_sim >= float(RESEARCH_ANTITHESIS_ASK_MAX) and not (
+            phrase_ask and verse_table
+        ):
+            return False
+        # One side-trait word above −0.14 is not a hold. "Abundant",
+        # "plastic", and "common" are the word in another sense. Two
+        # evidence words still clear (white and black). A verified direct
+        # antonym written in the line is the hold: "improvement" against
+        # degeneration does not wait for the line reader.
+        verdict = _evaluate_contrary_hit(hit)
+        if verdict["tier"] not in _CONTRARY_VALIDATED_TIERS:
+            return False
+        evidence = list(verdict.get("evidence") or [])
+        direct_word = (
+            verdict["tier"] == "strong"
+            and bool(evidence)
+            and not _keep_needs_two_evidence(hit)
+        )
+        # The opposite of a phrase is often one ordinary word (tall). That
+        # word in a verse line is the hold. A side trait of a one-word Ask
+        # still needs two evidence words.
+        phrase_verse_word = (
+            phrase_ask
+            and verse_table
+            and verdict["tier"] == "strong"
+            and len(evidence) >= 1
+        )
+        if (
+            len(evidence) < 2
+            and not _hit_names_pole_compound(hit)
+            and not direct_word
+            and not phrase_verse_word
+        ):
+            return False
+        coupletish, poem, _compact = _antithesis_line_quality(hit)
+        # Verse holds on the line. Prose and play hold on the one sentence
+        # that contains the evidence words. A paragraph does not.
+        if not (coupletish or poem):
+            body = str(
+                hit.get("full_text") or hit.get("text") or hit.get("match_text") or ""
+            )
+            sentence = _prose_claim_sentence(
+                body,
+                evidence,
+                min_words=1 if (direct_word or phrase_verse_word) else 2,
+            )
+            if not sentence:
+                return False
+            hit["text"] = sentence
+            hit["full_text"] = sentence
+            hit["match_text"] = sentence
+        if probe_sim >= float(RESEARCH_ANTITHESIS_PROBE_MIN):
+            return True
+    return False
+
+
+def _surface_names_pole(pole_word: str, surface: str) -> bool:
+    """True when the line word is that pole word, not a shorter word on the same stem.
+
+    Inflections and close derivations count (paper/papers, permanence/permanent).
+    A shorter base in another sense does not (stillness ≠ still). A different
+    word that only shares the crude stem does not (bullion ≠ bulls).
+    """
+    pole = re.sub(r"[^a-z]", "", (pole_word or "").lower())
+    surf = re.sub(r"[^a-z]", "", (surface or "").lower())
+    if not pole or not surf:
+        return False
+    if pole == surf:
+        return True
+    for base, form in ((pole, surf), (surf, pole)):
+        if len(base) < 4 or not form.startswith(base):
+            continue
+        tail = form[len(base) :]
+        if tail in {"s", "es", "ed", "ing", "er", "est"}:
+            return True
+        if base.endswith("e") and form == base[:-1] + "ing":
+            return True
+        if base.endswith("y") and form == base[:-1] + "ies":
+            return True
+    return bool(
+        _stem_bucket(pole) == _stem_bucket(surf) and len(surf) >= len(pole) - 1
+    )
+
+
+def _line_names_concept(concept: str, text: str) -> bool:
+    """True when the line writes this pole, including a verb inflection.
+
+    ``resembles`` names ``resemble``. It does not name ``similarity``.
+    A vector neighbor of another probe is not this pole.
+    """
+    words = [w for w in _evidence_tokens(concept) if w]
+    if not words or not (text or "").strip():
+        return False
+    if scriblerus_search.phrase_named_by_hyphen_compound(concept, text):
+        return True
+    tokens = re.findall(r"[A-Za-z]+", text)
+    if len(words) == 1:
+        return any(_surface_names_pole(words[0], tok) for tok in tokens)
+    return all(
+        any(_surface_names_pole(word, tok) for tok in tokens) for word in words
+    )
+
+
+def _keep_latched_other_word(hit: dict[str, Any]) -> bool:
+    """A keep whose only link to the pole is a different word on the same stem."""
+    verdict = _evaluate_contrary_hit(hit)
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    pole_words: list[str] = []
+    for concept in concepts:
+        pole_words.extend(_evidence_tokens(concept))
+    if not pole_words:
+        return False
+    if verdict.get("evidence") and any(
+        _surface_names_pole(w, str(e))
+        for w in pole_words
+        for e in (verdict.get("evidence") or [])
+    ):
+        return False
+    text = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    for token in re.findall(r"[A-Za-z]+", text):
+        if token.lower() in _EVIDENCE_STOP:
+            continue
+        for word in pole_words:
+            if _surface_names_pole(word, token):
+                return False
+            if _stem_bucket(word) == _stem_bucket(token) and not _surface_names_pole(
+                word, token
+            ):
+                return True
+    return False
+
+
+# strong: the opposing concept's own word(s) appear in the line.
+# plausible: ≥2 distinct model-suggested cue words (or part of a multi-word
+#   concept) appear — interpretive. Cues alone are weaker evidence because
+#   neither the model nor MiniLM reliably keeps them on the right pole
+#   (warm↔coldness cosine 0.69).
+# geometric: Ask-cosine ≤ ceiling with no concept evidence (claimable, unvalidated).
+# association: retrieved near a concept, at most one cue word, or none.
+_CONTRARY_VALIDATED_TIERS = frozenset({"strong", "plausible", "semantic"})
+_CONTRARY_TIER_RANK = {
+    "strong": 3,
+    "plausible": 2,
+    "semantic": 2,
+    "geometric": 1,
+    "association": 0,
+}
+
+
+def _evaluate_contrary_hit(hit: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic evidence check for a concept-retrieved passage.
+
+    Evidence words are quoted from the passage only; words that restate the
+    target (any sense of it) never count. Stamps ``contrary_tier`` and
+    ``contrary_evidence`` on the hit and returns them.
+    """
+    ask_sim = float(hit.get("similarity") or 0)
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    concepts = [c for c in concepts if c]
+    target_stems = {
+        _stem_bucket(t) for t in _evidence_tokens(str(hit.get("contrary_target") or ""))
+    }
+    cue_map = hit.get("contrary_cue_map") or {}
+    text = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    tokens = re.findall(r"[A-Za-z]+", text)
+    token_stems = [(_stem_bucket(t), t) for t in tokens if t.lower() not in _EVIDENCE_STOP]
+
+    best: tuple[int, str, str, list[str]] = (0, "association", "", [])
+    # Above the ask ceiling, only a line that writes the pole still counts.
+    # Cue words in a same-topic paragraph do not.
+    ask_ceiling = ask_sim < float(RESEARCH_ANTITHESIS_ASK_MAX)
+    if hit.get("contrary_via") == "antithesis_probe":
+        for concept in concepts:
+            # The line must contain the pole word. A crude stem is not enough:
+            # bullion must not take bulls; permanence still takes permanent.
+            pole_words = [
+                w
+                for w in _evidence_tokens(concept)
+                if _stem_bucket(w) not in target_stems
+            ]
+            head = {_stem_bucket(w) for w in pole_words}
+            cues = cue_map.get(concept.lower())
+            if cues is None:
+                cues = hit.get("contrary_cues") if concept == concepts[0] else []
+            cue_stems = {
+                _stem_bucket(c) for c in (cues or [])
+            } - target_stems - head
+            head_hit: dict[str, str] = {}
+            cue_hit: dict[str, str] = {}
+            # Same-kind words of the Ask (penny, pound for coins) are not the
+            # opposition. Cues of a pole that contains the Ask stay: white and
+            # black are how monochromatic is shown.
+            cousin = set(hit.get("contrary_ask_cousin_stems") or [])
+            repeats = _pole_repeats_ask(str(hit.get("contrary_target") or ""), concept)
+            for s, surface in token_stems:
+                if cousin and not repeats and s in cousin:
+                    continue
+                named = next(
+                    (w for w in pole_words if _surface_names_pole(w, surface)),
+                    "",
+                )
+                if named and named not in head_hit:
+                    head_hit[named] = surface
+                elif s in cue_stems and s not in cue_hit:
+                    cue_hit[s] = surface
+            # One word of a phrase pole is not that pole, unless the line
+            # writes it as a hyphen compound of that word (paper-credit).
+            hyphen_phrase = bool(
+                head_hit
+                and scriblerus_search.phrase_named_by_hyphen_compound(concept, text)
+            )
+            if head and len(head_hit) != len(head) and not hyphen_phrase:
+                head_hit = {}
+            if head and (len(head_hit) == len(head) or hyphen_phrase):
+                tier = "strong"
+            elif len(cue_hit) >= 2:
+                tier = "plausible"
+            else:
+                tier = "association"
+            if not ask_ceiling and tier != "strong":
+                tier = "association"
+            rank = _CONTRARY_TIER_RANK[tier]
+            evidence = (
+                list(head_hit.values()) + list(cue_hit.values())
+                if tier != "association"
+                else []
+            )
+            if rank > best[0] or (rank == best[0] and len(evidence) > len(best[3])):
+                best = (rank, tier, concept, evidence[:4])
+    tier, concept, evidence = best[1], best[2], best[3]
+    if hit.get("contrary_read") and tier == "association":
+        tier = "semantic"
+    if tier in {"association", "semantic"} and ask_sim <= contrary_ceiling():
+        # Ollama "kept" a line with none of the opposing word. Cosine still
+        # holds it, but it is not concept-validated.
+        tier = "geometric"
+    hit["contrary_tier"] = tier
+    hit["contrary_evidence"] = evidence
+    best_head = {_stem_bucket(t) for t in _evidence_tokens(concept)}
+    hit["contrary_evidence_kind"] = (
+        "concept"
+        if any(_stem_bucket(e) in best_head for e in evidence)
+        else "cues" if evidence else ""
+    )
+    if concept:
+        hit["contrary_concept"] = concept
+    return {"tier": tier, "concept": concept, "evidence": evidence}
 
 
 def _has_sense_claim(
@@ -1386,9 +3977,18 @@ def _probe_claim_worthy(hit: dict[str, Any], probe: str) -> bool:
         return True
     ps = hit.get("probe_similarity")
     if ps is not None:
-        return float(ps) >= RESEARCH_MIN_SIM
+        return float(ps) >= claim_sim()
     # Not re-anchored yet — similarity is still the probe cosine.
-    return float(hit.get("similarity") or 0) >= RESEARCH_MIN_SIM
+    return float(hit.get("similarity") or 0) >= claim_sim()
+
+
+def _vocab_lane_hold(hit: dict[str, Any]) -> bool:
+    """The line names a period spelling of the Ask. Ask cosine may be low.
+
+    A MiniLM cousin (limit beside convergence) is not this. Those lines
+    are not another sense of the Ask, and they are not its contrary.
+    """
+    return bool(hit.get("period_exact_hold"))
 
 
 def _prepare_probe_claim_hits(
@@ -1396,12 +3996,24 @@ def _prepare_probe_claim_hits(
     probe: str,
     *,
     ask: str = "",
+    exact_ask_floor: float | None = None,
+    period_word: bool = False,
 ) -> list[dict[str, Any]]:
-    """Stamp fan-out rows; desk Sense stays Ask-cosine (never probe lexical 1.00)."""
+    """Stamp fan-out rows; desk Sense stays Ask-cosine (never probe lexical 1.00).
+
+    ``exact_ask_floor`` applies only when the line names the probe. Other probe
+    hits still need ``PROBE_HOLD_ASK_FLOOR``.
+    """
     p = (probe or "").strip()
     if not p:
         return []
     ask0 = (ask or "").strip()
+    lexical_floor = (
+        PROBE_HOLD_ASK_FLOOR if exact_ask_floor is None else float(exact_ask_floor)
+    )
+    # Only a period spelling / period fork may keep a line whose Ask cosine
+    # is near zero. A modern cousin such as "limit" must not.
+    probe_word_near = bool(period_word) and bool(ask0) and _period_fork_near_ask(ask0, p)
     out: list[dict[str, Any]] = []
     for h in hits:
         if not _probe_claim_worthy(h, p):
@@ -1417,9 +4029,22 @@ def _prepare_probe_claim_hits(
         if ask0:
             tagged["exact_match"] = bool(_exact_claim_hit(ask0, tagged))
         ask_sim = float(tagged.get("similarity") or 0)
-        if ask_sim < PROBE_HOLD_ASK_FLOOR and not tagged.get("exact_match"):
+        if tagged.get("probe_exact") and not tagged.get("exact_match"):
+            if period_word and probe_word_near:
+                tagged["period_exact_hold"] = True
+                tagged["vocab_lane"] = "period"
+            elif ask_sim < lexical_floor:
+                continue
+            elif ask_sim < PROBE_HOLD_ASK_FLOOR:
+                tagged["period_exact_hold"] = True
+                tagged["vocab_lane"] = "period"
+        elif ask_sim < PROBE_HOLD_ASK_FLOOR and not tagged.get("exact_match"):
             continue
-        if ask0 and _surface_phone_false_sense(ask0, tagged):
+        if (
+            ask0
+            and not tagged.get("probe_exact")
+            and _surface_phone_false_sense(ask0, tagged)
+        ):
             continue
         out.append(tagged)
     return out
@@ -1480,6 +4105,17 @@ def _sterile_ask_rivals(
 _UNFOLLOWED_CAP = 80
 
 
+def _on_contrary_pair(hit: dict[str, Any]) -> bool:
+    """True when a line was retrieved on an opposing-concept path.
+
+    Ask-cosine alone does not make a pair. A line that is merely far from
+    the Ask, with no opposing concept, is orthogonal and is not an aside.
+    """
+    if hit.get("contrary_via") == "antithesis_probe":
+        return True
+    return any(str(c).strip() for c in (hit.get("contrary_concepts") or []))
+
+
 def _trim_unfollowed(
     rows: list[dict[str, Any]],
     *,
@@ -1491,9 +4127,14 @@ def _trim_unfollowed(
         return list(rows)
     rel = (relation or "similar").lower()
     if rel in {"opposite", "contrary"}:
+        # Path lines first: closest to the opposing concept, then further from the Ask.
         ranked = sorted(
             rows,
-            key=lambda h: float(h.get("similarity") or 0),
+            key=lambda h: (
+                0 if _on_contrary_pair(h) else 1,
+                -float(h.get("probe_similarity") or 0),
+                float(h.get("similarity") or 0),
+            ),
         )
     else:
         # Similar: highest Ask cosine near-misses stay visible in Not followed.
@@ -1514,6 +4155,11 @@ def _park_as_unfollowed(
     """Send rows to Not followed without stamping them as Matches."""
     if not hits:
         return 0
+    relation = (state.get("relation") or "similar").lower()
+    if relation in {"opposite", "contrary"}:
+        hits = [h for h in hits if _on_contrary_pair(h)]
+        if not hits:
+            return 0
     prior = list(state.get("_unfollowed") or [])
     seen = {_hit_key(h) for h in prior}
     seen_fp = {_text_fingerprint(h) for h in prior if _text_fingerprint(h)}
@@ -1537,16 +4183,15 @@ def _park_as_unfollowed(
         tagged.pop("approved", None)
         prior.append(tagged)
         n += 1
-    relation = (state.get("relation") or "similar").lower()
     state["_unfollowed"] = _trim_unfollowed(prior, relation=relation)
     return n
 
 
 def _relinquish_unclaimed_holds(state: ResearchState) -> int:
-    """Drop only true weak / non-contrary holds — not mid-0.4 Motif neighbors.
+    """Drop Similar holds under the claim bar, and non-contrary holds.
 
-    Similar: keep anything hold-worthy (≥ SOFT_FILL_FLOOR / exact / claim).
-    Contrary: still require the contrary ceiling. Name-echo stays out.
+    Similar: exact, period spelling, or Ask cosine ≥ the claim bar.
+    Contrary: the contrary ceiling. Name-echo stays out.
     """
     relation = (state.get("relation") or "similar").lower()
     ask = str(state.get("research_interest") or state.get("focus") or "").strip()
@@ -1727,12 +4372,12 @@ def _stamp_sense_claim_meta(hit: dict[str, Any], ask: str) -> None:
         hit["sense_claim_note"] = f"exact · {form}"
         return
     probe = str(hit.get("widen_probe") or hit.get("probe_query") or "").strip()
-    if probe and float(hit.get("probe_similarity") or 0) >= RESEARCH_MIN_SIM:
+    if probe and float(hit.get("probe_similarity") or 0) >= claim_sim():
         hit["sense_claim"] = "probe"
         hit["sense_claim_form"] = probe
         hit["sense_claim_note"] = f"probe · {probe}"
         return
-    if float(hit.get("similarity") or 0) >= RESEARCH_MIN_SIM:
+    if float(hit.get("similarity") or 0) >= claim_sim():
         hit["sense_claim"] = "cosine"
         hit["sense_claim_note"] = "Ask cosine"
         return
@@ -1835,6 +4480,33 @@ def _shortlist_with_exacts(
         h["exact_match"] = _exact_claim_hit(query, h) if rel == "similar" else False
     ranked = _rank_hits_by_sense(candidates, relation=rel)
     desk_n = max(int(limit), 1)
+    if rel in {"opposite", "contrary"}:
+        # One search keeps every path's bar-clearing lines, not a second Ask.
+        # The heap is the pool of possible keeps; the shortlist must not cut it again.
+        desk_n = max(desk_n, _CONTRARY_HEAP)
+        # Round-robin evidenced Motif poles first so one antonym (land) cannot
+        # fill the desk; concept-near lines without evidence fall behind.
+        poles = [
+            h for h in ranked
+            if h.get("contrary_via") == "antithesis_probe"
+            and _contrary_tier_rank(h) >= _CONTRARY_TIER_RANK["plausible"]
+        ]
+        poles = poles + _each_pole_best_contrary(ranked, poles)
+        pole_keys = {_hit_key(h) for h in poles}
+        geometric = [h for h in ranked if _hit_key(h) not in pole_keys]
+        if poles:
+            picked_poles = _pick_antithesis_holds(poles, desk_n)
+            seen = {_hit_key(h) for h in picked_poles}
+            desk = list(picked_poles)
+            for h in geometric + ranked:
+                if len(desk) >= desk_n:
+                    break
+                k = _hit_key(h)
+                if k in seen:
+                    continue
+                seen.add(k)
+                desk.append(h)
+            return _rank_hits_by_sense(desk[:desk_n], relation=rel)
     desk = scriblerus_search.diversify_by_source(
         ranked,
         desk_n,
@@ -1892,6 +4564,166 @@ def _sense_scan_phase(table: str) -> str:
         "chapter_prose_nodes": "search_prose",
     }.get((table or "").strip(), "search")
 
+def _antithesis_line_quality(hit: dict[str, Any]) -> tuple[int, int, int]:
+    """Prefer couplet / poem Motif poles over long prose “substance of…” dumps."""
+    text = str(hit.get("text") or hit.get("full_text") or hit.get("match_text") or "")
+    table = str(hit.get("table") or "")
+    n = len(text)
+    coupletish = 1 if ("\n" in text and n <= 240) else 0
+    # poem_nodes only — short_general often holds prose notes.
+    poem = 1 if table == "poem_nodes" else 0
+    compact = 1 if n <= 280 else 0
+    return (coupletish, poem, compact)
+
+
+def _contrary_tier_rank(h: dict[str, Any]) -> int:
+    return _CONTRARY_TIER_RANK.get(_evaluate_contrary_hit(h)["tier"], 0)
+
+
+def _contrary_reading_sort(hit: dict[str, Any]) -> tuple:
+    """Hyphenated pole word first (paper-credit), then the usual verse rank.
+
+    Lowest Ask cosine alone buries that line under every other "paper".
+    """
+    concept = _concept_of_hit(hit)
+    text = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    compound = 0
+    if concept and re.search(
+        rf"(?i)(?<![A-Za-z]){re.escape(concept)}-",
+        text,
+    ):
+        compound = 1
+    return (compound,) + _antithesis_sort_key(hit)
+
+
+def _antithesis_sort_key(h: dict[str, Any]) -> tuple:
+    """Within a Motif pole: evidence tier, verse, stronger Ask antithesis, probe."""
+    q = _antithesis_line_quality(h)
+    return (
+        _contrary_tier_rank(h),
+        q[0],
+        q[1],
+        q[2],
+        _goodness(float(h.get("similarity") or 0), "opposite"),
+        float(h.get("probe_similarity") or 0),
+    )
+
+
+def _concept_of_hit(hit: dict[str, Any]) -> str:
+    concepts = hit.get("contrary_concepts") or []
+    if concepts and str(concepts[0]).strip():
+        return str(concepts[0]).strip().lower()
+    return str(
+        hit.get("probe_query") or hit.get("contrary_concept") or ""
+    ).strip().lower()
+
+
+def _each_pole_best_contrary(
+    hits: list[dict[str, Any]],
+    already: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """One best Ask-contrary line from each pole that has no evidenced hold yet.
+
+    Lower Ask cosine is more contrary. A pole is not dropped because its best
+    line is only near the concept, so long as that line is under the ask bar.
+    """
+    covered = {_concept_of_hit(h) for h in already if _concept_of_hit(h)}
+    best: dict[str, dict[str, Any]] = {}
+    for h in hits:
+        if h.get("contrary_via") != "antithesis_probe":
+            continue
+        sim = float(h.get("similarity") or 0)
+        if sim >= float(RESEARCH_ANTITHESIS_ASK_MAX):
+            continue
+        key = _concept_of_hit(h)
+        if not key or key in covered:
+            continue
+        cur = best.get(key)
+        if cur is None or sim < float(cur.get("similarity") or 0):
+            best[key] = h
+    return list(best.values())
+
+
+def _pick_antithesis_holds(
+    poles: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    """Per-pole quota then round-robin — land cannot erase substance couplets.
+
+    Also caps each probe so one corpus-dominant Motif (lexical Chaos@1.0)
+    cannot fill the whole desk when other poles are thin.
+    """
+    if not poles or limit <= 0:
+        return []
+
+    by_probe: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for h in poles:
+        pq = str(h.get("probe_query") or h.get("widen_probe") or "").strip() or "_"
+        if pq not in by_probe:
+            by_probe[pq] = []
+            order.append(pq)
+        by_probe[pq].append(h)
+    for pq in order:
+        by_probe[pq].sort(key=_antithesis_sort_key, reverse=True)
+
+    # Several poles share the desk (land must not erase substance). One pole
+    # keeps its exact lines: every "improvement" is the contrary, not three.
+    if len(order) == 1:
+        per_cap = max(1, limit)
+    else:
+        per_cap = min(3, max(2, (limit + len(order) - 1) // len(order)))
+    counts: dict[str, int] = {pq: 0 for pq in order}
+
+    def _concept_key(hit: dict[str, Any], pq: str) -> str:
+        concepts = hit.get("contrary_concepts") or []
+        if concepts and str(concepts[0]).strip():
+            return str(concepts[0]).strip().lower()
+        return pq.lower()
+
+    # Session cap is per opposing concept, shared by that concept's cue probes.
+    concept_cap: dict[str, int] = {}
+    for pq in order:
+        for h in by_probe[pq]:
+            raw_cap = h.get("contrary_path_cap")
+            if raw_cap is None:
+                continue
+            try:
+                concept_cap[_concept_key(h, pq)] = max(1, min(8, int(raw_cap)))
+            except (TypeError, ValueError):
+                continue
+            break
+    concept_counts: dict[str, int] = {}
+    picked: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    # Round-robin: with lexical Motif lock + Ask-antithesis sort, the Club
+    # couplet is usually #1 in its pole bucket (envy before massy substance).
+    while len(picked) < limit:
+        progressed = False
+        for pq in order:
+            if counts[pq] >= per_cap:
+                continue
+            bucket = by_probe.get(pq) or []
+            while bucket:
+                h = bucket.pop(0)
+                concept = _concept_key(h, pq)
+                if concept in concept_cap and concept_counts.get(concept, 0) >= concept_cap[concept]:
+                    continue
+                key = _hit_key(h)
+                if key in seen:
+                    continue
+                seen.add(key)
+                picked.append(h)
+                counts[pq] += 1
+                concept_counts[concept] = concept_counts.get(concept, 0) + 1
+                progressed = True
+                break
+            if len(picked) >= limit:
+                break
+        if not progressed:
+            break
+    return picked
+
+
 def _goodness(sim: float, relation: str) -> float:
     if relation == "opposite":
         return -sim
@@ -1899,12 +4731,589 @@ def _goodness(sim: float, relation: str) -> float:
         return -abs(sim)
     return sim
 
+def _contrary_combination_hits(hit: dict[str, Any]) -> int:
+    """How many tagged poles actually appear as evidence in the line.
+
+    A characteristic inversion is a combination of reversed traits, not
+    one incidental word. Mutates nothing on ``hit``.
+    """
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ]
+    if len(concepts) < 2:
+        return 0
+    n = 0
+    for concept in concepts:
+        probe = dict(hit)
+        probe["contrary_concepts"] = [concept]
+        probe.pop("contrary_tier", None)
+        probe.pop("contrary_evidence", None)
+        verdict = _evaluate_contrary_hit(probe)
+        if verdict["tier"] in {"strong", "plausible"} and verdict.get("evidence"):
+            n += 1
+    return n
+
+
+def _pole_bound_to_other_object(hit: dict[str, Any]) -> bool:
+    """True when the pole word is applied to some other object, not set against the Ask.
+
+    "Conformity to the order of providence" contains an antonym of contrast
+    and uses it for providence. That is not a contrary of contrast.
+    """
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    words = [w for c in concepts for w in _evidence_tokens(c)]
+    if len(words) != 1:
+        return False
+    pole = words[0]
+    ask_stems = {
+        _stem_bucket(t) for t in _evidence_tokens(str(hit.get("contrary_target") or ""))
+    }
+    body = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    match = re.search(
+        rf"\b{re.escape(pole)}\b\s+(?:to|unto|of|with|towards|toward)\b(.+)",
+        body,
+        flags=re.I,
+    )
+    if not match:
+        return False
+    rest_stems = {_stem_bucket(t) for t in _evidence_tokens(match.group(1))}
+    return not (rest_stems & ask_stems)
+
+
+def _keep_needs_two_evidence(hit: dict[str, Any]) -> bool:
+    """True when one quoted pole word is not enough to hold the line.
+
+    One word holds only for a verified direct sense-antonym
+    (``contrary_one_word_ok``): clay, build, paper. A noun stamp, a missing
+    kind, or a side trait (idle, bustle, open) does not. A present participle
+    tagged as a verb (standing) still needs two words.
+    """
+    if not hit.get("contrary_one_word_ok"):
+        return True
+    if hit.get("contrary_pole_kind") != "direct":
+        return True
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    for concept in concepts:
+        tokens = _evidence_tokens(concept)
+        if len(tokens) == 1:
+            w = tokens[0]
+            if w.endswith("ing") and len(w) >= 6:
+                return True
+    return False
+
+
+def _hit_names_pole_compound(hit: dict[str, Any]) -> bool:
+    """True when a two-word pole is written as a hyphen compound on the line."""
+    body = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    return any(
+        scriblerus_search.phrase_named_by_hyphen_compound(c, body) for c in concepts if c
+    )
+
+
+def _contrary_phrase_fragment(hit: dict[str, Any]) -> bool:
+    """True when the line uses one word of a multi-word pole and not the rest."""
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    text_stems = {
+        _stem_bucket(t)
+        for t in _evidence_tokens(
+            str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+        )
+    }
+    for concept in concepts:
+        heads = [_stem_bucket(w) for w in _evidence_tokens(concept)]
+        if len(heads) < 2:
+            continue
+        present = [h for h in heads if h in text_stems]
+        if present and len(present) < len(heads):
+            body = str(
+                hit.get("full_text") or hit.get("text") or hit.get("match_text") or ""
+            )
+            if scriblerus_search.phrase_named_by_hyphen_compound(concept, body):
+                continue
+            return True
+    return False
+
+
+def _keep_is_only_ask_cousins(hit: dict[str, Any]) -> bool:
+    """True when the line's only pole words are same-kind neighbors of the Ask."""
+    cousin = set(hit.get("contrary_ask_cousin_stems") or [])
+    if not cousin:
+        return False
+    target = str(hit.get("contrary_target") or "")
+    concepts = [
+        str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
+    ] or [str(hit.get("contrary_concept") or hit.get("probe_query") or "").strip()]
+    if any(_pole_repeats_ask(target, c) for c in concepts):
+        return False
+    text_stems = {
+        _stem_bucket(t)
+        for t in _evidence_tokens(
+            str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+        )
+    }
+    if not (text_stems & cousin):
+        return False
+    cue_map = hit.get("contrary_cue_map") or {}
+    for concept in concepts:
+        heads = {_stem_bucket(w) for w in _evidence_tokens(concept)} - cousin
+        cues = cue_map.get(concept.lower())
+        if cues is None and concept == concepts[0]:
+            cues = hit.get("contrary_cues") or []
+        cue_stems = {_stem_bucket(c) for c in (cues or [])} - cousin
+        if (heads | cue_stems) & text_stems:
+            return False
+    return True
+
+
+def _measure_ask_cousin_stems(ask: str, words: list[str]) -> set[str]:
+    """Content stems MiniLM places with the Ask (same kind, not an opposite)."""
+    key = _interest_label(ask).strip().lower()
+    if not key:
+        return set()
+    known = _ask_cousin_checked.setdefault(key, set())
+    stems = _ask_cousin_stem_cache.setdefault(key, set())
+    uniq: list[str] = []
+    for raw in words:
+        for tok in _evidence_tokens(str(raw)):
+            if tok in known:
+                continue
+            known.add(tok)
+            uniq.append(tok)
+    if uniq:
+        try:
+            import torch
+
+            import ml
+
+            vecs = ml.embed([key] + uniq)
+            q = vecs[0]
+            for i, tok in enumerate(uniq):
+                sim = float(
+                    torch.nn.functional.cosine_similarity(
+                        q.unsqueeze(0), vecs[i + 1].unsqueeze(0)
+                    ).item()
+                )
+                if sim >= float(_CONTRARY_COUSIN_MIN_SIM):
+                    stems.add(_stem_bucket(tok))
+        except Exception:
+            pass
+    return set(stems)
+
+
+_ask_cousin_stem_cache: dict[str, set[str]] = {}
+_ask_cousin_checked: dict[str, set[str]] = {}
+
+
+def _contrary_vetted_stems(ask: str, state: "ResearchState | None") -> set[str]:
+    """Stems of vetted antithesis poles (and their cues). Not ask-cousins."""
+    stems: set[str] = set()
+    key = _interest_label(ask).strip().lower()
+    records = list((state or {}).get("_contrary_concepts") or [])
+    if not records and key:
+        records = list((_contrary_concept_meta.get(key) or {}).values())
+    for rec in records:
+        for raw in [rec.get("concept"), *(rec.get("cues") or [])]:
+            for tok in _evidence_tokens(str(raw or "")):
+                stems.add(_stem_bucket(tok))
+    return stems
+
+
+def _retarget_contrary_keeps(
+    state: "ResearchState",
+    hits: list[dict[str, Any]],
+    ask: str,
+) -> None:
+    """A keep retrieved via a cousin can still hold on a vetted pole it names."""
+    records = [
+        r
+        for r in (state.get("_contrary_concepts") or [])
+        if str(r.get("concept") or "").strip()
+    ]
+    allow = _contrary_vetted_stems(ask, state)
+    for hit in hits:
+        if not hit.get("contrary_read"):
+            continue
+        stems = set(hit.get("contrary_ask_cousin_stems") or [])
+        if stems & allow:
+            hit["contrary_ask_cousin_stems"] = stems - allow
+        for rec in records:
+            concept = str(rec.get("concept") or "").strip()
+            if not concept:
+                continue
+            probe = dict(hit)
+            probe["contrary_concepts"] = [concept]
+            probe["contrary_cue_map"] = {
+                concept.lower(): list(rec.get("cues") or [])
+            }
+            probe.pop("contrary_tier", None)
+            probe.pop("contrary_evidence", None)
+            verdict = _evaluate_contrary_hit(probe)
+            if verdict["tier"] not in {"strong", "plausible"} or not verdict.get(
+                "evidence"
+            ):
+                continue
+            _tag_contrary_concept(
+                hit,
+                concept,
+                record=rec,
+                probe_sim=float(hit.get("probe_similarity") or 0),
+                ask=ask,
+            )
+            hit["contrary_via"] = "antithesis_probe"
+
+
+def _tag_contrary_concept(
+    hit: dict[str, Any],
+    concept: str,
+    *,
+    record: dict[str, Any],
+    probe_sim: float,
+    ask: str,
+) -> None:
+    """Record that ``concept`` retrieved ``hit`` (a passage may serve several)."""
+    concepts = hit.setdefault("contrary_concepts", [])
+    if concept not in concepts:
+        concepts.append(concept)
+    hit.setdefault("contrary_cue_map", {})[concept.lower()] = list(record.get("cues") or [])
+    hit.setdefault("contrary_target", ask)
+    cousins = _ask_cousin_stem_cache.get(_interest_label(ask).strip().lower())
+    if cousins:
+        hit["contrary_ask_cousin_stems"] = set(cousins)
+    best = hit.get("probe_similarity")
+    if hit.get("contrary_via") != "antithesis_probe" or best is None or probe_sim > float(best):
+        hit["contrary_via"] = "antithesis_probe"
+        hit["probe_query"] = concept
+        hit["widen_probe"] = concept
+        hit["probe_similarity"] = probe_sim
+        hit["contrary_relation"] = str(record.get("relation") or "unspecified")
+        hit["contrary_pole_kind"] = (
+            "direct" if record.get("via") == "direct" else "characteristic"
+        )
+        hit["contrary_one_word_ok"] = bool(record.get("one_word_ok"))
+        hit["contrary_pole_pos"] = str(record.get("pos") or "")
+        hit["contrary_sense"] = str(record.get("sense") or "")
+        hit["contrary_rationale"] = str(record.get("rationale") or "")
+        hit["contrary_origin"] = str(record.get("origin") or "")
+
+
+def _trim_contrary_heap(
+    staged: list[tuple],
+    cap: int,
+) -> list[tuple]:
+    """Keep the strongest probe rows across every contrary path.
+
+    The first field is the probe similarity. Order of the survivors stays
+    the order they were found, so a later concept can still merge onto an
+    earlier passage.
+    """
+    if cap <= 0 or len(staged) <= cap:
+        return list(staged)
+
+    def _rank(pair: tuple[int, tuple]) -> tuple:
+        index, row = pair
+        item = row[1] if len(row) > 1 and isinstance(row[1], dict) else {}
+        poem = 1 if str(item.get("table") or "") == "poem_nodes" else 0
+        # Verse keeps its seat when prose ties it on the probe score.
+        return (poem, row[0], -index)
+
+    ranked = sorted(
+        enumerate(staged),
+        key=_rank,
+        reverse=True,
+    )
+    keep = {index for index, _row in ranked[:cap]}
+    return [row for index, row in enumerate(staged) if index in keep]
+
+
+def _retrieve_contrary_concept_hits(
+    db,
+    state: ResearchState,
+    poles: list[str],
+    *,
+    ask: str,
+    raw_limit: int,
+    known_keys: set[tuple[Any, Any]],
+    known_texts: set[str],
+    existing: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """MiniLM + lexical retrieve per opposing concept.
+
+    Searches the concept word only. Cue words stay on the record so a line
+    can be scored for evidence; they are not issued as queries. Returns new
+    items only,
+    one per passage. A passage retrieved by several concepts — or already
+    present from the Ask retrieve — keeps every retrieving concept on
+    ``contrary_concepts`` instead of duplicating. ``similarity`` holds the
+    best probe cosine until the caller re-anchors to the Ask.
+    """
+    records = {
+        str(r.get("concept") or "").lower(): r
+        for r in (state.get("_contrary_concepts") or [])
+    }
+    # Neighbor poles (moth) can appear in a line without being the opposition.
+    # Vetted pole words must not be measured as ask-cousins: MiniLM puts
+    # war near peace, but those words ARE the hold.
+    cousin_words = list(state.get("_contrary_neighbor_poles") or [])
+    for rec in records.values():
+        cousin_words.extend(list(rec.get("cues") or []))
+    _measure_ask_cousin_stems(ask, cousin_words)
+    by_fp: dict[str, dict[str, Any]] = {}
+    for c in existing:
+        fp = _text_fingerprint(c)
+        if fp:
+            by_fp.setdefault(fp, c)
+    by_key: dict[tuple[Any, Any], dict[str, Any]] = {}
+    staged: list[tuple[float, dict[str, Any], str, dict[str, Any]]] = []
+    for concept in poles:
+        record = records.get(concept.lower()) or _contrary_concept_record(ask, concept)
+        # Search the contrary word itself. Cue words are evidence on a line
+        # already found — not a second query. A cue such as a habit of the
+        # pole ("breastfeeding" for mammal) is a tangent, not a contrary.
+        probes = _contrary_queries_for_pole(ask, concept, record)
+        for probe in probes:
+            label = (
+                f"Contrary · probing opposing concept “{concept}”…"
+                if probe == concept
+                else f"Contrary · “{probe}” for the sense of “{concept}”…"
+            )
+            state["preview"] = label
+            _emit_custom_progress(state, step="contrary-antithesis", partial=False)
+            for hit in scriblerus_search.search_literature(
+                db,
+                query=probe,
+                sources=state.get("sources") or None,
+                works=state.get("works") or None,
+                # The shared heap is the candidate pool. Ask-distance is applied
+                # later; it does not decide which concept lines survive the scan.
+                limit=min(raw_limit, 40),
+                retain=_CONTRARY_HEAP,
+                enrich_results=False,
+                relation="similar",
+                min_similarity=NEIGHBOR_PROBE_MIN,
+                # Neighbors stay in the scan so a later concept can compete for
+                # a heap slot. A line still has to write the pole to be returned.
+                name_lock=False,
+                lexical_strict=False,
+                inject_lexical=True,
+            ):
+                item = _sense_item(hit, channel="sense", role="probe")
+                body = str(
+                    item.get("full_text") or item.get("text") or item.get("match_text") or ""
+                )
+                # Vector neighbors of "similarity" are not that pole unless
+                # the line writes it. "resembles" is the resemble pole.
+                if not _line_names_concept(concept, body) and not _line_names_concept(
+                    probe, body
+                ):
+                    continue
+                if _is_known_hit(item, known_keys, known_texts):
+                    continue
+                probe_sim = float(item.get("similarity") or 0)
+                staged.append((probe_sim, item, concept, record))
+    new_items: list[dict[str, Any]] = []
+    for probe_sim, item, concept, record in _trim_contrary_heap(staged, _CONTRARY_HEAP):
+        fp = _text_fingerprint(item)
+        prior = (by_fp.get(fp) if fp else None) or by_key.get(_hit_key(item))
+        cap = _contrary_path_cap(state, concept, str(record.get("sense") or ""))
+        if prior is not None:
+            _tag_contrary_concept(
+                prior, concept, record=record, probe_sim=probe_sim, ask=ask
+            )
+            if cap is not None:
+                prior["contrary_path_cap"] = cap
+            continue
+        _tag_contrary_concept(
+            item, concept, record=record, probe_sim=probe_sim, ask=ask
+        )
+        if cap is not None:
+            item["contrary_path_cap"] = cap
+        if fp:
+            by_fp[fp] = item
+        by_key[_hit_key(item)] = item
+        new_items.append(item)
+    if db is not None and new_items:
+        enriched = scriblerus_search.enrich_results_with_sentence_context(
+            db, new_items, query=ask
+        )
+        for item, done in zip(new_items, enriched):
+            item["text"] = done.get("text") or item.get("text")
+            item["full_text"] = done.get("full_text") or item.get("full_text")
+            item["match_text"] = done.get("match_text") or item.get("match_text")
+            if done.get("display_unit"):
+                item["display_unit"] = done["display_unit"]
+            if done.get("work_title"):
+                item["work_title"] = done["work_title"]
+    return new_items
+
+
+_CONTRARY_READ_PROMPT = (
+    "You read a few archive lines for one Contrary search. "
+    "Each line is tagged with the opposing word that retrieved it. "
+    "A line passes only when that opposing word is in the line and used as the other value, "
+    "or the line already shows that opposition in two of its cue words, "
+    "or the line combines two reversed characteristics of the target. "
+    "A single incidental word that does not reverse the target does not pass. "
+    "A line with none of the opposing word does not pass. "
+    "A line that restates the target does not pass. "
+    "A contrast between two kinds of the target does not pass. "
+    "A word that only shares a stem with that opposing word, and means something else, does not pass. "
+    "The pole word in another sense does not pass. "
+    "The pole word applied to some other object does not pass "
+    "(conformity to providence is not the opposite of the target). "
+    "A contrast the line already makes on some other pair does not pass. "
+    "Keep every line that passes. One line is not the quota. "
+    "JSON only: {\"keep\":[the line numbers that pass]}."
+)
+_CONTRARY_READ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"keep": {"type": "array", "items": {"type": "integer"}}},
+    "required": ["keep"],
+}
+
+
+def _contrary_lines_for_reading(
+    candidates: list[dict[str, Any]], *, limit: int = 16
+) -> list[dict[str, Any]]:
+    """Pole-word lines first, round-robin across poles.
+
+    One pole's lexical flood (every "clay") must not fill the window and
+    leave the next pole unread.
+    """
+    pole_lines: list[dict[str, Any]] = []
+    other_lines: list[dict[str, Any]] = []
+    from text_clean import is_editor_prose_in_verse
+
+    for hit in candidates:
+        if hit.get("contrary_via") != "antithesis_probe":
+            continue
+        body = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+        if is_editor_prose_in_verse(body):
+            continue
+        verdict = _evaluate_contrary_hit(hit)
+        if verdict["tier"] == "strong" and verdict.get("evidence"):
+            pole_lines.append(hit)
+        else:
+            other_lines.append(hit)
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for hit in pole_lines:
+        key = _concept_of_hit(hit) or "_"
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(hit)
+    for key in order:
+        buckets[key].sort(key=_contrary_reading_sort, reverse=True)
+    mixed: list[dict[str, Any]] = []
+    while any(buckets[k] for k in order):
+        for key in order:
+            if buckets[key]:
+                mixed.append(buckets[key].pop(0))
+    pool: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for hit in mixed + other_lines:
+        text = " ".join(
+            str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "").split()
+        )
+        if not text:
+            continue
+        key = text.lower()[:180]
+        if key in seen:
+            continue
+        seen.add(key)
+        pool.append(hit)
+        if len(pool) >= limit:
+            break
+    return pool
+
+
+def _read_contrary_lines(
+    db,
+    state: ResearchState,
+    ask: str,
+    candidates: list[dict[str, Any]],
+) -> None:
+    """Read each pole's lines. A keep is the retain bar."""
+    if _ollama_preflight() != "ok":
+        return
+    senses = []
+    anchor = ""
+    for rec in state.get("_contrary_concepts") or []:
+        concept = str(rec.get("concept") or "").strip()
+        sense = str(rec.get("sense") or "").strip()
+        if sense and sense not in senses:
+            senses.append(sense)
+        if concept and _pole_repeats_ask(ask, concept):
+            anchor = concept
+    pool = _contrary_lines_for_reading(candidates, limit=16)
+    if not pool:
+        return
+    trait = "; ".join(senses)[:100] or "the target's primary characteristic"
+    present = {_hit_key(h) for h in candidates}
+    # Two windows. The second is the poles that did not fit in the first.
+    for start in (0, 8):
+        shown = pool[start : start + 8]
+        if not shown:
+            break
+        numbered = "\n".join(
+            f"{i}. via {_concept_of_hit(h) or 'pole'}: "
+            + " ".join(
+                str(h.get("full_text") or h.get("text") or h.get("match_text") or "").split()
+            )[:100]
+            for i, h in enumerate(shown)
+        )
+        raw = _chat(
+            _CONTRARY_READ_PROMPT,
+            f"Target: {ask}\nCharacteristic: {trait}\nLines:\n{numbered}",
+            json_mode=True,
+            json_schema=_CONTRARY_READ_SCHEMA,
+            timeout=_OLLAMA_CONCEPT_TIMEOUT,
+            temperature=0.0,
+            num_predict=80,
+            num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+        )
+        data = _parse_json(raw)
+        keep = data.get("keep") if isinstance(data, dict) else None
+        if not isinstance(keep, list):
+            continue
+        for i in keep:
+            if not isinstance(i, int) or not 0 <= i < len(shown):
+                continue
+            hit = shown[i]
+            hit["contrary_read"] = True
+            body = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+            cousins = _measure_ask_cousin_stems(ask, _evidence_tokens(body))
+            cousins -= _contrary_vetted_stems(ask, state)
+            if cousins:
+                prev = set(hit.get("contrary_ask_cousin_stems") or [])
+                hit["contrary_ask_cousin_stems"] = prev | cousins
+            hit["contrary_via"] = hit.get("contrary_via") or "antithesis_probe"
+            if anchor and not hit.get("contrary_concept"):
+                hit["contrary_concept"] = anchor
+                hit["contrary_concepts"] = hit.get("contrary_concepts") or [anchor]
+            if _hit_key(hit) not in present:
+                candidates.append(hit)
+                present.add(_hit_key(hit))
+    _retarget_contrary_keeps(state, candidates, ask)
+
+
 def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[str, Any]]:
     if not (query or "").strip():
         state["_sense_pool"] = []
         return []
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
+    if floor is not None:
+        floor = min(float(floor), claim_sim())
     hold_floor = floor
     # Weaker collect floor pads Not Followed; hold_floor still gates approval.
     collect_floor = (
@@ -1961,6 +5370,23 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         on_progress=on_progress,
     ):
         item = _sense_item(hit, channel="sense", role="node")
+        # Contrary: corpus distance is not a path. A line with no opposing
+        # concept does not go to Not Followed. Only a geometric bar-clear
+        # (Ask-cosine ≤ ceiling) stays eligible as an unvalidated hold.
+        if relation in {"opposite", "contrary"}:
+            if _is_known_hit(item, known_keys, known_texts):
+                continue
+            if float(item.get("similarity") or 0) > contrary_ceiling():
+                continue
+            if not _keep_sense(item, min_sim=0.0):
+                continue
+            fp = _text_fingerprint(item)
+            if fp and fp in seen_this:
+                continue
+            if fp:
+                seen_this.add(fp)
+            candidates.append(item)
+            continue
         neighbors.append(item)
         if _is_known_hit(item, known_keys, known_texts):
             continue
@@ -2039,7 +5465,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         and ask_motif
         and not any(
             bool(h.get("exact_match"))
-            or float(h.get("similarity") or 0) >= RESEARCH_MIN_SIM
+            or float(h.get("similarity") or 0) >= claim_sim()
             for h in candidates
         )
     ):
@@ -2080,7 +5506,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 if (
                     item.get("exact_match")
                     or ask_sim >= (hold_floor if hold_floor is not None else 0.0)
-                    or probe_sim >= RESEARCH_MIN_SIM
+                    or probe_sim >= claim_sim()
                 ):
                     fp = _text_fingerprint(item)
                     if fp and fp in seen_this and item not in candidates:
@@ -2090,58 +5516,62 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                     if item not in candidates:
                         candidates.append(item)
 
-    # Contrary: MiniLM almost never yields Ask-cosine ≤ −0.10 on abstracts.
-    # Fan period antitheses (dulness / folly for “intelligence”) as Similar
-    # probes, then re-anchor to Ask — without promoting near-zero noise.
+    # One Contrary search. Every opposing path is measured against this Ask.
+    # Poles are not the next Similar query.
     ask_contrary = str(state.get("research_interest") or query).strip()
     if (
         relation in {"opposite", "contrary"}
         and int(state.get("loop_count") or 0) == 0
         and scriblerus_search.query_is_lexical_anchor(ask_contrary or query)
     ):
-        ant_q = _motif_antonym_queries(ask_contrary or query)
-        if ant_q:
-            _note_widen_meta(state, ant_q, "antithesis_motif")
-            seed_q = list(dict.fromkeys(list(seed_q) + ant_q))
-            need_ant = not any(_hit_contrary_claim_worthy(c) for c in candidates)
-            if need_ant:
-                ant_seen: set[str] = set(seen_this)
-                for aq in ant_q[:5]:
-                    state["preview"] = f"Contrary · probing antithesis “{aq}”…"
-                    _emit_custom_progress(state, step="contrary-antithesis", partial=False)
-                    for hit in scriblerus_search.search_literature(
-                        db,
-                        query=aq,
-                        sources=state.get("sources") or None,
-                        works=state.get("works") or None,
-                        limit=min(raw_limit, 24),
-                        relation="similar",
-                        min_similarity=NEIGHBOR_PROBE_MIN,
-                        name_lock=False,
-                        lexical_strict=False,
-                    ):
-                        item = _sense_item(hit, channel="sense", role="probe")
-                        if _is_known_hit(item, known_keys, known_texts):
-                            continue
-                        fp = _text_fingerprint(item)
-                        if fp and fp in ant_seen:
-                            continue
-                        if fp:
-                            ant_seen.add(fp)
-                        # Probe cosine lives on similarity until Ask re-anchor.
-                        item["probe_similarity"] = float(item.get("similarity") or 0)
-                        item["probe_query"] = aq
-                        item["widen_probe"] = aq
-                        item["contrary_via"] = "antithesis_probe"
-                        neighbors.append(item)
-                # Re-score antithesis rows against the Ask (desk Sense stays Ask-cosine).
-                ant_batch = [
-                    h
-                    for h in neighbors
-                    if h.get("contrary_via") == "antithesis_probe"
-                ]
+        resuming = bool(state.get("_contrary_retries_open"))
+        if not resuming:
+            state["_contrary_exhausted"] = []
+        # Ground invent on MiniLM Similar first. Contrary rank is the wrong
+        # list: it surfaces distant lines, not how writers use the word.
+        if not _motif_antonym_queries(ask_contrary or query):
+            state["preview"] = (
+                f"Contrary · opposing concepts for “{ask_contrary or query}”…"
+            )
+            _emit_custom_progress(state, step="contrary-uses", partial=False)
+            # A short Similar sample may be mentioned to the model. It does not
+            # choose the poles, and its neighbor words are not a follow path.
+            state["_contrary_uses"] = _collect_contrary_uses(
+                db, state, ask_contrary or query
+            )
+            state["_contrary_neighbors"] = []
+        def _search_current_poles() -> list[str]:
+            ant_q = _contrary_pole_queries(ask_contrary or query, state=state)
+            neighbor_poles = [
+                p
+                for p in (state.get("_contrary_neighbor_poles") or [])
+                if str(p).strip()
+                and str(p).lower() not in {a.lower() for a in ant_q}
+            ]
+            in_sense = {
+                p.lower()
+                for p in _poles_in_ask_sense(
+                    ask_contrary or query, list(ant_q) + neighbor_poles
+                )
+            }
+            ant_q = [p for p in ant_q if p.lower() in in_sense]
+            neighbor_poles = [p for p in neighbor_poles if p.lower() in in_sense]
+            search_poles = _contrary_search_poles(ant_q, neighbor_poles)
+            if search_poles:
+                _note_widen_meta(state, search_poles, "antithesis_motif")
+                ant_batch = _retrieve_contrary_concept_hits(
+                    db,
+                    state,
+                    search_poles,
+                    ask=ask_contrary or query,
+                    raw_limit=raw_limit,
+                    known_keys=known_keys,
+                    known_texts=known_texts,
+                    existing=candidates,
+                )
+                neighbors.extend(ant_batch)
+                # Re-score every path against this Ask.
                 if ant_batch and ask_contrary:
-                    # Group by probe so probe_query stamp stays accurate.
                     by_probe: dict[str, list[dict[str, Any]]] = {}
                     for h in ant_batch:
                         pq = str(h.get("probe_query") or "")
@@ -2151,7 +5581,6 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                     for h in ant_batch:
                         fp = _text_fingerprint(h)
                         if fp and fp in seen_this and h not in candidates:
-                            # Already had a non-probe copy — keep probe stamp on the neighbor.
                             continue
                         if fp and fp not in seen_this:
                             seen_this.add(fp)
@@ -2159,12 +5588,109 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                             h.get("probe_similarity") or 0
                         ) >= NEIGHBOR_PROBE_MIN:
                             candidates.append(h)
+            return list(ant_q)
+
+        poles_used = _search_current_poles()
+        _read_contrary_lines(db, state, ask_contrary or query, candidates)
+        if not poles_used:
+            poles_used = [
+                str(c.get("concept") or "").strip()
+                for c in (state.get("_contrary_concepts") or [])
+                if str(c.get("concept") or "").strip()
+            ]
+        # The desk stays open while another antonym round can still come
+        # out of this search. A low Ask cosine does not close it.
+        reinvents = int(state.get("_contrary_reinvents") or 0)
+        ask_for_retry = ask_contrary or query
+        state["_contrary_retries_open"] = _contrary_retries_open(
+            state, candidates, ask=ask_for_retry, reinvents=reinvents
+        )
+        while state.get("_contrary_retries_open"):
+            bag = [
+                str(p).strip()
+                for p in (state.get("_contrary_exhausted") or [])
+                if str(p).strip()
+            ]
+            seen_ex = {p.lower() for p in bag}
+            for pole in poles_used:
+                if pole.lower() not in seen_ex:
+                    bag.append(pole)
+                    seen_ex.add(pole.lower())
+            state["_contrary_exhausted"] = bag
+            state["_contrary_retries_open"] = True
+            state["_contrary_reinvents"] = reinvents + 1
+            plain_key = (
+                _interest_label(ask_contrary or query).strip().lower()
+                + _ignore_cache_key(state)
+            )
+            _contrary_pole_cache.pop(plain_key, None)
+            state["preview"] = (
+                f"Contrary · no hold for “{ask_contrary or query}” "
+                f"— reinventing poles…"
+            )
+            _emit_custom_progress(state, step="contrary-reinvent", partial=False)
+            state["_contrary_neighbor_poles"] = []
+            # Retry prompt: exhausted names are forbidden. A repeat still
+            # spends one of the six tries. It does not end the budget.
+            state["_contrary_force_retry"] = True
+            try:
+                poles_used = _search_current_poles()
+            finally:
+                state["_contrary_force_retry"] = False
+            if not poles_used:
+                poles_used = [
+                    str(c.get("concept") or "").strip()
+                    for c in (state.get("_contrary_concepts") or [])
+                    if str(c.get("concept") or "").strip()
+                    and str(c.get("concept") or "").strip().lower() not in seen_ex
+                ]
+            fresh = [
+                p for p in poles_used if p.strip().lower() not in seen_ex
+            ]
+            if fresh:
+                _read_contrary_lines(db, state, ask_contrary or query, candidates)
+            reinvents += 1
+            state["_contrary_reinvents"] = reinvents
+            state["_contrary_retries_open"] = _contrary_another_round(
+                state,
+                candidates,
+                ask=ask_for_retry,
+                reinvents=reinvents,
+                fresh_poles=fresh,
+            )
+        state["_contrary_retries_open"] = False
+        if int(state.get("_contrary_reinvents") or 0) > 0 and not _has_sense_claim(
+            candidates, relation="opposite"
+        ):
+            bag = [
+                str(p).strip()
+                for p in (state.get("_contrary_exhausted") or [])
+                if str(p).strip()
+            ]
+            seen_ex = {p.lower() for p in bag}
+            for pole in poles_used:
+                if pole and pole.lower() not in seen_ex:
+                    bag.append(pole)
+                    seen_ex.add(pole.lower())
+            if bag:
+                state["_contrary_exhausted"] = bag
+        if state.get("_contrary_exhausted") and not _has_sense_claim(
+            candidates, relation="opposite"
+        ):
+            plain_key = (
+                _interest_label(ask_contrary or query).strip().lower()
+                + _ignore_cache_key(state)
+            )
+            _contrary_pole_cache.pop(plain_key, None)
 
     ask_for_nearby = str(state.get("research_interest") or state.get("focus") or query).strip()
-    # Ask-level synonyms always. With a claim, mine stem-related cues from hits.
-    # Sterile Ask (no claim): still fan from range-floor neighbors, but only via
-    # semantic short motifs + blocklist — not raw 0.12 probes, not faith dumps.
-    if _has_sense_claim(candidates, ask=ask_for_nearby or query):
+    # Ask-level synonyms always (Similar). Contrary: keep Motif antonym seeds only —
+    # do not mine MiniLM cousins (moth/bird for butterfly) into widen bait.
+    if relation in {"opposite", "contrary"}:
+        # Paths were measured against this Ask. They are not widen bait.
+        nearby = []
+        mined = []
+    elif _has_sense_claim(candidates, ask=ask_for_nearby or query):
         mined = _queries_from_vector_hits(
             neighbors, ask_for_nearby or query, semantic=False
         )
@@ -2206,7 +5732,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 _exact_claim_hit(query, item) or _exact_sense_hit(query, item)
             )
             ask_ok = floor_ask is None or ask_sim >= floor_ask
-            probe_ok = probe_lex or probe_sim >= RESEARCH_MIN_SIM
+            probe_ok = probe_lex or probe_sim >= claim_sim()
             if not (ask_ok or probe_ok):
                 continue
             # Ask claim flags stay Ask-relative; probe lexical is separate.
@@ -2520,9 +6046,15 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
             and sim < floor
             and not h.get("exact_match")
             and not h.get("soft_fill")
+            and not _vocab_lane_hold(h)
         ):
             continue
-        if relation == "similar" and ask and _surface_phone_false_sense(ask, h):
+        if (
+            relation == "similar"
+            and ask
+            and not _vocab_lane_hold(h)
+            and _surface_phone_false_sense(ask, h)
+        ):
             echo_drop.append(dict(h))
             continue
         tagged = dict(h)
@@ -2569,78 +6101,12 @@ def _soft_fill_nearest_ask_hits(
     floor: float = SOFT_FILL_FLOOR,
     min_n: int = SOFT_FILL_MIN_N,
 ) -> int:
-    """When Matches are empty/thin: hold nearest Ask neighbors ≥ ``floor``.
+    """Similar Matches are not padded with neighbors under the claim bar.
 
-    Only rows at/above the soft-fill bar (default ~0.40). Weaker asides stay in
-    Not followed — do not pad with next-best junk below the bar.
+    A sterile Ask leaves those lines in Not Followed.
     """
-    if (state.get("relation") or "similar").lower() != "similar":
-        return 0
-    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
-    if len(approved) >= min_n:
-        return 0
-    need = max(want - len(approved), 0)
-    if need <= 0:
-        return 0
-    seen = {_hit_key(h) for h in approved}
-    pool: list[dict[str, Any]] = []
-    for h in (
-        list(state.get("_unfollowed") or [])
-        + list(state.get("_sense_pool") or [])
-        + list(state.get("_pass_hits") or [])
-    ):
-        key = _hit_key(h)
-        if key in seen:
-            continue
-        if h.get("legible") is False or h.get("valid") is False:
-            continue
-        if float(h.get("similarity") or 0) < floor:
-            continue
-        if not scriblerus_search.is_searchable_sense_text(
-            str(h.get("match_text") or h.get("text") or h.get("full_text") or "")
-        ):
-            continue
-        if ask and _surface_phone_false_sense(ask, h):
-            continue
-        pool.append(h)
-        seen.add(key)
-    if not pool:
-        return 0
-    pool.sort(key=lambda h: float(h.get("similarity") or 0), reverse=True)
-    pick = list(pool[:need])
-    if not pick:
-        return 0
-    fair = scriblerus_search.diversify_by_source(
-        pick, max(want, min_n), max_share=0.45, min_cap=1
-    )
-    if not fair:
-        fair = pick
-    stamped = []
-    for h in fair[:need]:
-        row = dict(h)
-        row["soft_fill"] = True
-        row["aside_reason"] = "soft_fill"
-        if row.get("legible") is None:
-            row["legible"] = True
-        if row.get("valid") is None:
-            row["valid"] = True
-        stamped.append(row)
-    fresh = _approve_hits(state, stamped)
-    held = {_hit_key(h) for h in (state.get("approved_hits") or [])}
-    state["_unfollowed"] = _trim_unfollowed(
-        [h for h in (state.get("_unfollowed") or []) if _hit_key(h) not in held],
-        relation="similar",
-    )
-    if fresh:
-        _note(
-            state,
-            "validator",
-            (
-                f"Soft-filled {len(fresh)} nearest Ask neighbor(s) "
-                f"≥ {floor:.2f} (Sense % still Ask-cosine — not a hard claim)."
-            ),
-        )
-    return len(fresh)
+    del state, ask, want, floor, min_n
+    return 0
 
 
 def _prune_below_floor_holds(state: ResearchState) -> int:
@@ -2648,19 +6114,17 @@ def _prune_below_floor_holds(state: ResearchState) -> int:
     Drop accumulated Matches that sit below the Ask floor into Not Followed.
 
     Widen / ask-rescoring can leave low ask-cosine rows stamped approved; they
-    drag mean_sim under the floor and look like Not Followed outliers on the desk.
-    Soft-fill nearest rows are kept until a real claim arrives.
+    drag mean_sim under the claim bar and look like Matches.
     """
     relation = (state.get("relation") or "similar").lower()
     if relation != "similar":
         return 0
-    floor = _sense_floor(state)
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
     approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
     keep: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
     for h in approved:
-        sim = float(h.get("similarity") or 0)
-        if h.get("exact_match") or h.get("soft_fill") or sim >= floor:
+        if _hit_hold_worthy(h, ask=ask):
             keep.append(h)
             continue
         tagged = dict(h)
@@ -2769,6 +6233,12 @@ def _rank_hits_by_sense(
             hits,
             key=lambda h: (
                 1 if _hit_contrary_claim_worthy(h) else 0,
+                _contrary_tier_rank(h),
+                *(
+                    _antithesis_line_quality(h)
+                    if h.get("contrary_via") == "antithesis_probe"
+                    else (0, 0, 0)
+                ),
                 float(h.get("probe_similarity") or 0)
                 if h.get("contrary_via") == "antithesis_probe"
                 else 0.0,
@@ -2852,12 +6322,10 @@ def _intent(state: ResearchState) -> ResearchState:
     _log_user(state)
     kind, interest = classify_intent(msg)
     state["intent_kind"] = kind
-    print("question kind: ", kind)
     if kind == "direct":
         raw = _chat(INTENT, msg, json_mode=True)
         data = _parse_json(raw)
         parsed_kind = str(data.get("kind") or "").strip().lower()
-        print("current state check: ", state)
         if parsed_kind == "research":
             kind = "research"
             interest = str(data.get("interest") or interest or msg).strip()
@@ -2872,13 +6340,11 @@ def _intent(state: ResearchState) -> ResearchState:
             _append(state, "framer", answer or DIRECT_FALLBACK)
             return state
     interest = _interest_label(interest or msg)
-    print("research interest: ", interest)
     incoming = (state.get("sense_query") or "").strip()
     # Prefer an explicit short sense_query from the client; else compress long pastes.
     raw_for_motif = incoming or interest or msg
-    motif, how = _compress_to_sense_motif(raw_for_motif)
+    motif, how = _compress_to_sense_motif(raw_for_motif, state=state)
     if how != "as-is" and motif:
-        print(f"sense motif compressed ({how}): {motif!r} ← {raw_for_motif[:80]!r}")
         _note(
             state,
             "framer",
@@ -3132,11 +6598,13 @@ def _unused_queries(state: ResearchState, candidates: list[str]) -> list[str]:
 def _next_sense_query(state: ResearchState) -> str:
     """Next Sense query by typed fan-out priority.
 
-    curated_motif → period_vocab → semantic_cousin / aside (from cache).
-    Never latch onto an unrelated keyword dump (skepticism → faith) from hit text.
-    Lexical / period neighbors may widen without stem overlap (semantic).
+    Similar: curated_motif → period_vocab → semantic_cousin / aside (from cache).
+    Contrary: optional Motif antonyms only — never MiniLM cousins (butterfly→moth
+    is same-category, not antithesis). No hand map ⇒ no auto-widen; pad / user
+    Similar-on-pole stays the path for unmapped Asks.
     """
     orig = (state.get("research_interest") or state.get("focus") or "").strip()
+    axis = (state.get("relation") or "similar").lower()
     orig_forms = {
         f.lower()
         for span in re.findall(r"[a-z]+(?:-[a-z]+)?", orig.lower())
@@ -3169,6 +6637,34 @@ def _next_sense_query(state: ResearchState) -> str:
                 pass
         return q
 
+    if axis in {"opposite", "contrary"}:
+        # Poles already on this search. Do not invent here. Reassess calls
+        # this on the way out, and a cache miss would start another Ollama
+        # round after the lines have already been measured.
+        named = [
+            str(c.get("concept") or "").strip()
+            for c in (state.get("_contrary_concepts") or [])
+            if str(c.get("concept") or "").strip()
+        ]
+        ants = _unused_queries(
+            state, [q for q in named if usable(q, semantic=True)]
+        )
+        if ants:
+            _note_widen_meta(state, ants, "antithesis_motif")
+            return pick(ants[0], "antithesis_motif")
+        from_ant = _unused_queries(
+            state,
+            [
+                q
+                for q in (state.get("_nearby_queries") or [])
+                if usable(q, semantic=True)
+                and _widen_meta_for(state, q).get("relation") == "antithesis_motif"
+            ],
+        )
+        if from_ant:
+            return pick(from_ant[0], "antithesis_motif")
+        return ""
+
     curated = _unused_queries(
         state,
         [q for q in _motif_synonym_queries(orig) if usable(q, semantic=True)],
@@ -3177,6 +6673,13 @@ def _next_sense_query(state: ResearchState) -> str:
         _note_widen_meta(state, curated, "curated_motif")
         return pick(curated[0], "curated_motif")
 
+    # Archive spelling of a modern word, before MiniLM cousins (limit, sequence).
+    # Those cousins are often the modern sense, and they are also in ECCO.
+    spellings = _unused_queries(state, _period_spelling_queries(orig))
+    if spellings:
+        _note_widen_meta(state, spellings, "period_spelling")
+        return pick(spellings[0], "period_spelling")
+
     period = _unused_queries(
         state,
         [q for q in _period_vocab_queries(orig) if usable(q, semantic=True)],
@@ -3184,6 +6687,32 @@ def _next_sense_query(state: ResearchState) -> str:
     if period:
         _note_widen_meta(state, period, "period_vocab")
         return pick(period[0], "period_vocab")
+
+    # Period spellings already chosen for this Ask outrank modern cousins.
+    period_spellings = _unused_queries(
+        state,
+        [
+            q
+            for q in (state.get("_nearby_queries") or [])
+            if usable(q, semantic=True)
+            and _widen_meta_for(state, q).get("relation") == "period_spelling"
+        ],
+    )
+    if period_spellings:
+        return pick(period_spellings[0], "period_spelling")
+
+    # Period words already chosen for this Ask outrank modern MiniLM cousins.
+    period_forks = _unused_queries(
+        state,
+        [
+            q
+            for q in (state.get("_nearby_queries") or [])
+            if usable(q, semantic=True)
+            and _widen_meta_for(state, q).get("relation") == "period_fork"
+        ],
+    )
+    if period_forks:
+        return pick(period_forks[0], "period_fork")
 
     cousins = _unused_queries(
         state,
@@ -3459,8 +6988,7 @@ def _reassess(state: ResearchState) -> ResearchState:
     target = int(state.get("target_n") or TARGET_HITS)
     ask_q = str(state.get("research_interest") or state.get("sense_query") or "")
     probe_q = str(state.get("sense_query") or "").strip()
-    # Hold floor ≠ claim bar. Matches keep Motif neighbors ≥ SOFT_FILL_FLOOR;
-    # RESEARCH_MIN_SIM is on-target / dig only. Contrary still needs the ceiling.
+    # Similar Matches are the claim bar. Contrary still needs the ceiling.
     # Widen probes: if the Ask is sterile but the probe itself claimed archive
     # lines, keep those — do not re-score-wipe the offshoot.
     if relation == "similar":
@@ -3479,21 +7007,49 @@ def _reassess(state: ResearchState) -> ResearchState:
     if this_pass and relation in {"opposite", "contrary"}:
         strong = [h for h in this_pass if _hit_contrary_claim_worthy(h)]
         if strong:
-            _approve_hits(state, strong)
-            held_keys = {_hit_key(h) for h in strong}
-            rest = [h for h in this_pass if _hit_key(h) not in held_keys]
+            # Prefer Motif poles by probe strength; cap so one pole cannot flood.
+            poles = [
+                h for h in strong
+                if _evaluate_contrary_hit(h)["tier"] in _CONTRARY_VALIDATED_TIERS
+            ]
+            poles = poles + [
+                h
+                for h in _each_pole_best_contrary(this_pass, poles)
+                if _hit_contrary_claim_worthy(h)
+            ]
+            pole_keys = {_hit_key(h) for h in poles}
+            geometric = [h for h in strong if _hit_key(h) not in pole_keys]
+            poles = _pick_antithesis_holds(poles, max(len(poles), 1))
+            hold = poles + geometric
+            _approve_hits(state, hold)
+            held_keys = {_hit_key(h) for h in hold}
+            rest = [
+                h
+                for h in this_pass
+                if _hit_key(h) not in held_keys
+                and not _clears_contrary_cosine_bar(h)
+            ]
             if rest:
                 _park_as_unfollowed(state, rest, reason="below_claim")
             _note(
                 state,
                 "validator",
                 (
-                    f"Contrary claim: held {len(strong)} line(s) with Ask-cosine "
-                    f"≤ {RESEARCH_MAX_SIM_OPPOSITE:.2f}."
+                    f"Contrary claim: held {len(hold)} line(s) "
+                    f"({len(poles)} with opposing-concept evidence · "
+                    f"{len(geometric)} Ask-cosine only ≤ "
+                    f"{contrary_ceiling():.2f}, not concept-validated)."
                 ),
             )
         else:
-            parked = _park_as_unfollowed(state, this_pass, reason="below_claim")
+            bar = [h for h in this_pass if _clears_contrary_cosine_bar(h)]
+            if bar:
+                _approve_hits(state, bar)
+            parked = _park_as_unfollowed(
+                state,
+                [h for h in this_pass if not _clears_contrary_cosine_bar(h)],
+                reason="below_claim",
+            )
             if parked:
                 best = min(float(h.get("similarity") or 0) for h in this_pass)
                 _note(
@@ -3501,15 +7057,29 @@ def _reassess(state: ResearchState) -> ResearchState:
                     "validator",
                     (
                         f"Parked {parked} weak contrary neighbor(s) in Not followed "
-                        f"(best {best:.2f} > {RESEARCH_MAX_SIM_OPPOSITE:.2f}; "
+                        f"(best {best:.2f} > {contrary_ceiling():.2f}; "
                         f"near-zero is not an opposite idea)."
                     ),
                 )
     elif this_pass and (claim_pass or relation == "orthogonal"):
         _approve_hits(state, this_pass)
     elif this_pass and relation == "similar":
+        prior_range = any(
+            float(h.get("similarity") or 0) >= RESEARCH_RANGE_MIN
+            for h in (state.get("approved_hits") or [])
+        )
+        # The pick relation is already the *next* query. The pass we just
+        # searched is stamped on the widen meta.
+        meta_rel = str(_widen_meta_for(state, probe_q).get("relation") or "")
+        period_word = meta_rel in {"period_spelling", "period_fork"}
         probe_hits = (
-            _prepare_probe_claim_hits(this_pass, probe_q, ask=ask_q)
+            _prepare_probe_claim_hits(
+                this_pass,
+                probe_q,
+                ask=ask_q,
+                exact_ask_floor=None if prior_range else PERIOD_EXACT_ASK_FLOOR,
+                period_word=period_word,
+            )
             if probe_fanout
             else []
         )
@@ -3539,12 +7109,17 @@ def _reassess(state: ResearchState) -> ResearchState:
                 hold = probe_hits
                 _approve_hits(state, hold)
                 held_keys = {_hit_key(h) for h in hold}
+                held_floor = (
+                    PERIOD_EXACT_ASK_FLOOR
+                    if any(h.get("period_exact_hold") for h in probe_hits)
+                    else PROBE_HOLD_ASK_FLOOR
+                )
                 _note(
                     state,
                     "validator",
                     (
                         f"Period fan-out via {probe_q!r}: held {len(probe_hits)} "
-                        f"line(s) with Ask-proximity ≥ {PROBE_HOLD_ASK_FLOOR:.2f} "
+                        f"line(s) with Ask-proximity ≥ {held_floor:.2f} "
                         f"(Ask {ask_q!r}; Sense % is Ask-cosine)."
                     ),
                 )
@@ -3556,7 +7131,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                 tried.append(probe_q)
                 state["_sterile_probes_tried"] = tried[-STERILE_FANOUT_MAX:]
         else:
-            # No hard claim yet — still hold Motif neighbors at the range floor.
+            # No hard claim yet. Neighbors under the claim bar stay in Not Followed.
             holdable = [
                 h for h in this_pass if _hit_hold_worthy(h, ask=ask_q)
             ]
@@ -3571,9 +7146,9 @@ def _reassess(state: ResearchState) -> ResearchState:
                     state,
                     "validator",
                     (
-                        f"Held {len(holdable)} Ask neighbor(s) ≥ {RESEARCH_RANGE_MIN:.2f} "
-                        f"(best {best:.2f}; hard claim still exact or "
-                        f"≥ {RESEARCH_MIN_SIM:.2f})."
+                        f"Held {len(holdable)} Ask line(s) "
+                        f"(best {best:.2f}; claim is exact or "
+                        f"≥ {claim_sim():.2f})."
                     ),
                 )
             else:
@@ -3605,7 +7180,7 @@ def _reassess(state: ResearchState) -> ResearchState:
     pass_pool = list(
         state.get("_sense_pool") or state.get("_pass_hits") or hits
     )
-    # Hold-floor Motif neighbors belong on Matches — not Not followed as "below claim".
+    # Claim lines belong on Matches. Neighbors under the claim bar are asides.
     if relation == "similar" and ask_q:
         held_now = {_hit_key(h) for h in approved}
         held_fp = {
@@ -3634,8 +7209,8 @@ def _reassess(state: ResearchState) -> ResearchState:
                 state,
                 "validator",
                 (
-                    f"Promoted {len(promote)} hold-floor neighbor(s) "
-                    f"(≥ {RESEARCH_RANGE_MIN:.2f}) onto Matches."
+                    f"Promoted {len(promote)} claim line(s) "
+                    f"(exact or ≥ {claim_sim():.2f}) onto Matches."
                 ),
             )
     # Lines Sense scored this pass but Agent 4 did not hold — retune bait.
@@ -3652,6 +7227,8 @@ def _reassess(state: ResearchState) -> ResearchState:
             continue
         line = _first_line(h).lower()
         if line and line in approved_lines:
+            continue
+        if relation in {"opposite", "contrary"} and not _on_contrary_pair(h):
             continue
         tagged = dict(h)
         if h.get("legible") is False:
@@ -3723,6 +7300,53 @@ def _reassess(state: ResearchState) -> ResearchState:
         if relation in {"similar", "opposite", "contrary"}
         else bool(approved)
     )
+    if relation in {"opposite", "contrary"}:
+        # One Ask. Do not widen onto a pole, and do not offer poles as Similar.
+        state["sense_forks"] = []
+        state["_nearby_queries"] = []
+        state["_next_query"] = ""
+        # Cosine-bar lines stay on Matches even if the reading did not hold,
+        # and even if this pass is about to reinvent.
+        preserved = _preserve_contrary_cosine_holds(state)
+        if preserved:
+            approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+            state["hits"] = approved
+            state["sense_hits"] = [h for h in approved if h.get("channel") == "sense"]
+            state["stats"]["approved"] = len(approved)
+            state["stats"]["unfollowed"] = len(state.get("_unfollowed") or [])
+            has_claim = True
+        # Search clears the flag on the way out. The close note never invents.
+        # Reinvent lives here, before that note is written. Geometric keeps
+        # stay on the desk; they do not skip the extra antonym round.
+        if not _contrary_evidenced_hold(approved) and _contrary_pre_close_invent(
+            state, ask_q or "", approved
+        ):
+            state["phase"] = "search"
+            state["awaiting_user"] = False
+            _emit_custom_progress(state, step="contrary-reinvent", partial=False)
+            return state
+        if not has_claim:
+            note = _contrary_close_note(ask_q or "this Ask", state)
+            state["verdict"] = "off_target"
+            state["phase"] = "brief"
+            state["qualitative"] = note
+            state["reply"] = note
+            state["awaiting_user"] = False
+            _append(state, "framer", note)
+            _note(state, "validator", note)
+            _record_decision(state, decision="off_target", why=note)
+            return state
+        state["verdict"] = "brief"
+        state["phase"] = "brief"
+        state["qualitative"] = f"{len(approved)} lines."
+        state["awaiting_user"] = False
+        _note(state, "validator", state["qualitative"])
+        _record_decision(
+            state,
+            decision="brief",
+            why=f"Stop searching — {len(approved)} held against this Ask.",
+        )
+        return state
     probe_held = any(str(h.get("widen_probe") or "").strip() for h in approved)
     # Hard Ask claim (exact or Ask-cosine ≥ bar) — soft probe holds must not
     # spend the whole sterile synonym budget on one fan-out.
@@ -3730,7 +7354,7 @@ def _reassess(state: ResearchState) -> ResearchState:
     ask_hard_claim = any(
         (
             bool(h.get("exact_match"))
-            or float(h.get("similarity") or 0) >= RESEARCH_MIN_SIM
+            or float(h.get("similarity") or 0) >= claim_sim()
         )
         and not _surface_phone_false_sense(ask_q, h)
         for h in approved
@@ -3768,7 +7392,44 @@ def _reassess(state: ResearchState) -> ResearchState:
     # Not enough Matches → widen (curated motifs / period probes).
     # Dig still needs a claim — you cannot bear down on an empty hold.
     # Sterile Asks keep a 2–3 synonym budget; one probe must not freeze fan-out.
+    # Period spelling does not end the fan-out. A cousin word is still
+    # searched. It is not held as another sense of the Ask.
     want_widen = (not enough or chase_gold) and (sterile_budget or not probe_held)
+    # Sterile Ask with no Matches: period spellings before modern MiniLM cousins.
+    # Cousins of a modern token must not spend the loop budget first.
+    rel_now = str(state.get("_widen_pick_relation") or "")
+    if (
+        want_widen
+        and sterile_budget
+        and loops < MAX_LOOPS
+        and relation == "similar"
+        and not approved
+        and rel_now in {"", "semantic_cousin", "aside_motif"}
+        and not state.get("_period_fork_asked")
+    ):
+        state["_period_fork_asked"] = True
+        spellings = _unused_queries(state, _period_spelling_queries(ask_q))
+        if spellings:
+            _note_widen_meta(state, spellings, "period_spelling")
+            backup = [nxt] if nxt else []
+            state["_nearby_queries"] = _unused_queries(
+                state,
+                spellings + backup + list(state.get("_nearby_queries") or []),
+            )
+            nxt = spellings[0]
+            state["_widen_pick_relation"] = "period_spelling"
+            period_forks = []
+        else:
+            period_forks = _untried_period_forks(state, ask_q)
+        if period_forks:
+            _note_widen_meta(state, period_forks, "period_fork")
+            backup = [nxt] if nxt else []
+            state["_nearby_queries"] = _unused_queries(
+                state,
+                period_forks + backup + list(state.get("_nearby_queries") or []),
+            )
+            nxt = period_forks[0]
+            state["_widen_pick_relation"] = "period_fork"
     # Sterile Ask: refresh typed fans — period_vocab before aside glue / forks.
     if want_widen and not nxt and sterile_budget and loops < MAX_LOOPS:
         refreshed: list[str] = []
@@ -3819,7 +7480,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                 _note_widen_meta(state, refreshed, "aside_motif")
         if not refreshed:
             # Last resort: Ollama period forks — auto Sense before giving up.
-            forks = _period_sense_forks(ask_q)
+            forks = _period_sense_forks(ask_q, state=state)
             state["sense_forks"] = forks
             refreshed = _unused_queries(
                 state,
@@ -3954,9 +7615,9 @@ def _reassess(state: ResearchState) -> ResearchState:
         state["hits"] = approved
         if dropped_claim:
             bar = (
-                f"≤{RESEARCH_MAX_SIM_OPPOSITE:.2f}"
+                f"≤{contrary_ceiling():.2f}"
                 if relation in {"opposite", "contrary"}
-                else f"≥{RESEARCH_RANGE_MIN:.2f} hold floor"
+                else f"≥{claim_sim():.2f} claim"
             )
             _note(
                 state,
@@ -3989,7 +7650,11 @@ def _reassess(state: ResearchState) -> ResearchState:
             ),
         )
         return state
-    if not has_claim and relation == "similar":
+    if (
+        not has_claim
+        and relation == "similar"
+        and not any(_vocab_lane_hold(h) for h in approved)
+    ):
         # Sterile / far Ask: soft-fill Matches with Ask neighbors ≥ SOFT_FILL_FLOOR.
         if len(approved) < SOFT_FILL_MIN_N:
             _soft_fill_nearest_ask_hits(state, ask_q)
@@ -4001,7 +7666,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             state["stats"]["unfollowed"] = len(state.get("_unfollowed") or [])
         soft_n = sum(1 for h in approved if h.get("soft_fill"))
         curated = _motif_synonym_queries(ask_q)
-        llm_forks = _period_sense_forks(ask_q)
+        llm_forks = _period_sense_forks(ask_q, state=state)
         forks: list[str] = []
         seen_f: set[str] = set()
         for f in curated + llm_forks:
@@ -4017,7 +7682,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             note = (
                 f"Nearest available for “{ask_q or 'this Ask'}” "
                 f"({soft_n} Ask-neighbor(s) ≥ {SOFT_FILL_FLOOR:.2f}; "
-                f"hard claim still exact or ≥{RESEARCH_MIN_SIM:.2f}). "
+                f"hard claim still exact or ≥{claim_sim():.2f}). "
                 f"Sense % is Ask-cosine"
                 + (
                     f". Try a period Sense: {', '.join(forks[:4])}."
@@ -4039,17 +7704,58 @@ def _reassess(state: ResearchState) -> ResearchState:
                 next_query=", ".join(forks[:4]) if forks else "",
             )
             return state
-        if forks:
+        pending_forks = [
+            f
+            for f in forks
+            if _widen_query_ok(ask_q, f, semantic=True)
+            and _period_fork_near_ask(ask_q, f)
+            and f.lower()
+            not in {t.lower() for t in (state.get("tried_queries") or [])}
+        ]
+        if pending_forks and not approved and loops < MAX_LOOPS + STERILE_FANOUT_MAX:
+            _note_widen_meta(state, pending_forks, "period_fork")
+            state["_nearby_queries"] = _unused_queries(
+                state,
+                pending_forks + list(state.get("_nearby_queries") or []),
+            )
+            nxt_f = pending_forks[0]
+            state["_next_query"] = nxt_f
+            state["_widen_pick_relation"] = "period_fork"
+            state["loop_count"] = loops + 1
+            state["verdict"] = "widen"
+            state["phase"] = "widen"
+            state["awaiting_user"] = False
+            state["qualitative"] = f"Sense period word {nxt_f!r}."
+            _note(state, "validator", state["qualitative"])
+            _record_decision(
+                state,
+                decision="widen",
+                why=f"[period_fork] No Ask claim yet; Sense {nxt_f!r}.",
+                next_query=nxt_f,
+                relation="period_fork",
+            )
+            return state
+        tried_set = {t.lower() for t in (state.get("tried_queries") or [])}
+        tried_forks = [f for f in forks if f.lower() in tried_set]
+        if tried_forks:
             note = (
                 f"No close Sense for “{ask_q or 'this Ask'}” "
-                f"(need exact or ≥{RESEARCH_MIN_SIM:.2f}). "
+                f"(need exact or ≥{claim_sim():.2f}). "
+                f"Period Sense already run: {', '.join(tried_forks[:4])}. "
+                f"Lines that name those words stayed under Ask "
+                f"{PERIOD_EXACT_ASK_FLOOR:.2f}."
+            )
+        elif forks:
+            note = (
+                f"No close Sense for “{ask_q or 'this Ask'}” "
+                f"(need exact or ≥{claim_sim():.2f}). "
                 f"Weak neighbors are in Not followed. "
-                f"Try a period Sense below (archive vocabulary for this Ask)."
+                f"Period Sense: {', '.join(forks[:4])}."
             )
         else:
             note = (
                 f"No close Sense for “{ask_q or 'this Ask'}” "
-                f"(need exact or ≥{RESEARCH_MIN_SIM:.2f}). "
+                f"(need exact or ≥{claim_sim():.2f}). "
                 f"Weak neighbors are in Not followed."
             )
         state["verdict"] = "off_target"
@@ -4065,24 +7771,6 @@ def _reassess(state: ResearchState) -> ResearchState:
             why=note,
             next_query=", ".join(forks[:4]) if forks else "",
         )
-        return state
-    if not has_claim and relation in {"opposite", "contrary"}:
-        # No soft-fill Matches for contrary — near-zero noise must not look like antithesis.
-        note = (
-            f"No strong contrary Sense for “{ask_q or 'this Ask'}” "
-            f"(need Ask-cosine ≤ {RESEARCH_MAX_SIM_OPPOSITE:.2f}). "
-            f"Near-zero neighbors are in Not followed — MiniLM rarely inverts "
-            f"abstract motifs into true antitheses."
-        )
-        state["verdict"] = "off_target"
-        state["phase"] = "brief"
-        state["qualitative"] = note
-        state["reply"] = note
-        state["sense_forks"] = []
-        state["awaiting_user"] = False
-        _append(state, "framer", note)
-        _note(state, "validator", note)
-        _record_decision(state, decision="off_target", why=note)
         return state
     state["verdict"] = "bear_down" if approved else "off_target"
     state["phase"] = "brief"
@@ -4723,17 +8411,21 @@ def _guide(state: ResearchState) -> ResearchState:
         elif forks:
             note = (
                 f"No close Sense for “{asked}” "
-                f"(need exact or ≥{RESEARCH_MIN_SIM:.2f}). "
+                f"(need exact or ≥{claim_sim():.2f}). "
                 f"Weak neighbors are in Not followed. "
                 f"Try a period Sense: {', '.join(forks[:4])}."
             )
         elif relation in {"opposite", "contrary"}:
-            note = (
-                f"No strong contrary Sense for “{asked}” "
-                f"(need Ask-cosine ≤ {RESEARCH_MAX_SIM_OPPOSITE:.2f}). "
-                f"Near-zero neighbors are in Not followed — MiniLM rarely inverts "
-                f"abstract motifs into true antitheses."
-            )
+            poles = _contrary_pole_queries(str(asked), state=state)
+            if poles:
+                note = (
+                    f"No contrary hold for “{asked}” — probed "
+                    f"{', '.join(poles[:4])}{'…' if len(poles) > 4 else ''}, "
+                    f"but no verse held with opposing-concept evidence. "
+                    f"Geometric near-zeros stay in Not followed."
+                )
+            else:
+                note = _contrary_close_note(str(asked), state)
         else:
             note = (
                 f"No close lines for {tried!r} yet. "
@@ -4997,10 +8689,18 @@ def _under_consideration(st: dict[str, Any]) -> list[dict[str, Any]]:
 def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
     """Live cutoffs + held fitness — not gold Precision (no Ask labels)."""
     relation = (st.get("relation") or "similar").lower()
-    floor = _sense_floor(st) if relation == "similar" else None
     on_target = ON_TARGET_GOODNESS.get(relation, ON_TARGET_GOODNESS["similar"])
+    phase = str(st.get("phase") or "")
+    inflight = phase in {
+        "search",
+        "language",
+        "topic",
+        "echo",
+        "widen",
+        "bear_down",
+    } or phase.startswith("search_")
     held = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
-    if not held:
+    if not held and inflight:
         held = list(st.get("_pass_hits") or st.get("hits") or [])
     sims_all = [float(h.get("similarity") or 0) for h in held]
     if relation in {"opposite", "contrary"}:
@@ -5014,7 +8714,7 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
         return {
             "floor": None,
             "on_target": on_target,
-            "claim_sim": RESEARCH_MAX_SIM_OPPOSITE,
+            "claim_sim": contrary_ceiling(),
             "mean_sim": round(mean, 3),
             "best_sim": round(best, 3),
             "held_n": len(held),
@@ -5042,30 +8742,79 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
             "score_axis": "ask_cosine",
             "score_note": "neither: Ask cosine near 0",
         }
-    # Similar: mean Matches that clear the floor — asides must not drag the headline.
-    sims = [
-        s
-        for s in sims_all
-        if s > 0 and (floor is None or s >= floor)
-    ]
-    if not sims:
-        sims = [s for s in sims_all if s > 0]
+    # Similar: mean of Matches only. Asides must not drag the headline.
+    sims = [s for s in sims_all if s > 0]
     mean = sum(sims) / len(sims) if sims else 0.0
     best = max(sims_all) if sims_all else 0.0
-    above_floor = (
-        sum(1 for s in sims_all if floor is None or s >= floor) if sims_all else 0
-    )
+    above_floor = len(sims_all)
     return {
-        "floor": round(floor, 3) if floor is not None else None,
+        "floor": None,
         "on_target": on_target,
-        "claim_sim": RESEARCH_MIN_SIM,
-        "mean_sim": round(mean, 3),
+        "claim_sim": claim_sim(),
+        "mean_sim": round(mean, 3) if sims else None,
         "best_sim": round(best, 3),
         "held_n": len(held),
         "above_floor_n": above_floor,
         "above_floor_share": round(above_floor / len(sims_all), 3) if sims_all else None,
         "score_axis": "ask_cosine",
         "score_note": "similar: higher Ask cosine is better",
+    }
+
+
+def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
+    """Proof of this Contrary rendering: what was read, ignored, and capped.
+
+    Session-only. It describes the run that produced the citations.
+    """
+    relation = (state.get("relation") or "similar").lower()
+    if relation not in {"opposite", "contrary"}:
+        return None
+    ask = str(state.get("research_interest") or state.get("sense_query") or "")
+    ignored = [str(w).strip() for w in (state.get("_contrary_ignore") or []) if str(w).strip()]
+    caps = state.get("_contrary_caps") or {}
+    held = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    paths: list[dict[str, Any]] = []
+    for rec in state.get("_contrary_concepts") or []:
+        pole = str(rec.get("concept") or "").strip()
+        factor = str(rec.get("sense") or "").strip()
+        if not pole:
+            continue
+        cap = _contrary_path_cap(state, pole, factor)
+        n_held = sum(
+            1
+            for h in held
+            if pole.lower() in {str(c).lower() for c in (h.get("contrary_concepts") or [])}
+            or str(h.get("contrary_concept") or "").lower() == pole.lower()
+            or str(h.get("probe_query") or "").lower() == pole.lower()
+        )
+        paths.append(
+            {
+                "factor": factor,
+                "pole": pole,
+                "cap": cap,
+                "held": n_held,
+                "capped": pole.lower() in {str(k).lower() for k in caps} or factor.lower() in {str(k).lower() for k in caps},
+            }
+        )
+    tried = [t for t in _last_contrary_tried if t]
+    pole_names = {p["pole"].lower() for p in paths}
+    dropped: list[str] = []
+    seen_drop: set[str] = set()
+    for name in list(state.get("_contrary_dropped") or []) + [
+        t for t in tried if t.lower() not in pole_names
+    ]:
+        key = str(name).strip().lower()
+        if not key or key in seen_drop or key in pole_names:
+            continue
+        seen_drop.add(key)
+        dropped.append(str(name).strip())
+    return {
+        "ask": ask,
+        "uses": list(state.get("_contrary_uses") or [])[:_CONTRARY_USE_N],
+        "neighbors": list(state.get("_contrary_neighbors") or [])[:8],
+        "ignored": ignored,
+        "paths": paths,
+        "dropped": dropped[:8],
     }
 
 
@@ -5118,6 +8867,7 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
         "held_preview": _glance_lines(held_src, limit=8, followed=True, stage="held"),
         "retrieval": _retrieval_snapshot(st),
         "decision_trail": list(st.get("decision_trail") or []),
+        "contrary_fan": _contrary_fan_receipt(st),  # type: ignore[arg-type]
     }
 
 
@@ -5218,7 +8968,11 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         loop_count=0,
         tried_queries=[],
         emphasize=[],
-        target_n=int(payload.get("limit") or TARGET_HITS),
+        target_n=(
+            result_cap_of(payload.get("result_limit", payload.get("limit")))
+            or UNCAPPED_FETCH
+        ),
+        result_cap=result_cap_of(payload.get("result_limit", payload.get("limit"))),
         decision_trail=[],
         _user_logged=False,
         _nearby_queries=[],
@@ -5230,6 +8984,19 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         _bear_down_paths=0,
         preview="",
         _preview_i=0,
+        _contrary_dropped=[],
+        _contrary_poles=[
+            str(w).strip() for w in (payload.get("contrary_poles") or []) if str(w).strip()
+        ],
+        _contrary_exhausted=[],
+        _contrary_retries_open=False,
+        _contrary_reinvents=0,
+        _contrary_ignore=[str(w).strip() for w in (payload.get("contrary_ignore") or []) if str(w).strip()],
+        _contrary_caps={
+            str(k): int(v)
+            for k, v in (payload.get("contrary_caps") or {}).items()
+            if str(k).strip()
+        },
     )
 
 
@@ -5265,15 +9032,48 @@ def _prepare_turn(thread_id: Optional[str], payload: dict[str, Any]) -> tuple[st
             _threads[tid] = state
     state["_user_logged"] = False
     state["awaiting_user"] = False
+    if "contrary_ignore" in payload:
+        state["_contrary_ignore"] = [
+            str(w).strip() for w in (payload.get("contrary_ignore") or []) if str(w).strip()
+        ]
+    if "contrary_caps" in payload:
+        caps: dict[str, int] = {}
+        for k, v in (payload.get("contrary_caps") or {}).items():
+            if not str(k).strip():
+                continue
+            try:
+                caps[str(k)] = max(1, min(8, int(v)))
+            except (TypeError, ValueError):
+                continue
+        state["_contrary_caps"] = caps
+    if "contrary_poles" in payload:
+        state["_contrary_poles"] = [
+            str(w).strip() for w in (payload.get("contrary_poles") or []) if str(w).strip()
+        ]
     return tid, state
+
+
+def _cap_display(hits: list[dict[str, Any]], state: ResearchState) -> list[dict[str, Any]]:
+    cap = state.get("result_cap")
+    if not cap:
+        return hits
+    relation = (state.get("relation") or "similar").lower()
+    if relation in {"opposite", "contrary"}:
+        ordered = sorted(hits, key=lambda h: float(h.get("similarity") or 0))
+    else:
+        ordered = sorted(hits, key=lambda h: float(h.get("similarity") or 0), reverse=True)
+    return ordered[: int(cap)]
 
 
 def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
     relation = (state.get("relation") or "similar").lower()
-    hits = _with_sound_revision(
-        [h for h in (state.get("approved_hits") or state.get("hits") or []) if h.get("approved")],
+    hits = _cap_display(
+        _with_sound_revision(
+            [h for h in (state.get("approved_hits") or state.get("hits") or []) if h.get("approved")],
+            state,
+            score=True,
+        ),
         state,
-        score=True,
     )
     asides = _aside_pool(state)
     # Strongest Ask near-misses first so widen floods do not hide them.
@@ -5318,21 +9118,49 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         "retrieval": _retrieval_snapshot(state),
         # Held Matches by work (not asides — those confused the desk as “Matches so far”).
         "looking_at": _work_breakdown(hits),
+        "contrary_fan": _contrary_fan_receipt(state),
         "aside_works": _work_breakdown(asides),
     }
 
 
 def step_research(thread_id: Optional[str], payload: dict[str, Any]) -> dict[str, Any]:
     """Advance one user turn. Returns UI-facing snapshot."""
-    tid, state = _prepare_turn(thread_id, payload)
-    state = _run_until_wait(state)
-    _threads[tid] = state
-    return _snapshot(tid, state)
+    tokens = bind_ask_bars(payload)
+    try:
+        tid, state = _prepare_turn(thread_id, payload)
+        state = _run_until_wait(state)
+        _threads[tid] = state
+        return _snapshot(tid, state)
+    finally:
+        release_ask_bars(tokens)
 
 
 def iter_research(thread_id: Optional[str], payload: dict[str, Any]):
     """Yield status/preview/partial events, then a final snapshot (`type=done`)."""
+    tokens = bind_ask_bars(payload)
+    try:
+        yield from _iter_research(thread_id, payload)
+    except Exception as exc:
+        _search_trace("ask.cut", error=type(exc).__name__, detail=exc)
+        yield {
+            "type": "done",
+            "phase": "error",
+            "error": _clip_trace(exc),
+            "preview": "Search stream cut",
+        }
+    finally:
+        release_ask_bars(tokens)
+
+
+def _iter_research(thread_id: Optional[str], payload: dict[str, Any]):
+    """Yield status/preview/partial events, then a final snapshot (`type=done`)."""
     tid, state = _prepare_turn(thread_id, payload)
+    _search_trace(
+        "ask.start",
+        relation=state.get("relation"),
+        ask=state.get("research_interest") or payload.get("question"),
+        thread=tid,
+    )
     last: dict[str, Any] = dict(state)
     seen_key = ""
     seen_approved = 0
@@ -5404,17 +9232,25 @@ def iter_research(thread_id: Optional[str], payload: dict[str, Any]):
         if len(approved) > seen_approved:
             seen_approved = len(approved)
             status = _status_event(last)  # type: ignore[arg-type]
+            shown = _cap_display(approved, last)  # type: ignore[arg-type]
             yield {
                 **status,
                 "type": "partial",
-                "citations": approved,
-                "approved_n": seen_approved,
+                "citations": shown,
+                "approved_n": len(shown),
             }
         if last.get("awaiting_user"):
             break
     _threads[tid] = last  # type: ignore[assignment]
     snap = _snapshot(tid, last)  # type: ignore[arg-type]
     snap["type"] = "done"
+    _search_trace(
+        "ask.done",
+        phase=last.get("phase"),
+        verdict=last.get("verdict"),
+        held=len(last.get("approved_hits") or []),
+        ask=last.get("research_interest"),
+    )
     yield snap
 
 
@@ -5425,12 +9261,24 @@ def _lg_node(fn):
     """LangGraph dict schema drops a node that returns the same object or None."""
     def wrapped(state):
         payload = dict(state or {})
-        name = getattr(fn, "__name__", "node")
-        payload = _stamp_preview(payload, name)
+        name = getattr(fn, "__name__", "node").lstrip("_")
+        _search_trace(
+            f"node.{name}",
+            phase=payload.get("phase"),
+            relation=payload.get("relation"),
+            q=payload.get("sense_query") or payload.get("research_interest"),
+        )
+        payload = _stamp_preview(payload, f"_{name}" if not name.startswith("_") else name)
         out = fn(payload)
-        if out is None:
-            return payload
-        return dict(out)
+        result = payload if out is None else dict(out)
+        _search_trace(
+            f"node.{name}.out",
+            phase=result.get("phase"),
+            verdict=result.get("verdict"),
+            hits=len(result.get("hits") or []),
+            held=len([h for h in (result.get("approved_hits") or []) if h.get("approved")]),
+        )
+        return result
     wrapped.__name__ = getattr(fn, "__name__", "node")
     return wrapped
 
@@ -5488,6 +9336,8 @@ def build_langgraph():
     def after_reassess(s):
         s = s or {}
         phase = s.get("phase") or "brief"
+        if phase == "search":
+            return "search"
         if phase == "bear_down":
             return "bear_down"
         if phase == "widen":
@@ -5530,7 +9380,13 @@ def build_langgraph():
     g.add_conditional_edges(
         "reassess",
         after_reassess,
-        {"brief": "brief", "widen": "widen", "bear_down": "bear_down", END: END},
+        {
+            "brief": "brief",
+            "search": "search",
+            "widen": "widen",
+            "bear_down": "bear_down",
+            END: END,
+        },
     )
     g.add_edge("widen", "search")
     g.add_edge("bear_down", "search")
@@ -5556,8 +9412,8 @@ def suggest_motifs_from_glances(
     Output: short motif chips the reader may click into Ask.
     Never writes to JSONL, Postgres, or training pairs.
     """
-    if not _ollama_ok():
-        return {"motifs": [], "ollama": False}
+    if _ollama_preflight() != "ok":
+        return {"motifs": [], "ollama": False, "status": _last_ollama_status}
     lines = [re.sub(r"\s+", " ", str(g or "")).strip() for g in (glances or [])]
     lines = [g for g in lines if g][:10]
     if not lines and not (ask or "").strip():
@@ -5570,7 +9426,13 @@ def suggest_motifs_from_glances(
         "Each motif is 2–5 words, Augustan-friendly, no quotes, no commentary."
     )
     user = f"Ask: {(ask or '').strip() or '(none)'}\nNot followed:\n{blob}"
-    raw = _chat(system, user, json_mode=True, timeout=20.0)
+    raw = _chat(
+        system,
+        user,
+        json_mode=True,
+        timeout=_OLLAMA_INVENT_TIMEOUT,
+        num_predict=_OLLAMA_INVENT_NUM_PREDICT,
+    )
     data = _parse_json(raw)
     motifs: list[str] = []
     for m in data.get("motifs") or []:
@@ -5590,5 +9452,8 @@ def status() -> dict[str, Any]:
         "search_backend": "postgres-minilm (sound on demand)",
         "survey": [],
         "langsmith": os.environ.get("LANGCHAIN_TRACING_V2", "false").lower() == "true",
-        "training": "training/pipeline.py — JSONL → pairs; Ollama motifs are HUD-only",
+        "training": (
+            "training/pipeline.py — JSONL → pairs; "
+            "Ollama invents Motif poles / forks (not Matches / not gold)"
+        ),
     }

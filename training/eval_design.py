@@ -186,12 +186,12 @@ def pass_ab_sensitivity_report(
     survivors: Sequence[Mapping[str, Any]],
     gold_id: str,
     *,
-    betas: Sequence[float] = (0.0, 0.18, 0.5, 1.0),
+    betas: Sequence[float] = (0.0, 0.25, 0.5, 1.0),
 ) -> dict[str, Any]:
     """
     How Pass B inline weight moves gold rank among Pass A survivors.
 
-    ``beta=0`` → frame only; ``beta=PASS_B_INLINE_WEIGHT`` → live default;
+    ``beta=0`` → frame only; ``beta=PASS_B_INLINE_WEIGHT`` → live default (0.25);
     ``beta=1`` → inline-only reorder (diagnostic extreme).
     """
     from training.scansion import inline_sound_score

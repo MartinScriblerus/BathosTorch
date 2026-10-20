@@ -44,7 +44,13 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 import nodes
 import prosody_analyzer
-from text_clean import clean_display_text, is_apparatus_line
+from text_clean import (
+    clean_display_text,
+    is_apparatus_line,
+    is_editor_prose_in_verse,
+    is_volume_one_poem_line_leak,
+    strip_annotator_attribution,
+)
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -192,8 +198,11 @@ def _row_for_node(source: str, category: str, node):
     actual nodes.py class. Returns None (and prints a warning) for a
     type not covered by any table."""
     if isinstance(node, nodes.PoemNode):
-        line = _clean_text(node.line or "")
-        if is_apparatus_line(line):
+        line = strip_annotator_attribution(_clean_text(node.line or ""))
+        if is_apparatus_line(line) or is_editor_prose_in_verse(line):
+            return None
+        # Volume One poem buckets: also drop overlong Elwin essay rows.
+        if source == "volume_one" and is_volume_one_poem_line_leak(line):
             return None
         # Compute prosody for poem lines (full phonetic encoding)
         prosody = prosody_analyzer.analyze_prosody(line, include_phoneme_sequence=True)

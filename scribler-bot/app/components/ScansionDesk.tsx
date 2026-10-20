@@ -666,6 +666,7 @@ export default function ScansionDesk({
   const [importText, setImportText] = useState<string>("");
   const [importStatus, setImportStatus] = useState<string>("");
   const [importWarnings, setImportWarnings] = useState<any>([]);
+  const [jsonView, setJsonView] = useState<string | null>(null);
 
   // ---- figurative language: selection + entry form state ----
   // Deliberately just two fields: a technique label, and one free-form comparison
@@ -748,8 +749,14 @@ export default function ScansionDesk({
   }
 
   function viewCurrentJson(){
-    const json = Object.values(corpus);
-    console.log("GOT JSON? ", json);
+    const all = normalizeCorpusExport(Object.values(corpus).flat());
+    if (!all.length) {
+      setJsonView(null);
+      setCorpusStatus("Bag is empty. Add a poem, then View JSON.");
+      return;
+    }
+    setCorpusStatus("");
+    setJsonView(all.map((row) => JSON.stringify(row)).join("\n"));
   }
 
   function reGuessLine(lineId:any) {
@@ -1814,6 +1821,17 @@ export default function ScansionDesk({
           View JSON
         </button>
       </div>
+      {jsonView != null ? (
+        <div className="desk-json-view" role="region" aria-label="Corpus JSON">
+          <div className="desk-json-view-bar">
+            <span>corpus.jsonl</span>
+            <button type="button" className="desk-export-strip-btn" onClick={() => setJsonView(null)}>
+              Close
+            </button>
+          </div>
+          <pre className="desk-json-view-body">{jsonView}</pre>
+        </div>
+      ) : null}
 
       <div style={styles.panel}>
         <p style={styles.panelTitle}>New poem</p>
@@ -1830,7 +1848,7 @@ export default function ScansionDesk({
               type="text"
               value={poemIdInput}
               onChange={(e) => setPoemIdInput(e.target.value)}
-              placeholder="e.g. addison_campaign"
+              placeholder="e.g. author_title"
             />
           </div>
           <div style={styles.field}>

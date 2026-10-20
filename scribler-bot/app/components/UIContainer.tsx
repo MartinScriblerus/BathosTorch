@@ -9,11 +9,12 @@ import PreviewArea from "./PreviewArea";
 import PostsArea from "./PostsArea";
 import ScansionDesk from "./ScansionDesk";
 import SensePad from "./SensePad";
+import SenseCheck from "./SenseCheck";
 import TrainFineTune from "./TrainFineTune";
 import ResearchFigures from "./ResearchFigures";
 import "../../app/globals.css";
 
-type AppMode = "research" | "dataset" | "finetune";
+type AppMode = "research" | "dataset" | "finetune" | "sensecheck";
 type CreateDataTab = "sound" | "sense";
 
 const HERO_IMAGE = "/research/st-james-palace.jpg";
@@ -82,6 +83,7 @@ export default function UIContainer() {
     const applyAskProgress = (ev: AskProgressEvent, gen: number) => {
         if (askGenRef.current !== gen) return;
         const preview = (ev.preview || "").trim();
+        console.log("preview??? ", preview);
         if (preview) setSearchPreview(preview);
         setSearchProgress((prev) => {
             if (askGenRef.current !== gen) return prev;
@@ -166,6 +168,8 @@ export default function UIContainer() {
                 decision_trail: hasTrail
                     ? (ev.decision_trail || [])
                     : prev?.decision_trail,
+                contrary_fan:
+                    ev.contrary_fan !== undefined ? ev.contrary_fan : prev?.contrary_fan,
             };
         });
         if (
@@ -665,23 +669,42 @@ export default function UIContainer() {
                     relation: data.relation,
                     min_syllables: data.min_syllables,
                     max_syllables: data.max_syllables,
-                    limit: data.limit,
+                    similar_min: data.similar_min,
+                    contrary_max: data.contrary_max,
+                    result_limit: data.result_limit ?? null,
+                    ...(data.relation === "opposite"
+                        ? {
+                              contrary_ignore: data.contrary_ignore || [],
+                              contrary_caps: data.contrary_caps || {},
+                              contrary_poles: data.contrary_poles || [],
+                          }
+                        : {}),
                 },
                 (ev) => applyAskProgress(ev, gen),
                 ac.signal
             );
             if (ac.signal.aborted || askGenRef.current !== gen) return;
             setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
-            const rankedCitations = [...(result?.citations || [])].sort(
-                (a: any, b: any) =>
-                    (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
-            );
+            // Contrary order is verse-first and more-opposite first. Sorting
+            // by raw cosine puts a high-scoring prose neighbor above that line.
+            const rankedCitations =
+                (data.relation || "similar") === "opposite"
+                    ? [...(result?.citations || [])]
+                    : [...(result?.citations || [])].sort(
+                          (a: any, b: any) =>
+                              (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
+                      );
             const askText =
                 result?.research_interest ||
                 result?.sense_query ||
                 data.question;
+            console.log("askText & result: ", askText, result?.research_interest, result?.sense_query, data.question);
             setAskResult({
                 answer: result?.answer || "",
+                error:
+                    result?.phase === "error"
+                        ? String(result?.error || "Search stream cut")
+                        : undefined,
                 analysis: result?.analysis,
                 citations: rankedCitations,
                 unfollowed: Array.isArray(result?.unfollowed) ? result.unfollowed : [],
@@ -708,6 +731,7 @@ export default function UIContainer() {
                     ? result.aside_works
                     : undefined,
                 sense_query: result?.sense_query,
+                contrary_fan: result?.contrary_fan ?? null,
             });
             setSearchHits({
                 query: askText,
@@ -783,14 +807,6 @@ export default function UIContainer() {
                             </button>
                             <button
                                 type="button"
-                                id="fine-tune-button"
-                                className="workspace-nav-link"
-                                onClick={() => setAppMode("finetune")}
-                            >
-                                Calibrate Sound
-                            </button>
-                            <button
-                                type="button"
                                 id="figures-link"
                                 className="workspace-nav-link"
                                 onClick={() => {
@@ -823,7 +839,7 @@ export default function UIContainer() {
             >
                 {appMode === "research" ? (
                 <div className="flex flex-col w-full h-full min-h-0 gap-2">
-                    <div className="flex flex-col min-h-0 overflow-y-auto">
+                    <div className="flex flex-col min-h-0 h-[100%] overflow-y-auto">
                         <InputArea
                             currentSoundText={currentSoundText}
                             currentAskText={currentAskText}
@@ -864,6 +880,11 @@ export default function UIContainer() {
                         }}
                         initialFigure={figuresInitial}
                         relation={askResult?.relation || "similar"}
+                        onOpenSenseCheck={() => {
+                            setFiguresOpen(false);
+                            setFiguresInitial(null);
+                            setAppMode("sensecheck");
+                        }}
                         hits={
                             searchHits.results.length
                                 ? searchHits.results
@@ -927,14 +948,26 @@ export default function UIContainer() {
                                 />
                             ) : (
                                 <SensePad
-                                    onGoResearch={() => setAppMode("research")}
+                                    onGoSenseCheck={() => setAppMode("sensecheck")}
                                 />
                             )}
                         </div>
                     </div>
+                ) : appMode === "sensecheck" ? (
+                    <SenseCheck
+                        onBack={() => setAppMode("research")}
+                        onGoPad={() => {
+                            setCreateDataTab("sense");
+                            setAppMode("dataset");
+                        }}
+                    />
                 ) : (
                     <TrainFineTune
-                        onBack={() => setAppMode("research")}
+                        backLabel="← Sound desk"
+                        onBack={() => {
+                            setCreateDataTab("sound");
+                            setAppMode("dataset");
+                        }}
                         onTryInResearch={(seed) => {
                             setCurrentSoundText(seed);
                             setCurrentAskText(seed);

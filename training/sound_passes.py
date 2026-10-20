@@ -10,7 +10,8 @@ from __future__ import annotations
 from typing import Any, Mapping, MutableMapping, Optional, Sequence
 
 # Share of final Explore score from in-line evidence (Pass B).
-PASS_B_INLINE_WEIGHT = 0.18
+# 0.25: round start toward verse↔prose (in-line is the portable bridge).
+PASS_B_INLINE_WEIGHT = 0.25
 
 
 def combine_pass_a_b(

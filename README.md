@@ -137,7 +137,7 @@ TCP-ECCO HTML already lives in `html_sources/`. Do not delete those files; live 
 
 Every row also has `source` (scraper name) and `category` (dict key from that scraper). Re-running a scraper calls `clear_source()` first so rows are not duplicated.
 
-**Whose text.** Searchable rows are Pope, the Scriblerus Club, and notes he printed in the work (Dunciad footnotes, the Fermor preface). Later editors (Elwin, Buckley) are not stored as final text. Printed line numbers, blank rows, and `{`/`}` crumbs are dropped at insert.
+**Whose text.** Searchable rows are Pope, the Scriblerus Club, and notes he printed in the work (Dunciad footnotes, the Fermor preface). Later editors (Elwin, Buckley) are not stored as final text — including Volume One Gutenberg “intro” buckets that mixed Johnson/Elwin life-notes under poem labels (removed from Postgres; scraper no longer writes them). Printed line numbers, blank rows, and `{`/`}` crumbs are dropped at insert. Lexical exact-token Matches (e.g. the word *admiration* in Gulliver) remain intentional.
 
 ### Search columns
 
@@ -279,9 +279,46 @@ curl -s -X POST http://127.0.0.1:8000/scriblerus/ask \
 
 A healthy research Ask returns `phase: guide` or `need_focus`, `awaiting_user: true`, and **citations**. `stats.loop` counts widen passes only.
 
-Ollama is only for greetings / “how does this work.” LangSmith is never required. Chroma / `ingest_chroma.py` is unused.
+### Ollama (research sidecar — expected for desk use)
 
-Sense and Ask use **Postgres MiniLM FLOAT[]** + PyTorch cosine. Hugging Face here is that MiniLM already on disk. Nothing is billed.
+Matches still come from **Postgres MiniLM**. Ollama does **not** write gold or invent Matches. It invents **Motif probes** the widen / Contrary pipeline would otherwise hardcode:
+
+| Role | Small / deterministic path | Ollama (only if that fails / last resort) |
+|---|---|---|
+| Contrary poles | Curated `_MOTIF_ANTONYMS` when mapped | Invent antitheses (− MiniLM cousins) |
+| Sterile Similar | curated → period_vocab → cousins | period forks last |
+| Long Ask | heuristic motif compress | motif compress if heuristic weak |
+
+**Smallness (real + rhetorical):** Matches are always MiniLM + Postgres. Ollama is a large model used as a **narrow probe inventor** when there is no clear deterministic antonym — not a generative search engine, not gold, not chat.
+
+**Workflow:**
+
+```bash
+# One-time: install Ollama from https://ollama.com (CLI on PATH).
+# Then day-to-day:
+./run_api.sh
+# → starts ollama serve if needed, pulls qwen2.5:3b if missing, then uvicorn (no weights loaded)
+curl -s http://127.0.0.1:8000/health | python3 -m json.tool   # ollama: true
+
+./run_api.sh --skip-ollama     # API only (poles/forks thin)
+./run_api.sh --restart-ollama  # desk says "Metal" / failed to create library
+# Bigger machine only: OLLAMA_MODEL=llama3.1:8b ./run_api.sh (the memory preflight still applies)
+```
+
+Yes, quantized `qwen2.5:3b` (~1.9 GB) must exist once — `run_api.sh` pulls it when tags lack it. Invent refuses to cold-load a model that would not fit in memory and says so on the desk. You do not need a separate terminal for `ollama serve`, and you do not need to run `eval_contrary_poles` for day-to-day Ask.
+
+**Docker?** Not required for local desk use. Native Ollama + `./run_api.sh` is the path. Dockerize later if you want a shared server image (Ollama container + API); Mac GPU / first-pull size make it a worse default than the shell bootstrap.
+
+**Test loop (non-determinism is expected — contract the filters, sample live poles):**
+
+```bash
+python -m pytest training/test_contrary_poles.py -q
+python -m training.eval_contrary_poles          # needs Ollama; cousin-rate report
+```
+
+Sense pad / Sense@k gold does **not** require Ollama. LangSmith is never required. Chroma / `ingest_chroma.py` is unused.
+
+Sense and Ask ranking use **Postgres MiniLM FLOAT[]** + PyTorch cosine. Hugging Face here is that MiniLM already on disk. Ollama is local (no cloud token bill).
 
 `postgres_vectors.embedded` should be tens of thousands if the dump/backfill ran. If it is 0, restore the dump or run `python backfill_embeddings.py`.
 
@@ -318,7 +355,7 @@ Symbolic prosody (CMU + stress/meter features; ScansionDesk links). Ranking blen
 Sense and Sound stay separate. Hops are attributed (sense hit → sound neighbors), not collapsed into one embedding. That separation is the design claim.
 
 5. Human supervision
-Create Data → Sound desk: hand-marked prosodic structure and links; Calibrate Sound reweights rhyme / partial / meter — not neural fine-tuning of MiniLM. Create Data → Sense pad: Ask↔passage gold on similar / contrary / orthogonal (`sense_pad.jsonl`, shared + local); hermetic Sense@k when gates are met — not Save-mix, not a snap MiniLM fine-tune. Holdout Sound@k reports MRR / Recall@10 / MAP; Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate.
+Create Data → Sound desk: hand-marked prosodic structure and links; Calibrate Sound reweights rhyme / partial / meter — not neural fine-tuning of MiniLM. Create Data → Sense pad: Ask↔passage gold on similar / contrary (`sense_pad.jsonl`, shared + local); hermetic Sense@k when gates are met — not Save-mix, not a snap MiniLM fine-tune. Holdout Sound@k reports MRR / Recall@10 / MAP; Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate.
 
 **Sense vector smoke (assurance):** long Asks are compressed to a short motif before MiniLM embed (Ollama if up, else a content-word heuristic). To verify vectors are live and ranked correctly:
 

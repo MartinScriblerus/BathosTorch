@@ -10,8 +10,8 @@ def test_combine_pass_a_b_keeps_frame_dominant():
     a = combine_pass_a_b(0.80, 0.10)
     b = combine_pass_a_b(0.40, 0.90)
     assert a > b
-    # ~82% frame: mid-line alone cannot beat a solid Pass A
-    assert abs(a - (0.82 * 0.80 + 0.18 * 0.10)) < 1e-6
+    # ~75% frame: mid-line alone cannot beat a solid Pass A
+    assert abs(a - (0.75 * 0.80 + 0.25 * 0.10)) < 1e-6
 
 
 def test_pass_b_does_not_admit_new_rows():

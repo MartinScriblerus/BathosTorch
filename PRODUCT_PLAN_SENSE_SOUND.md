@@ -21,13 +21,13 @@ This file keeps the plans that earned keep in design talk so they do not evapora
 
 **Goal of this pass:** grow hermetic Sense gold toward pad quality gates (see `TOOL_METHODS.md` → Sense@k pad). Expert judgment lives in axis + unit + fan-out notes — not separate essay files.
 
-**What the pad is:** Ask + Similar/Contrary/Neither + pasted passage + optional Club source. That record is durable. No annotator-facing train/test, “bridge words,” or private notes — not scientific join keys.
+**What the pad is:** Ask + Similar/Contrary + pasted passage + optional Club source. That record is durable. No annotator-facing train/test, “bridge words,” or private notes — not scientific join keys.
 
 **Clarification:** ironic/earnest and work/play were **example Asks**, not pad metadata.
 
-**Neither:** mark few, path-useful traps only.
+**Neither / orthogonal:** not a pad marking axis. Measure via constructed Sense@k negatives in eval. Research Ask may still retrieve on an orthogonal band as engineering.
 
-**Marking checklist:** Ask · Similar/Contrary/Neither · paste passage · optional Club work from list.
+**Marking checklist:** Ask · Similar/Contrary · paste passage · optional Club work from list.
 
 Export for backup. One-poem desk attaches later (§3) — no Sense redo.
 
@@ -190,11 +190,11 @@ No sentence-sound / fusion code until pad gold + ablates earn it.
 
 ## 6. Phase order (product)
 
-1. **Now:** Mark Sense on Dunciad 4 + EoM 2; download/promote `sense_pad.jsonl`; watch gates.  
+1. **Done (pad):** Mark Sense on Dunciad 4 + EoM 2; promote `sense_pad.jsonl`; paper gate cleared.  
 2. **Soon (small):** Sense pad clarity + optional `form` field; document footnote tagging in UI.  
-3. **After gold:** Hermetic Sense@k / MRR vs cosine baseline.  
+3. **Now:** Hermetic Sense@k — CLI + **Check Sense** UI (`POST /scriblerus/sense/pad-eval`); then Club-retrieve ablate on same Asks.  
 4. **Then:** Sentence-sound feature recipe + soft veto + critic; ablate line / sentence / both.  
-5. **Later:** One-text Create Data reuse (Sound + Sense on same spans); RRF only when separate ranks exist.  
+5. **Later:** Richer Figures once Sound Save-mix + Sense check both look trustworthy; one-text Create Data reuse; RRF only when separate ranks exist.  
 6. **Not:** MiniLM fine-tune from a thin pad; MegaIndex; fake feet on prose; notes as Sound demons.
 
 ---

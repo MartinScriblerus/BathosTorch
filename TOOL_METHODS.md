@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-10-12 — Sense display: abbrev periods (`cent.`) are not verse stops; Sense pad + product plan.
+Last updated: 2026-10-20 (test review: couplet, bar sweep, Sense@k, Sound@k); 2026-10-15 — Contrary retain when a pole contains the Ask (Chromatic → monochromatic cues). The Essay on Man black-and-white couplet is the hold this path is for. Do not revert it.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -12,7 +12,7 @@ When a method changes, rewrite the relevant section. Do not treat this file as g
 
 You have two flashlights, not one super-flashlight.
 
-**Sense** is “what is this about?” It is MiniLM looking at meaning. Ask a motif, pick similar / contrary / neither (the Greimas square on the Research desk). That list is the fan of senses.
+**Sense** is “what is this about?” It is MiniLM looking at meaning. On the **Research** desk, Ask a motif and pick similar / contrary / neither (full Greimas square — retrieve + fan). Motif **gold** on the Sense pad is Similar / Contrary only; the neither-band is measured in eval and dual-space, not marked as Motif identity.
 
 **Sound** is “how does this line *go*?” Beat, rhyme, mid-line cut, run-on, a crest on a word. The dictionary (CMU) knows how *words* are stressed. You, on the desk, know how the *verse* is stressed. When those disagree, you usually keep the verse. That is the spine.
 
@@ -62,7 +62,7 @@ Assonance / consonance / internal marks are **not demoted as evidence** — they
 | **A — frame** | Admit neighbors | End-rhyme, distinctive phone bags / bigrams, meter tape (breaks, demotions, joins). `defer_inline=True` so mid-line chime cannot open the door. |
 | **B — in-line evidence** | Re-rank survivors only | Whole-line in-line chime on Explore (`training/sound_passes.py`). Desk **span** positions on Calibrate’s in-line quiz column. |
 
-Explore-from-line: Pass A → phonetic floor → Pass B blend (~82% frame / ~18% in-line). Calibrate Save-mix weights still describe the four families; the *order of use* (frame first, mid-line among survivors) is the method.
+Explore-from-line: Pass A → phonetic floor → Pass B blend (~75% frame / ~25% in-line). Calibrate Save-mix weights still describe the four families; the *order of use* (frame first, mid-line among survivors) is the method.
 
 ### Design rhetoric (Pope-led — machinery you can already click)
 
@@ -94,6 +94,8 @@ Kenner & O’Rourke, “A Travesty Generator for Micros” (*BYTE*, Nov 1984): o
 
 ### Design validation (claims → this implementation)
 
+These tests check that the code does what the design says. They are not evidence that the design is right. A passing invariant means the intended behavior is implemented. The merge ablation below compares late fusion with an early-fusion foil that the live product does not run, so its headline restates the design choice and measures no product outcome.
+
 We do **not** attribute ARPABET mixes, MiniLM, or Save-mix percents to any theorist. We do claim the following product rules are *operational* here, and we keep tests so those claims hold when the code moves:
 
 | Claim | Behavior under test | Where |
@@ -109,7 +111,7 @@ We do **not** attribute ARPABET mixes, MiniLM, or Save-mix percents to any theor
 |---|---|---|
 | **Merge** | Late fusion (`fuse_ranks` after separate Sense/Sound ranks) vs early foil (one Sense+Sound score per candidate) | Path composition / late merge is the product claim |
 | **Layers** | Leave-one-track-out on tape poetic blend (inversion, demotion, contour, syntax, inline) | Which tracks carry score on a pair (control) |
-| **Order / weight** | Pass B β sensitivity (0 → live 0.18 → 0.5 → 1) among Pass A survivors | Frame-then-inline order as a result |
+| **Order / weight** | Pass B β sensitivity (0 → live 0.25 → 0.5 → 1) among Pass A survivors | Frame-then-inline order as a result |
 | **Variation control** | Essay on Criticism micro-set (ten low words / Ajax labour vs smooth control) | Author-labeled rhythm cases; layer quality control, not merge proof |
 
 Run: `python -m pytest training/test_design_invariants.py training/test_sound_passes.py training/test_eval_design.py -q`
@@ -145,7 +147,7 @@ Torch is MiniLM **runtime**. It is not a second literary model.
 
 | Dataset | Where | Role |
 |---|---|---|
-| **Scriblerus Club corpus** | Local Postgres (`poem_nodes`, `play_nodes`, `short_general_nodes`, `chapter_prose_nodes`, …); restore from `backups/*.dump` or scrape | **The Sense retrieve space**. MiniLM `embedding FLOAT[]` per row. Whose text: Pope, Club, and notes printed in the work — not later editors as final text. |
+| **Scriblerus Club corpus** | Local Postgres (`poem_nodes`, `play_nodes`, `short_general_nodes`, `chapter_prose_nodes`, …); restore from `backups/*.dump` or scrape | **The Sense retrieve space**. MiniLM `embedding FLOAT[]` per row. Whose text: Pope, Club, and notes printed in the work — not later editors as final text. Volume One Gutenberg `*_intro` buckets (Johnson/Elwin life-notes under Temple of Fame / Pastorals / etc.) are **deleted from the DB** and no longer scraped; Discourse on Pastorals + verse stay. |
 | **all-MiniLM-L6-v2** | HF `sentence-transformers/all-MiniLM-L6-v2` (local cache) | Query + row vectors; also MiniLM WordPiece neighbor bank for widen cousins. Not fine-tuned on desk JSONL. |
 
 Club scrape sources (all → Postgres; see `literary_works.py` / `run_scrapers.py`): Volume One, Moral Essays, Elwin edition of Pope's early poems, Essay on Man, Dunciad (+ Book 4 / 1743), Iliad, letters, Miscellanies, Memoirs of Scriblerus, Peri Bathous, Tale of a Tub, Battle of the Books, Mechanical Operation, Gulliver, Beggar’s Opera, Three Hours, Parnell Hermit, Gay Trivia / Shepherd’s Week. Upstream HTML: Gutenberg, Wikisource, and TCP-ECCO Michigan snapshots under `html_sources/` (Michigan re-fetch is unreliable; keep the committed snapshots).
@@ -165,11 +167,11 @@ Club retrieve stays one Postgres MiniLM call. These change **which Sense query**
 
 | Dataset | Where | Role |
 |---|---|---|
-| **Hand motif map** | `_MOTIF_SYNONYMS` in `research_graph.py` | `curated_motif` — small period near-synonym lists for short Asks. Not WordNet. |
+| **Hand Motif lists (hardcode)** | `_MOTIF_SYNONYMS` / `_MOTIF_ANTONYMS` in `research_graph.py` | Live **probe strings** only for a few known Motifs. Not pad gold. Not Matches. |
 | **vintage-words (ECCO)** | HF `croqaz/vintage-words` → `words-v2/words-ECCO.json`; cache `data/period_vocab/` | `period_vocab` — frequency census (~18c print attestation). Primary gate: MiniLM neighbors ∩ high ECCO count. **Not** a passage index. |
 | **vintage-words (EEBO)** | Same HF set → `words-v2/words-EEBO.json` | Secondary boost only (earlier trajectory). Not a separate live search. |
 | **Aside mine + glue blocklist** | Hit / Not-followed lines; `_WIDEN_BLOCKLIST` | `aside_motif` — short motifs from weak neighbors; never faith dumps as probes. |
-| **Ollama (optional)** | Local HTTP | Long-Ask motif compress; `period_fork` last resort; HUD chips. Never writes gold. |
+| **Ollama (desk sidecar)** | Local HTTP · default model `qwen2.5:3b` (Ollama’s ~1.9 GB Q4 GGUF; override `OLLAMA_MODEL`) | Contrary pole invention **when the hand antonym list misses**; long-Ask motif compress; `period_fork` last; HUD chips (opt-in, off by default). Never writes gold or Matches. Not an 8B / unquantized / 70B desk default. |
 
 Fetch period freqs once (gitignored JSON): `python -m training.period_vocab`. Ask-time code does **not** download (`ensure_cached(download=False)`). Without the cache, widen skips `period_vocab` and falls through to semantic cousins / asides / forks.
 
@@ -183,7 +185,7 @@ Gutenberg word freqs ship inside the vintage-words HF release; we **do not** loa
 | **NLTK punkt** | Auto via scrapers | Sentence split at scrape time. |
 | **Chicago Rhyming Poetry Corpus** | `data/chicago_rhyme/*.pgold` | Build AA end-word pairs + rarity prior. pope / addison / shakespeare / milton / byron may sit on disk; not default live prior authors. |
 | **ScansionDesk bag → JSONL** | Browser `localStorage` → export `corpus.jsonl` → `training/data/<round>/` | Desk gold for Sound calibrate / quizzes. |
-| **Sense pad (shared + local)** | `sense_pad.jsonl` (repo root) + `scribler-bot/public/sense_pad.jsonl` (UI default); browser overlay for local growth | Hermetic Sense@k Ask↔passage gold (Similar / Contrary / Orthogonal). Not Save-mix. |
+| **Sense pad (shared + local)** | `sense_pad.jsonl` (repo root) + `scribler-bot/public/sense_pad.jsonl` (UI default); browser overlay for local growth | Hermetic Sense@k Ask↔passage Motif gold (Similar / Contrary). Orthogonal / hard-negatives constructed in eval. Not Save-mix. |
 | **Sound / Sense pair JSONL** | `training/out/` (`sound_pairs`, `sense_pairs`, axes) | Sound@k, Sense@k, cross-eval. Sense pairs stay sparse until Sense pad / Keep-gold fills them. |
 | **Sense feedback log** | `training/out/sense_feedback.jsonl` | Optional Ask↔line marks from Research — persist only; do not treat as pad gold without review. |
 | **cmudict + g2p_en** | Fine-tune annotate path | Phone fill on desk JSONL (training), distinct from live `pronouncing`. |
@@ -220,11 +222,15 @@ Do **not** disable period-stops globally. Narrow abbrev list + crumb join is the
 
 ## Greimas UI (Sense axes)
 
-Research Ask: **similar** / **contrary** / **orthogonal**. The square figure is on the Ask desk. Sound sits **on** those hits; it does not pick the axis.
+The square stays in the conceptual apparatus; where it appears differs:
 
-Create Data → **Sense pad** marks the same three axes as hermetic gold (UI stores contrary as `opposite`, matching Research). Quality gates light when Similar / Contrary / Orthogonal counts and holdouts meet Method thresholds — see **Sense@k pad**.
+| Surface | Axes | Role |
+|---|---|---|
+| **Research Ask** | similar / contrary / **orthogonal** | Live retrieve + Greimas sort; Sound sits **on** those hits |
+| **Sense pad (Motif gold)** | similar / contrary only (`opposite` in JSON) | Hermetic Ask↔passage judgments — not a third Motif checkbox |
+| **Eval / dual_space / pipeline** | ~S1 / orthogonal / hard-negatives | Sense@k support tests; Sound-locked non-echo / irony / bridge |
 
-`training/pipeline.py` `SEMIOTIC_AXES`. Dual policy: `training/dual_space.py`.
+Quality gates on the pad light for Distinct Asks + Similar + Contrary — see **Sense@k pad**. `training/pipeline.py` `SEMIOTIC_AXES`. Dual policy: `training/dual_space.py`.
 
 ---
 
@@ -236,7 +242,77 @@ Create Data → **Sense pad** marks the same three axes as hermetic gold (UI sto
 - `sense_only` — meaning without any cadence locks  
 - `aside_unfollowed` — Sense opened the line; the graph dropped it  
 
-Ollama is a HUD only. It never writes gold.
+---
+
+## Two Sense pipes (do not confuse them)
+
+The product has two separate Sense paths. Mixing them up makes the hand Motif lists look like “cheating the pad.”
+
+### Pipe A — Sense pad / Sense@k (measure Motif gold)
+
+| | |
+|---|---|
+| **What** | You mark Ask ↔ passage as Similar or Contrary on the Sense pad (`sense_pad.jsonl`). |
+| **How scored** | Stock MiniLM embeds the Ask and ranks **pad passages** (plus distractors). Gold = your marks. |
+| **Does not use** | `_MOTIF_ANTONYMS`, `_MOTIF_SYNONYMS`, Ollama, or live claim floors. |
+| **Why it can score poorly** | MiniLM may not place your Contrary passage near the Ask. That is a real retrieval failure — not a missing hardcode. |
+| **CLI** | `python -m training.eval_sense_pad` · Check Sense UI (measure only). |
+
+Pad eval never reads the hand lists. A high Sense@k score means MiniLM ranked your gold well — not that the desk hardcodes Answers.
+
+### Pipe B — Live Research Ask (retrieve Club Matches)
+
+| | |
+|---|---|
+| **What** | Ask → MiniLM cosine over Club Postgres → Matches / Not followed → widen / bear-down. |
+| **Matches** | Always archive lines scored to the Ask (or to a Motif **probe** then re-anchored to the Ask). |
+| **Contrary probes** | Need a *query string that stands against the Ask*. MiniLM does not invent literary antonyms. |
+| **Probe invention order** | (1) Hand list `_MOTIF_ANTONYMS` if the Ask Motif is mapped — deterministic. (2) Else Ollama invents antithesis poles, minus MiniLM cousins (butterfly→moth blocked). (3) Probe that pole with MiniLM Similar (`inject_lexical=True`), except when the pole string contains the Ask: then the cues that do not contain the Ask are the search. Claim verse, or one prose or play sentence that holds the evidence, by the retain bar below. A paragraph is not a hold. Round-robin poles so land/thrift cannot drown substance couplets. |
+| **Smallness** | Matches stay MiniLM + Postgres. Ollama runs a **quantized local 3B** (`qwen2.5:3b`) only as a **narrow probe inventor** when step (1) has no answer — not a generative search engine, not gold, not chat, not an unquantized weight dump. |
+
+Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are not Sense pad answers. Unexpected Asks rely on Ollama (or stay empty / geometric backstop) rather than an ever-growing hardcode table.
+
+**Ollama workflow:** `./run_api.sh` starts `ollama serve` if needed (one resident model, one request at a time), pulls `qwen2.5:3b` once (already quantized in Ollama’s library), and unloads any other resident model. It never loads weights. Override with `OLLAMA_MODEL` on a machine with more memory. Day-to-day Ask does not require `eval_contrary_poles`; that CLI is optional lab sampling. Gates: `training/test_contrary_poles.py`.
+
+**Ask wait cue:** when invent / long-Ask compress / period-fork actually calls Ollama (not curated or session-cache), the Ask spinner preview says so — e.g. “Ollama inventing Motif poles — expect a short wait…”. Mapped Motifs stay silent on this path.
+
+**Invent (unmapped Contrary):** still on — hand map first, else Ollama invents poles, cousin-filter, MiniLM retrieve. No Motif hardcode required for unexpected Asks. Empty invent is not cached; desk copy names the real failure (low memory / timeout / down / **Metal** / server / cousins-only).
+
+*Memory preflight.* On Apple Silicon, Metal model buffers are wired memory; a load that pushes wired memory near physical RAM freezes or reboots the Mac (an 8B Q4 needs ~4.9 GB, which an 8 GB machine with ~2.6 GB already wired cannot hold). Before every chat, `_ollama_preflight` reads the pulled model size (`/api/tags`), whether it is already resident (`/api/ps`), and wired memory (`vm_stat`). A cold load is refused with status `low_memory` unless `total − wired − model ≥ OLLAMA_MIN_HEADROOM_GB` (default 2.0). Already-resident models skip the check. The preflight never loads weights; the wait cue only shows when invent will actually run.
+
+*Metal runner death.* `/api/tags` can look fine while `/api/chat` fails fast with “failed to create library”. Desk copy reports `metal`; recover with `./run_api.sh --restart-ollama` (quits the menu-bar app, `killall ollama`, restarts `serve`). Startup does not probe chat, because a chat probe loads weights.
+
+*Budget.* Contrary concept invent and its verify call: `num_ctx` 1024, `num_predict` 320, 40 s timeout each (`OLLAMA_CONCEPT_*`); period forks keep `num_ctx` 512 / `num_predict` 64 / 25 s. One chat at a time (`_ollama_chat_lock`), `keep_alive` 5m so the retry does not cold-load twice. Live sample test is opt-in (`SCRIBLER_LIVE_OLLAMA=1`) so plain `pytest` never loads weights.
+
+*Opposing concepts (structured).* Unmapped Contrary invent decides from the target. Up to five MiniLM Similar lines may be appended as a weak check; they do not choose the poles, and their neighbor words are not offered as follow paths. Then Qwen answers a JSON schema (Ollama `format`): per concept the target quality it opposes (`sense`), the `concept`, `relation` (antonym / contrary / complementary / thematic), a short `rationale`, and 2–5 `cues`. `_parse_contrary_concepts` validates and dedupes (stem), drops target restatements and non-word strings; malformed output → status `malformed` (one retry, then honest desk copy). Then the MiniLM cousin filter, then one batched Qwen **kind check** (`_verify_contrary_concepts`), before any line search: drops same-kind candidates when another pole survives, prunes cues, and converts a later sense to the period word (`later_sense` / `period_term`) or drops it when no period word exists. The later word is not searched, including as a neighbor pole. Credit is the period word for a coin/paper opposition; plastic-as-material is not. MiniLM cousins (butterfly→moth) are not search poles and are not follow paths, even when another pole survives, and even if the kind check would have labelled moth an antonym. If every named pole is a MiniLM cousin, invent status is `cousins_only` and those names are not searched. MiniLM cannot tell cousins from true antonyms in the same cosine band (dragonfly↔butterfly 0.61, war↔peace 0.61). The cousin **word-bank** block is the first gate; invented names like `dragonfly` are often absent from that bank, so poles with Ask↔pole cosine ≥ `_CONTRARY_UNVERIFIED_POLE_MAX` (0.44) are dropped after verify even when the kind check called them antonyms. That is the moth/dragonfly/spider/bird band. Hand-list pairs such as war/peace do not go through this prune. A vetted pole under 0.44 (permanence, a far trait antonym) stays. Verify failure keeps only poles that survive both gates, marked `verified: false`.
+
+*Passage evidence tiers.* Each concept retrieves through the existing MiniLM + lexical path; one item per passage, every retrieving concept on `contrary_concepts`. `_evaluate_contrary_hit` quotes words from the passage: **strong** = the concept's own word (or a close inflection — adverbial "still" is not "stillness"); **plausible** = ≥2 model-suggested cue words (interpretive); **semantic** = a line the neighborhood reading kept (`contrary_read`), even with none of the opposing word; **association** = concept-near by cosine, ≤1 cue, or only the target's own word ("time flies"); **geometric** = Ask-cosine ≤ −0.14 with no concept evidence (still claimable, labelled unvalidated). Rank: strong > plausible = semantic > geometric > association. The desk `Ask` score is unchanged (MiniLM cosine to the Ask); concept cosine shows separately as `concept`.
+
+*When the pole contains the Ask (keep).* Stem buckets miss this (`chromatic` → `chromat`, `monochromatic` → `monochr`), so `_pole_repeats_ask` is a substring check on an Ask word of length ≥ 5. Three rules, one retain path:
+
+1. `_contrary_queries_for_pole` — that pole string is not a search. Up to four of its cues that do not themselves contain the Ask are the search. Ordinary poles still search the pole, not the cues.
+2. `_poles_in_ask_sense` — drop a far pole (cosine < 0.32) only when another pole both repeats the Ask and has cosine ≥ 0.55. No such anchor, and every pole stays (permanence vs butterfly is 0.29 and must stay).
+3. `_read_contrary_lines` — up to two Ollama readings, eight lines each. Pole-word lines go first, round-robin across poles, so one pole cannot fill the window. JSON `{"keep":[ints]}`. A keep sets `contrary_read` and `_hit_contrary_claim_worthy` returns true. That is the retain bar. Empty invent and a failed read stamp nothing.
+
+*Chromatic desk, 2026-10-15 — this is the result to keep.* Before these three rules the desk was 0 matches (mean Ask 0.29, bar ≤ −0.14): MiniLM's Chromatic vector is color, monochromatic is ~0.77 because it contains the word, and diatonic at ~0.25 is another sense, not a measured contrary. After: 3 matches, 43 not followed, mean Ask 0.27.
+
+The hold this path is for is the black-and-white one:
+
+> If white and black blend, soften, or unite / A thousand ways, is there no black or white?
+
+Essay on Man, Epistle II. Ask 0.32. Desk: Interpretive contrary · opposes via “monochromatic” · cue words “white”, “black” · concept 1.00. Both cues are in the line. That is the perfect Contrary of this Ask.
+
+The same cue search also held two black-only lines (Rape of the Lock, “black omens”, Ask 0.27, semantic “other value”; Trivia, “black youth”, Ask 0.21, same copy). Those are the overfit on the single cue “black”. The one-color line (speckled, and the white — one option, not a black-and-white picture) was not in the reading window, so it was not kept. Do not hardcode it, and do not add a second show path to force it.
+
+*Reinvent until the desk has three holds.* The desk does not close while another Ollama antonym round is still in process or still possible for this search. If an Ollama invent (not a hand list, not poles the session forced) has fewer than three evidenced lines, those pole names are marked exhausted, the cache entry is dropped, and invent runs again with those names forbidden. Six reinvents, then stop. A round that only repeats those forbidden names still counts as one of the six; it does not end the rest. A low Ask cosine alone does not count and does not close the desk. One kept line — the Iliad clay couplet — does not end it either. Ollama abort, a hand list, or poles the session forced are the cases where another round is not possible. Empty after the budget is the answer.
+
+*Verb and noun are both searched.* When the target is both a part of speech (collapse the act, and a collapse), invent returns one antonym for each and both are retrieved. Neither sense is dropped to make room for a side trait. Ask cosine and the evidence rank sort the lines. A word for the target's own condition is still the same kind. Sense antonyms come from `senses` / `direct_antonym` (`via: direct`). Compared `poles` stay characteristics even if the model stamps `pos: noun` — that stamp must not promote an incidental word (bustle, dull, idle) into a one-word antonym of the Ask. `opposite_of` that only echoes the Ask is the model pasting the target back; that pole is dropped, not searched. A contrast has to name the trait it reverses (`quality` / `sense`). One word holds only when verify marks `one_word_ok` on a real verb or noun sense whose opposite is not the Ask pasted back.
+
+*Characteristic inversion is a combination.* When there is no direct antonym, the target is inverted by a representation that combines several reversed characteristics, not by one incidental word. A characteristic keep needs two quoted evidence words, or two tagged poles that both fire in the line. One pole word above −0.14 is still not a hold.
+
+*One pole word above −0.14 is not a hold.* `_hit_contrary_claim_worthy` requires two quoted evidence words in that band. The coins desk of “abundant”, “plastic”, and “common” (each evidence word only itself, concept 1.00) is that failure: the word is in another sense. “Common” from “common currency” does not clear. “White” and “black” in the same line do. A keep from the line reading can still hold a line that contains the opposing word, including “Blest paper-credit!” or the Curll sentence that barters faith for lucre. A keep of a line with none of that word does not hold: the Iliad reprisal couplet, the Dunciad tongue couplet, and the Criticism stanza are not contraries of coins. The reading window is only lines retrieved for a pole, best verse of each pole first, and it does not pad itself with Similar neighbors of the Ask. The keep does not rescue a different word on the same stem (“bulls” is not “bullion”), a line that only quotes same-kind neighbors of the Ask (penny against pound is still coins), or one word of a phrase pole (“moderns” is not “modern currency”). Same-kind stems are measured at retrieve and again when a keep is applied. They do not count unless the pole itself contains the Ask. The Pathetic/mechanical sentence is one evidence word (“mechanical”) at Ask 0.24, so this cut does not hold it unless the reading keeps it and the word is in the line.
+
+*Prior behavior, if a later change must undo this.* Delete the `contrary_read` early return in `_hit_contrary_claim_worthy`, stop substituting cues in `_contrary_queries_for_pole`, and stop the far-pole drop in `_poles_in_ask_sense`. The empty Chromatic desk comes back, including the loss of the Essay on Man couplet. Do not do that to chase the speckled line. Gates: `training/test_contrary_concepts.py`.
 
 ---
 
@@ -256,7 +332,7 @@ Export: `corpus.jsonl` → Calibrate Sound → Try quiz → Save mix.
 
 ### Sense pad (SensePad)
 
-**What it is:** you judge **Ask + pasted passage** pairs (Similar / Contrary / Neither). Not a poem importer.
+**What it is:** you judge **Ask + pasted passage** pairs (**Similar / Contrary** only). Not a poem importer. Hard negatives for Sense@k are constructed in eval — not a pad marking axis. UI **Build Motif pairs** queues Asks that still need the other pole (same Ask → Similar + Contrary) so axis checks have something to score.
 
 **Durable gold — no redo:** the scientific unit is **Ask + axis + passage + optional Club `source`**. Enough for Sense@k later and for a one-poem desk to attach Sound. No per-row train/test, bridge-word, or private-note UI — those were ML/scratch jargon. If eval needs a holdout, the **system** chooses Asks after the fact.
 
@@ -347,21 +423,23 @@ MiniLM is not fine-tuned on desk JSONL. Sound ranker is not a joint Sense+Sound 
 ### Claim bar and sterile Asks
 
 - Matches need an exact lexical claim or Ask-cosine ≥ `RESEARCH_MIN_SIM` (0.56). Range floor is lower so weak neighbors can feed asides / Not followed.
+- **Tune popout** (search row, closed until opened). Similar bar 0.25–0.70, default 0.56. The bar is a floor: a line at 0.99 still clears 0.56 or 0.70. Contrary bar 0.00–0.40, shown as how far below zero a line must sit, default 0.14 (cosine −0.14). Max results 4–80, default **no max**. No max shows every claim-worthy line in the ranked neighborhood (`UNCAPPED_FETCH` = 80). A set max cuts the list after the claim. Exact wording still counts below the Similar bar. A contrary line kept by two cue words, or by the line reading, stays kept; the contrary slider moves only the geometric holds. Orthogonal ignores both bars. The popout does not retune MiniLM and does not rewrite stored vectors. Gates: `training/test_ask_bars.py`.
 - **Name-echo ≠ Sense.** If Sound `name_echo_score` is high and lexical token score is not, park as `name_echo_not_motif` (live scores — no word lists). MiniLM surface leakage must not paint Matches.
 - **Matches require a claim.** No below-claim soft-fill into Matches. Sterile widen must not replace a stronger Ask-cosine neighbor with a weaker probe hold (`sterile_ask_keep`; reject possessive crumbs like `Tow'r's` as probes).
-- Contrary Matches need Ask-cosine ≤ `RESEARCH_MAX_SIM_OPPOSITE` (**−0.05**, labeled experiment eased from −0.10). Near-zero noise (e.g. −0.04) stays Not followed / off_target — MiniLM rarely inverts abstract motifs into true antitheses. Revert to −0.10 if Matches flood. No soft-fill Matches on the contrary axis.
-- Modern sterile Asks (no Club claim) get a short **probe fan-out** budget (`STERILE_FANOUT_MAX` = 3). A strong *probe* hold can keep Ask-proximity lines (`PROBE_HOLD_ASK_FLOOR` = 0.38) without rewriting Sense % to the probe cosine.
+- Contrary Motif poles: **curated `_MOTIF_ANTONYMS` first** (deterministic); **Ollama only when the map misses** (`_discover_contrary_poles` − MiniLM cousins). Smallness claim: MiniLM Matches spine; quantized `qwen2.5:3b` invents probes only for unexpected Asks, behind a memory preflight, and reads the neighborhood once when a pole contains the Ask (`contrary_read`). Probe poles as MiniLM Similar with lexical Motif lock, or the pole's cues when the pole string contains the Ask. **Sentence-shaped claim** (verse, or one prose/play sentence; a paragraph is clipped to the sentence that holds the evidence). A line claims on Ask-cosine ≤ `RESEARCH_MAX_SIM_OPPOSITE` (−0.14), on `contrary_read`, or on strong/plausible evidence that quotes at least two words from the line. One pole word above that ceiling is not a hold. Holds capped (`RESEARCH_ANTITHESIS_HOLD_MAX`). Session-cached. The Chromatic keep is the Essay on Man black-and-white couplet — see **When the pole contains the Ask**. Gates: `training/test_contrary_poles.py`, `training/test_contrary_concepts.py`. Pad Motif pairs remain eval gold. No soft-fill Matches on the contrary axis. Volume One editor length gate is **ingest-only**.
+- Modern sterile Asks (no Club claim) get a short **probe fan-out** budget (`STERILE_FANOUT_MAX` = 3). A strong *probe* hold can keep Ask-proximity lines (`PROBE_HOLD_ASK_FLOOR` = 0.38) without rewriting Sense % to the probe cosine. A period fork is searched only when the **word** is at least `PERIOD_FORK_WORD_MIN` (0.32) from the Ask. A line that names that word stays on Matches even when the whole-line Ask cosine is near zero. Sense % stays Ask-cosine. A far probe word (scourge for Fascism) does not.
 - Do not replace fan-out with a closed modern→android synonym table. **Curated Club poles** (`curated_motif`) and book-derived motif lattices are fan-out *bait* (see **Sense ranking**); neighbor + attestation + blocklist still run.
 
 ### Typed widen (Phase 1 live)
 
 Priority for the next Sense query (`_next_sense_query` / sterile refresh):
 
-1. **`curated_motif`** — `_MOTIF_SYNONYMS`
+1. **`curated_motif`** — hand `_MOTIF_SYNONYMS` (live probe bait, not pad gold)
 2. **`period_vocab`** — MiniLM neighbors ∩ ECCO attestation (`training/period_vocab.py`), then `_widen_query_ok(..., semantic=True)` + glue blocklist
-3. **`semantic_cousin`** — MiniLM vocab neighbors without period gate
-4. **`aside_motif`** — short motifs mined from Not followed / range-floor hits
-5. **`period_fork`** — Ollama suggestions last
+3. **`period_spelling`** — ECCO words within edit distance 3 of a one-word Ask, kept only when the word cosine is ≥ `PERIOD_FORK_WORD_MIN` (0.32). Comes before `period_vocab` and modern cousins. A high-cosine neighbor that merely occurs in ECCO (`limit` for `convergence`) is not the historical spelling and is not a Match: “no laws can limit” is not another sense of convergence, and it is not its contrary.
+4. **`period_fork`** — Ollama period words, same word-cosine gate (empty reply is not cached)
+5. **`semantic_cousin`** — MiniLM vocab neighbors without period gate
+6. **`aside_motif`** — short motifs mined from Not followed / range-floor hits
 
 Decision trail / widen notes stamp `relation` and optional `ecco_n`. Spelling is **not** normalized before retrieve (orthography is signal). Live Matches still paint from Club Postgres only.
 
@@ -375,7 +453,7 @@ This section is the honest brief against treating Sense like a search-engine lea
 
 1. Embed the Ask with stock MiniLM (`all-MiniLM-L6-v2`).
 2. Cosine against Club row embeddings; sort by Greimas axis (similar = high; contrary = low; orthogonal ≈ |sim|→0).
-3. **Claim bar** gates Matches (exact / synonym-exact / Ask-cosine ≥ 0.56; contrary ≤ −0.10; sterile probes with Ask floor).
+3. **Claim bar** gates Matches (exact / synonym-exact / Ask-cosine ≥ 0.56; contrary Motif-pole or Ask-cosine ≤ −0.14; sterile probes with Ask floor).
 4. **Widen / bear-down / need-focus** change the *next Sense query* or dig into a held line — path machinery, not a second relevance model.
 5. Sound may **label** hits (echo / irony / bridge); it does **not** rewrite Sense %.
 
@@ -427,7 +505,7 @@ That is a **valid ranking story**: rank *stages of reading*, then order within a
 
 ### Sense@k pad (eval gold — hermetic)
 
-**Live UI:** Create Data → **Sense pad** (`scribler-bot/app/components/SensePad.tsx`). Covers Greimas **Similar / Contrary / Orthogonal** (same axes as Research). Does **not** write Sound `corpus.jsonl` or Save-mix.
+**Live UI:** Create Data → **Sense pad** (`scribler-bot/app/components/SensePad.tsx`). Motif gold is Greimas **Similar / Contrary** only. **Orthogonal / Neither** stays on Research retrieve + eval hard-negatives / dual-space ~S1 — not a pad mark. Does **not** write Sound `corpus.jsonl` or Save-mix.
 
 **Shared file (default) + local growth:**
 
@@ -438,20 +516,22 @@ That is a **valid ranking story**: rank *stages of reading*, then order within a
 
 Pad loads shared first, merges local on top (local wins on id). Deploy/sync later — interface is ready to grow out from research origin without a server write path.
 
-Each gold row: Ask + Greimas axis + passage + unit + `split` (train|dev|test) + stance × register + optional fan-out / figurative.
+Each gold row: Ask + Similar/Contrary + passage + unit + `split` (train|dev|test) + optional note / Club source. Orthogonal is not pad gold.
 
 **Progress tiers (UI raises the bar when you clear one):**
 
-| Tier | Distinct Asks | Similar / Contrary / Neither | Role |
+| Tier | Distinct Asks | Similar / Contrary | Role |
 |---|---|---|---|
-| **Pilot** | 25 | 15 / 15 / 5 | Smoke the pad + first Sense@k — **not** peer review |
-| **Workshop / demo** | 60 | 40 / 40 / 12 | Method sketch / talk |
-| **Paper-facing** | 120 | 80 / 80 / 20 | Minimum serious Sense@k + MiniLM ablations; hold out Asks in **eval code** |
+| **Pilot** | 25 | 15 / 15 | Smoke the pad + first Sense@k — **not** peer review |
+| **Workshop / demo** | 60 | 40 / 40 | Method sketch / talk |
+| **Paper-facing** | 120 | 80 / 80 | Minimum serious Sense@k + MiniLM ablations; hold out Asks in **eval code** |
 
-25 was never “enough for a paper.” For an SLM / Sense retrieval claim, plan on the **paper** tier (and ideally more golds per Ask, multiple Club works, reported CIs). Neither stays thin on purpose (traps, not a third equal pile).
+25 was never “enough for a paper.” For an SLM / Sense retrieval claim, plan on the **paper** tier (and ideally more golds per Ask, multiple Club works, reported CIs).
 
 - **Hermetic:** held-out Asks do not tune floors / synonym maps / probe budgets (system-later split OK).
-- **Metrics:** Sense@k / MRR on the frozen pad (ablate from cosine baseline). Report-only.
+- **Metrics:** Sense@k / MRR on frozen Similar/Contrary pad gold (ablate from cosine baseline). Report ~S1 / hard-negative strata from **constructed** negatives (mid-cosine, Sound gold cross-bucket, pipeline `not_s1_orthogonal`) — not from pad Neither marks. Report-only.
+- **Live runner:** `python -m training.eval_sense_pad` or Research nav → **Check Sense** (upload pad / team baseline). API `POST /scriblerus/sense/pad-eval`. Ask holdout; Similar = MRR among pad passages; Contrary = **axis separation** (Similar gold closer than Contrary gold on Asks with both marks — not “farthest text”); mid-cosine beat-rate. **Measure only**. Next ablate: Club-wide retrieve on the same held-out Asks. Smoke coverage stays in `training/eval_sense.py`.
+- **Figures unlock story:** denser Visualization waits until Calibrate Sound has a Save mix **and** Check Sense has been run on the pad; live Ask charts stay available meanwhile.
 - **Do not** let Research “Not a match” alone define gold.
 
 **Product plan (locks + footnotes + ablation + phase order):** [`PRODUCT_PLAN_SENSE_SOUND.md`](PRODUCT_PLAN_SENSE_SOUND.md) — sentence-sound, line vs sentence, soft veto + critic, Dunciad 4 / EoM 2 marking, how Club already stores poem vs ftns, exact-text reuse later.
@@ -462,10 +542,10 @@ Author expertise (e.g. a book on Pope and Swift) is high-value **if** it enters 
 
 | Contribute | Use | Avoid |
 |---|---|---|
-| Motif lattices / reading bridges (modern Ask → Club poles; contrary poles; orthogonal traps) | Curated fan-out bait; Sense pad gold; Methods examples | “Robot = android”; one gloss that vetoes asides |
-| Exemplary Ask↔line sets with axis labels | Frozen Sense@k test/dev | Tuning live claim bar on the test set |
+| Motif lattices / reading bridges (modern Ask → Club poles; contrary poles) | Sense pad gold; Methods examples; Research fan-out | “Robot = android”; one gloss that vetoes asides |
+| Exemplary Ask↔line sets (Similar / Contrary) | Frozen Sense@k test/dev | Tuning live claim bar on the test set |
 | Sterile/modern case studies (`robot` → machinery as genre apparatus) | Pad rows + widen audits | Fine-tuning MiniLM on &lt;100 pairs |
-| Contrary / orthogonal exemplars that cosine fails | Antithesis-probe design; pad strata | Pretending negative cosine *is* Greimas S2 |
+| Contrary exemplars that cosine fails; hard negatives | Antithesis-probe design; constructed Sense@k negatives | Pretending mid/near-zero cosine *is* Motif gold |
 
 **Fine-tune MiniLM?** Only if you later have **large, diverse** Ask↔line supervision and a held-out test pad — thousands of varied motifs, not a snap fit to one chapter’s examples (that is overfitting). Until then: stock MiniLM as the admit flashlight; **path-first ranking + Sense@k pad + book-derived lattices** teach Club Sense without pretending the embedder “learned Pope.”
 
@@ -485,7 +565,7 @@ The UI and API must both be running **this code**. Old API + new UI will omit bo
 2. **Period vocab cache** (once per machine): `python -m training.period_vocab` so sterile widen can use ECCO attestation.
 3. **Frontend:** `cd scribler-bot && npm run dev` (port 3000). Hard-refresh if Intensity/arch or Calibrate copy looks stale. Build stamp on Calibrate: `0.3.5-sound-tape`.
 4. **Desk gold into live Sound:** Create Data → **Sound desk** → export `corpus.jsonl` → Calibrate → **Try quiz** (read the “Shared variation” exam) → **Save mix** if you want this file’s prior and ranker in Research. Until Save, Research still uses the previous round.
-5. **Sense@k pad (eval, not live rank):** Create Data → **Sense pad** → mark Similar / Contrary / Orthogonal golds → watch quality gates → **Download `sense_pad.jsonl`** and commit to repo root + `scribler-bot/public/` when promoting shared. Local overlay grows without deploy. Does not change Ask ranking until a separate hermetic eval consumes the file.
+5. **Sense@k pad (eval, not live rank):** Create Data → **Sense pad** → mark Similar / Contrary Motif golds → watch quality gates → **Download `sense_pad.jsonl`** and commit to repo root + `scribler-bot/public/` when promoting shared. Local overlay grows without deploy. Orthogonal / Neither is Research + eval, not a pad mark. Does not change Ask ranking until a separate hermetic eval consumes the file.
 6. **See the tape working:** Research Ask as usual (Sense order unchanged). Cards may show a gold line of box labels. **Explore sound** on a verse card ranks neighbors with phonetic + tape; `#n` is still Sound, not Sense. `tape 0.xx` in the small score row is the overlap.
 7. **Intensity arch** is already on the desk (Intensity mode, click a word). Mark it if you want crests in the JSONL; the scanner reads contour when present. It does not need a re-scrape.
 8. Do not re-embed MiniLM. Do not treat the new quiz as a couplet score. Do not ingest EEBO/ECCO passages into Club Sense. Do not treat Sense pad rows as Save-mix or MiniLM fine-tune fuel.
@@ -507,7 +587,7 @@ Phase 1 (freqs as probe evidence) is done. Phase 2 candidates are **separate ret
 | **`pre1600` genealogy space** | Later niche | Typed long-history edge (Latin–Greek / early modern antecedents). Do not auto-widen every Ask into antiquity. |
 | **`book-metadata` graph** | Later | Filters and provenance for a second index — not a Sense score. |
 | **Spelling normalizer on retrieve** | No | Destroys the orthographic edge vintage-words is meant to respect. |
-| **Sense@k hermetic pad + path-first Sense layers** | Pad UI live; eval next | Create Data → Sense pad marks gold; next is Sense@k / MRR on the frozen file + path-first ablates. No live MiniLM fine-tune. See **Sense@k pad** + `PRODUCT_PLAN_SENSE_SOUND.md`. |
+| **Sense@k hermetic pad + path-first Sense layers** | Pad gold live; Sense@k scaffold | `python -m training.eval_sense_pad` on frozen `sense_pad.jsonl` (Ask holdout, pad-pool cosine). Next: full MiniLM run + Club-retrieve ablate + path-first layers. No live MiniLM fine-tune. See **Sense@k pad** + `PRODUCT_PLAN_SENSE_SOUND.md`. |
 | **Sentence-sound + pandemonium (line/sentence/critic)** | Design locked; build after gold | Period = sentence; line silent on prose; soft veto; critic for prose/notes Dulness. Ablate before RRF. See product plan. |
 | **Book-derived motif lattices (fan-out bait / pad gold)** | Yes, as lattices | Pope–Swift reading bridges into `curated_motif` + Sense@k rows — not per-Ask top-10 cheat sheets. |
 | **Closed modern→toy-synonym Ask maps** | No | Reject android-style collapse; attestation + MiniLM + blocklist + Club poles. |
@@ -520,6 +600,144 @@ Phase 1 (freqs as probe evidence) is done. Phase 2 candidates are **separate ret
 Clustering the whole corpus by tape and then reading Sense neighbors of each cluster — human join, not an auto-topic. No “ambiguity score.” No Empson (or anyone) quoted in the UI. No single MegaIndex of Club + ECCO + poetry. No Prosodic (or CMU) as universal number auditor — only scansion-shaped proposals.
 
 ---
+
+## Couplet sense and the Similar bar (20 Oct 2026, re-run after the test review)
+
+The couplet question is whether a repeated end-word pair (breath/death) carries a parallel sense in the rest of the line. The score is MiniLM cosine of the two lines. The end word is deleted before the cosine, because sharing that word was the rule that grouped the lines. A word inside the line stays. Either line may match either line: each line takes the max cosine against the other couplet's two lines, those two maxes are averaged, and the two directions are averaged. The lines were re-embedded after the end word was removed. Stored embeddings were not changed.
+
+Status: exploratory. The scoring was revised several times after earlier numbers were read, so the intervals do not correct for those choices. The reserved families are not scored. Scored on the text-family holdout (one work in one edition in five, `CONFIRM_SEED` 18102027, `CONFIRM_MOD` 5): 32,592 exploratory rows of 34,662, 30,466 indexed verse lines, 11,694 two-line couplets. One engine produces the table, the page, and the CLI: `training.couplet_overlap` holds the pairs, the controls, and the interval. `training.couplet_pair_sense` holds the couplet unit and the stream.
+
+What a pair and a control are:
+
+- A pair is two instances of the same unordered end-word pair. The gap is the pair mean minus the mean of couplets that share only one of the two end words, one value per end-word pair, then averaged over pairs.
+- A line printed twice is one utterance. Pairs whose lines have the same words (case and punctuation ignored) are set aside. So are pairs where the lines share at least 70% of their words on average, which is a line printed again with a word or two changed. A one-end-word control whose shared line is such a reprint is set aside the same way.
+- The control comes from the same place as the pair. Same book is compared with one-end-word couplets in that book, drawn at the same line distance (bins of at most 10, 50, 200, and more than 200 lines, weighted by where the pairs sit). Another book of the same work is compared with one-end-word couplets from that work's other books. A different work is compared with one-end-word couplets from other works.
+- The interval resamples poem groups (edition, text, and book). Pairs from one poem are one draw.
+- The 1712 and 1715 *Rape of the Lock* editions, the four-book *Dunciad* where it rewrites the three-book ending, and the saber/shield pair are left off.
+
+Set aside in this run: 126 exact reprints, 71 near reprints, 271 pairs for the rules above.
+
+| Where the other couplet sits | Both end words | One end word | Gap | Pair-weighted gap | Interval | Types | Pairs | Poem groups |
+|---|---|---|---|---|---|---|---|---|
+| Same work and same book | 0.2691 | 0.2336 | 0.0355 | 0.0248 | 0.0259–0.0393 | 503 | 2,125 | 59 |
+| Another book or epistle of the same work | 0.2571 | 0.2267 | 0.0304 | 0.0215 | 0.0233–0.0326 | 1,213 | 30,724 | 143 |
+| A different work | 0.2117 | 0.1991 | 0.0127 | 0.0104 | 0.0085–0.0150 | 985 | 16,936 | 174 |
+
+The gap column gives each end-word pair one vote. The pair-weighted column weights each end-word pair by how many couplet pairs it contributed. One vote per pair asks whether repeated couplets in general sit closer, and a pair that occurs twice counts as much as one that occurs forty times. Pair weighting lets common rhymes decide. Both columns are positive and both are small.
+
+Two more cuts come out of the same run, and the page shows both under the main table.
+
+| Cut | Same book | Another book of the work | A different work |
+|---|---|---|---|
+| The *Iliad* left out (pairs and controls) | 0.0067 (−0.0049 to 0.0227), 112 types | 0.0118 (0.0028–0.0198), 261 types | 0.0112 (0.0052–0.0145), 493 types |
+| Near reprints kept (diagnostic) | 0.0522 (0.0347–0.0574) | 0.0321 (0.0250–0.0349) | 0.0131 (0.0092–0.0154) |
+| End words still in the line (reference) | 0.0751 | 0.0744 | 0.0602 |
+
+Reading it: the gaps are 0.01–0.04 in cosine, where the lines of one couplet sit near 0.27. The *Iliad* carries most of the same-book and another-book gap. Take it out and the same-book interval crosses zero, and another book falls to about 0.012. Across works about 0.011 remains with a narrow interval. A line printed again with a word changed adds about 0.017 to the same-book gap, which is why those pairs are set aside. Matching the same-book controls to the line distance of the pairs moved the same-book gap from 0.0356 to 0.0355, so distance was not driving it. The end-word reference column replays the grouping rule, so it is larger and it is not the result.
+
+It does not call Research Ask, so a recall tweak (lexical lock, verse seats, poles, the line reading) does not move it. There is no separate meaning inside the vector. The desk's sense is that angle plus the claim rules. A line at 0.30 does not clear 0.56.
+
+CLI: `PYTHONSAFEPATH=1 PYTHONPATH=. HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 ./venv/bin/python -m training.couplet_pair_sense` (about two minutes). `... -m training.couplet_pair_sense topic` lists the fed/led couplets. `... -m training.couplet_overlap` prints the highest-cosine pairs.
+
+Stored vectors, rhyme words still in the line, poem-group exploratory set. The Figures list keeps couplets the same printing says again: the *Iliad* formulas and catalogues, and Gay’s Thursday refrain as one row. The 1712 and 1715 *Rape of the Lock* are left off, and so is the four-book *Dunciad* where it rewrites the three-book ending. Figures → Sound neighbors and sense. The list is `scribler-bot/public/high_couplet_pairs.json`. CLI: `PYTHONSAFEPATH=1 PYTHONPATH=. ./venv/bin/python -m training.export_high_pairs`.
+
+The Similar bar is a floor. A line at 0.99 still clears 0.56, and it still clears a bar set at 0.70. The slider's upper end (0.70) is the highest floor the reader can require. It does not hide lines above that cosine. Exact wording still counts below the floor. The contrary slider is the distance below zero (0.00–0.40, default 0.14, sent as −0.14) and moves only geometric holds.
+
+The Similar bar is a floor. A line at 0.99 still clears 0.56, and it still clears a bar set at 0.70. The slider's upper end (0.70) is the highest floor the reader can require. It does not hide lines above that cosine. Exact wording still counts below the floor. The contrary slider is the distance below zero (0.00–0.40, default 0.14, sent as −0.14) and moves only geometric holds.
+
+The bar sweep asks what the Similar bar would surface. One line from a Pope poem is the query. The curve is the share of queries whose other couplet instance clears each bar from 0.20 to 0.80. The comparison is matched: a repeated couplet takes the best of its partners in one place, and the control takes the best of the same number of one-end-word couplets from that same place (four replicate draws). Bins: same book, another book of that work, another of Pope's poems, Pope's Iliad, another Club writer. It reads stored vectors with the end words still in the line, because that is what Ask reads, so it measures retrieval and is not the couplet-sense test above. Reprints of one line are set aside as in the couplet test. Search is not called. Figures → Sound neighbors and sense → **Run the bar sweep**. CLI: `PYTHONSAFEPATH=1 PYTHONPATH=. ./venv/bin/python -m training.couplet_bar_sweep`. HTTP test name: `bar`.
+
+Re-run 20 Oct 2026, family holdout, 925 queries from Pope's poems out of 11,694 couplets. Each cell is the share of queries whose other instance clears the bar, then the share for the matched one-end-word control. The last row is the mean number of other lines that clear.
+
+| Where the other couplet sits | Types | 0.30 | 0.40 | 0.56 | 0.70 |
+|---|---|---|---|---|---|
+| Same book | 60 | 0.55 / 0.27 | 0.20 / 0.08 | 0.02 / 0.00 | 0.00 / 0.00 |
+| Another book of the same work | 145 | 0.52 / 0.28 | 0.22 / 0.09 | 0.03 / 0.01 | 0.01 / 0.00 |
+| Another of Pope's poems | 366 | 0.57 / 0.39 | 0.24 / 0.11 | 0.03 / 0.00 | 0.00 / 0.00 |
+| Pope's Iliad | 671 | 0.70 / 0.51 | 0.36 / 0.21 | 0.03 / 0.01 | 0.00 / 0.00 |
+| Another Club writer | 272 | 0.45 / 0.30 | 0.16 / 0.09 | 0.01 / 0.00 | 0.00 / 0.00 |
+| Other lines that also clear | 925 | 1,509 | 152 | 3.2 | 0.1 |
+
+At the default 0.56 the other instance of a repeated couplet clears for about one query in thirty, and the matched control clears for about one in a hundred. At 0.30 the other instance clears for about half, against a quarter to a half for the control, and about 1,500 other lines clear with it. The earlier table (19 Oct, one in five clearing at 0.56 for another book) is withdrawn. Its repeated couplets included lines printed twice with a word changed, and its control took a mean of four draws while the couplet took the best of its partners. The sweep does not hear the Tune sliders.
+
+## Cross-couplet rhyme (19 Oct 2026)
+
+Question: among line pairs whose end words are different words, are rhyming ones more similar in sense than matched non-rhyming ones? Exploratory verse only, reprints collapsed, reserved fifth not scored. Sound is the end word only. Sense is MiniLM with the end word deleted from both lines, re-embedded, not written back. R1 is a direct couplet pairing somewhere in the archive. R2 is the same CMUdict rhyme from the last stressed vowel. Controls differ under both definitions, sit in the same distance bin and the same same-poem or different-poem stratum, and match end-word frequency and line length within two tokens. The effect is the matched gap in standard deviations of line-pair cosine. The interval resamples poem groups. The pre-declared bar was an effect of at least 0.05 with the interval above zero, under both R1 and R2, surviving the end-word covariate, the unrelated-end-word tercile, the Iliad cut, the no-shared-word cut, and a word-type permutation.
+
+Verdict: not supported.
+
+| Check | R1 | R2 |
+|---|---|---|
+| Pooled | 0.055 SD, interval −0.001 to 0.104, 241,831 pairs | 0.046 SD, interval −0.008 to 0.089, 309,864 pairs |
+| Same poem, distance at least 3 | 0.076 SD, interval 0.029 to 0.113, 58,174 pairs | 0.061 SD, interval 0.011 to 0.099, 77,240 pairs |
+| Different poems | 0.048 SD, interval crosses zero, 183,657 pairs | 0.041 SD, interval crosses zero, 232,624 pairs |
+| With end-word similarity | 0.047 SD, interval crosses zero | 0.038 SD, interval crosses zero |
+| Unrelated end words | 0.058 SD, interval crosses zero | 0.034 SD, interval crosses zero |
+| Iliad excluded | 0.043 SD, interval crosses zero | 0.029 SD, interval crosses zero |
+| No shared content word | 0.050 SD, interval crosses zero | 0.042 SD, interval crosses zero |
+| Word-type permutation | above 99.4% of nulls | above every null |
+
+Inside one poem both definitions clear 0.05 with the interval above zero. The pooled test does not, and neither do the cuts that take end-word meaning, the Iliad, or shared diction out. The permutation says the pooled gap is not a shuffle of rhyme labels. It does not meet the 0.05 bar on its own. Unweighted family averages: R1 0.081 over 176 families, R2 0.049 over 216. The five largest families are about 16–18% of the pairs. What this design cannot answer: a cross-couplet rhyme is a coincidence, not the poet's choice of that pairing; CMUdict mismatches period pronunciation; no sound feature beyond the end word is computed. The no-shared-content-word row is a cut from this 19 Oct run. The couplet score above keeps a shared word inside the line.
+
+## Holdout leakage (20 Oct 2026)
+
+A reserved line leaks when an exploratory line has the same tokens, token Jaccard at least 0.9, or stored cosine at least 0.95. No sense gap is computed. Verse filter only.
+
+Poem-group split (edition, text, and book), the split the 19 Oct cross-couplet table used: 6,158 reserved lines, 26,288 exploratory. 125 reserved lines have a near-duplicate on the exploratory side. 118 are the same tokens. 92 are another book of the same Elwin text. 27 are an Iliad formula in another book. 5 are the Dunciad. 1 is a moral essay. None are a different edition of the same poem.
+
+The holdout is now one text family in five. A family is one work in one edition, every book of that printing together (`text_family_key`). A second edition stays its own family. Seed and modulus are unchanged. Re-audit of that boundary: 1,977 reserved lines, 30,469 exploratory, 29 families, 5 reserved. Temple of Fame (523), Pastorals (478), Epistle to Bathurst (417), Eloisa (366), Epistle to Bolingbroke (193). Near-duplicates across that boundary: 2. Both are a line shared by different works, so they stay in different families. "Sweet to the world, and grateful to the skies" is Temple of Fame and Epilogue to the Satires II. "Dumque thymo pascentur apes, dum rore cicadæ" is Winter and Gay's Friday. The new reserved rows are not scored. CLI: `PYTHONSAFEPATH=1 PYTHONPATH=. ./venv/bin/python -m training.holdout_leak`.
+
+## Test review (20 Oct 2026)
+
+What the test battery can and cannot say, after a read of the doc, the statistical modules, and the saved results.
+
+**Fixed in code, with the numbers re-run**
+
+| Flaw | Effect | Fix |
+|---|---|---|
+| Reprints counted as agreement. The old copy rule compared lowercased text with punctuation kept, so a comma or a changed word made a repeated line count as a new couplet agreeing. | The same-book gap read 0.061. With reprints set aside it reads 0.036. The bar sweep said one in five at 0.56. It is one in thirty. | `reprint_kind` compares words, and a 70% word overlap counts as a reprint, for pairs and for controls. |
+| The "another book of the work" row used a control drawn from any work, the same draw as the "different work" row. | The different-work gap read 0.004 because its control included same-work couplets, which score higher. It reads 0.014 with a control from other works. | Controls are drawn from the same place as the pair. |
+| The interval in the UI and CLI resampled couplet types. Couplets from one poem are not independent. | Intervals too narrow. The doc said poems. | One engine. The interval resamples poem groups. |
+| Bar sweep compared the best of several partners with the mean of four control draws. | The couplet side wins by having more draws. | Best of the same number of draws, from the same place. |
+| Same-book controls were not matched on line distance, which the cross-couplet test does. | None. Matching moved the same-book gap from 0.0356 to 0.0355. | Controls are drawn inside distance bins and weighted by where the pairs sit. |
+| Sense@k pad reported means with no interval, over a 20% Ask holdout, while nothing is tuned on the pad. The pair and axis checks used all Asks and the MRR used the holdout. | A headline from about 28 Asks with no uncertainty. | Every Ask is scored and Asks are resampled for the interval. The holdout block stays. |
+| Sound@k paired bootstrap resampled queries. Both ends of a couplet are queries and one poem supplies many. | Intervals too tight with six poems in the saved mix. | Poems are resampled. The result says which unit it resampled. |
+| Sound@k quiz took the first 80 seeds in file order. | Only the opening lines of one poem were scored (80 seeds of a poem with 368 marked pairs). | A fixed-seed random draw of seeds, up to the cap. Leave-one-poem-out uses up to 200 per poem. |
+| The fitted Sound ranker was fit on all six mix poems, then scored on one of them. | The "calibrated" row of the saved Sound@k round had seen its own test poem. | Leave-one-poem-out refits the ranker on the other five poems for each held-out poem. |
+| Module text said the couplet question was written before the cosines were read. | False. The scoring changed several times after numbers were read. | Replaced with an exploratory status. |
+
+
+**Sense pad results (20 Oct 2026, all 200 rows, stock MiniLM).** 158 Asks, 104 Similar and 96 Contrary marks, 23 Asks with both poles. Similar ranking over all 94 Asks that have a Similar mark: MRR 0.367 (0.284–0.450, resampling Asks), Recall@1 0.237, Recall@5 0.447. The 20% holdout alone (32 Asks) reads 0.355 with an interval of 0.158–0.575. Contrary: Similar marks sit at cosine 0.285 and Contrary marks at 0.175, a gap of 0.110 (0.082–0.139). Where an Ask has both poles, the Similar passage is closer on 16 of 23.
+
+Baselines for that MRR (200-row pad, 94 Asks, pool of 200 passages, 20 Oct 2026): random order 0.029, keyword overlap with the Ask 0.254, MiniLM cosine 0.362. 67 of the 94 Asks have Similar passages that share no content word with the Ask. Removing the Ask's own Contrary passages from the pool does not change the MRR. The pad is the hard case on purpose, and MiniLM is about 12 times random and about 1.4 times a keyword search on it.
+
+Re-run on the 209-row file (`sense_pad (15).jsonl`, via Check Sense upload, 20 Oct 2026): Similar MRR over all 99 Asks 0.364 (0.287–0.445), Similar cosine 0.282 against Contrary 0.175, mismatch-only gap 0.076 (0.048–0.105), Similar closer on 78% of the 32 Asks with both poles. The nine added rows moved nothing outside the interval. The project baseline file still holds the 200 rows until "Save as project baseline" is pressed in the pad.
+
+The pad holds mismatch cases. 94 of the 96 Contrary marks and 69 of the 104 Similar marks quote none of the Ask's words (Coins against "Blest paper-credit!", Clockwork against "A mechanical help to the Pathetic"). That is the work of marking the passages a keyword search cannot find, and it is what makes the Contrary side a real test of cosine. The pooled gap above is partly lexical: 35 Similar marks use an Ask word, and only 2 Contrary marks do. The like-for-like comparison is mismatch against mismatch: Similar 0.250 against Contrary 0.172, a gap of 0.078 (0.048–0.107). Check Sense shows this line. Cosine separates the poles on the mismatch cases by about 0.08, and it does so unevenly: about 70% of same-Ask comparisons.
+
+**Sound@k, each poem held out in turn (20 Oct 2026).** No new marking: the same gold, six test sets instead of one. For each of the six mix poems the calibrated weights and the fitted ranker are refit on the other five, then all four mixes are scored on the held-out poem. 678 quiz lines (up to 200 per poem, drawn at random). `python -m training.eval_sound <round_id> --write`, and every Calibrate run now does it.
+
+| Held-out poem | Lines | Built-in | Equal | Couplet guess | Fitted |
+|---|---|---|---|---|---|
+| Addison, *Campaign* | 200 | 0.334 | 0.323 | 0.329 | 0.333 |
+| Gay, *Shepherd's Week* Monday | 124 | 0.540 | 0.560 | 0.569 | 0.560 |
+| Gay, *Shepherd's Week* Prologue | 96 | 0.529 | 0.540 | 0.542 | 0.538 |
+| Pope, *Essay on Criticism* | 47 | 0.663 | 0.651 | 0.670 | 0.697 |
+| Pope, *Rape of the Lock* | 148 | 0.573 | 0.575 | 0.574 | 0.580 |
+| Swift, *Description of a Shower* | 63 | 0.814 | 0.815 | 0.824 | 0.832 |
+| Average of poems | | 0.576 | 0.577 | 0.585 | 0.590 |
+
+Paired differences in MRR, resampling poems: fitted against equal +0.008 (0.002 to 0.018), fitted against built-in +0.010 (0.003 to 0.020), equal against built-in +0.002 (−0.008 to 0.013), couplet guess against built-in +0.007 (−0.001 to 0.019). Reading: with each poem held out, the fitted ranker is ahead of the built-in mix by about one point of MRR, and the interval clears zero. It is the best mix in three poems (*Essay on Criticism*, *Rape of the Lock*, *Shower*), the couplet guess is best in the two Gay poems, and the built-in mix is best on *Campaign*. The one-poem round that said no mix differed was a single poem in which the fitted mix did not help. The gain is small, the gaps between poems are far larger than the gaps between mixes (0.33 to 0.83), and six poems is few. Do not read it as "the ranker is good". Read it as "the ranker is not worse, and slightly better on Pope".
+
+**Open, not fixed**
+
+- Every published number is exploratory. The reserved five families have never been scored, so there is no confirmatory result for any claim.
+- The *Iliad* carries the couplet gap. Outside it the same-book interval crosses zero. A claim about Pope's couplets needs the other poems to show it on their own, and the poem groups outside the *Iliad* are few (34 for same book).
+- MiniLM cosine measures topical closeness. A gap of 0.01–0.04 on lines near 0.27 does not say the sound carries a shared meaning. It says repeated couplets sit slightly closer than couplets that share one end word.
+- The Sense pad has one rater and no agreement figure. Its pool is the pad's own passages, so the Similar ranking is easier than ranking Club lines, and Check Sense says nothing about Club retrieval. The Contrary side is the hard side, and it is what the pad was built to hold. See the pad results below.
+- Sound@k with six held-out poems rests on six poems. The interval resamples poems, and six blocks give a percentile interval that is probably still a little narrow. The 1-point gain for the fitted ranker is small, and it is not the same size in every poem (see the table above).
+- The contrary and widen tests (`test_contrary_*`) use canned model replies. They check code paths when Ollama answers a certain way and say nothing about whether the model answers that way. One test in that file currently fails (`test_two_word_later_prompt_is_still_searched`) and predates this review.
+- The seed-word test (`sound_sense_hypothesis`) and the cross-couplet test were not rebuilt in this review. The seed-word result is withdrawn. The cross-couplet table is the 19 Oct run on the poem-group split.
 
 ## How to extend this file
 

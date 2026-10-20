@@ -54,6 +54,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import nodes as nodes
+from text_clean import is_volume_one_poem_line_leak, strip_annotator_attribution
 
 _HTML_SOURCES = Path(__file__).resolve().parent / "html_sources"
 
@@ -615,6 +616,16 @@ async def scraper_volume_one(divs, sent_tokenize):
 
     sents = await _sents_from_divs(divs, sent_tokenize)
 
+    def _append_poem(bucket: str, book: int, raw: str) -> None:
+        cleaned = strip_annotator_attribution(raw)
+        if is_volume_one_poem_line_leak(cleaned):
+            return
+        nonlocal current_line_num
+        current_line_num += 1
+        scriblerus_data[bucket].append(nodes.PoemNode(
+            book_number=book, line_number=current_line_num, line=cleaned
+        ))
+
     for sent in sents:
         for line in re.split(r'\n', sent):
             line = line.strip()
@@ -627,60 +638,36 @@ async def scraper_volume_one(divs, sent_tokenize):
                     current_state = state
                     break
 
+            # Volume One “intro” spans in the Gutenberg HTML mix later editor
+            # life/notes (Johnson, etc.) with headnotes — do not store as Club
+            # Sense. Keep Discourse on Pastorals + verse. Advance state only.
+            # Poem spans also nest Elwin/Johnson prose; drop those line-wise.
             if current_state == "in_tof_intro_match":
-                scriblerus_data["temple_of_fame_intro"].append(nodes.ShortGeneralNode(
-                    title='temple_of_fame_intro', text=line
-                ))
+                pass
             elif current_state == "in_tof_poem_match":
-                current_line_num += 1
-                scriblerus_data['temple_of_fame_poem'].append(nodes.PoemNode(
-                    book_number=1, line_number=current_line_num, line=line
-                ))
+                _append_poem("temple_of_fame_poem", 1, line)
             elif current_state == "in_pastorals_intro_match":
-                current_line_num += 1
-                scriblerus_data['pastorals_intro'].append(nodes.ShortGeneralNode(
-                    title='pastorals_intro', text=line
-                ))
+                pass
             elif current_state == "in_discourse_on_pastorals_match":
                 scriblerus_data['discourse_on_pastorals'].append(nodes.ShortGeneralNode(
                     title='discourse_on_pastorals', text=line
                 ))
             elif current_state == "in_pastorals_spring_match":
-                current_line_num += 1
-                scriblerus_data['pastorals_poems_spring'].append(nodes.PoemNode(
-                    book_number=1, line_number=current_line_num, line=line
-                ))
+                _append_poem("pastorals_poems_spring", 1, line)
             elif current_state == "in_pastorals_summer_match":
-                scriblerus_data['pastorals_poems_summer'].append(nodes.PoemNode(
-                    book_number=2, line_number=current_line_num, line=line
-                ))
+                _append_poem("pastorals_poems_summer", 2, line)
             elif current_state == "in_pastorals_autumn_match":
-                scriblerus_data['pastorals_poems_autumn'].append(nodes.PoemNode(
-                    book_number=3, line_number=current_line_num, line=line
-                ))
+                _append_poem("pastorals_poems_autumn", 3, line)
             elif current_state == "in_pastorals_winter_match":
-                current_line_num += 1
-                scriblerus_data['pastorals_poems_winter'].append(nodes.PoemNode(
-                    book_number=4, line_number=current_line_num, line=line
-                ))
+                _append_poem("pastorals_poems_winter", 4, line)
             elif current_state == "in_messiah_intro_match":
-                scriblerus_data['messiah_intro'].append(nodes.ShortGeneralNode(
-                    title="messiah_intro", text=line
-                ))
+                pass
             elif current_state == "in_messiah_poem_match":
-                current_line_num += 1
-                scriblerus_data['messiah_poem'].append(nodes.PoemNode(
-                    book_number=5, line_number=current_line_num, line=line
-                ))
+                _append_poem("messiah_poem", 5, line)
             elif current_state == "in_windsor_forest_intro_match":
-                scriblerus_data['windsor_forest_intro'].append(nodes.ShortGeneralNode(
-                    title='windsor_forest_intro_match', text=line
-                ))
+                pass
             elif current_state == "in_windsor_forest_poem_match":
-                current_line_num += 1
-                scriblerus_data['windsor_forest_poem'].append(nodes.PoemNode(
-                    book_number=1, line_number=current_line_num, line=line
-                ))
+                _append_poem("windsor_forest_poem", 1, line)
             elif current_state == "in_windsor_forest_poem_end_match":
                 print(f"Elapsed time in Volume One: {time.time() - start:.4f}s")
                 return scriblerus_data

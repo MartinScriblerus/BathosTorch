@@ -45,7 +45,7 @@ const DEFAULT_PREFS: TrainPrefs = {
     axes: {},
     soundWeights: { rhyme: 40, internal_rhyme: 25, partial_phone: 20, meter: 15 },
     exposeInResearch: true,
-    ollamaMotifHud: true,
+    ollamaMotifHud: false,
 };
 
 export function loadTrainPrefs(): TrainPrefs {

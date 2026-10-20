@@ -216,30 +216,61 @@ function FollowedSplit({
     held: number;
     aside: number;
 }) {
-    const margin = { top: 12, right: 16, bottom: 36, left: 16 };
+    const margin = { top: 12, right: 16, bottom: 40, left: 16 };
     const innerW = Math.max(0, width - margin.left - margin.right);
     const barH = Math.max(18, height - margin.top - margin.bottom);
     const total = Math.max(1, held + aside);
     const heldW = (held / total) * innerW;
     const asideW = (aside / total) * innerW;
+    // In-bar labels need ~70px; a 2-vs-48 split is ~4% wide — never paint
+    // "matches 2" and "aside 48" on top of each other at the left edge.
+    const labelMin = 72;
+    const heldInBar = heldW >= labelMin;
+    const asideInBar = asideW >= labelMin;
 
     return (
-        <svg width={width} height={height} role="img" aria-label="Matches versus not followed">
+        <svg
+            width={width}
+            height={height}
+            role="img"
+            aria-label={`Matches ${held} versus not followed ${aside}`}
+        >
             <Group left={margin.left} top={margin.top}>
                 <Bar x={0} y={0} width={heldW} height={barH} fill={teal} />
-                <Bar x={heldW} y={0} width={asideW} height={barH} fill={amber} fillOpacity={0.75} />
-                <text
-                    x={4}
-                    y={barH / 2}
-                    dy="0.35em"
-                    fill="#0c1220"
-                    fontSize={11}
-                    fontFamily="var(--font-inter), system-ui, sans-serif"
-                    fontWeight={600}
-                >
-                    matches {held}
-                </text>
-                {asideW > 48 ? (
+                <Bar
+                    x={heldW}
+                    y={0}
+                    width={asideW}
+                    height={barH}
+                    fill={amber}
+                    fillOpacity={0.75}
+                />
+                {heldInBar ? (
+                    <text
+                        x={4}
+                        y={barH / 2}
+                        dy="0.35em"
+                        fill="#0c1220"
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        matches {held}
+                    </text>
+                ) : (
+                    <text
+                        x={0}
+                        y={barH + 22}
+                        textAnchor="start"
+                        fill={teal}
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        matches {held}
+                    </text>
+                )}
+                {asideInBar ? (
                     <text
                         x={heldW + 4}
                         y={barH / 2}
@@ -251,17 +282,31 @@ function FollowedSplit({
                     >
                         aside {aside}
                     </text>
+                ) : (
+                    <text
+                        x={innerW}
+                        y={barH + 22}
+                        textAnchor="end"
+                        fill={amber}
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        aside {aside}
+                    </text>
+                )}
+                {heldInBar && asideInBar ? (
+                    <text
+                        x={innerW / 2}
+                        y={barH + 22}
+                        textAnchor="middle"
+                        fill={mute}
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                    >
+                        Matches (kept) vs Not followed
+                    </text>
                 ) : null}
-                <text
-                    x={innerW / 2}
-                    y={barH + 22}
-                    textAnchor="middle"
-                    fill={mute}
-                    fontSize={11}
-                    fontFamily="var(--font-inter), system-ui, sans-serif"
-                >
-                    Matches (kept) vs Not followed
-                </text>
             </Group>
         </svg>
     );
@@ -273,6 +318,7 @@ export default function HeldAskCharts({
     query = "",
     relation = "similar",
     compact = false,
+    claimSim,
 }: {
     hits: SearchHit[];
     unfollowed?: SearchGlance[];
@@ -280,6 +326,8 @@ export default function HeldAskCharts({
     relation?: "similar" | "opposite" | "orthogonal";
     /** Desk inset: charts only, no essay copy. */
     compact?: boolean;
+    /** Contrary claim ceiling from retrieval (Ask-cosine ≤ this). */
+    claimSim?: number;
 }) {
     const works = useMemo(() => {
         const counts = new Map<string, number>();
@@ -319,10 +367,14 @@ export default function HeldAskCharts({
                     }
                 }
             }
+            const ceiling =
+                typeof claimSim === "number" && Number.isFinite(claimSim)
+                    ? claimSim
+                    : -0.14;
+            const ceilingLabel = ceiling.toFixed(2);
             return {
                 bins: counts,
-                histCaption:
-                    "Ask cosine for Matches — contrary keeps ≤ −0.10; lower is stronger opposition. Near-zero / positive scores belong in Not followed.",
+                histCaption: `Ask cosine for Matches — contrary keeps ≤ ${ceilingLabel}; lower is stronger opposition. Not followed lists lines from an opposing path that did not clear the hold.`,
                 histAxis: "Ask cosine (contrary: lower is better)",
             };
         }
@@ -372,7 +424,7 @@ export default function HeldAskCharts({
                 "Ask cosine for Matches — a useful Similar Ask spikes high (.6+); a weak one piles near the floor (.3–.5).",
             histAxis: "Ask cosine (similar: higher is better)",
         };
-    }, [hits, relation]);
+    }, [hits, relation, claimSim]);
 
     if (!hits.length) {
         return (
@@ -398,7 +450,7 @@ export default function HeldAskCharts({
                     spikes high (.6+); a weak one piles up near the floor (.3–.5).
                 </p> */}
                 <div className="ask-desk-charts-grid">
-                    <ChartFrame height={100}>
+                    <ChartFrame height={112}>
                         {({ width, height }) => (
                             <FollowedSplit
                                 width={width}
@@ -409,7 +461,7 @@ export default function HeldAskCharts({
                         )}
                     </ChartFrame>
                     <div className="ask-desk-hist">
-                        <ChartFrame height={100}>
+                        <ChartFrame height={112}>
                             {({ width, height }) => (
                                 <SenseHist
                                     width={width}
