@@ -150,6 +150,66 @@ def test_brazen_head_lexical_fetch_keeps_dunciad_phrase():
     assert not any("head-ach" in (h.get("text") or "").lower() for h in hits)
 
 
+def test_lexical_fetch_does_not_ask_general_nodes_for_meter():
+    """A failed general_nodes query must not abort the session's next probe."""
+    from scriblerus_search import fetch_lexical_hits
+
+    class _Result:
+        def fetchall(self):
+            return []
+
+    class _DB:
+        def __init__(self):
+            self.sql: list[str] = []
+            self.rollbacks = 0
+
+        def execute(self, statement, params=None):
+            q = str(statement)
+            self.sql.append(q)
+            if "FROM general_nodes" in q and "meter" in q:
+                raise RuntimeError("column meter does not exist")
+            return _Result()
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    db = _DB()
+    hits = fetch_lexical_hits(db, "virtue", limit_per_table=1)
+    assert hits == []
+    general = [q for q in db.sql if "FROM general_nodes" in q]
+    assert general and all("meter" not in q for q in general)
+    assert any("FROM poem_nodes" in q and "meter" in q for q in db.sql)
+    assert db.rollbacks == 0
+
+
+def test_lexical_fetch_rolls_back_so_the_next_table_can_run():
+    from scriblerus_search import fetch_lexical_hits
+
+    class _Result:
+        def fetchall(self):
+            return []
+
+    class _DB:
+        def __init__(self):
+            self.sql: list[str] = []
+            self.rollbacks = 0
+
+        def execute(self, statement, params=None):
+            q = str(statement)
+            self.sql.append(q)
+            if "FROM poem_nodes" in q:
+                raise RuntimeError("aborted")
+            return _Result()
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    db = _DB()
+    assert fetch_lexical_hits(db, "virtue", limit_per_table=1) == []
+    assert db.rollbacks == 1
+    assert any("FROM play_nodes" in q for q in db.sql)
+
+
 def test_semantic_widen_allows_non_stem_near_synonym():
     # Sterile Ask: MiniLM neighbors need not share a stem with the Ask.
     assert _widen_query_ok("anachronism", "novelty", semantic=True)

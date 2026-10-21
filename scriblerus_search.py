@@ -2272,9 +2272,14 @@ def fetch_lexical_hits(
             filters.append("category = ANY(:categories)")
             params["categories"] = categories
 
+        # general_nodes has no scansion columns. Selecting them aborts the
+        # transaction; a contrary probe reuses this session, so the next
+        # query would die with InFailedSqlTransaction.
+        scansion = ""
+        if table_name in TABLES_WITH_SYLLABLES:
+            scansion = ", meter, syllable_count, stress_notation"
         sql = f"""
-            SELECT id, source, category, {text_field} AS text,
-                   meter, syllable_count, stress_notation
+            SELECT id, source, category, {text_field} AS text{scansion}
             FROM {table_name}
             WHERE {" AND ".join(filters)}
             ORDER BY {order}
@@ -2284,6 +2289,10 @@ def fetch_lexical_hits(
         try:
             rows = db.execute(text(sql), params).fetchall()
         except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             continue
         for row in rows:
             row_map = row._mapping
