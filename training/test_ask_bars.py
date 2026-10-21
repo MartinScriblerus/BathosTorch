@@ -10,7 +10,7 @@ from research_graph import (
 
 
 def test_defaults_hold_until_a_request_sets_them():
-    assert claim_sim() == 0.56
+    assert claim_sim() == 0.40
     assert contrary_ceiling() == -0.14
     assert result_cap_of(None) is None
     assert result_cap_of(0) is None
@@ -21,7 +21,7 @@ def test_defaults_hold_until_a_request_sets_them():
         assert contrary_ceiling() == -0.05
     finally:
         release_ask_bars(tokens)
-    assert claim_sim() == 0.56
+    assert claim_sim() == 0.40
     assert contrary_ceiling() == -0.14
     wide = bind_ask_bars({"similar_min": 0.9, "contrary_max": -0.5})
     try:

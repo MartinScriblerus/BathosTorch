@@ -18,6 +18,12 @@ OLLAMA_URL="http://${OLLAMA_HOST}:${OLLAMA_PORT}"
 # ~1.9 GB Q4 invent model — fits an 8 GB Apple Silicon Mac beside MiniLM + Next.
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:3b}"
 export OLLAMA_MODEL
+# Embedder: ml.py names it (gte-small). Override with SCRIBLER_EMBED_MODEL only when
+# you have also rolled the stored vectors back (`python reembed.py rollback`).
+if [[ -n "${SCRIBLER_EMBED_MODEL:-}" ]]; then
+  export SCRIBLER_EMBED_MODEL
+  echo "Embedder · ${SCRIBLER_EMBED_MODEL} (override)"
+fi
 SKIP_OLLAMA=0
 RESTART_OLLAMA=0
 UV_ARGS=()

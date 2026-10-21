@@ -2899,6 +2899,11 @@ body {
   display: none;
 }
 
+.ask-tune-summary-set {
+  border-color: #1eb0b9;
+  color: #ecfeff;
+}
+
 .ask-tune-panel {
   position: absolute;
   right: 0;
@@ -2936,6 +2941,16 @@ body {
 .ask-tune-value {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.ask-tune-set {
+  margin-top: 0.45rem;
+  border: 1px solid #1eb0b9;
+  border-radius: 4px;
+  color: #ecfeff;
+  background: transparent;
+  font-size: 0.8rem;
+  padding: 0.2rem 0.55rem;
 }
 
 .ask-tune-reset {

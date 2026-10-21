@@ -57,6 +57,14 @@ PROBE_HOLD_ASK_FLOOR = 0.38
 # one token in a long sentence. Keep that line when the probe *word* is this
 # close to the Ask. Far probes (scourge for Fascism, ~0.22) stay out.
 PERIOD_FORK_WORD_MIN = 0.32
+# Neighbor probes (not period spellings) are ranked by an archive sentence
+# with the path word removed. The word cosine stays the rank only when that
+# residue still matches the Ask. Below this share, the word was the score.
+PROBE_SENTENCE_MIN_SIM = 0.42
+PROBE_SENTENCE_POOL = 12
+PROBE_SENTENCE_LINES = 4
+RESIDUE_HOLD_SHARE = 0.85
+RESIDUE_HOLD_MIN_FULL = 0.20
 # Mid-line Ask cosine for a period-exact hit whose probe word is not that near.
 PERIOD_EXACT_ASK_FLOOR = 0.26
 # Empty Matches: admit nearest Ask-scored neighbors ≥ this bar (Ask-cosine on desk).
@@ -817,8 +825,9 @@ ASK_GUIDANCE = (
 DIRECT_FALLBACK = ASK_GUIDANCE
 
 # Claim bar for Similar Matches: exact, or Ask cosine at or above this.
-# Neighbors in the mid-0.4s stay in Not Followed.
-RESEARCH_MIN_SIM = 0.56
+# 0.40 is the mapped 99.9th percentile of an Ask against a random archive line.
+# Neighbors under it stay in Not Followed.
+RESEARCH_MIN_SIM = 0.40
 # Contrary Matches: Ask-cosine must be at or below this (more negative = stronger antithesis).
 # Geometric contrary is weak (MiniLM ≠ antonymy) — −0.10 kept bubble→plantations noise;
 # −0.14 parks that without requiring a hand antonym map. Optional `_MOTIF_ANTONYMS`
@@ -836,7 +845,7 @@ _bar_override: dict[str, float | None] = {"similar": None, "contrary": None}
 
 
 def claim_sim() -> float:
-    """Similar claim bar for this Ask. 0.56 unless the tune popout moved it."""
+    """Similar claim bar for this Ask. 0.40 unless the tune popout moved it."""
     value = _bar_override["similar"]
     return RESEARCH_MIN_SIM if value is None else float(value)
 
@@ -1934,7 +1943,7 @@ def _text_cosine(a: str, b: str) -> float | None:
         import ml
 
         vecs = ml.embed([left, right]).detach().cpu()
-        return float(torch.nn.functional.cosine_similarity(vecs[0], vecs[1], dim=0))
+        return float(ml.cosine_similarity(vecs[0], vecs[1], dim=0))
     except Exception:
         return None
 
@@ -2997,7 +3006,18 @@ def _content_words(text: str) -> list[str]:
 
 
 def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
-    """MiniLM tokenizer vocab — Hugging Face language corpus already on disk."""
+    """The model's whole word vocabulary, plus ECCO words it never learned.
+
+    The first 3,500 tokens are the most common words, so a bank cut there can
+    only ever suggest common words. A rare or period word never gets proposed
+    as a probe, and the line that names it stays in Not followed. The full
+    vocabulary is about 20,000 words.
+
+    The vocabulary is modern, so a period word such as ``flatulence`` is not
+    in it at all. ECCO words the model has no token for are added here, so a
+    period word can be a neighbor of a modern Ask. About 30,000 words in all,
+    embedded once, the first time an Ask needs it.
+    """
     global _WORD_BANK, _WORD_VECS
     if _WORD_BANK is not None and _WORD_VECS is not None:
         return _WORD_BANK, _WORD_VECS
@@ -3006,14 +3026,38 @@ def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
 
         model = ml.load_model()
         vocab = model.tokenizer.get_vocab()
-        words = [
-            tok
-            for tok, _idx in sorted(vocab.items(), key=lambda kv: kv[1])
-            if tok.isalpha()
-            and tok.islower()
-            and 4 <= len(tok) <= 14
-            and not tok.startswith("#")
-        ][:3500]
+        seen: set[str] = set()
+        words: list[str] = []
+        for tok, _idx in sorted(vocab.items(), key=lambda kv: kv[1]):
+            if (
+                tok.isalpha()
+                and tok.islower()
+                and 4 <= len(tok) <= 14
+                and not tok.startswith("#")
+                and tok not in seen
+            ):
+                seen.add(tok)
+                words.append(tok)
+        try:
+            from training import period_vocab
+
+            period_vocab.ensure_cached(download=False)
+            for word, count in period_vocab._get_ecco().items():
+                w = (word or "").strip().lower()
+                try:
+                    n = int(count)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    w.isalpha()
+                    and 4 <= len(w) <= 14
+                    and n >= period_vocab.DEFAULT_MIN_COUNT
+                    and w not in seen
+                ):
+                    seen.add(w)
+                    words.append(w)
+        except Exception:
+            pass
         vecs = ml.embed(words).detach().cpu()
         _WORD_BANK, _WORD_VECS = words, vecs
         return _WORD_BANK, _WORD_VECS
@@ -3021,14 +3065,10 @@ def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
         return None, None
 
 
-def _hf_nearby_words(query: str, k: int = 8, *, min_sim: float = 0.42) -> list[str]:
-    """Nearest vocab tokens to the query in all-MiniLM-L6-v2 space.
-
-    This *is* the sterile-Ask synonym fan-out seed (period_vocab / semantic_cousin).
-    Must use ``semantic=True`` on the widen guard — stem overlap would drop
-    horror/fear for terrifying and leave only hand ``_MOTIF_SYNONYMS`` working.
-    min_sim still drops weak topic drift; blocklist still blocks faith dumps.
-    """
+def _hf_nearby_scored(
+    query: str, k: int = 8, *, min_sim: float = 0.42
+) -> list[tuple[str, float]]:
+    """Nearest vocab tokens and their word cosines in the live embedder's space."""
     q = (query or "").strip()
     if not q:
         return []
@@ -3040,11 +3080,11 @@ def _hf_nearby_words(query: str, k: int = 8, *, min_sim: float = 0.42) -> list[s
         if not words or vecs is None:
             return []
         qv = ml.embed([q])[0].detach().cpu()
-        sims = torch.nn.functional.cosine_similarity(qv.unsqueeze(0), vecs)
+        sims = ml.cosine_similarity(qv.unsqueeze(0), vecs)
         take = min(k + 24, len(words))
         vals, idx = torch.topk(sims, take)
         skip = {w.lower() for w in _content_words(q)} | _STOP_EMPHASIS | _WIDEN_BLOCKLIST
-        out: list[str] = []
+        out: list[tuple[str, float]] = []
         for score, i in zip(vals.tolist(), idx.tolist()):
             if float(score) < min_sim:
                 break
@@ -3054,12 +3094,23 @@ def _hf_nearby_words(query: str, k: int = 8, *, min_sim: float = 0.42) -> list[s
             # Cosine-gated neighbors — do not require stem overlap with the Ask.
             if not _widen_query_ok(q, w, semantic=True):
                 continue
-            out.append(w)
+            out.append((w, float(score)))
             if len(out) >= k:
                 break
         return out
     except Exception:
         return []
+
+
+def _hf_nearby_words(query: str, k: int = 8, *, min_sim: float = 0.42) -> list[str]:
+    """Nearest vocab tokens to the query in the live embedder's space.
+
+    This *is* the sterile-Ask synonym fan-out seed (period_vocab / semantic_cousin).
+    Must use ``semantic=True`` on the widen guard — stem overlap would drop
+    horror/fear for terrifying and leave only hand ``_MOTIF_SYNONYMS`` working.
+    min_sim still drops weak topic drift; blocklist still blocks faith dumps.
+    """
+    return [w for w, _ in _hf_nearby_scored(query, k=k, min_sim=min_sim)]
 
 
 def _stem_bucket(word: str) -> str:
@@ -3074,6 +3125,167 @@ def _stem_bucket(word: str) -> str:
             w = w[: -len(suf)]
             break
     return w[:7] if len(w) >= 7 else w
+
+
+# Glue that would make any two long sentences look like the same claim.
+_SUMMARY_GENERIC = {
+    "another", "through", "before", "there", "these", "those", "which",
+    "their", "would", "could", "should", "about", "after", "where",
+    "still", "never", "every", "other", "being", "shall", "might",
+    "again", "under", "while", "since", "until", "among",
+}
+
+
+def _summary_stems(text: str) -> set[str]:
+    """Content stems of a conceptual summary. Short glue words do not count."""
+    stems: set[str] = set()
+    for word in _content_words(text):
+        stem = _stem_bucket(word)
+        if len(stem) >= 6 and stem not in _SUMMARY_GENERIC:
+            stems.add(stem)
+    return stems
+
+
+# A summary word earns the claim when taking it out drops the summary's
+# cosine to the Ask by at least this much. "Digestion" does. "Disorder" does not.
+SUMMARY_CLAIM_DROP = 0.025
+_claim_stem_cache: dict[tuple[str, str], set[str]] = {}
+
+
+def _summary_keep_floor(summary_score: float) -> float:
+    """How close a line must be to a summary that itself sits under the claim bar."""
+    return min(claim_sim(), max(0.30, float(summary_score) - 0.02))
+
+
+def _claim_stems(ask: str, sentence: str, *, score_against=None) -> set[str]:
+    """Stems the summary's score actually depends on.
+
+    Any long word in the sentence is not the claim. Removing "disorder" barely
+    moves the score. Removing "digestion" does. Lines have to carry one of
+    those.
+    """
+    stems = _summary_stems(sentence)
+    key = (_interest_label(ask).strip().lower(), " ".join((sentence or "").split()).lower())
+    if not ask or not stems:
+        return stems
+    cached = _claim_stem_cache.get(key)
+    if cached is not None:
+        return set(cached)
+    score_against = score_against or _cosines_against
+    words = _content_words(sentence)
+    variants = [sentence]
+    order: list[str] = []
+    for stem in sorted(stems):
+        replaced = sentence
+        for word in words:
+            if _stem_bucket(word) != stem:
+                continue
+            replaced = re.sub(
+                rf"\b{re.escape(word)}\b",
+                "matter",
+                replaced,
+                flags=re.IGNORECASE,
+            )
+        if replaced == sentence:
+            continue
+        order.append(stem)
+        variants.append(replaced)
+    try:
+        scores = score_against(ask, variants) or []
+    except Exception:
+        scores = []
+    if not scores or scores[0] is None:
+        _claim_stem_cache[key] = set(stems)
+        return set(stems)
+    full = float(scores[0])
+    claim = {
+        stem
+        for stem, score in zip(order, scores[1:])
+        if score is not None and full - float(score) >= SUMMARY_CLAIM_DROP
+    }
+    kept = claim or set(stems)
+    _claim_stem_cache[key] = set(kept)
+    return set(kept)
+
+
+def _carries_summary(
+    hit: dict[str, Any],
+    sentence: str,
+    claim_stems: set[str] | None = None,
+) -> bool:
+    """The line uses the summary's claim, not merely a nearby cosine.
+
+    A high cosine between two couplets is not a conceptual match. The line
+    has to carry a content stem the summary's score depends on.
+    """
+    want = set(claim_stems) if claim_stems is not None else _summary_stems(sentence)
+    if not want:
+        return False
+    shown = _line_sentence(hit) or _first_line(hit)
+    return bool(want & _summary_stems(shown))
+
+
+def _lines_naming_stems(stems: set[str], *, limit: int = 12) -> list[dict[str, Any]]:
+    """Archive lines that use a claim stem. The nearest-vector list can miss them."""
+    wanted = sorted({stem for stem in stems if len(stem) >= 6})
+    if not wanted:
+        return []
+    try:
+        from sqlalchemy import text
+
+        from database import SessionLocal
+    except Exception:
+        return []
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    db = SessionLocal()
+    try:
+        for stem in wanted:
+            got = 0
+            pat = rf"\y{re.escape(stem)}\w*"
+            for table_name, text_field in scriblerus_search.SOUND_TEXT_TABLES:
+                if got >= limit:
+                    break
+                try:
+                    rows = db.execute(
+                        text(
+                            f"SELECT id, source, CAST({text_field} AS TEXT) AS text "
+                            f"FROM {table_name} "
+                            f"WHERE {text_field} IS NOT NULL "
+                            f"AND CAST({text_field} AS TEXT) ~* :pat "
+                            f"LIMIT 24"
+                        ),
+                        {"pat": pat},
+                    ).fetchall()
+                except Exception:
+                    continue
+                for row in rows:
+                    raw = " ".join(str(row[2] or "").split())
+                    if not raw or raw.lower() in seen:
+                        continue
+                    seen.add(raw.lower())
+                    try:
+                        row_id = int(row[0])
+                    except (TypeError, ValueError):
+                        continue
+                    found.append(
+                        {
+                            "table": table_name,
+                            "id": row_id,
+                            "source": str(row[1] or ""),
+                            "text": raw,
+                            "full_text": raw,
+                            "channel": "sense",
+                        }
+                    )
+                    got += 1
+                    if got >= limit:
+                        break
+    except Exception:
+        return found
+    finally:
+        db.close()
+    return found
 
 
 def _widen_query_ok(
@@ -3297,6 +3509,614 @@ def _period_vocab_queries(
     return out
 
 
+# ask (lower) → {"order": [word, ...], "meta": {word: sentence fields}}
+_probe_sentence_cache: dict[str, dict[str, Any]] = {}
+# path word → archive rows the sentence judge already read
+_probe_line_rows: dict[str, list[dict[str, Any]]] = {}
+
+
+def _path_forms(word: str) -> set[str]:
+    """Inflections of a path word. Whole tokens, not substrings."""
+    raw = re.sub(r"[^a-z]", "", (word or "").lower())
+    forms = {raw} if len(raw) >= 3 else set()
+    if not raw:
+        return forms
+    for form in scriblerus_search._english_inflection_variants(raw):
+        f = (form or "").lower()
+        if len(f) >= 3:
+            forms.add(f)
+    return forms
+
+
+def _same_path_family(token: str, word: str) -> bool:
+    """True when ``token`` is the path word, its inflection, or the same stem.
+
+    Stem match is only for a long stem, so a short lookalike is not the family.
+    """
+    tok = re.sub(r"[^a-z]", "", (token or "").lower())
+    if len(tok) < 3:
+        return False
+    if tok in _path_forms(word):
+        return True
+    stem_w = _stem_bucket(word)
+    stem_t = _stem_bucket(tok)
+    return len(stem_w) >= 6 and stem_w == stem_t
+
+
+def _strip_path_word(text: str, word: str) -> str:
+    """The sentence with the path word and its family taken out."""
+    kept = [
+        tok
+        for tok in re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text or "")
+        if not _same_path_family(tok, word)
+    ]
+    return " ".join(kept)
+
+
+def _sentence_names_path(text: str, word: str) -> bool:
+    return any(_same_path_family(tok, word) for tok in re.findall(r"[A-Za-z]+", text or ""))
+
+
+def _clip_path_sentence(text: str, word: str, *, max_words: int = 40) -> str:
+    flat = " ".join((text or "").split())
+    chosen = ""
+    for part in re.split(r"(?<=[.!?])\s+", flat):
+        if _sentence_names_path(part, word):
+            chosen = part.strip()
+            break
+    if not chosen:
+        chosen = flat
+    return " ".join(chosen.split()[:max_words])
+
+
+def _path_match_prefix(word: str) -> str:
+    raw = re.sub(r"[^a-z]", "", (word or "").lower())
+    stem = _stem_bucket(raw)
+    if len(stem) >= 6:
+        return stem
+    return raw
+
+
+def _residue_holds(full: float, residue: float) -> bool:
+    """The rest of the sentence still matches the Ask, so the word was not the score."""
+    if full < RESIDUE_HOLD_MIN_FULL:
+        return False
+    return residue >= full * RESIDUE_HOLD_SHARE
+
+
+def _probe_sentence_rank(
+    word_sim: float | None,
+    full: float | None,
+    residue: float | None,
+) -> float | None:
+    """Rank key for one path word.
+
+    No sentence → None (caller keeps the word's place).
+    Residue holds → the tighter of the word score and the residue. A sentence
+    that outranks the word becomes the rank; a sentence that only added scenery
+    leaves the word score in place.
+    Residue collapses → the residue, even when the word score is higher.
+    """
+    if full is None or residue is None:
+        return None
+    word = float(word_sim or 0.0)
+    if _residue_holds(float(full), float(residue)):
+        return max(word, float(residue))
+    return float(residue)
+
+
+def _archive_sentences_many(
+    words: list[str], *, limit: int = PROBE_SENTENCE_LINES
+) -> dict[str, list[str]]:
+    """A few archive lines that name each path word. One session."""
+    wanted = []
+    for word in words:
+        prefix = _path_match_prefix(word)
+        if len(prefix) >= 3:
+            wanted.append((word, prefix))
+    if not wanted:
+        return {}
+    try:
+        from sqlalchemy import text
+
+        from database import SessionLocal
+    except Exception:
+        return {}
+    found: dict[str, list[str]] = {word: [] for word, _ in wanted}
+    found_rows: dict[str, list[dict[str, Any]]] = {word: [] for word, _ in wanted}
+    db = SessionLocal()
+    try:
+        for word, prefix in wanted:
+            pat = rf"\y{re.escape(prefix)}\w*"
+            for table_name, text_field in scriblerus_search.SOUND_TEXT_TABLES:
+                if len(found[word]) >= limit:
+                    break
+                try:
+                    rows = db.execute(
+                        text(
+                            f"SELECT id, source, CAST({text_field} AS TEXT) AS text "
+                            f"FROM {table_name} "
+                            f"WHERE {text_field} IS NOT NULL "
+                            f"AND CAST({text_field} AS TEXT) ~* :pat "
+                            f"LIMIT 24"
+                        ),
+                        {"pat": pat},
+                    ).fetchall()
+                except Exception:
+                    continue
+                for row in rows:
+                    raw_text = str(row[2] or "")
+                    line = _clip_path_sentence(raw_text, word)
+                    if len(line.split()) < 5 or not _sentence_names_path(line, word):
+                        continue
+                    if line in found[word]:
+                        continue
+                    found[word].append(line)
+                    try:
+                        row_id = int(row[0])
+                    except (TypeError, ValueError):
+                        row_id = None
+                    if row_id is not None:
+                        found_rows[word].append(
+                            {
+                                "table": table_name,
+                                "id": row_id,
+                                "source": str(row[1] or ""),
+                                "text": line,
+                                "full_text": raw_text,
+                                "channel": "sense",
+                                "legible": True,
+                                "valid": True,
+                            }
+                        )
+                    if len(found[word]) >= limit:
+                        break
+    except Exception:
+        for word, rows in found_rows.items():
+            if rows:
+                _probe_line_rows[word.lower()] = rows
+        return {word: lines for word, lines in found.items() if lines}
+    finally:
+        db.close()
+    for word, rows in found_rows.items():
+        if rows:
+            _probe_line_rows[word.lower()] = rows
+    return {word: lines for word, lines in found.items() if lines}
+
+
+# sentence text → lines kept by their cosine to that conceptual sentence.
+_concept_retrieval_cache: dict[str, list[dict[str, Any]]] = {}
+
+
+def _search_concept_sentence(
+    state: ResearchState,
+    sentence: str,
+    *,
+    min_similarity: float,
+) -> list[dict[str, Any]]:
+    """Archive lines near the conceptual sentence, not near the bare Ask word."""
+    from database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        return scriblerus_search.search_literature(
+            db,
+            query=sentence,
+            sources=state.get("sources") or None,
+            works=state.get("works") or None,
+            limit=24,
+            relation="similar",
+            min_similarity=min_similarity,
+            name_lock=False,
+            lexical_strict=False,
+            inject_lexical=False,
+        )
+    finally:
+        db.close()
+
+
+def _keep_concept_sentence_hits(
+    state: ResearchState,
+    *,
+    search=None,
+) -> int:
+    """Keep lines by their cosine to the held conceptual sentence.
+
+    The sentence judge used to rank the next word. It did not retrieve.
+    A line the Ask cosine never fetched stayed out, whatever the sentence said.
+    """
+    if (state.get("relation") or "similar").lower() != "similar":
+        return 0
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    if not ask:
+        return 0
+    if _best_held_sentence(ask) is None:
+        try:
+            _judged_neighbor_words(ask)
+        except Exception:
+            return 0
+    held = _best_held_sentence(ask)
+    if not held:
+        return 0
+    sentence = " ".join(held[0].split())
+    if len(sentence.split()) < 5:
+        return 0
+    # The summary can sit under the claim bar and still be the right question.
+    # Lines that carry it are kept when they are at least that close to it.
+    keep_floor = _summary_keep_floor(float(held[1]))
+    claim = _claim_stems(ask, sentence)
+    key = sentence.lower()
+    cached = _concept_retrieval_cache.get(key)
+    if cached is None:
+        try:
+            if search is not None:
+                rows = list(search(sentence) or [])
+            else:
+                rows = list(
+                    _search_concept_sentence(
+                        state, sentence, min_similarity=keep_floor
+                    )
+                    or []
+                )
+                rows.extend(_lines_naming_stems(claim))
+        except Exception as exc:
+            _search_trace("concept-sentence", error=type(exc).__name__)
+            return 0
+        if search is None:
+            missing = [row for row in rows if row.get("similarity") is None]
+            if missing:
+                sims = _cosines_against(
+                    sentence, [str(row.get("text") or "") for row in missing]
+                )
+                for row, sim in zip(missing, sims):
+                    if sim is not None:
+                        row["similarity"] = float(sim)
+        kept: list[dict[str, Any]] = []
+        seen_text: set[str] = set()
+        for row in rows or []:
+            tagged = dict(row)
+            sent = float(tagged.get("similarity") or 0)
+            if sent < keep_floor:
+                continue
+            tagged["text"] = str(tagged.get("text") or tagged.get("full_text") or "")
+            tagged["full_text"] = str(tagged.get("full_text") or tagged["text"])
+            body_key = " ".join(tagged["text"].split()).lower()
+            if not body_key or body_key in seen_text:
+                continue
+            if _is_cut_sentence(tagged):
+                continue
+            if not _carries_summary(tagged, sentence, claim):
+                continue
+            seen_text.add(body_key)
+            body = tagged["full_text"] or tagged["text"]
+            if not scriblerus_search.is_searchable_sense_text(body):
+                continue
+            tagged["sentence_similarity"] = round(sent, 4)
+            tagged["concept_similarity"] = round(sent, 4)
+            tagged["concept_hold"] = True
+            tagged["concept_sentence"] = sentence
+            tagged["channel"] = tagged.get("channel") or "sense"
+            tagged["legible"] = True
+            tagged["valid"] = True
+            kept.append(tagged)
+        if search is None and kept:
+            _anchor_hits_to_ask(kept, ask, probe_query=sentence)
+            for tagged in kept:
+                sent = tagged.get("probe_similarity")
+                if sent is not None:
+                    tagged["concept_similarity"] = round(float(sent), 4)
+                    tagged["sentence_similarity"] = tagged["concept_similarity"]
+                tagged["concept_hold"] = True
+        _concept_retrieval_cache[key] = kept
+        cached = kept
+    hits = [dict(h) for h in cached]
+    if not hits:
+        return 0
+    before = {
+        _hit_key(h)
+        for h in (state.get("approved_hits") or [])
+        if h.get("approved")
+    }
+    _approve_hits(state, hits)
+    _drop_held_from_unfollowed(state)
+    moved = sum(
+        1
+        for h in (state.get("approved_hits") or [])
+        if h.get("approved") and _hit_key(h) not in before
+    )
+    if moved:
+        best = max(float(h.get("concept_similarity") or 0) for h in hits)
+        _note(
+            state,
+            "validator",
+            (
+                f"Kept {moved} line(s) by the conceptual sentence "
+                f"(sentence cosine up to {best:.2f}; claim ≥ {claim_sim():.2f})."
+            ),
+        )
+    return moved
+
+
+def _concept_archive_hits(ask: str, probe: str) -> list[dict[str, Any]]:
+    """Lines the sentence judge already read, scored as that sentence."""
+    if _concept_score_for(ask, probe) is None:
+        return []
+    rows = [dict(row) for row in (_probe_line_rows.get((probe or "").strip().lower()) or [])]
+    if not rows:
+        return []
+    missing = [row for row in rows if row.get("similarity") is None]
+    if missing:
+        sims = _cosines_against(ask, [str(row.get("text") or "") for row in missing])
+        for row, sim in zip(missing, sims):
+            if sim is not None:
+                row["similarity"] = float(sim)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if _stamp_concept_hold(row, ask, probe):
+            out.append(row)
+    return out
+
+
+def _cosines_against(ask: str, texts: list[str]) -> list[float | None]:
+    if not texts:
+        return []
+    try:
+        import ml
+
+        vecs = ml.embed([ask, *texts]).detach().cpu()
+        sims = ml.cosine_similarity(vecs[0].unsqueeze(0), vecs[1:])
+        return [float(x) for x in sims.tolist()]
+    except Exception:
+        return [None] * len(texts)
+
+
+def _rank_probes_by_sentence(
+    ask: str,
+    probes: list[tuple[str, float]],
+    *,
+    sentences_for=None,
+    score_texts=None,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Order path words by the sentence test.
+
+    A probe with no archive sentence stays in word-cosine order, behind every
+    probe the sentence could judge. Period spellings never come through here.
+    """
+    sentences_for = sentences_for or _archive_sentences_many
+    score_texts = score_texts or _cosines_against
+    by_word = sentences_for([w for w, _ in probes]) or {}
+    bundle: list[str] = []
+    slots: list[tuple[str, str, str]] = []
+    for word, _sim in probes:
+        for sentence in by_word.get(word) or by_word.get(word.lower()) or []:
+            residue = _strip_path_word(sentence, word)
+            slots.append((word, "full", sentence))
+            bundle.append(sentence)
+            if len(residue.split()) < 3:
+                # The sentence was the path word. Nothing is left to score.
+                slots.append((word, "blank", ""))
+            else:
+                slots.append((word, "residue", ""))
+                bundle.append(residue)
+    scores = score_texts(ask, bundle) if bundle else []
+    if len(scores) != len(bundle):
+        scores = [None] * len(bundle)
+    per: dict[str, list[tuple[float, float, str]]] = {}
+    pending_word = ""
+    pending_full: float | None = None
+    pending_sentence = ""
+    score_i = 0
+    for word, kind, sentence in slots:
+        if kind == "full":
+            score = scores[score_i] if score_i < len(scores) else None
+            score_i += 1
+            pending_word = word
+            pending_full = None if score is None else float(score)
+            pending_sentence = sentence
+            continue
+        if kind == "residue":
+            score = scores[score_i] if score_i < len(scores) else None
+            score_i += 1
+            residue_score = None if score is None else float(score)
+        else:
+            residue_score = 0.0
+        if pending_word != word or pending_full is None or residue_score is None:
+            pending_word = ""
+            pending_full = None
+            pending_sentence = ""
+            continue
+        per.setdefault(word, []).append((pending_full, residue_score, pending_sentence))
+        pending_word = ""
+        pending_full = None
+        pending_sentence = ""
+    ranked: list[tuple[float, float, str]] = []
+    unjudged: list[str] = []
+    meta: dict[str, dict[str, Any]] = {}
+    for word, word_sim in probes:
+        pairs = per.get(word) or []
+        if not pairs:
+            unjudged.append(word)
+            continue
+        full, residue, sentence = max(pairs, key=lambda pair: pair[1])
+        rank = _probe_sentence_rank(word_sim, full, residue)
+        if rank is None:
+            unjudged.append(word)
+            continue
+        held = _residue_holds(full, residue)
+        meta[word.lower()] = {
+            "sentence_rank": round(float(rank), 4),
+            "sentence_hold": held,
+            "word_sim": round(float(word_sim), 4),
+            "sentence_full": round(float(full), 4),
+            "sentence_residue": round(float(residue), 4),
+            "sentence_text": sentence,
+        }
+        ranked.append((float(rank), float(word_sim), word))
+    if not ranked:
+        return [w for w, _ in probes], {}
+    ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return [w for _rank, _sim, w in ranked] + unjudged, meta
+
+
+def _sentence_meta_for(ask: str, word: str) -> dict[str, Any]:
+    key = _interest_label(ask).strip().lower()
+    bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
+    return dict(bucket.get((word or "").strip().lower()) or {})
+
+
+def _judged_relation(word: str) -> str:
+    try:
+        from training import period_vocab
+
+        if period_vocab.attested(word):
+            return "period_vocab"
+    except Exception:
+        pass
+    return "semantic_cousin"
+
+
+def _stamp_judged_relations(state: ResearchState, words: list[str]) -> None:
+    attested: list[str] = []
+    cousins: list[str] = []
+    for word in words:
+        if _judged_relation(word) == "period_vocab":
+            attested.append(word)
+        else:
+            cousins.append(word)
+    if attested:
+        _note_widen_meta(state, attested, "period_vocab")
+    if cousins:
+        _note_widen_meta(state, cousins, "semantic_cousin")
+
+
+def _is_bare_cosine_hit(ask: str, hit: dict[str, Any]) -> bool:
+    """Ask cosine only. The line does not name the Ask, and no sentence held it."""
+    if hit.get("exact_match") or hit.get("concept_hold") or _vocab_lane_hold(hit):
+        return False
+    if float(hit.get("concept_similarity") or 0) > float(hit.get("similarity") or 0) + 0.01:
+        return False
+    ask0 = (ask or "").strip()
+    if ask0 and (_exact_claim_hit(ask0, hit) or _exact_sense_hit(ask0, hit)):
+        return False
+    return True
+
+
+def _neighbor_judge_due(state: ResearchState) -> bool:
+    """Sterile Similar fan-out.
+
+    A bare cosine neighbor can clear a low floor and still be the wrong line.
+    That hit does not cancel the sentence judge. An exact wording, a concept
+    hold, or a lexical line at the claim bar does.
+    """
+    if (state.get("relation") or "similar").lower() != "similar":
+        return False
+    if len(state.get("_sterile_probes_tried") or []) >= STERILE_FANOUT_MAX:
+        return False
+    ask = str(state.get("research_interest") or "")
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    for hit in approved:
+        if _is_bare_cosine_hit(ask, hit):
+            continue
+        if (
+            hit.get("exact_match")
+            or hit.get("concept_hold")
+            or float(hit.get("similarity") or 0) >= claim_sim()
+        ):
+            return False
+    return True
+
+
+def _concept_score_for(ask: str, probe: str) -> float | None:
+    """The conceptual sentence's own cosine to the Ask.
+
+    The path's word score is not a sentence measurement. A sentence that
+    stays under the claim bar does not lend its rank to other lines.
+    """
+    meta = _sentence_meta_for(ask, probe)
+    if not meta.get("sentence_hold"):
+        return None
+    full = float(meta.get("sentence_full") or 0.0)
+    if full >= claim_sim():
+        return full
+    return None
+
+
+def _stamp_concept_hold(hit: dict[str, Any], ask: str, probe: str) -> bool:
+    """A line that names a held path takes the sentence score."""
+    score = _concept_score_for(ask, probe)
+    if score is None:
+        return False
+    text = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    names = _sentence_names_path(text, probe) or _exact_claim_hit(probe, hit) or _exact_sense_hit(
+        probe, hit
+    )
+    if not names:
+        return False
+    sentence = str(_sentence_meta_for(ask, probe).get("sentence_text") or "")
+    if _summary_stems(sentence) and not _carries_summary(hit, sentence):
+        return False
+    hit["concept_hold"] = True
+    hit["concept_similarity"] = round(float(score), 4)
+    hit["widen_probe"] = (probe or "").strip()
+    return True
+
+
+def _judged_neighbor_words(
+    ask: str,
+    *,
+    k: int = PROBE_SENTENCE_POOL,
+    min_sim: float = PROBE_SENTENCE_MIN_SIM,
+) -> list[str]:
+    """Word-bank neighbors ordered by the sentence test. Cached per Ask."""
+    key = _interest_label(ask).strip().lower()
+    if not key:
+        return []
+    cached = _probe_sentence_cache.get(key)
+    if cached is not None:
+        return list(cached.get("order") or [])
+    scored = _hf_nearby_scored(
+        ask, k=max(k, PROBE_SENTENCE_POOL), min_sim=min(float(min_sim), PROBE_SENTENCE_MIN_SIM)
+    )
+    if not scored:
+        return []
+    try:
+        order, meta = _rank_probes_by_sentence(ask, scored)
+    except Exception:
+        return [w for w, _ in scored]
+    _probe_sentence_cache[key] = {"order": order, "meta": meta}
+    if meta:
+        brief = ",".join(
+            f"{word}:{info['sentence_rank']:.2f}"
+            for word, info in list(meta.items())[:6]
+        )
+        _search_trace("probe-sentence", ask=key, order=brief)
+    return list(order)
+
+
+def _sentence_judge_clause(ask: str, probe: str) -> str:
+    """Validator line: which score ranked this path, and why."""
+    meta = _sentence_meta_for(ask, probe)
+    if meta.get("sentence_rank") is None:
+        return ""
+    rank = float(meta["sentence_rank"])
+    word = float(meta.get("word_sim") or 0.0)
+    residue = float(meta.get("sentence_residue") or rank)
+    if meta.get("sentence_hold"):
+        if rank > word + 0.01:
+            return (
+                f" Sentence outranks the word ({rank:.2f} over {word:.2f}); "
+                f"that score ranks the path."
+            )
+        return (
+            f" Sentence holds with the word removed; "
+            f"the word score ({word:.2f}) ranks the path."
+        )
+    return (
+        f" Sentence with the word removed scores {residue:.2f} "
+        f"(the word alone was {word:.2f}); that residue ranks the path."
+    )
+
+
 def _note_widen_meta(
     state: ResearchState,
     queries: list[str],
@@ -3306,11 +4126,34 @@ def _note_widen_meta(
 ) -> None:
     """Stamp typed fan-out labels; first writer wins (higher-priority bucket)."""
     meta = dict(state.get("_widen_meta") or {})
+    ask = str(state.get("research_interest") or "")
     for q in queries:
         key = (q or "").strip().lower()
-        if not key or key in meta:
+        if not key:
+            continue
+        sent = _sentence_meta_for(ask, q)
+        if key in meta:
+            if sent:
+                entry = dict(meta[key])
+                for field in (
+                    "sentence_rank",
+                    "sentence_hold",
+                    "word_sim",
+                    "sentence_residue",
+                ):
+                    if sent.get(field) is not None and entry.get(field) is None:
+                        entry[field] = sent[field]
+                meta[key] = entry
             continue
         entry: dict[str, Any] = {"relation": relation}
+        for field in (
+            "sentence_rank",
+            "sentence_hold",
+            "word_sim",
+            "sentence_residue",
+        ):
+            if sent.get(field) is not None:
+                entry[field] = sent[field]
         if ecco_n and key in ecco_n:
             entry["ecco_n"] = int(ecco_n[key])
         elif relation == "period_vocab":
@@ -3476,15 +4319,15 @@ def _keep_sense(item: dict[str, Any], *, min_sim: float = 0.0) -> bool:
 
 
 def _surface_phone_false_sense(ask: str, hit: dict[str, Any]) -> bool:
-    """True when Sound name-echo explains proximity without a lexical Ask token.
+    """Sound name-echo without a lexical Ask token.
 
-    Uses live ``name_echo_score`` + ``lexical_match_score`` — no word lists.
-    High phone/surface kinship with no token motif is Sound leakage, not Sense.
+    Sound search scores this on its own pass. A Sense search does not drop a
+    line because of it.
     """
     ask0 = _interest_label(ask).strip()
     if not ask0:
         return False
-    if hit.get("exact_match") or _exact_claim_hit(ask0, hit):
+    if hit.get("exact_match") or hit.get("concept_hold") or _exact_claim_hit(ask0, hit):
         return False
     text = hit.get("match_text") or hit.get("full_text") or hit.get("text") or ""
     if not text:
@@ -3524,10 +4367,9 @@ def _hit_claim_worthy(
         floor = claim_sim()
     if hit.get("soft_fill"):
         return False
-    ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
-    if ask0 and _surface_phone_false_sense(ask0, hit):
-        return False
-    if hit.get("exact_match"):
+    if hit.get("exact_match") or hit.get("concept_hold"):
+        return True
+    if float(hit.get("concept_similarity") or 0) >= floor:
         return True
     ask_sim = float(hit.get("similarity") or 0)
     if ask_sim >= floor:
@@ -3561,10 +4403,8 @@ def _hit_hold_worthy(
         floor = claim_sim()
     ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
     # The period word is in the line. A cousin such as "limit" is not.
-    if _vocab_lane_hold(hit):
+    if _vocab_lane_hold(hit) or hit.get("concept_hold"):
         return True
-    if ask0 and _surface_phone_false_sense(ask0, hit):
-        return False
     if hit.get("exact_match"):
         return True
     return _hit_claim_worthy(hit, ask=ask0, floor=floor)
@@ -4016,9 +4856,12 @@ def _prepare_probe_claim_hits(
     probe_word_near = bool(period_word) and bool(ask0) and _period_fork_near_ask(ask0, p)
     out: list[dict[str, Any]] = []
     for h in hits:
+        tagged = dict(h)
+        if ask0 and _stamp_concept_hold(tagged, ask0, p):
+            out.append(tagged)
+            continue
         if not _probe_claim_worthy(h, p):
             continue
-        tagged = dict(h)
         # Do not overwrite Ask ``similarity`` with probe fitness.
         if tagged.get("probe_similarity") is None and tagged.get("similarity") is not None:
             tagged["probe_similarity"] = float(tagged["similarity"])
@@ -4040,12 +4883,6 @@ def _prepare_probe_claim_hits(
                 tagged["vocab_lane"] = "period"
         elif ask_sim < PROBE_HOLD_ASK_FLOOR and not tagged.get("exact_match"):
             continue
-        if (
-            ask0
-            and not tagged.get("probe_exact")
-            and _surface_phone_false_sense(ask0, tagged)
-        ):
-            continue
         out.append(tagged)
     return out
 
@@ -4065,7 +4902,6 @@ def _sterile_ask_rivals(
     if not probe_hits:
         return []
     best_probe = max(float(h.get("similarity") or 0) for h in probe_hits)
-    ask0 = (ask or "").strip()
     probe_keys = {_hit_key(h) for h in probe_hits}
     pool = (
         list(state.get("_unfollowed") or [])
@@ -4084,8 +4920,6 @@ def _sterile_ask_rivals(
             continue
         sim = float(h.get("similarity") or 0)
         if sim < floor or sim <= best_probe:
-            continue
-        if ask0 and _surface_phone_false_sense(ask0, h):
             continue
         text = str(h.get("match_text") or h.get("text") or h.get("full_text") or "")
         if not scriblerus_search.is_searchable_sense_text(text):
@@ -4191,7 +5025,7 @@ def _relinquish_unclaimed_holds(state: ResearchState) -> int:
     """Drop Similar holds under the claim bar, and non-contrary holds.
 
     Similar: exact, period spelling, or Ask cosine ≥ the claim bar.
-    Contrary: the contrary ceiling. Name-echo stays out.
+    Contrary: the contrary ceiling. Sound does not decide a Sense line.
     """
     relation = (state.get("relation") or "similar").lower()
     ask = str(state.get("research_interest") or state.get("focus") or "").strip()
@@ -4208,21 +5042,16 @@ def _relinquish_unclaimed_holds(state: ResearchState) -> int:
     if not approved:
         return 0
     keep: list[dict[str, Any]] = []
-    drop_echo: list[dict[str, Any]] = []
     drop_weak: list[dict[str, Any]] = []
     for h in approved:
         if worthy(h):
             keep.append(h)
-        elif relation == "similar" and ask and _surface_phone_false_sense(ask, h):
-            drop_echo.append(h)
         else:
             drop_weak.append(h)
-    if not drop_echo and not drop_weak:
+    if not drop_weak:
         return 0
     state["approved_hits"] = _rank_hits_by_sense(keep, relation=relation) if keep else []
     n = 0
-    if drop_echo:
-        n += _park_as_unfollowed(state, drop_echo, reason="name_echo_not_motif")
     if drop_weak:
         reason = (
             "below_claim"
@@ -4259,9 +5088,9 @@ def _anchor_hits_to_ask(
     try:
         import torch
 
-        model = scriblerus_search.load_model()
-        with torch.no_grad():
-            tvs = model.encode(texts, convert_to_tensor=True).detach().cpu()
+        import ml
+
+        tvs = ml.embed(texts).detach().cpu()
         if tvs.ndim == 1:
             tvs = tvs.unsqueeze(0)
         motif_vecs = scriblerus_search.motif_query_embeddings(ask_l)
@@ -4271,9 +5100,9 @@ def _anchor_hits_to_ask(
             import torch.nn.functional as F
 
             qv = motif_vecs[0] if motif_vecs is not None and motif_vecs.numel() else (
-                model.encode([ask_l], convert_to_tensor=True)[0].detach().cpu()
+                ml.embed([ask_l])[0].detach().cpu()
             )
-            sims = F.cosine_similarity(qv.unsqueeze(0), tvs)
+            sims = ml.cosine_similarity(qv.unsqueeze(0), tvs)
         for i, h in enumerate(hits):
             old = float(h.get("similarity") or 0)
             if h.get("probe_similarity") is None:
@@ -4562,6 +5391,7 @@ def _sense_scan_phase(table: str) -> str:
         "play_nodes": "search_plays",
         "short_general_nodes": "search_short",
         "chapter_prose_nodes": "search_prose",
+        "general_nodes": "search_prose",
     }.get((table or "").strip(), "search")
 
 def _antithesis_line_quality(hit: dict[str, Any]) -> tuple[int, int, int]:
@@ -4898,7 +5728,7 @@ def _measure_ask_cousin_stems(ask: str, words: list[str]) -> set[str]:
             q = vecs[0]
             for i, tok in enumerate(uniq):
                 sim = float(
-                    torch.nn.functional.cosine_similarity(
+                    ml.cosine_similarity(
                         q.unsqueeze(0), vecs[i + 1].unsqueeze(0)
                     ).item()
                 )
@@ -5347,6 +6177,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             "play_nodes",
             "short_general_nodes",
             "chapter_prose_nodes",
+            "general_nodes",
         }:
             state["phase"] = _sense_scan_phase(table)
         _emit_custom_progress(
@@ -5985,6 +6816,56 @@ def _eligible_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [h for h in hits if h.get("legible") and h.get("valid")]
 
 
+def _shown_claim_score(hit: dict[str, Any]) -> float:
+    """The score the desk compares with the claim bar."""
+    return max(
+        float(hit.get("similarity") or 0),
+        float(hit.get("concept_similarity") or 0),
+    )
+
+
+def _clears_similar_bar(hit: dict[str, Any], floor: float | None = None) -> bool:
+    """Ask cosine or the sentence score is at the claim bar."""
+    if floor is None:
+        floor = claim_sim()
+    if hit.get("exact_match") or hit.get("concept_hold"):
+        return True
+    return _shown_claim_score(hit) >= floor
+
+
+def _ensure_claim_signed(hit: dict[str, Any]) -> bool:
+    """Let a clearing line through when language never stamped it.
+
+    Only the shortlist is marked legible. Not Followed leftovers are the
+    same archive lines, unread by that pass. An explicit rejection stays out.
+    """
+    if hit.get("legible") is False or hit.get("valid") is False:
+        return False
+    if hit.get("legible") and hit.get("valid"):
+        return True
+    if not _heuristic_legible(hit):
+        return False
+    hit["legible"] = True
+    hit["valid"] = True
+    return True
+
+
+def _drop_held_from_unfollowed(state: ResearchState) -> None:
+    """A line on Matches does not also stay in Not Followed."""
+    held = {_hit_key(h) for h in (state.get("approved_hits") or []) if h.get("approved")}
+    held_fp = {
+        _text_fingerprint(h)
+        for h in (state.get("approved_hits") or [])
+        if h.get("approved") and _text_fingerprint(h)
+    }
+    state["_unfollowed"] = [
+        h
+        for h in (state.get("_unfollowed") or [])
+        if _hit_key(h) not in held
+        and (not _text_fingerprint(h) or _text_fingerprint(h) not in held_fp)
+    ]
+
+
 def _hit_key(hit: dict[str, Any]) -> tuple[Any, Any]:
     return (hit.get("table"), hit.get("id"))
 
@@ -6031,31 +6912,31 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
     approved = list(state.get("approved_hits") or [])
     seen = {_hit_key(h) for h in approved}
     fresh: list[dict[str, Any]] = []
-    echo_drop: list[dict[str, Any]] = []
     below_drop: list[dict[str, Any]] = []
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
-    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
     for h in hits:
-        if not (h.get("legible") and h.get("valid")):
-            continue
         sim = float(h.get("similarity") or 0)
+        concept = float(h.get("concept_similarity") or 0)
+        # Language stamps only the shortlist. A Not Followed line that
+        # already clears the bar is the same kind of archive line.
+        if relation == "similar" and _clears_similar_bar(h):
+            if not _ensure_claim_signed(h):
+                continue
+            if concept >= claim_sim():
+                h["concept_hold"] = True
+        elif not (h.get("legible") and h.get("valid")):
+            continue
         # Soft-fill may sit below the Sense floor; claim holds still need the floor.
         if (
             floor is not None
             and sim < floor
             and not h.get("exact_match")
             and not h.get("soft_fill")
+            and not h.get("concept_hold")
+            and concept < claim_sim()
             and not _vocab_lane_hold(h)
         ):
-            continue
-        if (
-            relation == "similar"
-            and ask
-            and not _vocab_lane_hold(h)
-            and _surface_phone_false_sense(ask, h)
-        ):
-            echo_drop.append(dict(h))
             continue
         tagged = dict(h)
         tagged["approved"] = True
@@ -6072,22 +6953,18 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
                         existing["exact_match"] = True
                     if tagged.get("soft_fill"):
                         existing["soft_fill"] = True
+                    if tagged.get("concept_hold"):
+                        existing["concept_hold"] = True
+                    if float(tagged.get("concept_similarity") or 0) > float(
+                        existing.get("concept_similarity") or 0
+                    ):
+                        existing["concept_similarity"] = tagged.get("concept_similarity")
                     break
             continue
         seen.add(key)
         approved.append(tagged)
         fresh.append(tagged)
     state["approved_hits"] = _rank_hits_by_sense(approved, relation=relation)
-    if echo_drop:
-        _park_as_unfollowed(state, echo_drop, reason="name_echo_not_motif")
-        _note(
-            state,
-            "validator",
-            (
-                f"Parked {len(echo_drop)} name-echo hit(s) — Sound-shaped "
-                f"kinship without a Sense token motif."
-            ),
-        )
     if below_drop:
         _park_as_unfollowed(state, below_drop, reason="below_claim")
     return fresh
@@ -6149,6 +7026,311 @@ def _prune_below_floor_holds(state: ResearchState) -> int:
         prior.append(h)
     state["_unfollowed"] = _trim_unfollowed(prior, relation=relation)
     return len(dropped)
+
+
+def _park_bare_under_concept(state: ResearchState) -> int:
+    """A bare cosine neighbor yields to a line the sentence already held.
+
+    The groan line at 0.41 clears a low floor and names neither the Ask nor
+    the path. Once a held sentence has a line, that neighbor goes to Not
+    followed.
+    """
+    relation = (state.get("relation") or "similar").lower()
+    if relation != "similar":
+        return 0
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    concept = [
+        float(h.get("concept_similarity") or 0)
+        for h in approved
+        if h.get("concept_hold")
+    ]
+    if not concept:
+        return 0
+    bar = max(concept)
+    keep: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for h in approved:
+        # A line that itself clears the floor stays. Only a neighbor under
+        # the floor yields, so a later concept hit does not wipe the list.
+        bare = (
+            _is_bare_cosine_hit(ask, h)
+            and _shown_claim_score(h) < claim_sim()
+            and float(h.get("similarity") or 0) < bar
+        )
+        if not bare:
+            keep.append(h)
+            continue
+        tagged = dict(h)
+        tagged["followed"] = False
+        tagged["aside_reason"] = "below_concept"
+        tagged.pop("approved", None)
+        dropped.append(tagged)
+    if not dropped:
+        return 0
+    state["approved_hits"] = _rank_hits_by_sense(keep, relation=relation)
+    prior = list(state.get("_unfollowed") or [])
+    seen = {_hit_key(h) for h in prior}
+    seen_fp = {_text_fingerprint(h) for h in prior if _text_fingerprint(h)}
+    for h in dropped:
+        key = _hit_key(h)
+        fp = _text_fingerprint(h)
+        if key in seen or (fp and fp in seen_fp):
+            continue
+        seen.add(key)
+        if fp:
+            seen_fp.add(fp)
+        prior.append(h)
+    state["_unfollowed"] = _trim_unfollowed(prior, relation=relation)
+    _note(
+        state,
+        "validator",
+        (
+            f"Moved {len(dropped)} bare cosine hit(s) into Not followed. "
+            f"A held sentence scores {bar:.2f}."
+        ),
+    )
+    return len(dropped)
+
+
+# (anchor, clip) → sentence cosine. Later loops of one Ask do not re-embed.
+_sentence_clip_cache: dict[tuple[str, str], float] = {}
+
+
+def _line_sentence(hit: dict[str, Any]) -> str:
+    """The line as one sentence. A long passage keeps its first full sentence."""
+    raw = str(hit.get("full_text") or hit.get("text") or hit.get("match_text") or "")
+    flat = " ".join(raw.split())
+    chosen = ""
+    for part in re.split(r"(?<=[.!?])\s+", flat):
+        if len(part.split()) >= 5:
+            chosen = part.strip()
+            break
+    if not chosen:
+        chosen = flat
+    return " ".join(chosen.split()[:40])
+
+
+def _is_cut_sentence(hit: dict[str, Any]) -> bool:
+    """The desk line stops mid-phrase. A finished sentence or verse line does not.
+
+    "Of his purging and vomiting, see a full" is a note cut off. It must not
+    inherit a path sentence. "For food digested takes another name." is whole.
+    """
+    shown = _first_line(hit) or _line_sentence(hit)
+    flat = " ".join(shown.split()).strip()
+    if len(flat.split()) < 5:
+        return True
+    return flat[-1] not in ".!?;:,—–-\"'”’)"
+
+
+def _best_held_sentence(ask: str) -> tuple[str, float] | None:
+    """The conceptual sentence the path judge held, and its cosine to the Ask.
+
+    That cosine may sit under the claim bar. The bar decides which lines are
+    Matches. It does not decide whether the sentence is asked.
+    """
+    key = _interest_label(ask).strip().lower()
+    bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
+    best: tuple[str, float] | None = None
+    for _word, meta in bucket.items():
+        if not isinstance(meta, dict) or not meta.get("sentence_hold"):
+            continue
+        text = str(meta.get("sentence_text") or "").strip()
+        full = float(meta.get("sentence_full") or 0.0)
+        if not text or full <= 0:
+            continue
+        if best is None or full > best[1]:
+            best = (text, full)
+    return best
+
+
+def _cached_cosines(
+    anchor: str,
+    texts: list[str],
+    score_against,
+) -> list[float | None]:
+    anchor_key = " ".join((anchor or "").split()).lower()
+    out: list[float | None] = [None] * len(texts)
+    missing_i: list[int] = []
+    missing: list[str] = []
+    for i, text in enumerate(texts):
+        clip = " ".join(str(text or "").split())
+        cached = _sentence_clip_cache.get((anchor_key, clip.lower()))
+        if clip and cached is None:
+            missing_i.append(i)
+            missing.append(clip)
+        elif cached is not None:
+            out[i] = cached
+    if not missing:
+        return out
+    scored = score_against(anchor, missing) or []
+    if len(scored) != len(missing):
+        scored = [None] * len(missing)
+    for i, clip, score in zip(missing_i, missing, scored):
+        if score is None:
+            continue
+        value = float(score)
+        _sentence_clip_cache[(anchor_key, clip.lower())] = value
+        out[i] = value
+    return out
+
+
+def _sentence_boost_considered(
+    state: ResearchState,
+    *,
+    score_against=None,
+) -> int:
+    """Sentence-check every line already in consideration. A higher score boosts it.
+
+    Consideration is Matches and Not Followed. The check never lowers a line.
+    A Not Followed line whose own sentence cosine clears the claim bar moves to Matches.
+    """
+    relation = (state.get("relation") or "similar").lower()
+    if relation != "similar":
+        return 0
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    if not ask:
+        return 0
+    score_against = score_against or _cosines_against
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    aside = list(state.get("_unfollowed") or [])
+    seen: set[tuple[Any, Any]] = set()
+    lines: list[dict[str, Any]] = []
+    for hit in approved + aside:
+        key = _hit_key(hit)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(hit)
+    if not lines:
+        return 0
+    clips = [_line_sentence(hit) for hit in lines]
+    ask_scores = _cached_cosines(ask, clips, score_against)
+    held = _best_held_sentence(ask)
+    near_scores = (
+        _cached_cosines(held[0], clips, score_against)
+        if held
+        else [None] * len(lines)
+    )
+    floor = claim_sim()
+    keep_floor = _summary_keep_floor(held[1]) if held is not None else floor
+    claim = None
+    if held is not None:
+        claim = _claim_stem_cache.get(
+            (
+                _interest_label(ask).strip().lower(),
+                " ".join(held[0].split()).lower(),
+            )
+        )
+    boosted = 0
+    for hit, ask_s, near_s in zip(lines, ask_scores, near_scores):
+        if hit.get("legible") is False or hit.get("valid") is False:
+            continue
+        cut = _is_cut_sentence(hit)
+        if ask_s is not None:
+            # Always visible, including on lines that stay in Not Followed.
+            hit["sentence_similarity"] = round(float(ask_s), 4)
+        if cut:
+            hit.pop("concept_hold", None)
+            continue
+        current = max(
+            float(hit.get("similarity") or 0),
+            float(hit.get("concept_similarity") or 0),
+        )
+        lift = current
+        if ask_s is not None and float(ask_s) > lift:
+            lift = float(ask_s)
+        # The line's own cosine to the conceptual sentence. It counts only
+        # when the line carries that summary. A nearby couplet does not.
+        carries = (
+            held is not None
+            and near_s is not None
+            and _carries_summary(hit, held[0], claim)
+        )
+        if carries and float(near_s) > lift:
+            lift = float(near_s)
+        if lift <= current + 0.005 and not (
+            carries and float(near_s or 0) >= keep_floor
+        ):
+            continue
+        if lift > current + 0.005:
+            hit["concept_similarity"] = round(lift, 4)
+        elif carries:
+            hit["concept_similarity"] = round(float(near_s), 4)
+        if lift >= floor or (carries and float(near_s or 0) >= keep_floor):
+            hit["concept_hold"] = True
+            if held is not None:
+                hit["concept_sentence"] = held[0]
+        boosted += 1
+    # A clipped note is not a conceptual match, even if it already landed.
+    cut_hits = [
+        h
+        for h in approved
+        if _is_cut_sentence(h) and not h.get("exact_match")
+    ]
+    if cut_hits:
+        drop_keys = {_hit_key(h) for h in cut_hits}
+        state["approved_hits"] = [
+            h for h in approved if _hit_key(h) not in drop_keys
+        ]
+        approved = [h for h in state["approved_hits"] if h.get("approved")]
+        prior = list(state.get("_unfollowed") or [])
+        seen = {_hit_key(h) for h in prior}
+        for hit in cut_hits:
+            hit["aside_reason"] = "fragment"
+            hit["followed"] = False
+            hit.pop("approved", None)
+            hit.pop("concept_hold", None)
+            if _hit_key(hit) in seen:
+                continue
+            seen.add(_hit_key(hit))
+            prior.append(hit)
+        state["_unfollowed"] = prior
+    # A line already at the bar moves too. The sentence check is allowed to
+    # raise that score; it is not the only way onto Matches.
+    promote: list[dict[str, Any]] = []
+    approved_keys = {_hit_key(h) for h in approved}
+    for hit in aside:
+        if _is_cut_sentence(hit):
+            hit["aside_reason"] = "fragment"
+            hit.pop("concept_hold", None)
+            continue
+        score = _shown_claim_score(hit)
+        if float(hit.get("concept_similarity") or 0) >= floor:
+            hit["concept_hold"] = True
+        if (
+            _hit_key(hit) not in approved_keys
+            and (score >= floor or hit.get("concept_hold"))
+            and _ensure_claim_signed(hit)
+        ):
+            tagged = dict(hit)
+            tagged["approved"] = True
+            tagged["followed"] = True
+            tagged.pop("aside_reason", None)
+            promote.append(tagged)
+            approved_keys.add(_hit_key(hit))
+    moved = 0
+    if promote:
+        _approve_hits(state, promote)
+        before = {_hit_key(h) for h in approved}
+        moved = sum(
+            1
+            for h in (state.get("approved_hits") or [])
+            if h.get("approved") and _hit_key(h) not in before
+        )
+        _drop_held_from_unfollowed(state)
+    _park_bare_under_concept(state)
+    if boosted or moved:
+        _note(
+            state,
+            "validator",
+            (
+                f"Sentence check boosted {boosted} considered line(s); "
+                f"{moved} clearing line(s) moved onto Matches."
+            ),
+        )
+    return moved or boosted
 
 
 def _exact_admit_ok(hit: dict[str, Any]) -> bool:
@@ -6249,7 +7431,10 @@ def _rank_hits_by_sense(
     return sorted(
         hits,
         key=lambda h: (
-            _goodness(float(h.get("similarity") or 0), rel),
+            max(
+                float(h.get("concept_similarity") or 0),
+                _goodness(float(h.get("similarity") or 0), rel),
+            ),
             float(h.get("similarity") or 0),
         ),
         reverse=True,
@@ -6598,7 +7783,9 @@ def _unused_queries(state: ResearchState, candidates: list[str]) -> list[str]:
 def _next_sense_query(state: ResearchState) -> str:
     """Next Sense query by typed fan-out priority.
 
-    Similar: curated_motif → period_vocab → semantic_cousin / aside (from cache).
+    Similar: curated_motif → period_spelling → sentence-ranked neighbors
+    → period_fork / aside (from cache). The sentence test orders word-bank
+    neighbors only. A period spelling stays on edit distance.
     Contrary: optional Motif antonyms only — never MiniLM cousins (butterfly→moth
     is same-category, not antithesis). No hand map ⇒ no auto-widen; pad / user
     Similar-on-pole stays the path for unmapped Asks.
@@ -6679,6 +7866,17 @@ def _next_sense_query(state: ResearchState) -> str:
     if spellings:
         _note_widen_meta(state, spellings, "period_spelling")
         return pick(spellings[0], "period_spelling")
+
+    # Word-bank neighbors: an archive sentence ranks the path. Spellings
+    # already returned above, and they do not go through this test.
+    if _neighbor_judge_due(state):
+        judged = _unused_queries(
+            state,
+            [q for q in _judged_neighbor_words(orig) if usable(q, semantic=True)],
+        )
+        if judged:
+            _stamp_judged_relations(state, judged)
+            return pick(judged[0], _judged_relation(judged[0]))
 
     period = _unused_queries(
         state,
@@ -6842,12 +8040,20 @@ def _elite_merge_hits(
     if not hits:
         return []
     ranked = _rank_hits_by_sense(hits, relation=relation)
-    best = _goodness(float(ranked[0].get("similarity") or 0), relation)
+
+    def rank_score(hit: dict[str, Any]) -> float:
+        return max(
+            _shown_claim_score(hit),
+            _goodness(float(hit.get("similarity") or 0), relation),
+        )
+
+    best = rank_score(ranked[0])
     elite = [
         h
         for h in ranked
-        if best - _goodness(float(h.get("similarity") or 0), relation) <= band
+        if best - rank_score(h) <= band
         or h.get("exact_match")
+        or (relation == "similar" and _clears_similar_bar(h) and not _is_cut_sentence(h))
     ]
     # Dedup while preserving fitness order.
     seen: set[tuple[Any, Any]] = set()
@@ -7083,15 +8289,26 @@ def _reassess(state: ResearchState) -> ResearchState:
             if probe_fanout
             else []
         )
+        archive_hits = _concept_archive_hits(ask_q, probe_q) if probe_q else []
+        if archive_hits:
+            have = {_hit_key(h) for h in probe_hits}
+            for hit in archive_hits:
+                key = _hit_key(hit)
+                if key in have:
+                    continue
+                probe_hits.append(hit)
+                have.add(key)
         if probe_hits:
             rivals = _sterile_ask_rivals(state, probe_hits, ask=ask_q)
             if rivals:
                 best_rival = max(float(h.get("similarity") or 0) for h in rivals)
                 # Keep probes only when they stay competitive with better Ask hits.
+                # A held sentence keeps its lines even when the bare word scores lower.
                 probe_hits = [
                     h
                     for h in probe_hits
-                    if float(h.get("similarity") or 0) >= best_rival - 0.02
+                    if h.get("concept_hold")
+                    or float(h.get("similarity") or 0) >= best_rival - 0.02
                 ]
                 hold = rivals + probe_hits
                 _approve_hits(state, hold)
@@ -7202,6 +8419,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                 held_fp.add(fp)
         if promote:
             _approve_hits(state, promote)
+            _drop_held_from_unfollowed(state)
             approved = list(state.get("approved_hits") or [])
             target = max(target, len(approved))
             state["target_n"] = target
@@ -7213,6 +8431,9 @@ def _reassess(state: ResearchState) -> ResearchState:
                     f"(exact or ≥ {claim_sim():.2f}) onto Matches."
                 ),
             )
+    parked_bare = _park_bare_under_concept(state)
+    if parked_bare:
+        approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
     # Lines Sense scored this pass but Agent 4 did not hold — retune bait.
     # Prefer the over-fetch pool; the shortlist alone is almost always all approved.
     approved_keys = {_hit_key(h) for h in approved}
@@ -7245,8 +8466,6 @@ def _reassess(state: ResearchState) -> ResearchState:
             )
         elif float(h.get("similarity") or 0) < _sense_floor(state):
             tagged["aside_reason"] = "below_floor"
-        elif relation == "similar" and ask_q and _surface_phone_false_sense(ask_q, h):
-            tagged["aside_reason"] = "name_echo_not_motif"
         elif relation == "similar" and _hit_hold_worthy(h, ask=ask_q):
             # Should have been promoted; never lie "below claim" on hold-floor kin.
             tagged["aside_reason"] = "not_held"
@@ -7270,6 +8489,15 @@ def _reassess(state: ResearchState) -> ResearchState:
         tagged["followed"] = False
         prior.append(tagged)
     state["_unfollowed"] = _trim_unfollowed(prior, relation=relation)
+    if relation == "similar" and ask_q:
+        if _keep_concept_sentence_hits(state):
+            approved = [
+                h for h in (state.get("approved_hits") or []) if h.get("approved")
+            ]
+        if _sentence_boost_considered(state):
+            approved = [
+                h for h in (state.get("approved_hits") or []) if h.get("approved")
+            ]
     # Push asides to the live desk as soon as this pass decides.
     state["preview"] = (
         f"{len(approved)} matches · {len(state['_unfollowed'])} not followed"
@@ -7350,13 +8578,15 @@ def _reassess(state: ResearchState) -> ResearchState:
     probe_held = any(str(h.get("widen_probe") or "").strip() for h in approved)
     # Hard Ask claim (exact or Ask-cosine ≥ bar) — soft probe holds must not
     # spend the whole sterile synonym budget on one fan-out.
-    # Name-echo without a lexical motif is not a hard claim.
     ask_hard_claim = any(
         (
             bool(h.get("exact_match"))
-            or float(h.get("similarity") or 0) >= claim_sim()
+            or bool(h.get("concept_hold"))
+            or (
+                float(h.get("similarity") or 0) >= claim_sim()
+                and not _is_bare_cosine_hit(ask_q, h)
+            )
         )
-        and not _surface_phone_false_sense(ask_q, h)
         for h in approved
     ) if relation == "similar" else (
         _has_sense_claim(approved, relation="opposite")
@@ -7406,6 +8636,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         and not approved
         and rel_now in {"", "semantic_cousin", "aside_motif"}
         and not state.get("_period_fork_asked")
+        and _sentence_meta_for(ask_q, str(nxt or "")).get("sentence_rank") is None
     ):
         state["_period_fork_asked"] = True
         spellings = _unused_queries(state, _period_spelling_queries(ask_q))
@@ -7505,7 +8736,8 @@ def _reassess(state: ResearchState) -> ResearchState:
         state["verdict"] = "widen"
         state["phase"] = "widen"
         state["awaiting_user"] = False
-        state["qualitative"] = f"{len(approved)} lines."
+        clause = _sentence_judge_clause(ask_q, nxt)
+        state["qualitative"] = f"{len(approved)} lines.{clause}"
         _note(state, "validator", state["qualitative"])
         why = (
             f"Only {len(approved)} held (want ~{min(target, 8)}); "
@@ -7516,6 +8748,8 @@ def _reassess(state: ResearchState) -> ResearchState:
                 f"widen toward {nxt!r} before settling."
             )
         )
+        if clause:
+            why = why.rstrip(".") + "." + clause
         meta = _widen_meta_for(state, nxt)
         rel = str(
             state.get("_widen_pick_relation") or meta.get("relation") or ""
@@ -7905,20 +9139,18 @@ def _shape_vecs():
 
 
 def _cosine(a, b) -> float:
-    import torch.nn.functional as F
+    import ml
     if a.ndim == 1:
         a = a.unsqueeze(0)
     if b.ndim == 1:
         b = b.unsqueeze(0)
-    return float(F.cosine_similarity(a, b).item())
+    return float(ml.cosine_similarity(a, b).item())
 
 
 def _cos_rows(query_vecs, proto_vecs):
     """Rows of query_vecs vs rows of proto_vecs → [N, K] cosine."""
-    import torch.nn.functional as F
-    q = F.normalize(query_vecs, dim=1)
-    p = F.normalize(proto_vecs, dim=1)
-    return q @ p.T
+    import ml
+    return ml.cosine_matrix(query_vecs, proto_vecs)
 
 
 def _language_ok(text: str) -> bool:
@@ -8837,7 +10069,13 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
         ]
     else:
         glance_src = sorted(
-            asides, key=lambda h: float(h.get("similarity") or 0), reverse=True
+            asides,
+            key=lambda h: max(
+                float(h.get("similarity") or 0),
+                float(h.get("concept_similarity") or 0),
+                float(h.get("sentence_similarity") or 0),
+            ),
+            reverse=True,
         )[:40]
         scoring_src = sorted(
             scoring, key=lambda h: float(h.get("similarity") or 0), reverse=True
@@ -8914,6 +10152,10 @@ def _glance_lines(
             "table": h.get("table"),
             "id": h.get("id"),
         }
+        if h.get("concept_similarity") is not None:
+            row["concept_similarity"] = round(float(h.get("concept_similarity") or 0), 3)
+        if h.get("sentence_similarity") is not None:
+            row["sentence_similarity"] = round(float(h.get("sentence_similarity") or 0), 3)
         if followed is not None:
             row["followed"] = followed
         elif "followed" in h:
@@ -9081,7 +10323,13 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         asides_view = sorted(asides, key=lambda h: float(h.get("similarity") or 0))
     else:
         asides_view = sorted(
-            asides, key=lambda h: float(h.get("similarity") or 0), reverse=True
+            asides,
+            key=lambda h: max(
+                float(h.get("similarity") or 0),
+                float(h.get("concept_similarity") or 0),
+                float(h.get("sentence_similarity") or 0),
+            ),
+            reverse=True,
         )
     return {
         "thread_id": tid,

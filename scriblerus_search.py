@@ -119,11 +119,8 @@ def load_model():
 
 def embed_text(text: str):
     """Generate embedding for a text string (always on CPU for DB vector compare)."""
-    import torch
-    model = load_model()
-    with torch.no_grad():
-        vec = model.encode([text], convert_to_tensor=True)[0]
-    return vec.detach().cpu()
+    import ml
+    return ml.embed([text])[0].detach().cpu()
 
 
 def get_cached_embedding(cache_key: str, text: str):
@@ -344,6 +341,7 @@ TABLE_TEXT_FIELDS = {
     "play_nodes": "line",
     "short_general_nodes": "text",
     "chapter_prose_nodes": "text",
+    "general_nodes": "text",
 }
 
 
@@ -2131,7 +2129,9 @@ def max_motif_cosine(query_vecs, row_embeddings):
     if query_vecs.ndim == 1:
         query_vecs = query_vecs.unsqueeze(0)
     # [k, n]
-    sims = F.cosine_similarity(
+    import ml
+
+    sims = ml.cosine_similarity(
         query_vecs.unsqueeze(1), row_embeddings.unsqueeze(0), dim=2
     )
     return sims.max(dim=0).values
@@ -2179,6 +2179,7 @@ SOUND_TEXT_TABLES = [
     ("play_nodes", "line"),
     ("short_general_nodes", "text"),
     ("chapter_prose_nodes", "text"),
+    ("general_nodes", "text"),
 ]
 
 
@@ -2544,14 +2545,15 @@ def search_literature(
         max(int(retain) * 4, CLUSTER_POOL) if retain else max(limit * 4, CLUSTER_POOL)
     )
     
-    # Each table with its text column and whether it's JSONB
-    # Verse/prose the reader quotes. Skip annotation / general / misc — those
-    # tables are slow to scan and rarely the Sense hit we want.
+    # Verse and the prose the reader quotes. general_nodes holds the
+    # Dunciad's own prose (the letter, Scriblerus, Aristarchus, the
+    # testimonies). Annotation and misc stay out.
     tables = [
         ('poem_nodes',            'line', False),
         ('play_nodes',            'line', False),
         ('short_general_nodes',   'text', False),
         ('chapter_prose_nodes',   'text', False),
+        ('general_nodes',         'text', True),
     ]
     
     results = []
@@ -2583,6 +2585,7 @@ def search_literature(
         "play_nodes": "plays",
         "short_general_nodes": "short prose",
         "chapter_prose_nodes": "prose",
+        "general_nodes": "prose",
     }
 
     _search_debug(f"[search_literature] relation received = {relation!r}")
@@ -2656,7 +2659,9 @@ def search_literature(
                 if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
                     similarities = max_motif_cosine(motif_vecs, row_embeddings)
                 else:
-                    similarities = torch.nn.functional.cosine_similarity(
+                    import ml
+
+                    similarities = ml.cosine_similarity(
                         query_embedding.unsqueeze(0), row_embeddings
                     )
                 sim_list = similarities.tolist()
@@ -2703,12 +2708,15 @@ def search_literature(
                 break
 
         # Trim early so results don't grow to the full corpus.
-        # A contrary heap must not let the next prose table evict verse.
+        # A score-only cut here lets the Iliad fill every seat before Gulliver
+        # is scanned, and before the per-work fairness step can keep the
+        # Dunciad. Diversify keeps each work's best lines.
         if len(results) > candidate_cap * 3:
             if retain is not None:
                 results = reserve_verse_hits(results, relation, candidate_cap * 2)
             else:
-                results = rank_by_relation(results, relation, candidate_cap * 2)
+                ranked = rank_by_relation(results, relation, len(results))
+                results = diversify_by_source(ranked, candidate_cap * 2)
         # print("oy vey 1 : ", [i for i in results])
     
     if on_progress:

@@ -256,12 +256,19 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
     const isSound =
         ("channel" in hit && hit.channel === "sound") ||
         ("role" in hit && hit.role === "sound");
+    const concept =
+        "concept_similarity" in hit && typeof hit.concept_similarity === "number"
+            ? hit.concept_similarity
+            : "sentence_similarity" in hit && typeof hit.sentence_similarity === "number"
+              ? hit.sentence_similarity
+              : null;
+    const conceptLabel = concept == null ? "" : ` · sentence ${concept.toFixed(2)}`;
     const fitness =
         sim == null
             ? ""
             : isSound
               ? ` · Sound ${sim.toFixed(2)}`
-              : ` · Ask ${sim.toFixed(2)}`;
+              : ` · Ask ${sim.toFixed(2)}${conceptLabel}`;
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
@@ -1475,6 +1482,7 @@ export function NotFollowedFeed({
         if (r === "below_floor") return "below floor";
         if (r === "not_contrary") return "Ask cosine too high";
         if (r === "below_claim") return "below claim";
+        if (r === "fragment") return "fragment";
         if (r === "illegible") return "illegible";
         if (r === "unsigned") return "unsigned";
         return r.replace(/_/g, " ");
@@ -1521,7 +1529,14 @@ export function NotFollowedFeed({
                                     <p className="not-followed-row-text">{g.text}</p>
                                     <p className="not-followed-row-meta">
                                         {typeof g.similarity === "number"
-                                            ? `${g.similarity.toFixed(2)} · `
+                                            ? `Ask ${Number(g.similarity).toFixed(2)} · `
+                                            : ""}
+                                        {typeof g.concept_similarity === "number" ||
+                                        typeof g.sentence_similarity === "number"
+                                            ? `sentence ${Math.max(
+                                                  Number(g.concept_similarity) || 0,
+                                                  Number(g.sentence_similarity) || 0,
+                                              ).toFixed(2)} · `
                                             : ""}
                                         {reasonLabel(g.reason)
                                             ? `${reasonLabel(g.reason)} · `
@@ -1973,7 +1988,13 @@ export function ResearchLiveDesk({
                                         ? " · lowest Ask cosine first (contrary)"
                                         : relation === "orthogonal"
                                           ? " · Ask cosine nearest zero first"
-                                          : " · highest Ask cosine first"}
+                                          : results.some(
+                                                  (h) =>
+                                                      typeof h.concept_similarity ===
+                                                      "number",
+                                              )
+                                            ? " · sentence score first"
+                                            : " · highest Ask cosine first"}
                                 </span>
                                 {workFilter ? (
                                     <button

@@ -1,6 +1,6 @@
 """
 One-time script to add the `embedding` column to all scriblerus tables
-and backfill semantic embeddings using all-MiniLM-L6-v2.
+and backfill semantic embeddings with the site's embedder (ml.MODEL_NAME, calibrated).
 
 Usage:
     python backfill_embeddings.py
@@ -12,7 +12,7 @@ import json
 import time
 from sqlalchemy import text
 from database import engine
-from sentence_transformers import SentenceTransformer
+import ml
 
 BATCH_SIZE = 256
 
@@ -41,7 +41,7 @@ def extract_text(value, is_jsonb: bool) -> str:
 
 
 def main():
-    model = SentenceTransformer("all-MiniLM-L6-v2")
+    print(f"Embedding with {ml.MODEL_NAME}")
 
     with engine.connect() as conn:
         # Add column if missing
@@ -76,7 +76,7 @@ def main():
                 texts = [extract_text(r[1], is_jsonb) for r in rows]
                 ids = [r[0] for r in rows]
 
-                embeddings = model.encode(texts, show_progress_bar=False).tolist()
+                embeddings = ml.embed(texts).detach().cpu().tolist()
 
                 for row_id, emb in zip(ids, embeddings):
                     conn.execute(

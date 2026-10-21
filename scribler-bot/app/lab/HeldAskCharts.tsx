@@ -9,6 +9,10 @@ import type { SearchGlance, SearchHit } from "../constants";
 import { lumpTitleForHit } from "../literaryWorks";
 import ChartFrame from "./ChartFrame";
 
+function shownScore(hit: { similarity?: number; concept_similarity?: number }): number {
+    return Math.max(Number(hit.similarity) || 0, Number(hit.concept_similarity) || 0);
+}
+
 const ink = "#e8ecf4";
 const brass = "#233b74";
 const teal = "#1EB0B9";
@@ -110,6 +114,70 @@ function WorksBars({
                     }}
                 />
             </Group>
+        </svg>
+    );
+}
+
+const TOP_K = 20;
+
+function FloorStrip({
+    scores,
+    floor,
+    higherIsBetter,
+}: {
+    scores: number[];
+    floor: number;
+    higherIsBetter: boolean;
+}) {
+    const width = 320;
+    const height = 72;
+    const padX = 4;
+    const padY = 8;
+    const n = scores.length;
+    const gap = n > 1 ? 2 : 0;
+    const barW = Math.max(2, (width - padX * 2 - gap * (n - 1)) / n);
+    const lo = higherIsBetter ? 0 : -0.4;
+    const hi = higherIsBetter ? 1 : 0.4;
+    const yOf = (score: number) => {
+        const t = (Math.max(lo, Math.min(hi, score)) - lo) / (hi - lo);
+        return height - padY - t * (height - padY * 2);
+    };
+    const floorY = yOf(floor);
+    return (
+        <svg
+            width="100%"
+            viewBox={`0 0 ${width} ${height}`}
+            role="img"
+            aria-label={
+                higherIsBetter
+                    ? `Highest ${n} Ask cosines. Floor ${floor.toFixed(2)}.`
+                    : `Strongest ${n} contrary Ask cosines. Ceiling ${floor.toFixed(2)}.`
+            }
+        >
+            <line
+                x1={padX}
+                x2={width - padX}
+                y1={floorY}
+                y2={floorY}
+                stroke={teal}
+                strokeWidth={1.25}
+            />
+            {scores.map((score, i) => {
+                const kept = higherIsBetter ? score >= floor - 1e-9 : score <= floor + 1e-9;
+                const y = yOf(score);
+                const base = height - padY;
+                const top = Math.min(y, base - 1);
+                return (
+                    <rect
+                        key={`${i}-${score.toFixed(3)}`}
+                        x={padX + i * (barW + gap)}
+                        y={top}
+                        width={barW}
+                        height={Math.max(1, base - top)}
+                        fill={kept ? teal : mute}
+                    />
+                );
+            })}
         </svg>
     );
 }
@@ -359,7 +427,7 @@ export default function HeldAskCharts({
             ];
             const counts = labels.map((label) => ({ label, n: 0 }));
             for (const h of hits) {
-                const s = Number(h.similarity) || 0;
+                const s = shownScore(h);
                 for (let i = 0; i < edges.length - 1; i++) {
                     if (s >= edges[i] && s < edges[i + 1]) {
                         counts[i].n += 1;
@@ -391,7 +459,7 @@ export default function HeldAskCharts({
             ];
             const counts = labels.map((label) => ({ label, n: 0 }));
             for (const h of hits) {
-                const s = Number(h.similarity) || 0;
+                const s = shownScore(h);
                 for (let i = 0; i < edges.length - 1; i++) {
                     if (s >= edges[i] && s < edges[i + 1]) {
                         counts[i].n += 1;
@@ -410,7 +478,7 @@ export default function HeldAskCharts({
         const labels = [".2–.3", ".3–.4", ".4–.5", ".5–.6", ".6–.7", ".7–.8", ".8+"];
         const counts = labels.map((label) => ({ label, n: 0 }));
         for (const h of hits) {
-            const s = Number(h.similarity) || 0;
+            const s = shownScore(h);
             for (let i = 0; i < edges.length - 1; i++) {
                 if (s >= edges[i] && s < edges[i + 1]) {
                     counts[i].n += 1;
@@ -418,13 +486,49 @@ export default function HeldAskCharts({
                 }
             }
         }
+        const floor =
+            typeof claimSim === "number" && Number.isFinite(claimSim) ? claimSim : 0.4;
+        const sentence = hits.some((h) => typeof h.concept_similarity === "number");
         return {
             bins: counts,
-            histCaption:
-                "Ask cosine for Matches — a useful Similar Ask spikes high (.6+); a weak one piles near the floor (.3–.5).",
+            histCaption: sentence
+                ? `Matches. A held sentence uses its sentence score. This search keeps a line at ${floor.toFixed(2)} or higher.`
+                : `Ask cosine for Matches. This search keeps a line at ${floor.toFixed(2)} or higher.`,
             histAxis: "Ask cosine (similar: higher is better)",
         };
     }, [hits, relation, claimSim]);
+
+    const ranked = useMemo(() => {
+        if (relation === "orthogonal") return null;
+        const higherIsBetter = relation !== "opposite";
+        const floor =
+            typeof claimSim === "number" && Number.isFinite(claimSim)
+                ? claimSim
+                : higherIsBetter
+                  ? 0.4
+                  : -0.14;
+        const scores = [...hits, ...unfollowed]
+            .map((h) => shownScore(h))
+            .filter((s) => Number.isFinite(s));
+        scores.sort((a, b) => (higherIsBetter ? b - a : a - b));
+        const top = scores.slice(0, TOP_K);
+        if (top.length < 2) return null;
+        const caption = higherIsBetter
+            ? `Highest ${top.length} Ask cosines, Matches and Not followed. Teal clears the floor ${floor.toFixed(2)}.`
+            : `Strongest ${top.length} contrary scores, Matches and Not followed. Teal sits at or below ${floor.toFixed(2)}.`;
+        return { scores: top, floor, higherIsBetter, caption };
+    }, [hits, unfollowed, relation, claimSim]);
+
+    const floorStrip = ranked ? (
+        <div className="ask-desk-hist">
+            <FloorStrip
+                scores={ranked.scores}
+                floor={ranked.floor}
+                higherIsBetter={ranked.higherIsBetter}
+            />
+            <p className="ask-desk-hist-caption">{ranked.caption}</p>
+        </div>
+    ) : null;
 
     if (!hits.length) {
         return (
@@ -475,6 +579,7 @@ export default function HeldAskCharts({
                         <p className="ask-desk-hist-caption">{histCaption}</p>
                     </div>
                 </div>
+                {floorStrip}
             </div>
         );
     }
@@ -520,6 +625,7 @@ export default function HeldAskCharts({
                     <p className="ask-desk-hist-caption">{histCaption}</p>
                 </div>
             </div>
+            {floorStrip}
             {works.length > 0 ? (
                 <>
                     <p className="lab-kicker" style={{ marginBottom: "0.35rem" }}>

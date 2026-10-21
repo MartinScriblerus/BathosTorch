@@ -15,6 +15,10 @@ export type SearchGlance = {
     text: string;
     work?: string;
     similarity?: number;
+    /** Sentence check against the Ask. Shown even when it did not raise the line. */
+    sentence_similarity?: number;
+    /** Sentence check, when it scored higher than the line's Ask cosine. */
+    concept_similarity?: number;
     /** false = Sense retrieved it but the graph did not hold it */
     followed?: boolean;
     table?: string;
@@ -228,6 +232,11 @@ export type SearchHit = {
     contrary_evidence_kind?: "concept" | "cues" | "";
     /** Widen word that retrieved this line, when it is a period spelling. */
     widen_probe?: string;
+    /** Held sentence score. The line names that path, so this ranks it. */
+    concept_similarity?: number;
+    /** Sentence check against the Ask, including when it stayed below the line. */
+    sentence_similarity?: number;
+    concept_hold?: boolean;
     /** Archive spelling of the Ask. A MiniLM cousin is not a lane. */
     vocab_lane?: "period";
 };
@@ -387,7 +396,7 @@ export type AskQuery = {
     min_syllables?: number;
     max_syllables?: number;
     limit?: number;
-    /** Similar claim bar. Default 0.56 when omitted. */
+    /** Similar claim bar. Default 0.40 when omitted. */
     similar_min?: number;
     /** Geometric contrary ceiling. Default −0.14 when omitted. */
     contrary_max?: number;

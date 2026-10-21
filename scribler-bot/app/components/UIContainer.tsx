@@ -178,57 +178,52 @@ export default function UIContainer() {
             ev.citations.length
         ) {
             if (askGenRef.current !== gen) return;
-            const ranked = [...(ev.citations as any[])].sort(
-                (a, b) => (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
-            );
+            const ranked = [...(ev.citations as any[])].sort((a, b) => {
+                const score = (h: any) =>
+                    Math.max(
+                        Number(h?.concept_similarity) || 0,
+                        Number(h?.similarity) || 0,
+                    );
+                return score(b) - score(a);
+            });
             setSearchHits((prev) => {
                 if (askGenRef.current !== gen) return prev;
                 const prevResults = (prev.results || []) as any[];
-                // Merge by id — widen probe partials must not wipe earlier Matches.
+                // Later passes add lines. A shorter snapshot must not wipe
+                // matches the desk already kept.
                 const byKey = new Map<string, any>();
                 const keyOf = (h: any) =>
                     h?.table != null && h?.id != null
                         ? `${h.table}-${h.id}`
                         : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
+                const scoreOf = (h: any) =>
+                    Math.max(
+                        Number(h?.concept_similarity) || 0,
+                        Number(h?.similarity) || 0,
+                    );
                 for (const h of prevResults) byKey.set(keyOf(h), h);
                 for (const h of ranked) {
                     const k = keyOf(h);
                     const old = byKey.get(k);
-                    if (
-                        !old ||
-                        (Number(h?.similarity) || 0) >= (Number(old?.similarity) || 0)
-                    ) {
-                        byKey.set(k, h);
+                    if (!old || scoreOf(h) >= scoreOf(old)) {
+                        byKey.set(k, { ...old, ...h });
                     }
                 }
                 const merged = [...byKey.values()].sort(
-                    (a, b) =>
-                        (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
+                    (a, b) => scoreOf(b) - scoreOf(a)
                 );
-                const approvedN =
-                    typeof ev.approved_n === "number" ? ev.approved_n : null;
-                // Stamped Matches snapshot — replace. Probe shortlists — merge.
-                const authoritative =
-                    approvedN != null &&
-                    approvedN > 0 &&
-                    ranked.length === approvedN;
-                const next = authoritative
-                    ? ranked
-                    : prevResults.length > 0
-                      ? merged
-                      : ranked;
-                const nextKey = next
+                const nextKey = merged
                     .slice(0, 12)
-                    .map((h) => `${keyOf(h)}:${Number(h?.similarity) || 0}`)
+                    .map((h) => `${keyOf(h)}:${scoreOf(h)}`)
                     .join("|");
                 const prevKey = prevResults
                     .slice(0, 12)
-                    .map((h) => `${keyOf(h)}:${Number(h?.similarity) || 0}`)
+                    .map((h) => `${keyOf(h)}:${scoreOf(h)}`)
                     .join("|");
                 if (nextKey === prevKey) return prev;
                 return {
                     query: ev.research_interest || ev.sense_query || prev.query,
-                    results: next,
+                    results: merged,
                 };
             });
         }
@@ -690,10 +685,14 @@ export default function UIContainer() {
             const rankedCitations =
                 (data.relation || "similar") === "opposite"
                     ? [...(result?.citations || [])]
-                    : [...(result?.citations || [])].sort(
-                          (a: any, b: any) =>
-                              (Number(b?.similarity) || 0) - (Number(a?.similarity) || 0)
-                      );
+                    : [...(result?.citations || [])].sort((a: any, b: any) => {
+                          const score = (h: any) =>
+                              Math.max(
+                                  Number(h?.concept_similarity) || 0,
+                                  Number(h?.similarity) || 0,
+                              );
+                          return score(b) - score(a);
+                      });
             const askText =
                 result?.research_interest ||
                 result?.sense_query ||

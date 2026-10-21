@@ -52,3 +52,4 @@ build/
 data/chicago_rhyme/
 # croqaz/vintage-words ECCO/EEBO freqs (fetch: python -m training.period_vocab)
 data/period_vocab/
+.hf_cache/

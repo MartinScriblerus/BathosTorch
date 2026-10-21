@@ -555,12 +555,12 @@ def test_sterile_close_searches_period_fork_instead_of_chipping_it():
 
 
 def test_mid_cosine_neighbor_is_not_a_match():
-    """0.37–0.45 neighbors are Not Followed. The claim bar is the Match gate."""
+    """Neighbors under the 0.40 claim bar are Not Followed. 0.42 clears it."""
     mid = {
         "table": "poem_nodes",
         "id": 7,
         "text": "A waking dream that cheats the cheated mind with airy forms enough.",
-        "similarity": 0.42,
+        "similarity": 0.39,
         "legible": True,
         "valid": True,
         "approved": True,
@@ -582,6 +582,13 @@ def test_mid_cosine_neighbor_is_not_a_match():
         text="A claimed line whose Ask cosine clears the bar with room to spare.",
     )
     assert _hit_hold_worthy(claimed, ask="hallucination")
+    at_bar = dict(
+        mid,
+        id=10,
+        similarity=0.42,
+        text="A line just over the floor still counts as a Match.",
+    )
+    assert _hit_claim_worthy(at_bar, ask="hallucination")
     state = {
         "relation": "similar",
         "research_interest": "hallucination",
@@ -593,7 +600,7 @@ def test_mid_cosine_neighbor_is_not_a_match():
 
 
 def test_hold_floor_pool_stays_in_not_followed():
-    """Pool neighbors at ~0.40 are not Matches."""
+    """0.40 clears. Lines under the claim bar stay in Not followed."""
     from research_graph import _reassess
 
     pool = [
@@ -628,10 +635,13 @@ def test_hold_floor_pool_stays_in_not_followed():
     }
     out = _reassess(state)
     held = [h for h in (out.get("approved_hits") or []) if h.get("approved")]
-    assert held == []
+    held_sims = {round(float(h["similarity"]), 2) for h in held}
+    assert {0.41, 0.40} <= held_sims
     asides = out.get("_unfollowed") or []
     aside_sims = {round(float(h["similarity"]), 2) for h in asides}
-    assert {0.41, 0.40, 0.39} <= aside_sims
+    assert 0.39 in aside_sims
+    assert 0.41 not in aside_sims
+    assert 0.40 not in aside_sims
 
 
 def test_soft_fill_does_not_admit_neighbors_under_the_claim_bar():
@@ -817,7 +827,7 @@ def test_widen_rejects_possessive_place_crumbs():
 
 
 def test_sterile_ask_rivals_beat_weaker_probe_hold():
-    # First-pass Trivia carts @0.44 must outrank Tow'r's/steams probe @0.41.
+    # First-pass Trivia carts @0.44 must outrank a probe line under the claim bar.
     carts = {
         "table": "poem_nodes",
         "id": 1,
@@ -832,7 +842,7 @@ def test_sterile_ask_rivals_beat_weaker_probe_hold():
         "table": "poem_nodes",
         "id": 2,
         "text": "To the Tow'r's moated walls? Here steams ascend",
-        "similarity": 0.41,
+        "similarity": 0.39,
         "probe_similarity": 0.90,
         "legible": True,
         "valid": True,
@@ -861,8 +871,8 @@ def test_sterile_ask_rivals_beat_weaker_probe_hold():
     assert not _hit_claim_worthy(towers, ask="steam-carriage")  # no probe stamp
 
 
-def test_name_echo_not_motif_blocks_sense_claim():
-    # smithereens ≈ Smithfield is Sound name-echo, not Sense motif.
+def test_name_echo_does_not_block_a_sense_claim():
+    # smithereens ≈ Smithfield is a Sound echo. Sense still keeps a clearing cosine.
     smithfield = {
         "text": "Should wag two serpent-tails in Smithfield",
         "similarity": 0.64,
@@ -871,8 +881,8 @@ def test_name_echo_not_motif_blocks_sense_claim():
     }
     assert not _exact_claim_hit("smithereens", smithfield)
     assert _surface_phone_false_sense("smithereens", smithfield)
-    assert not _hit_claim_worthy(smithfield, ask="smithereens")
-    assert not _has_sense_claim([smithfield], ask="smithereens")
+    assert _hit_claim_worthy(smithfield, ask="smithereens")
+    assert _has_sense_claim([smithfield], ask="smithereens")
     # Real token / name still claims.
     jenny = {
         "text": "Macheath . Ah Jenny ! thou art a dear Slut.",
@@ -924,5 +934,5 @@ if __name__ == "__main__":
     test_contrary_claim_rejects_near_zero_noise()
     test_widen_rejects_possessive_place_crumbs()
     test_sterile_ask_rivals_beat_weaker_probe_hold()
-    test_name_echo_not_motif_blocks_sense_claim()
+    test_name_echo_does_not_block_a_sense_claim()
     print("ok")

@@ -336,7 +336,7 @@ class AskRequest(BaseModel):
     min_syllables: int | None = None
     max_syllables: int | None = None
     limit: int | None = None
-    # Tune popout. None keeps 0.56, −0.14, and no result cap.
+    # Tune popout. None keeps 0.40, −0.14, and no result cap.
     similar_min: float | None = None
     contrary_max: float | None = None
     result_limit: int | None = None

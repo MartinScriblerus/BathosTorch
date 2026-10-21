@@ -12,7 +12,7 @@ import { MotifHud, NotFollowedFeed, ResearchLiveDesk } from "./SimilarsArea";
 
 type RelationMode = "similar" | "opposite" | "orthogonal";
 
-const SIMILAR_DEFAULT = 0.56;
+const SIMILAR_DEFAULT = 0.40;
 const CONTRARY_DEFAULT = 0.14;
 
 const RELATION_LABEL: Record<RelationMode, string> = {
@@ -29,6 +29,7 @@ function ghostRelation(from: RelationMode): RelationMode {
 }
 
 export default function InputArea(props: InputAreaProps) {
+    const tuneRef = useRef<HTMLDetailsElement>(null);
     const {
         currentAskText,
         availableSources,
@@ -344,15 +345,32 @@ export default function InputArea(props: InputAreaProps) {
                                     </option>
                                 </select>
                             </label>
-                            <details className="ask-tune">
-                                <summary className="ask-tune-summary">Tune</summary>
+                            <details className="ask-tune" ref={tuneRef}>
+                                <summary
+                                    className={
+                                        "ask-tune-summary" +
+                                        (relation === "similar" &&
+                                        similarMin !== SIMILAR_DEFAULT
+                                            ? " ask-tune-summary-set"
+                                            : relation === "opposite" &&
+                                                contraryMax !== CONTRARY_DEFAULT
+                                              ? " ask-tune-summary-set"
+                                              : "")
+                                    }
+                                >
+                                    {relation === "opposite"
+                                        ? `Contrary −${contraryMax.toFixed(2)}`
+                                        : relation === "orthogonal"
+                                          ? "Tune"
+                                          : `Floor ${similarMin.toFixed(2)}`}
+                                </summary>
                                 <div className="ask-tune-panel">
                                     <p className="ask-tune-note">
                                         {relation === "opposite"
                                             ? "The number is how far below zero a line must sit. 0.14 means cosine −0.14 or lower. A line kept by its cue words stays."
                                             : relation === "orthogonal"
                                               ? "Orthogonal ignores both bars."
-                                              : "This search uses the Similar bar as a floor. A line at 0.99 still clears 0.56 or 0.70. An exact wording still counts."}
+                                              : "This search uses the Similar bar as a floor. A line at 0.99 still clears 0.40 or 0.70. An exact wording still counts."}
                                     </p>
                                     <label className="ask-tune-row">
                                         <span>Similar bar</span>
@@ -397,6 +415,15 @@ export default function InputArea(props: InputAreaProps) {
                                     </label>
                                     <button
                                         type="button"
+                                        className="ask-tune-set"
+                                        onClick={() => {
+                                            if (tuneRef.current) tuneRef.current.open = false;
+                                        }}
+                                    >
+                                        Set floor
+                                    </button>
+                                    <button
+                                        type="button"
                                         className="ask-tune-reset"
                                         onClick={() => {
                                             setSimilarMin(SIMILAR_DEFAULT);
@@ -404,7 +431,7 @@ export default function InputArea(props: InputAreaProps) {
                                             setResultLimit(0);
                                         }}
                                     >
-                                        Reset to 0.56, 0.14, no max
+                                        Reset to 0.40, 0.14, no max
                                     </button>
                                 </div>
                             </details>
