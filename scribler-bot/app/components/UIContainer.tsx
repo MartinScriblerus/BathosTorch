@@ -255,21 +255,21 @@ export default function UIContainer() {
         if (currentUser) return;
         (async () => {
             try {
-                const usersFetch = await fetchData(USERS, GET);
-                const postsFetch = await fetchData(POSTS, GET);
-                const rand = Math.random();
-                if (usersFetch && usersFetch.length < 1) {
-                    const newUser = await fetchData(USERS, POST, { name: "Matt" });
-                    setCurrentUser(newUser);
-                    setUsers([newUser]);
-                } else {
-                    console.log("OOF!! ", Object.keys(usersFetch).length > 1, usersFetch)
-                    const random = Math.round(rand);
-                    setCurrentUser(usersFetch[random]);
-                    setUsers(usersFetch);
-                }
-                console.log("CURR USER IS???? ", rand, currentUser);
-                setPosts(Object.values(postsFetch));
+                // const usersFetch = await fetchData(USERS, GET);
+                // const postsFetch = await fetchData(POSTS, GET);
+                // const rand = Math.random();
+                // if (usersFetch && usersFetch.length < 1) {
+                //     const newUser = await fetchData(USERS, POST, { name: "Matt" });
+                //     setCurrentUser(newUser);
+                //     setUsers([newUser]);
+                // } else {
+                //     console.log("OOF!! ", Object.keys(usersFetch).length > 1, usersFetch)
+                //     const random = Math.round(rand);
+                //     setCurrentUser(usersFetch[random]);
+                //     setUsers(usersFetch);
+                // }
+                // console.log("CURR USER IS???? ", rand, currentUser);
+                // setPosts(Object.values(postsFetch));
             } catch (e) {
                 console.error("failed to get/create user", e);
             }

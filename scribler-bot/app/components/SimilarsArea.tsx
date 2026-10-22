@@ -102,10 +102,10 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
-                  display_kind?: string;
-                  line_count?: number | null;
-                  rhyme_unit?: number | null;
-              })
+                display_kind?: string;
+                line_count?: number | null;
+                rhyme_unit?: number | null;
+            })
             : null;
     // Footnote / note: seed only — never pad with neighbors.
     if (unit?.display_kind === "footnote") {
@@ -119,8 +119,8 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
             typeof unit.line_count === "number" && unit.line_count > 0
                 ? unit.line_count
                 : typeof unit.rhyme_unit === "number" && unit.rhyme_unit > 0
-                  ? unit.rhyme_unit
-                  : lines.length;
+                    ? unit.rhyme_unit
+                    : lines.length;
         return lines.slice(0, Math.max(1, n)).join("\n").trim();
     }
     // Play speech: already clipped to one speaker on the backend.
@@ -260,23 +260,23 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
         "concept_similarity" in hit && typeof hit.concept_similarity === "number"
             ? hit.concept_similarity
             : "sentence_similarity" in hit && typeof hit.sentence_similarity === "number"
-              ? hit.sentence_similarity
-              : null;
+                ? hit.sentence_similarity
+                : null;
     const conceptLabel = concept == null ? "" : ` · sentence ${concept.toFixed(2)}`;
     const fitness =
         sim == null
             ? ""
             : isSound
-              ? ` · Sound ${sim.toFixed(2)}`
-              : ` · Ask ${sim.toFixed(2)}${conceptLabel}`;
+                ? ` · Sound ${sim.toFixed(2)}`
+                : ` · Ask ${sim.toFixed(2)}${conceptLabel}`;
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
-                  rhyme_scheme?: string | null;
-                  speaker?: string;
-                  act_number?: number | null;
-                  scene_number?: number | null;
-              })
+                rhyme_scheme?: string | null;
+                speaker?: string;
+                act_number?: number | null;
+                scene_number?: number | null;
+            })
             : null;
     const speaker =
         ("speaker" in hit && hit.speaker) ||
@@ -292,7 +292,8 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
         schemeRaw && !/^(couplet|aa|heroic(\s+couplet)?)$/i.test(schemeRaw)
             ? ` · ${schemeRaw}`
             : "";
-    return `${title}${fitness}${cue}${locus}${scheme}`;
+    // return `${title}${fitness}${cue}${locus}${scheme}`;
+    return `${title}${fitness}${cue}${locus}`;
 }
 
 function vocabChip(hit: SearchHit): string | null {
@@ -619,7 +620,7 @@ function HitCard({
                 const top = Number(rows[0]?.sound_score ?? rows[0]?.similarity) || 0;
                 setSoundPhase(
                     `Ranked ${rows.length} Sound neighbor${rows.length === 1 ? "" : "s"}` +
-                        (top ? ` · #1 @ ${top.toFixed(2)}` : "")
+                    (top ? ` · #1 @ ${top.toFixed(2)}` : "")
                 );
                 onSoundActivity?.({
                     phase: "done",
@@ -701,13 +702,13 @@ function HitCard({
         hit.sound_bind === "triplet"
             ? "Triplet"
             : hit.sound_bind === "couplet"
-              ? "Couplet"
-              : null;
+                ? "Couplet"
+                : null;
 
     return (
-                <div className={`hit-card rounded border px-3 py-2 ${echo || strongEcho ? "border-sky-500/70" : "border-zinc-700/50"}`}>
-                    <div className="hit-card-top">
-                        <div className="hit-card-body min-w-0 flex-1">
+        <div className={`hit-card rounded border px-3 py-2 ${echo || strongEcho ? "border-sky-500/70" : "border-zinc-700/50"}`}>
+            <div className="hit-card-top">
+                <div className="hit-card-body min-w-0 flex-1">
                     {bindLabel ? (
                         <div className="hit-hop-row">
                             <span className="hit-hop-bind">{bindLabel}</span>
@@ -719,6 +720,7 @@ function HitCard({
                     <p className="hit-verse select-text">
                         {highlightHitText(hit)}
                     </p>
+                    {/* INSPECT HERE */}
                     <p className="hit-meta-secondary">
                         {hitMeta(hit)}
                     </p>
@@ -730,57 +732,57 @@ function HitCard({
                             {contrary.text}
                         </p>
                     ) : null}
-                        </div>
-                    </div>
-                    <div className="hit-card-actions">
-                        <div className="hit-card-actions-main">
-                        {seedLine ? (
-                            <button
-                                type="button"
-                                onClick={exploreSound}
-                                disabled={loadingSound}
-                                aria-busy={loadingSound}
-                                title={
-                                    strongEcho
-                                        ? "Strong cadence lock — find Sound neighbors (prosody score, not Sense)"
-                                        : "Find lines that sound like this one (prosody, not Sense)"
-                                }
-                                className={[
-                                    "hit-sound-btn",
-                                    loadingSound ? "is-loading" : "",
-                                    strongEcho && !soundOpen ? "is-strong" : "",
-                                    soundOpen && soundHits.length ? "is-open" : "",
-                                ]
-                                    .filter(Boolean)
-                                    .join(" ")}
-                            >
-                                {loadingSound ? (
-                                    <CircularProgress size={12} sx={{ color: "#e0f2fe" }} />
-                                ) : null}
-                                {loadingSound
-                                    ? "Searching for Sound neighbors…"
-                                    : soundHits.length
-                                      ? (soundOpen ? "Hide sound" : `Sound · ${soundHits.length}`)
-                                      : strongEcho
+                </div>
+            </div>
+            <div className="hit-card-actions">
+                <div className="hit-card-actions-main">
+                    {seedLine ? (
+                        <button
+                            type="button"
+                            onClick={exploreSound}
+                            disabled={loadingSound}
+                            aria-busy={loadingSound}
+                            title={
+                                strongEcho
+                                    ? "Strong cadence lock — find Sound neighbors (prosody score, not Sense)"
+                                    : "Find lines that sound like this one (prosody, not Sense)"
+                            }
+                            className={[
+                                "hit-sound-btn",
+                                loadingSound ? "is-loading" : "",
+                                strongEcho && !soundOpen ? "is-strong" : "",
+                                soundOpen && soundHits.length ? "is-open" : "",
+                            ]
+                                .filter(Boolean)
+                                .join(" ")}
+                        >
+                            {loadingSound ? (
+                                <CircularProgress size={12} sx={{ color: "#e0f2fe" }} />
+                            ) : null}
+                            {loadingSound
+                                ? "Searching for Sound neighbors…"
+                                : soundHits.length
+                                    ? (soundOpen ? "Hide sound" : `Sound · ${soundHits.length}`)
+                                    : strongEcho
                                         ? "Explore sound"
                                         : "Find similar sounds"}
-                            </button>
-                        ) : null}
-                        </div>
-                        {onDismiss ? (
-                            <div className="hit-card-actions-side">
-                                <button
-                                    type="button"
-                                    onClick={() => onDismiss(hit)}
-                                    title="Remove from this Ask — log as not a match"
-                                    className="hit-dismiss-btn"
-                                >
-                                    Not a match
-                                </button>
-                            </div>
-                        ) : null}
+                        </button>
+                    ) : null}
+                </div>
+                {onDismiss ? (
+                    <div className="hit-card-actions-side">
+                        <button
+                            type="button"
+                            onClick={() => onDismiss(hit)}
+                            title="Remove from this Ask — log as not a match"
+                            className="hit-dismiss-btn"
+                        >
+                            Not a match
+                        </button>
                     </div>
-                    {/* {loadingSound || (soundPhase && !soundError) ? (
+                ) : null}
+            </div>
+            {/* {loadingSound || (soundPhase && !soundError) ? (
                         <p className="hit-sound-status" aria-live="polite">
                             {loadingSound ? soundPhase || "Listening…" : soundPhase}
                         </p>
@@ -790,235 +792,236 @@ function HitCard({
                 <p className="text-xs text-red-400 mt-2">{soundError}</p>
             ) : null}
             {(soundOpen && soundHits.length > 0)
-            ? (
-                <div className="hit-sound-panel">
-                    <p className="hit-sound-panel-title">
-                        {loadingSound && !soundHits.length
-                            ? "Sound listening…"
-                            : `Sound · Pass A frame → Pass B in-line${
-                                  soundHits.length ? ` · ${soundHits.length}` : ""
-                              }`}
-                    </p>
-                    {passNote ? (
-                        <details className="hit-sound-passes" open>
-                            <summary>How ranking works</summary>
-                            <p>{passNote}</p>
-                            <button
-                                type="button"
-                                className="hit-sound-passes-toggle"
-                                onClick={() => setShowFrameOrder((v) => !v)}
-                            >
-                                {showFrameOrder
-                                    ? "Hide frame-only order"
-                                    : "Show frame-only order (Pass A)"}
-                            </button>
-                        </details>
-                    ) : null}
-                    {mixNote ? (
-                        <p className="hit-sound-mix-note" role="status">
-                            {mixNote}
-                            <button
-                                type="button"
-                                className="hit-sound-mix-dismiss"
-                                aria-label="Dismiss mix note"
-                                onClick={() => setMixNote("")}
-                            >
-                                ×
-                            </button>
+                ? (
+                    <div className="hit-sound-panel">
+                        <p className="hit-sound-panel-title">
+                            {loadingSound && !soundHits.length
+                                ? "Sound listening…"
+                                : `Sound · Pass A frame → Pass B in-line${soundHits.length ? ` · ${soundHits.length}` : ""
+                                }`}
                         </p>
-                    ) : null}
-                    {soundBlendNote ? (
-                        <p className="hit-sound-blend-note">{soundBlendNote}</p>
-                    ) : null}
-                    {soundHits.length > 0 ? (
-                    <>
-                    <div className="hit-sound-axes">
-                        {(
-                            [
-                                ["similar", "Same idea"],
-                                ["opposite", "Opposite idea"],
-                                ["orthogonal", "Neither"],
-                            ] as const
-                        ).map(([key, label]) => (
-                            <label key={key} className="hit-sound-axis">
-                                <input
-                                    type="checkbox"
-                                    checked={echoAxes[key]}
-                                    onChange={async (e) => {
-                                        const checked = e.target.checked;
-                                        const next = { ...echoAxes, [key]: checked };
-                                        // Keep at least one axis — empty filter is noise, not a square.
-                                        if (!next.similar && !next.opposite && !next.orthogonal) {
-                                            return;
-                                        }
-                                        setEchoAxes(next);
-                                        if (!soundHits.length) return;
-                                        try {
-                                            const axes: string[] = [];
-                                            if (next.similar) axes.push("similar");
-                                            if (next.opposite) axes.push("opposite");
-                                            if (next.orthogonal) axes.push("orthogonal", "irony");
-                                            const lens = await fetchData("scriblerus/echo-lens", POST, {
-                                                seed_text: seedLine,
-                                                ask: query || "",
-                                                axes,
-                                                neighbors: soundHits.map((r) => ({
-                                                    text: r.match_text || r.text,
-                                                    match_text: r.match_text,
-                                                    full_text: r.full_text,
-                                                    similarity: r.similarity,
-                                                    work_title: r.work_title,
-                                                    source: r.source,
-                                                    table: r.table,
-                                                    id: r.id,
-                                                })),
-                                            });
-                                            setEchoHops(Array.isArray(lens?.hops) ? lens.hops : []);
-                                        } catch {
-                                            /* keep prior hops */
-                                        }
-                                    }}
-                                />
-                                {label}
-                            </label>
-                        ))}
-                    </div>
-                    {showFrameOrder && visibleSoundHits.some((r) => r.pass_a != null) ? (
-                        <ol className="hit-sound-frame-order">
-                            {[...visibleSoundHits]
-                                .sort(
-                                    (a, b) =>
-                                        (Number(b.pass_a) || 0) - (Number(a.pass_a) || 0),
-                                )
-                                .map((r, i) => (
-                                    <li key={`frame-${r.table}-${r.id}`}>
-                                        <span className="hit-sound-rank">A{i + 1}</span>
-                                        <span className="hit-sound-score-parts">
-                                            frame {(Number(r.pass_a) || 0).toFixed(2)}
-                                            {typeof r.inline === "number"
-                                                ? ` · inline ${r.inline.toFixed(2)}`
-                                                : ""}
-                                        </span>
-                                        <span className="hit-sound-frame-line">
-                                            {(r.match_text || r.text || "")
-                                                .split("\n")[0]
-                                                .trim()}
-                                        </span>
-                                    </li>
-                                ))}
-                        </ol>
-                    ) : null}
-                    {visibleSoundHits.length === 0 ? (
-                        <p className="hit-sound-panel-empty">
-                            Nothing on these filters — try another checkbox.
-                        </p>
-                    ) : null}
-                    {visibleSoundHits.map((echoHit, i) => {
-                        const rank = echoHit.rank ?? i + 1;
-                        const score =
-                            Number(echoHit.sound_score ?? echoHit.similarity) || 0;
-                        const parts = soundScoreParts(echoHit);
-                        const boxes = distinctiveSoundBoxes(
-                            echoHit.sound_boxes,
-                            soundBoxUbiquity,
-                            visibleSoundHits.length,
-                        );
-                        return (
-                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}`} className="hit-sound-match">
-                            <div className="hit-sound-match-rankrow">
-                                <span
-                                    className={
-                                        rank === 1
-                                            ? "hit-sound-rank is-top"
-                                            : "hit-sound-rank"
-                                    }
-                                    title="Strict Sound rank after Pass B (prosody score descending)"
+                        {passNote ? (
+                            <details className="hit-sound-passes" open>
+                                <summary>How ranking works</summary>
+                                <p>{passNote}</p>
+                                <button
+                                    type="button"
+                                    className="hit-sound-passes-toggle"
+                                    onClick={() => setShowFrameOrder((v) => !v)}
                                 >
-                                    #{rank}
-                                </span>
-                                <span
-                                    className="hit-sound-score"
-                                    title={
-                                        parts
-                                            ? `Sound score · ${parts}`
-                                            : "Blended Sound / prosody score"
-                                    }
+                                    {showFrameOrder
+                                        ? "Hide frame-only order"
+                                        : "Show frame-only order (Pass A)"}
+                                </button>
+                            </details>
+                        ) : null}
+                        {mixNote ? (
+                            <p className="hit-sound-mix-note" role="status">
+                                {mixNote}
+                                <button
+                                    type="button"
+                                    className="hit-sound-mix-dismiss"
+                                    aria-label="Dismiss mix note"
+                                    onClick={() => setMixNote("")}
                                 >
-                                    {score.toFixed(2)}
-                                </span>
-                                {parts ? (
-                                    <span className="hit-sound-score-parts">{parts}</span>
-                                ) : null}
-                            </div>
-                            <p
-                                className="hit-verse hit-verse--echo"
-                                title={
-                                    onTuneAsk
-                                        ? "Click to use this line as Ask"
-                                        : undefined
-                                }
-                                onClick={
-                                    onTuneAsk
-                                        ? () =>
-                                              onTuneAsk(
-                                                  (
-                                                      echoHit.match_text ||
-                                                      echoHit.text ||
-                                                      ""
-                                                  )
-                                                      .split("\n")[0]
-                                                      .trim(),
-                                              )
-                                        : undefined
-                                }
-                                style={onTuneAsk ? { cursor: "pointer" } : undefined}
-                            >
-                                {highlightHitText(echoHit)}
+                                    ×
+                                </button>
                             </p>
-                            <p className="hit-sound-match-meta">{hitMeta(echoHit)}</p>
-                            {boxes.length > 0 ? (
-                                <ul className="hit-sound-boxes" aria-label="Sound tape">
-                                    {boxes.map((box) => (
-                                        <li key={box}>{box}</li>
-                                    ))}
-                                </ul>
-                            ) : null}
-                            {onBridgeSense ? (
-                                <div className="hit-sound-bridge-row">
+                        ) : null}
+                        {soundBlendNote ? (
+                            <p className="hit-sound-blend-note">{soundBlendNote}</p>
+                        ) : null}
+                        {soundHits.length > 0 ? (
+                            <>
+                                <div className="hit-sound-axes">
                                     {(
                                         [
-                                            ["similar", "Sense · same"],
-                                            ["opposite", "Sense · contrary"],
-                                            ["orthogonal", "Sense · neither"],
+                                            ["similar", "Same idea"],
+                                            ["opposite", "Opposite idea"],
+                                            ["orthogonal", "Neither"],
                                         ] as const
-                                    ).map(([rel, label]) => (
-                                        <button
-                                            key={rel}
-                                            type="button"
-                                            disabled={bridgingRel != null}
-                                            className="hit-sound-bridge-btn"
-                                            title="New Ask from this Sound line’s meaning (same / contrary / neither). Parent Motif stays on the hop trail — not wiped."
-                                            onClick={async () => {
-                                                setBridgingRel(rel);
-                                                try {
-                                                    await onBridgeSense(echoHit, rel, hit);
-                                                } finally {
-                                                    setBridgingRel(null);
-                                                }
-                                            }}
-                                        >
-                                            {bridgingRel === rel ? "Sense…" : label}
-                                        </button>
+                                    ).map(([key, label]) => (
+                                        <label key={key} className="hit-sound-axis">
+                                            <input
+                                                type="checkbox"
+                                                checked={echoAxes[key]}
+                                                onChange={async (e) => {
+                                                    const checked = e.target.checked;
+                                                    const next = { ...echoAxes, [key]: checked };
+                                                    // Keep at least one axis — empty filter is noise, not a square.
+                                                    if (!next.similar && !next.opposite && !next.orthogonal) {
+                                                        return;
+                                                    }
+                                                    setEchoAxes(next);
+                                                    if (!soundHits.length) return;
+                                                    try {
+                                                        const axes: string[] = [];
+                                                        if (next.similar) axes.push("similar");
+                                                        if (next.opposite) axes.push("opposite");
+                                                        if (next.orthogonal) axes.push("orthogonal", "irony");
+                                                        const lens = await fetchData("scriblerus/echo-lens", POST, {
+                                                            seed_text: seedLine,
+                                                            ask: query || "",
+                                                            axes,
+                                                            neighbors: soundHits.map((r) => ({
+                                                                text: r.match_text || r.text,
+                                                                match_text: r.match_text,
+                                                                full_text: r.full_text,
+                                                                similarity: r.similarity,
+                                                                work_title: r.work_title,
+                                                                source: r.source,
+                                                                table: r.table,
+                                                                id: r.id,
+                                                            })),
+                                                        });
+                                                        setEchoHops(Array.isArray(lens?.hops) ? lens.hops : []);
+                                                    } catch {
+                                                        /* keep prior hops */
+                                                    }
+                                                }}
+                                            />
+                                            {label}
+                                        </label>
                                     ))}
                                 </div>
-                            ) : null}
-                        </div>
-                        );
-                    })}
-                    </>
-                    ) : null}
-                </div>
-            ) : null}
+                                {showFrameOrder && visibleSoundHits.some((r) => r.pass_a != null) ? (
+                                    <ol className="hit-sound-frame-order">
+                                        {[...visibleSoundHits]
+                                            .sort(
+                                                (a, b) =>
+                                                    (Number(b.pass_a) || 0) - (Number(a.pass_a) || 0),
+                                            )
+                                            .map((r, i) => (
+                                                <li key={`frame-${r.table}-${r.id}`}>
+                                                    <span className="hit-sound-rank">A{i + 1}</span>
+                                                    <span className="hit-sound-score-parts">
+                                                        frame {(Number(r.pass_a) || 0).toFixed(2)}
+                                                        {typeof r.inline === "number"
+                                                            ? ` · inline ${r.inline.toFixed(2)}`
+                                                            : ""}
+                                                    </span>
+                                                    <span className="hit-sound-frame-line">
+                                                        {(r.match_text || r.text || "")
+                                                            .split("\n")[0]
+                                                            .trim()}
+                                                    </span>
+                                                </li>
+                                            ))}
+                                    </ol>
+                                ) : null}
+                                {visibleSoundHits.length === 0 ? (
+                                    <p className="hit-sound-panel-empty">
+                                        Nothing on these filters — try another checkbox.
+                                    </p>
+                                ) : null}
+                                {visibleSoundHits.map((echoHit, i) => {
+                                    const rank = echoHit.rank ?? i + 1;
+                                    const score =
+                                        Number(echoHit.sound_score ?? echoHit.similarity) || 0;
+                                    const parts = soundScoreParts(echoHit);
+                                    const boxes = distinctiveSoundBoxes(
+                                        echoHit.sound_boxes,
+                                        soundBoxUbiquity,
+                                        visibleSoundHits.length,
+                                    );
+                                    console.log("MATCH META IS... ", hitMeta(echoHit));
+                                    console.log("WHAT ARE BOXES? ", boxes);
+                                    return (
+                                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}`} className="hit-sound-match">
+                                            <div className="hit-sound-match-rankrow">
+                                                <span
+                                                    className={
+                                                        rank === 1
+                                                            ? "hit-sound-rank is-top"
+                                                            : "hit-sound-rank"
+                                                    }
+                                                    title="Strict Sound rank after Pass B (prosody score descending)"
+                                                >
+                                                    #{rank}
+                                                </span>
+                                                <span
+                                                    className="hit-sound-score"
+                                                    title={
+                                                        parts
+                                                            ? `Sound score · ${parts}`
+                                                            : "Blended Sound / prosody score"
+                                                    }
+                                                >
+                                                    {score.toFixed(2)}
+                                                </span>
+                                                {parts ? (
+                                                    <span className="hit-sound-score-parts">{parts}</span>
+                                                ) : null}
+                                            </div>
+                                            <p
+                                                className="hit-verse hit-verse--echo"
+                                                title={
+                                                    onTuneAsk
+                                                        ? "Click to use this line as Ask"
+                                                        : undefined
+                                                }
+                                                onClick={
+                                                    onTuneAsk
+                                                        ? () =>
+                                                            onTuneAsk(
+                                                                (
+                                                                    echoHit.match_text ||
+                                                                    echoHit.text ||
+                                                                    ""
+                                                                )
+                                                                    .split("\n")[0]
+                                                                    .trim(),
+                                                            )
+                                                        : undefined
+                                                }
+                                                style={onTuneAsk ? { cursor: "pointer" } : undefined}
+                                            >
+                                                {highlightHitText(echoHit)}
+                                            </p>
+                                            <p className="hit-sound-match-meta">{hitMeta(echoHit)}</p>
+                                            {/* {boxes.length > 0 ? (
+                                                <ul className="hit-sound-boxes" aria-label="Sound tape">
+                                                    {boxes.map((box) => (
+                                                        <li key={box}>{box}</li>
+                                                    ))}
+                                                </ul>
+                                            ) : null} */}
+                                            {onBridgeSense ? (
+                                                <div className="hit-sound-bridge-row">
+                                                    {(
+                                                        [
+                                                            ["similar", "Sense · same"],
+                                                            ["opposite", "Sense · contrary"],
+                                                            ["orthogonal", "Sense · neither"],
+                                                        ] as const
+                                                    ).map(([rel, label]) => (
+                                                        <button
+                                                            key={rel}
+                                                            type="button"
+                                                            disabled={bridgingRel != null}
+                                                            className="hit-sound-bridge-btn"
+                                                            title="New Ask from this Sound line’s meaning (same / contrary / neither). Parent Motif stays on the hop trail — not wiped."
+                                                            onClick={async () => {
+                                                                setBridgingRel(rel);
+                                                                try {
+                                                                    await onBridgeSense(echoHit, rel, hit);
+                                                                } finally {
+                                                                    setBridgingRel(null);
+                                                                }
+                                                            }}
+                                                        >
+                                                            {bridgingRel === rel ? "Sense…" : label}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            ) : null}
+                                        </div>
+                                    );
+                                })}
+                            </>
+                        ) : null}
+                    </div>
+                ) : null}
 
             {variants.length > 0 && (
                 <div className="mt-2">
@@ -1163,9 +1166,9 @@ function MatchWorksStrip({
     })();
     if (shown.length < 1) return null;
     return (
-        <div 
-            className="match-works-strip" 
-            // aria-label="Matches by work"
+        <div
+            className="match-works-strip"
+        // aria-label="Matches by work"
         >
             {/* <div className="match-works-strip-head">
                 <span className="research-ui-label">Matches by work</span>
@@ -1174,48 +1177,48 @@ function MatchWorksStrip({
                 {shown.map((r) => {
                     const isActive = activeWork === r.title;
                     return (
-                    <button
-                        key={r.title}
-                        type="button"
-                        className={
-                            isActive
-                                ? "match-works-bar-row is-active"
-                                : "match-works-bar-row"
-                        }
-                        role="listitem"
-                        aria-pressed={isActive}
-                        title={
-                            isActive
-                                ? `Showing only ${r.title} — click again or All works to clear`
-                                : r.aside
-                                  ? `${r.n} Match${r.n === 1 ? "" : "es"} · ${r.aside} also in Not followed · best ${r.best.toFixed(2)} · filter Matches to this work`
-                                  : `${r.n} Match${r.n === 1 ? "" : "es"} · best ${r.best.toFixed(2)} · filter Matches to this work`
-                        }
-                        onClick={() =>
-                            onFilterWork?.(isActive ? null : r.title)
-                        }
-                    >
-                        <span className="match-works-bar-label" title={r.title}>
-                            {r.title}
-                        </span>
-                        <span className="match-works-bar-track" aria-hidden>
-                            <span
-                                className="match-works-bar-fill"
-                                style={{
-                                    width: `${Math.max(8, (r.n / maxN) * 100)}%`,
-                                    background: r.color,
-                                }}
-                            />
-                        </span>
-                        <span className="match-works-bar-n">{r.n}</span>
-                        {r.aside > 0 ? (
-                            <span className="match-works-chip-aside" title="Also in Not followed">
-                                ·{r.aside}
+                        <button
+                            key={r.title}
+                            type="button"
+                            className={
+                                isActive
+                                    ? "match-works-bar-row is-active"
+                                    : "match-works-bar-row"
+                            }
+                            role="listitem"
+                            aria-pressed={isActive}
+                            title={
+                                isActive
+                                    ? `Showing only ${r.title} — click again or All works to clear`
+                                    : r.aside
+                                        ? `${r.n} Match${r.n === 1 ? "" : "es"} · ${r.aside} also in Not followed · best ${r.best.toFixed(2)} · filter Matches to this work`
+                                        : `${r.n} Match${r.n === 1 ? "" : "es"} · best ${r.best.toFixed(2)} · filter Matches to this work`
+                            }
+                            onClick={() =>
+                                onFilterWork?.(isActive ? null : r.title)
+                            }
+                        >
+                            <span className="match-works-bar-label" title={r.title}>
+                                {r.title}
                             </span>
-                        ) : (
-                            <span className="match-works-bar-aside-spacer" aria-hidden />
-                        )}
-                    </button>
+                            <span className="match-works-bar-track" aria-hidden>
+                                <span
+                                    className="match-works-bar-fill"
+                                    style={{
+                                        width: `${Math.max(8, (r.n / maxN) * 100)}%`,
+                                        background: r.color,
+                                    }}
+                                />
+                            </span>
+                            <span className="match-works-bar-n">{r.n}</span>
+                            {r.aside > 0 ? (
+                                <span className="match-works-chip-aside" title="Also in Not followed">
+                                    ·{r.aside}
+                                </span>
+                            ) : (
+                                <span className="match-works-bar-aside-spacer" aria-hidden />
+                            )}
+                        </button>
                     );
                 })}
                 {more > 0 ? <span className="match-works-more">+{more} more</span> : null}
@@ -1455,26 +1458,26 @@ export function NotFollowedFeed({
         mode === "scoring"
             ? "Under consideration"
             : mode === "sound"
-              ? "Sound listening"
-              : "Not followed";
+                ? "Sound listening"
+                : "Not followed";
     const hint =
         mode === "scoring"
             ? rows.length
                 ? "scoring · not dropped yet"
                 : live
-                  ? "Sense scanning…"
-                  : ""
-            : mode === "sound"
-              ? rows.length
-                  ? "cadence neighbors · click → Ask"
-                  : live
-                    ? "listening…"
+                    ? "Sense scanning…"
                     : ""
-              : rows.length
-                ? "dropped · click → Ask"
-                : live
-                  ? "waiting for reassess…"
-                  : "";
+            : mode === "sound"
+                ? rows.length
+                    ? "cadence neighbors · click → Ask"
+                    : live
+                        ? "listening…"
+                        : ""
+                : rows.length
+                    ? "dropped · click → Ask"
+                    : live
+                        ? "waiting for reassess…"
+                        : "";
 
     const reasonLabel = (r?: string) => {
         if (!r || r === "scoring") return "";
@@ -1490,78 +1493,78 @@ export function NotFollowedFeed({
 
     return (
         <>
-        {unique.length > 0 &&        
-            <div
-                className={
-                    mode === "scoring" || mode === "sound"
-                        ? "not-followed-feed not-followed-feed--scoring"
-                        : "not-followed-feed"
-                }
-                onClick={() => listRef.current?.focus()}
-            >
-                <>
-                <button
-                    type="button"
-                    className="not-followed-feed-head"
+            {unique.length > 0 &&
+                <div
+                    className={
+                        mode === "scoring" || mode === "sound"
+                            ? "not-followed-feed not-followed-feed--scoring"
+                            : "not-followed-feed"
+                    }
                     onClick={() => listRef.current?.focus()}
                 >
-                    <p className="not-followed-feed-title">
-                        {title}
-                        {unique.length > 0 ? ` · ${unique.length}` : ""}
-                        {live ? " · live" : ""}
-                    </p>
-                </button>
+                    <>
+                        <button
+                            type="button"
+                            className="not-followed-feed-head"
+                            onClick={() => listRef.current?.focus()}
+                        >
+                            <p className="not-followed-feed-title">
+                                {title}
+                                {unique.length > 0 ? ` · ${unique.length}` : ""}
+                                {live ? " · live" : ""}
+                            </p>
+                        </button>
 
-                {rows.length ? (
-                    <ul
-                        ref={listRef}
-                        className="not-followed-feed-list"
-                        tabIndex={0}
-                        aria-label={title}
-                    >
-                        {rows.map((g) => (
-                            <li key={`${g.key}-${cursor}`} className="not-followed-row-enter">
-                                <button
-                                    type="button"
-                                    onClick={() => onTuneAsk?.(g.text)}
-                                    className="not-followed-row-btn"
-                                >
-                                    <p className="not-followed-row-text">{g.text}</p>
-                                    <p className="not-followed-row-meta">
-                                        {typeof g.similarity === "number"
-                                            ? `Ask ${Number(g.similarity).toFixed(2)} · `
-                                            : ""}
-                                        {typeof g.concept_similarity === "number" ||
-                                        typeof g.sentence_similarity === "number"
-                                            ? `sentence ${Math.max(
-                                                  Number(g.concept_similarity) || 0,
-                                                  Number(g.sentence_similarity) || 0,
-                                              ).toFixed(2)} · `
-                                            : ""}
-                                        {reasonLabel(g.reason)
-                                            ? `${reasonLabel(g.reason)} · `
-                                            : ""}
-                                        {g.work || "—"}
-                                    </p>
-                                </button>
-                            </li>
-                        ))}
-                    </ul>
-                ) : (
-                    <p className="not-followed-feed-empty">
-                        {live
-                            ? mode === "scoring"
-                                ? "Neighbors appear as Sense scores batches…"
-                                : mode === "sound"
-                                ? "Cadence neighbors appear as Sound scans…"
-                                : "Drops land when the graph finishes a pass…"
-                            : "Nothing left aside for this Ask."}
-                    </p>
-                )}
-                </> 
-                {/* <></> */}
-            </div>
-        }
+                        {rows.length ? (
+                            <ul
+                                ref={listRef}
+                                className="not-followed-feed-list"
+                                tabIndex={0}
+                                aria-label={title}
+                            >
+                                {rows.map((g) => (
+                                    <li key={`${g.key}-${cursor}`} className="not-followed-row-enter">
+                                        <button
+                                            type="button"
+                                            onClick={() => onTuneAsk?.(g.text)}
+                                            className="not-followed-row-btn"
+                                        >
+                                            <p className="not-followed-row-text">{g.text}</p>
+                                            <p className="not-followed-row-meta">
+                                                {typeof g.similarity === "number"
+                                                    ? `Ask ${Number(g.similarity).toFixed(2)} · `
+                                                    : ""}
+                                                {typeof g.concept_similarity === "number" ||
+                                                    typeof g.sentence_similarity === "number"
+                                                    ? `sentence ${Math.max(
+                                                        Number(g.concept_similarity) || 0,
+                                                        Number(g.sentence_similarity) || 0,
+                                                    ).toFixed(2)} · `
+                                                    : ""}
+                                                {reasonLabel(g.reason)
+                                                    ? `${reasonLabel(g.reason)} · `
+                                                    : ""}
+                                                {g.work || "—"}
+                                            </p>
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
+                        ) : (
+                            <p className="not-followed-feed-empty">
+                                {live
+                                    ? mode === "scoring"
+                                        ? "Neighbors appear as Sense scores batches…"
+                                        : mode === "sound"
+                                            ? "Cadence neighbors appear as Sound scans…"
+                                            : "Drops land when the graph finishes a pass…"
+                                    : "Nothing left aside for this Ask."}
+                            </p>
+                        )}
+                    </>
+                    {/* <></> */}
+                </div>
+            }
         </>
     );
 }
@@ -1619,10 +1622,10 @@ export function ResearchLiveDesk({
     const probeRaw = (progress?.sense_query || "").trim();
     const probeLive =
         live &&
-        probeRaw &&
-        askLabel &&
-        !isSameAsk(probeRaw, askLabel) &&
-        probeRaw.length <= 64
+            probeRaw &&
+            askLabel &&
+            !isSameAsk(probeRaw, askLabel) &&
+            probeRaw.length <= 64
             ? probeRaw
             : "";
     const sense = askLabel;
@@ -1698,8 +1701,8 @@ export function ResearchLiveDesk({
         relation === "opposite"
             ? "contrary"
             : relation === "orthogonal"
-              ? "orthogonal"
-              : "similar";
+                ? "orthogonal"
+                : "similar";
     const stripPhase = live ? Math.max(stripHigh, livePhase) : livePhase;
     // Prefer high-water for the “current” tick so a mid-search phase rewind
     // (e.g. ranking mapped back to search) does not yank the highlight left.
@@ -1721,8 +1724,8 @@ export function ResearchLiveDesk({
                     <HopTrail stack={hopStack} index={hopIndex} onSelect={onHopSelect} />
                 ) : null}
                 {hopStack &&
-                hopIndex != null &&
-                hopStack[hopIndex]?.kind === "bridge" ? (
+                    hopIndex != null &&
+                    hopStack[hopIndex]?.kind === "bridge" ? (
                     <p className="research-motif-refine-hint">
                         New Ask from this Sound line’s meaning — Motif{" "}
                         <em>
@@ -1755,7 +1758,7 @@ export function ResearchLiveDesk({
                                             ? ` · floor ${progress.retrieval.floor.toFixed(2)}`
                                             : ""}
                                         {progress?.retrieval?.mean_sim != null &&
-                                        (progress?.retrieval?.held_n || 0) > 0
+                                            (progress?.retrieval?.held_n || 0) > 0
                                             ? ` · mean Ask ${progress.retrieval.mean_sim.toFixed(2)}`
                                             : ""}
                                     </>
@@ -1770,25 +1773,25 @@ export function ResearchLiveDesk({
                                             ? ` · mean Ask ${askResult.retrieval.mean_sim.toFixed(2)}`
                                             : ""}
                                         {relation === "similar" &&
-                                        askResult?.retrieval?.claim_sim != null
+                                            askResult?.retrieval?.claim_sim != null
                                             ? ` · claim ≥ ${Number(
-                                                  askResult.retrieval.claim_sim,
-                                              ).toFixed(2)}`
+                                                askResult.retrieval.claim_sim,
+                                            ).toFixed(2)}`
                                             : ""}
                                         {relation === "similar" &&
-                                        askResult?.retrieval?.floor != null
+                                            askResult?.retrieval?.floor != null
                                             ? ` · collect ≥ ${Number(
-                                                  askResult.retrieval.floor,
-                                              ).toFixed(2)}`
+                                                askResult.retrieval.floor,
+                                            ).toFixed(2)}`
                                             : ""}
                                         {relation === "opposite" &&
-                                        askResult?.retrieval?.claim_sim != null
+                                            askResult?.retrieval?.claim_sim != null
                                             ? ` · contrary ≤ ${Number(
-                                                  askResult.retrieval.claim_sim,
-                                              ).toFixed(2)}`
+                                                askResult.retrieval.claim_sim,
+                                            ).toFixed(2)}`
                                             : relation === "opposite"
-                                              ? " · contrary"
-                                              : ""}
+                                                ? " · contrary"
+                                                : ""}
                                     </>
                                 )}
                         </p>
@@ -1839,13 +1842,12 @@ export function ResearchLiveDesk({
                             return (
                                 <div
                                     key={p}
-                                    className={`h-1 flex-1 rounded-sm ${
-                                        on
+                                    className={`h-1 flex-1 rounded-sm ${on
                                             ? current
                                                 ? "bg-teal-400"
                                                 : "bg-teal-500/80"
                                             : "bg-zinc-700/60"
-                                    }`}
+                                        }`}
                                     title={PHASE_LABELS[p] || p}
                                 />
                             );
@@ -1876,7 +1878,7 @@ export function ResearchLiveDesk({
                     <div className="match-works-strip" aria-label="Still scoring by work">
                         <div className="match-works-strip-head">
                             <span className="research-ui-label">
-                                Still scoring 
+                                Still scoring
                                 {/* · · not Matches yet */}
                             </span>
                         </div>
@@ -1909,7 +1911,7 @@ export function ResearchLiveDesk({
                     </div>
                 ) : null}
 
-                {logLines.length > 0 ? (
+                {/* {logLines.length > 0 ? (
                     <details className="research-pass-log">
                         <summary className="research-pass-log-summary">
                             Pass log
@@ -1923,7 +1925,7 @@ export function ResearchLiveDesk({
                             ))}
                         </ol>
                     </details>
-                ) : null}
+                ) : null} */}
 
             </div>
 
@@ -1955,10 +1957,10 @@ export function ResearchLiveDesk({
                     </div>
                 ) : null}
                 {!live &&
-                !askResult?.answer &&
-                results.length === 0 &&
-                relation !== "opposite" &&
-                (askResult?.sense_forks?.length ?? 0) > 0 ? (
+                    !askResult?.answer &&
+                    results.length === 0 &&
+                    relation !== "opposite" &&
+                    (askResult?.sense_forks?.length ?? 0) > 0 ? (
                     <div className="sense-forks px-1" aria-label="Period Sense forks">
                         <p className="research-ui-label">Period Sense — choose one</p>
                         <div className="sense-forks-chips">
@@ -1987,14 +1989,14 @@ export function ResearchLiveDesk({
                                     {relation === "opposite"
                                         ? " · lowest Ask cosine first (contrary)"
                                         : relation === "orthogonal"
-                                          ? " · Ask cosine nearest zero first"
-                                          : results.some(
-                                                  (h) =>
-                                                      typeof h.concept_similarity ===
-                                                      "number",
-                                              )
-                                            ? " · sentence score first"
-                                            : " · highest Ask cosine first"}
+                                            ? " · Ask cosine nearest zero first"
+                                            : results.some(
+                                                (h) =>
+                                                    typeof h.concept_similarity ===
+                                                    "number",
+                                            )
+                                                ? " · sentence score first"
+                                                : " · highest Ask cosine first"}
                                 </span>
                                 {workFilter ? (
                                     <button
@@ -2008,7 +2010,7 @@ export function ResearchLiveDesk({
                                 ) : null}
                             </p>
                             {relation === "similar" &&
-                            allExactTokenMatches(results) ? (
+                                allExactTokenMatches(results) ? (
                                 <p className="research-motif-refine-hint">
                                     All Matches are exact-token hits (1.0). Add a
                                     word to refine the Motif if you want meaning
@@ -2053,6 +2055,7 @@ export function ResearchLiveDesk({
                         </div>
                         {visibleResults.map((hit) => {
                             const key = `${hit.table ?? "hit"}-${hit.id}`;
+                            console.log("* HIT 1: ", hit);
                             return (
                                 <HitCard
                                     key={key}
@@ -2082,12 +2085,13 @@ export function ResearchLiveDesk({
                             );
                         })}
                     </>
-                ) : live ? (
+                ) : null }
+                {/* live ? (
                     <p className="text-[11px] opacity-45 px-1 pt-1">
                         {progress?.motive
                             || (preview ? preview : "No matches yet.")}
                     </p>
-                ) : null}
+                ) : null} */}
             </div>
         </div>
     );
@@ -2139,13 +2143,13 @@ export default function SimilarsArea(props: SimilarsProps) {
                 {askResult?.error
                     ? "Ask failed"
                     : (
-                    <>
-                        {results.length} match{results.length === 1 ? "" : "es"}
-                        {unfollowed.length ? ` · ${unfollowed.length} not followed` : ""}
-                        {groupedCount > 0 ? ` (${totalLines} lines, ${groupedCount} grouped)` : ""}
-                        {query ? ` for “${query}”` : ""}
-                        {preferOrtho ? ` · ${relation}` : ""}
-                    </>
+                        <>
+                            {results.length} match{results.length === 1 ? "" : "es"}
+                            {unfollowed.length ? ` · ${unfollowed.length} not followed` : ""}
+                            {groupedCount > 0 ? ` (${totalLines} lines, ${groupedCount} grouped)` : ""}
+                            {query ? ` for “${query}”` : ""}
+                            {preferOrtho ? ` · ${relation}` : ""}
+                        </>
                     )}
             </div>
             <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-3">
@@ -2160,6 +2164,7 @@ export default function SimilarsArea(props: SimilarsProps) {
 
                 {results.map((hit) => {
                     const key = `${hit.table ?? "hit"}-${hit.id}`;
+                    console.log("* HIT 2: ", hit);
                     return (
                         <HitCard
                             key={key}
