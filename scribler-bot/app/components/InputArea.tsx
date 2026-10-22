@@ -416,6 +416,10 @@ export default function InputArea(props: InputAreaProps) {
                                     <button
                                         type="button"
                                         className="ask-tune-set"
+                                        style={{
+                                            marginRight: "8px",
+                                            cursor: "pointer"
+                                        }}
                                         onClick={() => {
                                             if (tuneRef.current) tuneRef.current.open = false;
                                         }}

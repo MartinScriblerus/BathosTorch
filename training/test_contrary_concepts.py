@@ -2361,3 +2361,187 @@ def test_contrary_heap_keeps_verse_when_prose_scores_higher():
     kept = search.reserve_verse_hits(prose + verse, "similar", 6)
     assert sum(1 for h in kept if h["table"] == "poem_nodes") == 3
     assert sum(1 for h in kept if h["table"] == "chapter_prose_nodes") == 3
+
+
+def _false_praise_state() -> dict:
+    return {
+        "relation": "contrary",
+        "research_interest": "false praise",
+        "approved_hits": [],
+        "_unfollowed": [],
+        "_contrary_concepts": [
+            {
+                "concept": "true criticism",
+                "cues": ["accurate", "just", "deserved"],
+                "relation": "unspecified",
+                "via": "characteristic",
+            }
+        ],
+    }
+
+
+def test_contrary_sentence_keeps_a_line_that_does_not_spell_the_pole():
+    """Deserved acclaim is the contrary of false praise. It never writes the pole."""
+    sentence = "Whole hosts may hail him with deserved acclaim."
+    state = _false_praise_state()
+    asked: list[str] = []
+
+    def sentences_for(words):
+        asked.extend(words)
+        return {"deserved": [sentence]}
+
+    def score(_anchor, texts):
+        out = []
+        for text in texts:
+            low = text.lower()
+            if "deserved" in low and "hail" in low:
+                out.append(0.62)
+            elif "hail" in low:
+                out.append(0.55)
+            else:
+                out.append(0.10)
+        return out
+
+    def search(query):
+        assert "deserved acclaim" in query.lower()
+        return [
+            {
+                "table": "poem_nodes",
+                "id": 7033,
+                "source": "pope_iliad",
+                "text": sentence,
+                "similarity": 0.79,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 1,
+                "source": "essay",
+                "text": "With crumbled bread I thicken'd well thy mess.",
+                "similarity": 0.70,
+            },
+        ]
+
+    rg._concept_retrieval_cache.clear()
+    rg._claim_stem_cache.clear()
+    try:
+        assert rg._keep_concept_sentence_hits(state) == 0
+        n = rg._keep_contrary_sentence_hits(
+            state,
+            search=search,
+            sentences_for=sentences_for,
+            score_against=score,
+        )
+    finally:
+        rg._concept_retrieval_cache.clear()
+        rg._claim_stem_cache.clear()
+    assert n == 1
+    assert "just" not in {w.lower() for w in asked}
+    assert "deserved" in {w.lower() for w in asked}
+    matches = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in matches] == [7033]
+    match = matches[0]
+    assert "criticism" not in match["text"].lower()
+    assert match["concept_hold"] is True
+    assert match["contrary_via"] == "antithesis_probe"
+    assert "true criticism" in (match.get("contrary_concepts") or [])
+    assert match["concept_similarity"] == 0.79
+    match["similarity"] = 0.33
+    assert rg._hit_contrary_claim_worthy(match)
+    assert rg._contrary_evidenced_hold([match])
+
+
+def test_contrary_pole_sentence_is_kept_when_the_word_is_the_opposition():
+    """Deserved praise is not a Similar of false praise. The pole word is the hold."""
+    sentence = "Whole hosts may hail him with deserved acclaim."
+    state = {
+        "relation": "contrary",
+        "research_interest": "false praise",
+        "approved_hits": [],
+        "_unfollowed": [],
+        "_contrary_concepts": [
+            {
+                "concept": "deserved",
+                "cues": [],
+                "relation": "antonym",
+                "via": "direct",
+            }
+        ],
+    }
+    called: list[str] = []
+
+    def sentences_for(words):
+        assert "deserved" in {w.lower() for w in words}
+        return {"deserved": [sentence]}
+
+    def score(_anchor, texts):
+        # The sentence collapses once "deserved" is removed. That is the
+        # opposition, so the sentence is still the query.
+        return [0.62 if "deserved" in t.lower() else 0.10 for t in texts]
+
+    def search(query):
+        called.append(query)
+        return [
+            {
+                "table": "poem_nodes",
+                "id": 7033,
+                "source": "pope_iliad",
+                "text": sentence,
+                "similarity": 0.79,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 26075,
+                "source": "moral_essays",
+                "text": "Praise undeserved is scandal in disguise.",
+                "similarity": 0.70,
+            },
+        ]
+
+    rg._concept_retrieval_cache.clear()
+    rg._claim_stem_cache.clear()
+    try:
+        n = rg._keep_contrary_sentence_hits(
+            state,
+            search=search,
+            sentences_for=sentences_for,
+            score_against=score,
+        )
+    finally:
+        rg._concept_retrieval_cache.clear()
+        rg._claim_stem_cache.clear()
+    assert called == [sentence]
+    assert n == 1
+    matches = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in matches] == [7033]
+    assert rg._hit_contrary_claim_worthy(matches[0])
+
+
+def test_contrary_cue_sentence_is_dropped_when_the_residue_collapses():
+    state = _false_praise_state()
+    called: list[str] = []
+
+    def sentences_for(_words):
+        return {"deserved": ["Whole hosts may hail him with deserved acclaim."]}
+
+    def score(_anchor, texts):
+        return [0.50 if "deserved" in t.lower() else 0.10 for t in texts]
+
+    def search(query):
+        called.append(query)
+        return []
+
+    rg._concept_retrieval_cache.clear()
+    rg._claim_stem_cache.clear()
+    try:
+        n = rg._keep_contrary_sentence_hits(
+            state,
+            search=search,
+            sentences_for=sentences_for,
+            score_against=score,
+        )
+    finally:
+        rg._concept_retrieval_cache.clear()
+        rg._claim_stem_cache.clear()
+    assert n == 0
+    assert called == []
+    assert state["approved_hits"] == []

@@ -2521,6 +2521,9 @@ def _contrary_evidenced_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]
     """Lines that show the opposition. A low Ask cosine alone is not one."""
     held: list[dict[str, Any]] = []
     for hit in hits:
+        if _contrary_sentence_hold(hit):
+            held.append(hit)
+            continue
         if hit.get("contrary_read") and _hit_contrary_claim_worthy(hit):
             verdict = _evaluate_contrary_hit(hit)
             # Cosine-bar keeps are Matches. They are not a reason to stop reinventing.
@@ -3258,6 +3261,10 @@ def _lines_naming_stems(stems: set[str], *, limit: int = 12) -> list[dict[str, A
                         {"pat": pat},
                     ).fetchall()
                 except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
                     continue
                 for row in rows:
                     raw = " ".join(str(row[2] or "").split())
@@ -3643,6 +3650,10 @@ def _archive_sentences_many(
                         {"pat": pat},
                     ).fetchall()
                 except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
                     continue
                 for row in rows:
                     raw_text = str(row[2] or "")
@@ -3832,6 +3843,298 @@ def _keep_concept_sentence_hits(
             (
                 f"Kept {moved} line(s) by the conceptual sentence "
                 f"(sentence cosine up to {best:.2f}; claim ≥ {claim_sim():.2f})."
+            ),
+        )
+    return moved
+
+
+def _contrary_sentence_words(record: dict[str, Any]) -> list[str]:
+    """Pole words and cues whose archive lines can be a contrary sentence.
+
+    A cue is not a search. It can only supply a sentence, and only when that
+    sentence still matches the pole with the cue taken out. The pole word
+    itself is the opposition, including a short one such as "true".
+    """
+    words: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: str, *, pole: bool) -> None:
+        for word in _content_words(raw):
+            key = word.lower()
+            if key in seen:
+                continue
+            if pole:
+                if len(word) < 4:
+                    continue
+            elif len(word) < 5 and len(_stem_bucket(word)) < 5:
+                continue
+            seen.add(key)
+            words.append(word)
+
+    add(str(record.get("concept") or ""), pole=True)
+    for cue in record.get("cues") or []:
+        add(str(cue), pole=False)
+    return words
+
+
+def _best_contrary_sentence(
+    pole: str,
+    record: dict[str, Any],
+    *,
+    sentences_for=None,
+    score_against=None,
+) -> tuple[str, float] | None:
+    """Archive sentence that names this pole.
+
+    Removing the pole word is not the test. "Deserved" is the opposite of
+    false praise, and the sentence stops being that opposite once the word
+    is gone. A cue sentence still has to match the pole with the cue removed,
+    so a tangent cue cannot supply the sentence.
+    """
+    sentences_for = sentences_for or _archive_sentences_many
+    score_against = score_against or _cosines_against
+    sources = _contrary_sentence_words(record)
+    if not pole or not sources:
+        return None
+    pole_words = {
+        w.lower() for w in _content_words(pole) if len(w) >= 4
+    }
+    by_word = sentences_for(sources) or {}
+    best: tuple[float, str] | None = None
+    for word in sources:
+        named_pole = word.lower() in pole_words
+        for sentence in by_word.get(word) or by_word.get(word.lower()) or []:
+            sentence = " ".join(str(sentence).split())
+            residue = _strip_path_word(sentence, word)
+            if len(sentence.split()) < 5:
+                continue
+            if not named_pole and len(residue.split()) < 3:
+                continue
+            try:
+                scores = score_against(pole, [sentence, residue or sentence]) or []
+            except Exception:
+                continue
+            if not scores or scores[0] is None:
+                continue
+            full = float(scores[0])
+            if full < RESIDUE_HOLD_MIN_FULL:
+                continue
+            if not named_pole:
+                if len(scores) < 2 or scores[1] is None:
+                    continue
+                if not _residue_holds(full, float(scores[1])):
+                    continue
+            if best is None or full > best[0]:
+                best = (full, sentence)
+    if best is None:
+        return None
+    return best[1], best[0]
+
+
+def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
+    """The opposing sentence kept this line. It need not spell the pole."""
+    if not hit.get("concept_hold"):
+        return False
+    if hit.get("contrary_via") != "antithesis_probe":
+        return False
+    if not str(hit.get("concept_sentence") or "").strip():
+        return False
+    # Bottom of the summary keep floor. A weaker cosine is not this hold.
+    return float(hit.get("concept_similarity") or 0) >= 0.30
+
+
+def _keep_contrary_sentence_hits(
+    state: ResearchState,
+    *,
+    search=None,
+    sentences_for=None,
+    score_against=None,
+) -> int:
+    """Keep lines by their cosine to a pole's conceptual sentence.
+
+    Contrary retrieve keeps a line only when the line writes the pole, and
+    then only when a second evidence word agrees. Deserved acclaim is the
+    opposite of false praise and was measured, then dropped. The archive
+    sentence that names the pole is the query. A cue sentence counts only
+    when it still matches the pole. Lines have to carry that sentence.
+    """
+    relation = (state.get("relation") or "similar").lower()
+    if relation not in {"opposite", "contrary"}:
+        return 0
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    records = [
+        r
+        for r in (state.get("_contrary_concepts") or [])
+        if str(r.get("concept") or "").strip()
+    ]
+    if not ask or not records:
+        return 0
+    score_against = score_against or _cosines_against
+    from text_clean import is_editor_prose_in_verse
+
+    kept: list[dict[str, Any]] = []
+    seen_text: set[str] = set()
+    for record in records:
+        pole = " ".join(str(record.get("concept") or "").split())
+        held = _best_contrary_sentence(
+            pole,
+            record,
+            sentences_for=sentences_for,
+            score_against=score_against,
+        )
+        if not held:
+            continue
+        sentence, full = held
+        keep_floor = _summary_keep_floor(full)
+        claim = _claim_stems(pole, sentence, score_against=score_against)
+        cache_key = f"contrary\n{pole.lower()}\n{sentence.lower()}"
+        cached = _concept_retrieval_cache.get(cache_key)
+        if cached is None:
+            try:
+                if search is not None:
+                    rows = list(search(sentence) or [])
+                else:
+                    rows = list(
+                        _search_concept_sentence(
+                            state, sentence, min_similarity=keep_floor
+                        )
+                        or []
+                    )
+                    rows.extend(_lines_naming_stems(claim))
+            except Exception as exc:
+                _search_trace("contrary-sentence", error=type(exc).__name__)
+                continue
+            if search is None:
+                missing = [row for row in rows if row.get("similarity") is None]
+                if missing:
+                    sims = score_against(
+                        sentence, [str(row.get("text") or "") for row in missing]
+                    )
+                    for row, sim in zip(missing, sims or []):
+                        if sim is not None:
+                            row["similarity"] = float(sim)
+            batch: list[dict[str, Any]] = []
+            for row in rows or []:
+                tagged = dict(row)
+                sent = float(tagged.get("similarity") or 0)
+                if sent < keep_floor:
+                    continue
+                tagged["text"] = str(tagged.get("text") or tagged.get("full_text") or "")
+                tagged["full_text"] = str(tagged.get("full_text") or tagged["text"])
+                body = tagged["full_text"] or tagged["text"]
+                if is_editor_prose_in_verse(body):
+                    continue
+                if _is_cut_sentence(tagged):
+                    continue
+                if not _carries_summary(tagged, sentence, claim):
+                    continue
+                if not scriblerus_search.is_searchable_sense_text(body):
+                    continue
+                tagged["sentence_similarity"] = round(sent, 4)
+                tagged["concept_similarity"] = round(sent, 4)
+                tagged["concept_hold"] = True
+                tagged["concept_sentence"] = sentence
+                tagged["channel"] = tagged.get("channel") or "sense"
+                tagged["legible"] = True
+                tagged["valid"] = True
+                batch.append(tagged)
+            if search is None and batch:
+                _anchor_hits_to_ask(batch, ask, probe_query=sentence)
+                for tagged in batch:
+                    sent = tagged.get("probe_similarity")
+                    if sent is not None:
+                        tagged["concept_similarity"] = round(float(sent), 4)
+                        tagged["sentence_similarity"] = tagged["concept_similarity"]
+                    tagged["concept_hold"] = True
+                    tagged["concept_sentence"] = sentence
+            for tagged in batch:
+                _tag_contrary_concept(
+                    tagged,
+                    pole,
+                    record=record,
+                    probe_sim=float(tagged.get("concept_similarity") or 0),
+                    ask=ask,
+                )
+            _concept_retrieval_cache[cache_key] = batch
+            cached = batch
+        for tagged in cached or []:
+            body_key = " ".join(
+                str(tagged.get("full_text") or tagged.get("text") or "").split()
+            ).lower()
+            if not body_key or body_key in seen_text:
+                continue
+            seen_text.add(body_key)
+            kept.append(dict(tagged))
+        # Lines already on the desk. The pole-word scan dropped them for
+        # not spelling the pole. The sentence can still keep them.
+        considered = [
+            h
+            for h in list(state.get("approved_hits") or [])
+            + list(state.get("_unfollowed") or [])
+            if h.get("approved") or h.get("followed") is False
+        ]
+        if not considered:
+            continue
+        clips = [_line_sentence(h) or _first_line(h) for h in considered]
+        try:
+            near_scores = score_against(sentence, clips) or []
+        except Exception:
+            near_scores = []
+        if len(near_scores) != len(considered):
+            continue
+        for hit, near in zip(considered, near_scores):
+            if near is None or float(near) < keep_floor:
+                continue
+            if hit.get("legible") is False or hit.get("valid") is False:
+                continue
+            if _is_cut_sentence(hit):
+                continue
+            body = str(hit.get("full_text") or hit.get("text") or "")
+            if is_editor_prose_in_verse(body):
+                continue
+            if not _carries_summary(hit, sentence, claim):
+                continue
+            body_key = " ".join(body.split()).lower()
+            if not body_key or body_key in seen_text:
+                continue
+            seen_text.add(body_key)
+            tagged = dict(hit)
+            tagged["concept_similarity"] = round(float(near), 4)
+            tagged["sentence_similarity"] = tagged["concept_similarity"]
+            tagged["concept_hold"] = True
+            tagged["concept_sentence"] = sentence
+            tagged["legible"] = True
+            tagged["valid"] = True
+            _tag_contrary_concept(
+                tagged,
+                pole,
+                record=record,
+                probe_sim=float(near),
+                ask=ask,
+            )
+            kept.append(tagged)
+    if not kept:
+        return 0
+    before = {
+        _hit_key(h)
+        for h in (state.get("approved_hits") or [])
+        if h.get("approved")
+    }
+    _approve_hits(state, kept)
+    _drop_held_from_unfollowed(state)
+    moved = sum(
+        1
+        for h in (state.get("approved_hits") or [])
+        if h.get("approved") and _hit_key(h) not in before
+    )
+    if moved:
+        best = max(float(h.get("concept_similarity") or 0) for h in kept)
+        _note(
+            state,
+            "validator",
+            (
+                f"Kept {moved} contrary line(s) by the opposing sentence "
+                f"(sentence cosine up to {best:.2f})."
             ),
         )
     return moved
@@ -4495,6 +4798,9 @@ def _hit_contrary_claim_worthy(
     # A footnote ("Ver . 473. … ] This relates") is not a contrary passage.
     if is_editor_prose_in_verse(body):
         return False
+    # The opposing sentence kept the line. It does not have to spell the pole.
+    if _contrary_sentence_hold(hit):
+        return True
     ask_sim = float(hit.get("similarity") or 0)
     # The line reading is the retain bar. It does not keep a same-kind scale
     # (penny against pound) or one word of a multi-word pole.
@@ -8495,6 +8801,11 @@ def _reassess(state: ResearchState) -> ResearchState:
                 h for h in (state.get("approved_hits") or []) if h.get("approved")
             ]
         if _sentence_boost_considered(state):
+            approved = [
+                h for h in (state.get("approved_hits") or []) if h.get("approved")
+            ]
+    elif relation in {"opposite", "contrary"} and ask_q:
+        if _keep_contrary_sentence_hits(state):
             approved = [
                 h for h in (state.get("approved_hits") or []) if h.get("approved")
             ]
