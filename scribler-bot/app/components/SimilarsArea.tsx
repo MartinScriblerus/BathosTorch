@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AskResult, POST, SearchDecision, SearchGlance, SearchHit, SearchHitVariant, SearchProgress, SimilarsProps, type SoundDeskActivity } from "../constants";
+import { AskResult, POST, SearchGlance, SearchHit, SearchHitVariant, SearchProgress, SimilarsProps, type SoundDeskActivity } from "../constants";
 import {
     formatLastMixNote,
     loadTrainPrefs,
@@ -95,10 +95,19 @@ function clipToSentenceEnd(text: string, softMax = 280, hardMax = 480): string {
 }
 
 function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
+    console.log("CONUNDRUM! ", hit);
+    const hitMatchText = hit?.match_text || "";
+    const hitFullText = hit?.full_text || ""
+    if ((hitMatchText.length ?? 0) > (hitFullText.length ?? 0)) {
+        console.log("**** @@@@ SHOULD HAVE USED HITMATCH TEXT!!! ", hit);
+    }
     const raw =
-        "full_text" in hit && typeof hit.full_text === "string" && hit.full_text
-            ? hit.full_text
-            : hit.text;
+        // hit.display_unit?.display_kind === "prose" && "match_text" in hit && typeof hit.full_text === "string" && hit.full_text 
+        //     ? hit.match_text
+        //     :
+                "match_text" in hit && typeof hit.full_text === "string" && hit.full_text
+                    ? hit.full_text
+                    : hit.text;
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
@@ -107,6 +116,8 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
                 rhyme_unit?: number | null;
             })
             : null;
+
+    console.log("@@@ RAW: ", raw, "UNIT: ", unit);
     // Footnote / note: seed only — never pad with neighbors.
     if (unit?.display_kind === "footnote") {
         return (raw || "").trim();
@@ -221,8 +232,9 @@ function locateMatch(display: string, match: string): { start: number; end: numb
 /** Sky mark only on the scored span — not the whole expanded card. */
 function highlightHitText(hit: SearchHit | SearchHitVariant): ReactNode {
     const display = hitDisplayText(hit);
+    console.log("DISPLAY: ", display);
     const match = (hit.match_text || "").trim();
-
+// inline?
     if (!display) return null;
     if (match && match === display) {
         return (
@@ -230,13 +242,14 @@ function highlightHitText(hit: SearchHit | SearchHitVariant): ReactNode {
         );
     }
     const loc = match ? locateMatch(display, match) : null;
-    if (!loc) return display;
+    if (!loc) return (<span>{display}</span>);
+    console.log("** CHECK DISPLAY >>> ", display);
     return (
-        <>
-            {display.slice(0, loc.start)}
-            <span className="bg-sky-500/25 text-sky-100">{display.slice(loc.start, loc.end)}</span>
-            {display.slice(loc.end)}
-        </>
+        <span  >
+            <span>{display.slice(0, loc.start).replace("inline", "")}</span>
+            <span className="bg-sky-500/25 text-sky-100">{display.slice(loc.start, loc.end).replace("inline", "")}</span>
+            <span>{display.slice(loc.end).replace("inline", "")}</span>
+        </span>
     );
 }
 
@@ -305,15 +318,16 @@ function vocabChip(hit: SearchHit): string | null {
 /** Why a Contrary Match is held — opposing concept + quoted evidence, or the honest fallback. */
 function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
     const tier = hit.contrary_tier;
+    console.log("CHECK TIER: ", tier);
     if (!tier) return null;
     if (tier === "geometric") {
-        return { text: "Contrary · Ask-cosine only — no opposing-concept evidence in the line" };
+        return { text: "Ask-cosine only — no opposing-concept evidence in the line" };
     }
     const concept = (hit.contrary_concept || "").trim();
     if (!concept) return null;
-    if (tier === "association") {
-        return { text: `Near “${concept}” only — association, not a validated contrary` };
-    }
+    // if (tier === "association") {
+    //     return { text: `Near “${concept}” only — association, not a validated contrary` };
+    // }
     if (tier === "semantic") {
         const fit =
             typeof hit.probe_similarity === "number"
@@ -324,10 +338,10 @@ function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
             title: hit.contrary_sense || hit.contrary_rationale || undefined,
         };
     }
-    const relation =
-        hit.contrary_relation && !["unspecified", "curated"].includes(hit.contrary_relation)
-            ? ` (${hit.contrary_relation})`
-            : "";
+    // const relation =
+    //     hit.contrary_relation && !["unspecified", "curated"].includes(hit.contrary_relation)
+    //         ? ` (${hit.contrary_relation})`
+    //         : "";
     const label = tier === "strong" ? "Contrary" : "Interpretive contrary";
     const evidence = (hit.contrary_evidence || []).filter(Boolean);
     const evidenceLabel =
@@ -335,17 +349,25 @@ function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
     const quoted = evidence.length
         ? ` · ${evidenceLabel}: ${evidence.map((w) => `“${w}”`).join(", ")}`
         : "";
+    console.log("QUOTED EVIDENCE: ", quoted);
     const fit =
         typeof hit.probe_similarity === "number" ? ` · concept ${hit.probe_similarity.toFixed(2)}` : "";
     const others = (hit.contrary_concepts || []).filter(
         (c) => c && c.toLowerCase() !== concept.toLowerCase()
     );
     const also = others.length ? ` · also via ${others.map((c) => `“${c}”`).join(", ")}` : "";
+    
     const title = [hit.contrary_sense ? `Opposes: ${hit.contrary_sense}` : "", hit.contrary_rationale || ""]
         .filter(Boolean)
         .join(" — ");
+    
+    console.log("FIT: ", fit);
+
     return {
-        text: `${label} · opposes via “${concept}”${relation}${quoted}${fit}${also}`,
+        text: `${label} · opposes via “${concept}”
+
+   
+        ${also}`,
         title: title || undefined,
     };
 }
@@ -445,6 +467,11 @@ function hopMatchesAxes(
 }
 
 /** Short hop chip for Sense cards — Echo / Irony / Bridge / Muted. */
+function isWarburtonNotesHit(hit: SearchHit): boolean {
+    const category = (hit.category || "").toLowerCase();
+    return category.startsWith("warburton_") && !category.includes("elwin_intro");
+}
+
 function hopChip(role?: string): { short: string; className: string } | null {
     switch (role) {
         case "echo_fit":
@@ -697,13 +724,18 @@ function HitCard({
     };
 
     const contrary = contraryNote(hit);
-    const lane = vocabChip(hit);
+    // const lane = vocabChip(hit);
     const bindLabel =
         hit.sound_bind === "triplet"
             ? "Triplet"
             : hit.sound_bind === "couplet"
                 ? "Couplet"
                 : null;
+
+    console.log("CONTRARY: ", contrary);
+
+    const highlightHit: any = highlightHitText(hit);
+    
 
     return (
         <div className={`hit-card rounded border px-3 py-2 ${echo || strongEcho ? "border-sky-500/70" : "border-zinc-700/50"}`}>
@@ -718,15 +750,16 @@ function HitCard({
                         <p className="hit-verse hit-verse--variant mb-2 opacity-90">{context}</p>
                     ) : null}
                     <p className="hit-verse select-text">
-                        {highlightHitText(hit)}
+                        {highlightHit}
+                        {/* {highlightHit.length > 0 ? highlightHit.map((word: any) => word !== "inline" && word): ""} */}
                     </p>
                     {/* INSPECT HERE */}
                     <p className="hit-meta-secondary">
                         {hitMeta(hit)}
                     </p>
-                    {lane ? (
+                    {/* {lane ? (
                         <p className="vocab-chip vocab-chip--period">{lane}</p>
-                    ) : null}
+                    ) : null} */}
                     {contrary ? (
                         <p className="hit-meta-secondary hit-contrary-note" title={contrary.title}>
                             {contrary.text}
@@ -769,7 +802,7 @@ function HitCard({
                         </button>
                     ) : null}
                 </div>
-                {onDismiss ? (
+                {/* {onDismiss ? (
                     <div className="hit-card-actions-side">
                         <button
                             type="button"
@@ -780,7 +813,7 @@ function HitCard({
                             Not a match
                         </button>
                     </div>
-                ) : null}
+                ) : null} */}
             </div>
             {/* {loadingSound || (soundPhase && !soundError) ? (
                         <p className="hit-sound-status" aria-live="polite">
@@ -892,20 +925,23 @@ function HitCard({
                                                     (Number(b.pass_a) || 0) - (Number(a.pass_a) || 0),
                                             )
                                             .map((r, i) => (
-                                                <li key={`frame-${r.table}-${r.id}`}>
-                                                    <span className="hit-sound-rank">A{i + 1}</span>
-                                                    <span className="hit-sound-score-parts">
-                                                        frame {(Number(r.pass_a) || 0).toFixed(2)}
-                                                        {typeof r.inline === "number"
-                                                            ? ` · inline ${r.inline.toFixed(2)}`
-                                                            : ""}
-                                                    </span>
-                                                    <span className="hit-sound-frame-line">
-                                                        {(r.match_text || r.text || "")
-                                                            .split("\n")[0]
-                                                            .trim()}
-                                                    </span>
-                                                </li>
+                                                <>
+                                                    <>{console.log("WHAT IS INLINE >>> ??? ", r.inline, "WHAT IS R??? >>> ", r)}</>
+                                                    <li key={`frame-${r.table}-${r.id}`}>
+                                                        <span className="hit-sound-rank">A{i + 1}</span>
+                                                        <span className="hit-sound-score-parts">
+                                                            frame {(Number(r.pass_a) || 0).toFixed(2)}
+                                                            {typeof r.inline === "number"
+                                                                ? ` · inline ${r.inline.toFixed(2)}`
+                                                                : ""}
+                                                        </span>
+                                                        <span className="hit-sound-frame-line">
+                                                            {(r.match_text || r.text || "")
+                                                                .split("\n")[0]
+                                                                .trim()}
+                                                        </span>
+                                                    </li>
+                                                </>
                                             ))}
                                     </ol>
                                 ) : null}
@@ -1269,7 +1305,7 @@ function statusWithoutAsk(preview: string, sense: string): string {
     const p = (preview || "").trim();
     if (!p) return "Assessing search needs";
     if (!sense) return p;
-    console.log("sense??? ", sense);
+    // console.log("sense??? ", sense);
     const folded = foldAsk(sense);
     // Strip trailing · "query" / for 'query' echoes from backend previews
     let cleaned = p
@@ -1647,6 +1683,37 @@ export function ResearchLiveDesk({
     const visibleResults = workFilter
         ? results.filter((h) => hitWorkTitle(h) === workFilter)
         : results;
+    const visibleWorkResults = visibleResults.filter((hit) => !isWarburtonNotesHit(hit));
+    const visibleWarburtonResults = visibleResults.filter(isWarburtonNotesHit);
+
+    const renderLiveHit = (hit: SearchHit) => {
+        const key = `${hit.table ?? "hit"}-${hit.id}`;
+        console.log("* HIT 1: ", hit);
+        return (
+            <HitCard
+                key={key}
+                hit={hit}
+                query={query}
+                expanded={expandedKeys.has(key)}
+                onToggleVariants={() => {
+                    setExpandedKeys((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(key)) next.delete(key);
+                        else next.add(key);
+                        return next;
+                    });
+                }}
+                soundScope={soundScope}
+                onTuneAsk={onTuneAsk}
+                onDismiss={onDismissHit}
+                onSoundEchoes={onSoundEchoes}
+                onBridgeSense={onBridgeSense}
+                onSoundActivity={onSoundActivity}
+                compact={compact}
+                preferOrthogonalEcho={relation === "orthogonal" || relation === "opposite"}
+            />
+        );
+    };
     const settledUnfollowed = askResult?.unfollowed || [];
     const lookingAt =
         live && progress?.looking_at?.length
@@ -1710,7 +1777,9 @@ export function ResearchLiveDesk({
         live && typeof progress?.loop === "number" && progress.loop > 0
             ? progress.loop
             : 0;
-
+    if (settledUnfollowed?.length > 0) {
+        console.log("SHIT!! SETTLED UNFOLLOW: ", settledUnfollowed);
+    }
     return (
         <div
             className={
@@ -1742,7 +1811,7 @@ export function ResearchLiveDesk({
                         <p className="research-ui-label">
                             {live
                                 ? neighborPass > 0
-                                    ? `Searching ${greimasLabel} · considering neighbor ${neighborPass}`
+                                    ? `Searching ${greimasLabel} · neighbor pass ${neighborPass}`
                                     : `Searching  ${greimasLabel}`
                                 : "Matches under Search"}
                         </p>
@@ -2053,37 +2122,22 @@ export function ResearchLiveDesk({
                                 </div>
                             ) : null}
                         </div>
-                        {visibleResults.map((hit) => {
-                            const key = `${hit.table ?? "hit"}-${hit.id}`;
-                            console.log("* HIT 1: ", hit);
-                            return (
-                                <HitCard
-                                    key={key}
-                                    hit={hit}
-                                    query={query}
-                                    expanded={expandedKeys.has(key)}
-                                    onToggleVariants={() => {
-                                        setExpandedKeys((prev) => {
-                                            const next = new Set(prev);
-                                            if (next.has(key)) next.delete(key);
-                                            else next.add(key);
-                                            return next;
-                                        });
-                                    }}
-                                    soundScope={soundScope}
-                                    onTuneAsk={onTuneAsk}
-                                    onDismiss={onDismissHit}
-                                    onSoundEchoes={onSoundEchoes}
-                                    onBridgeSense={onBridgeSense}
-                                    onSoundActivity={onSoundActivity}
-                                    compact={compact}
-                                    preferOrthogonalEcho={
-                                        relation === "orthogonal" ||
-                                        relation === "opposite"
-                                    }
-                                />
-                            );
-                        })}
+                        {visibleWarburtonResults.length > 0 &&
+                        visibleWorkResults.length > 0 ? (
+                            <h3 className="research-ui-label">Works</h3>
+                        ) : null}
+                        {visibleWorkResults.map(renderLiveHit)}
+                        {visibleWarburtonResults.length > 0 ? (
+                            <section
+                                className="space-y-2"
+                                aria-label="Warburton notes by William Warburton"
+                            >
+                                <h3 className="research-ui-label">
+                                    Warburton's notes · William Warburton
+                                </h3>
+                                {visibleWarburtonResults.map(renderLiveHit)}
+                            </section>
+                        ) : null}
                     </>
                 ) : null }
                 {/* live ? (
@@ -2124,6 +2178,8 @@ export default function SimilarsArea(props: SimilarsProps) {
 
     const groupedCount = results.reduce((count, hit) => count + (hit.variants?.length ?? 0), 0);
     const totalLines = results.length + groupedCount;
+    const workResults = results.filter((hit) => !isWarburtonNotesHit(hit));
+    const warburtonResults = results.filter(isWarburtonNotesHit);
 
     const toggleVariants = (key: string) => {
         setExpandedKeys((prev) => {
@@ -2162,7 +2218,10 @@ export default function SimilarsArea(props: SimilarsProps) {
                     </div>
                 ) : null}
 
-                {results.map((hit) => {
+                {warburtonResults.length > 0 && workResults.length > 0 ? (
+                    <h3 className="research-ui-label">Works</h3>
+                ) : null}
+                {workResults.map((hit) => {
                     const key = `${hit.table ?? "hit"}-${hit.id}`;
                     console.log("* HIT 2: ", hit);
                     return (
@@ -2178,6 +2237,32 @@ export default function SimilarsArea(props: SimilarsProps) {
                         />
                     );
                 })}
+                {warburtonResults.length > 0 ? (
+                    <section
+                        className="space-y-3"
+                        aria-label="Warburton notes by William Warburton"
+                    >
+                        <h3 className="research-ui-label">
+                            Warburton's notes · William Warburton
+                        </h3>
+                        {warburtonResults.map((hit) => {
+                            const key = `${hit.table ?? "hit"}-${hit.id}`;
+                            console.log("* HIT 2: ", hit);
+                            return (
+                                <HitCard
+                                    key={key}
+                                    hit={hit}
+                                    query={query}
+                                    expanded={expandedKeys.has(key)}
+                                    onToggleVariants={() => toggleVariants(key)}
+                                    soundScope={soundScope}
+                                    onTuneAsk={onTuneAsk}
+                                    preferOrthogonalEcho={preferOrtho}
+                                />
+                            );
+                        })}
+                    </section>
+                ) : null}
             </div>
         </div>
     );

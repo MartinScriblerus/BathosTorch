@@ -54,7 +54,11 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import nodes as nodes
-from text_clean import is_volume_one_poem_line_leak, strip_annotator_attribution
+from text_clean import (
+    is_volume_one_poem_line_leak,
+    should_join_split_word,
+    strip_annotator_attribution,
+)
 
 _HTML_SOURCES = Path(__file__).resolve().parent / "html_sources"
 
@@ -1849,25 +1853,9 @@ def _misc_sentence_complete(text: str) -> bool:
     return bool(re.search(r"[.!?…][\"'”’)\]]*\s*$", t))
 
 
-_MISC_FUNCTION_STUMPS = {
-    "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "or", "and",
-    "as", "if", "is", "be", "we", "he", "it", "my", "no", "so", "do", "me",
-    "us", "ye", "our", "his", "her", "not", "but", "nor", "yet", "all", "any",
-    "who", "whom", "which", "that", "with", "from", "into", "upon",
-}
-
-
 def _misc_should_glue_words(left: str, right: str) -> bool:
-    """True for mid-word page breaks (Pre|ferment), not normal word boundaries (by|such)."""
-    if left.endswith("-") or left.endswith("\u00ad"):
-        return True
-    last = re.sub(r"[^A-Za-z'].*$", "", (left.split() or [""])[-1])
-    if not last or not right[:1].islower():
-        return False
-    if last.lower() in _MISC_FUNCTION_STUMPS:
-        return False
-    # Short non-function stump + lowercase continuation → likely hyphenless split.
-    return 1 <= len(last) <= 4
+    """Join explicit hyphenation or a corpus-supported mid-word page break."""
+    return should_join_split_word(left, right)
 
 
 def _stitch_misc_chunks(chunks: list[tuple[str, str]]) -> list[tuple[str, str]]:

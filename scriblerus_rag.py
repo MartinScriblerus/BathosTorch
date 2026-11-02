@@ -200,6 +200,7 @@ def build_graph():
     graph.add_edge("analyze", "synthesize")
     graph.add_edge("synthesize", END)
     _graph = graph.compile(checkpointer=_checkpointer)
+    print("** WHAT IS IT THIS GRAPH? ", graph)
     return _graph
 
 
@@ -267,6 +268,7 @@ def status() -> dict[str, Any]:
             db.close()
     except Exception as e:
         coverage["error"] = str(e)
+    print("** DO WE GET COVERAGE? ", coverage)
     return {
         "postgres_vectors": coverage,
         "chroma": chroma_ready(),

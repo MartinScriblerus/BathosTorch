@@ -379,7 +379,7 @@ def test_ollama_pole_wait_preview_when_inventing(monkeypatch):
     state: dict = {"preview": ""}
     poles = _llm_contrary_pole_forks("butterfly", state=state)
     assert any(p.lower() == "giant" for p in poles)
-    assert "trying giant" in state["preview"]
+    assert "giant" in state["preview"]
     assert "ollama-poles" in steps
 
 

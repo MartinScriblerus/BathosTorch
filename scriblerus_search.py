@@ -24,6 +24,7 @@ from text_clean import (
     is_editor_prose_in_verse,
     is_title_or_contents_line,
     should_join_verse_crumb,
+    should_join_split_word,
     short_exclamation_head,
 )
 import literary_works
@@ -253,14 +254,8 @@ def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) ->
     if last_end is not None:
         return window[:last_end].rstrip()
 
-    # No safe stop — keep the whole paragraph when it fits; never amputate mid-clause.
-    if len(t) <= stretch_max:
-        return t
-    cut = t[:stretch_max]
-    sp = cut.rfind(" ")
-    if sp > soft_max // 2:
-        return cut[:sp].rstrip()
-    return cut.rstrip()
+    # No safe stop — a complete result matters more than the display target.
+    return t
 
 
 # Colon counts: Pope verse often ends a complete line with :
@@ -367,38 +362,16 @@ def expand_to_period(
 ) -> str:
     """
     Grow a short hit forward through following rows in the same source
-    until the snippet ends on . ! ? … (or ; : for verse-like stops).
+    until the snippet ends on . ! ? … (or ; : for verse-like stops). For a
+    lowercase continuation, include preceding rows back to the sentence start.
     Do not swallow one-word enjambment crumbs as fake context.
     """
     seed = clean_display_text(seed_text)
-    if not seed or ends_with_sentence_punct(seed):
+    if not seed:
         return seed
 
     text_field = TABLE_TEXT_FIELDS.get(table)
     if not text_field:
-        return seed
-
-    params: Dict[str, Any] = {
-        "source": source,
-        "id": row_id,
-        "lim": max_extra_lines,
-    }
-    filters = ["source = :source", "id > :id", f"{text_field} IS NOT NULL"]
-    if category is not None:
-        filters.append("category = :category")
-        params["category"] = category
-
-    sql = f"""
-        SELECT id, {text_field} AS text
-        FROM {table}
-        WHERE {' AND '.join(filters)}
-        ORDER BY id ASC
-        LIMIT :lim
-    """
-    parts = [seed]
-    try:
-        rows = db.execute(text(sql), params).fetchall()
-    except Exception:
         return seed
 
     prose_join = table in {
@@ -414,54 +387,99 @@ def expand_to_period(
         "memoirs_scriblerus",
     }
 
+    parts = [seed]
+    if prose_join and seed[:1].islower():
+        before_params: Dict[str, Any] = {
+            "source": source,
+            "id": row_id,
+            "lim": max(1, max_extra_lines),
+        }
+        before_filters = [
+            "source = :source",
+            "id < :id",
+            f"{text_field} IS NOT NULL",
+            "category IS NOT DISTINCT FROM :category",
+        ]
+        before_params["category"] = category
+        try:
+            previous_rows = db.execute(
+                text(
+                    f"SELECT id, {text_field} AS text FROM {table} "
+                    f"WHERE {' AND '.join(before_filters)} "
+                    "ORDER BY id DESC LIMIT :lim"
+                ),
+                before_params,
+            ).fetchall()
+        except Exception:
+            previous_rows = []
+
+        for row in previous_rows:
+            prev = clean_display_text(row._mapping["text"] or "")
+            if not prev or not _looks_like_display_line(prev):
+                break
+            if re.search(r"[.!?…][\"'”’)\]]*\s*$", prev) and not ends_with_abbrev_period(prev):
+                break
+            parts.insert(0, prev)
+
+    if ends_with_sentence_punct(seed):
+        return (" " if prose_join else "\n").join(
+            re.sub(r"\s+", " ", part).strip() if prose_join else part for part in parts
+        )
+
+    params: Dict[str, Any] = {
+        "source": source,
+        "id": row_id,
+        "lim": max_extra_lines,
+    }
+    filters = [
+        "source = :source",
+        "id > :id",
+        f"{text_field} IS NOT NULL",
+        "category IS NOT DISTINCT FROM :category",
+    ]
+    params["category"] = category
+
+    sql = f"""
+        SELECT id, {text_field} AS text
+        FROM {table}
+        WHERE {' AND '.join(filters)}
+        ORDER BY id ASC
+        LIMIT :lim
+    """
+    try:
+        rows = db.execute(text(sql), params).fetchall()
+    except Exception:
+        if prose_join:
+            return " ".join(re.sub(r"\s+", " ", part).strip() for part in parts)
+        return "\n".join(parts)
+
     for row in rows:
         nxt = clean_display_text(row._mapping["text"] or "")
         if not nxt:
             continue
         if not _looks_like_display_line(nxt):
             break
-        # Mid-word ECCO stump: "Pre" + "ferment"
         prev = parts[-1]
-        last = re.sub(r"[^A-Za-z'].*$", "", (prev.split() or [""])[-1])
-        if (
-            last
-            and 1 <= len(last) <= 4
-            and last.lower()
-            not in {
-                "a",
-                "an",
-                "the",
-                "of",
-                "to",
-                "in",
-                "on",
-                "at",
-                "by",
-                "for",
-                "or",
-                "and",
-                "as",
-                "if",
-                "is",
-                "be",
-                "we",
-                "he",
-                "it",
-            }
-            and nxt[:1].islower()
-        ):
-            parts[-1] = prev.rstrip("-") + nxt.lstrip()
+        if prose_join and should_join_split_word(prev, nxt):
+            parts[-1] = prev.rstrip("-\u00ad") + nxt.lstrip()
         else:
             parts.append(nxt)
-        joined = (" " if prose_join else "\n").join(parts)
+        join_parts = (
+            [re.sub(r"\s+", " ", part).strip() for part in parts]
+            if prose_join
+            else parts
+        )
+        joined = (" " if prose_join else "\n").join(join_parts)
         # Prefer strong stops for prose page healing; ;/: alone often mid-clause.
         if prose_join:
-            done = bool(re.search(r"[.!?…][\"'”’)\]]*\s*$", nxt)) or len(joined) >= max_chars
+            done = bool(re.search(r"[.!?…][\"'”’)\]]*\s*$", nxt))
         else:
             done = ends_with_sentence_punct(nxt) or len(joined) >= max_chars
         if done:
             break
 
+    if prose_join:
+        parts = [re.sub(r"\s+", " ", part).strip() for part in parts]
     return (" " if prose_join else "\n").join(parts)
 
 
@@ -1040,6 +1058,11 @@ def expand_verse_rhyme_unit(
         if wider and any(seed == L or (seed and seed in L) for L in wider):
             unit_lines = wider
 
+    if len(unit_lines) < 2 and len(neighborhood) > 1:
+        partner_i = seed_i + 1 if seed_i + 1 < len(neighborhood) else seed_i - 1
+        lo, hi = sorted((seed_i, partner_i))
+        unit_lines = [L for L in neighborhood[lo : hi + 1] if (L or "").strip()]
+
     text = "\n".join(unit_lines).strip() or seed
     cell_closed = bool(unit_lines) and _strong_verse_stop(unit_lines[-1])
 
@@ -1258,7 +1281,10 @@ def expand_display_unit(
                 soft, hard = (480, 1000)
             working = seed
             # Page-broken prose: grow forward until a real stop (.!?), not ;/: alone.
-            if working and not re.search(r"[.!?…][\"'”’)\]]*\s*$", working):
+            if working and (
+                working[:1].islower()
+                or not re.search(r"[.!?…][\"'”’)\]]*\s*$", working)
+            ):
                 working = expand_to_period(
                     db,
                     table,
@@ -2100,7 +2126,7 @@ def matched_content_stem(query: str, text: str) -> str:
     return ""
 
 
-def motif_query_embeddings(query: str):
+def motif_query_embeddings(query: str, query_embedding=None):
     """Ask vector plus per-content-token vectors for multi-word Motifs.
 
     Phrase-only MiniLM often underscores collocations (\"tribal horde\" ≈ 0.16
@@ -2111,7 +2137,7 @@ def motif_query_embeddings(query: str):
     q = (query or "").strip()
     if not q:
         return torch.empty(0)
-    vecs = [embed_text(q)]
+    vecs = [query_embedding if query_embedding is not None else embed_text(q)]
     content = content_keyword_spans(q)
     if len(content) >= 2:
         for span in content:
@@ -2546,7 +2572,7 @@ def search_literature(
     query_embedding = embed_text(query)
     # Multi-word Motif: also embed each content token so tribe lines are not
     # underscored by a weak \"tribal horde\" phrase vector alone.
-    motif_vecs = motif_query_embeddings(query)
+    motif_vecs = motif_query_embeddings(query, query_embedding=query_embedding)
     # Contrary heap: scan a wider pool, then diversify down to ``retain``.
     # Cutting to ``retain`` by score alone lets chapter prose evict verse
     # before a poem source gets a seat.

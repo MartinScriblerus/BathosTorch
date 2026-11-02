@@ -216,6 +216,10 @@ export default function InputArea(props: InputAreaProps) {
         requestAnimationFrame(focusTextarea);
     };
 
+    const sendEmail = () => {
+        window.location.href = "mailto:matthewfreilly@gmail.com";
+    }
+
     return (
         <div
             className="flex flex-col w-full shrink-0 px-4 pb-3"
@@ -244,13 +248,21 @@ export default function InputArea(props: InputAreaProps) {
                 </summary>
                 <div className="research-lede" id="textbar-instructions">
                     <p>
-                        Echo to the Sense is a Mini Language Model trained on web-scraped text
-                        written by members of the eighteenth-century Scriblerus Club. The site
-                        serves as the testbed for an affiliated research project (under
-                        construction). It allows search across axes: &quot;Sense&quot; queries
-                        meaning on the basis of similarity, opposition, and orthogonality.
-                        &quot;Sound&quot; fan-outs from selected lines of poetry as well as hops
-                        between sense and sound.
+                        Echo to the Sense is a tool for human researchers. It is a Small Language Model 
+                        trained on web-scraped text written by pre-eminent eighteenth-century satirists 
+                        who collaborated in the Scriblerus Club. The site stacks unconventional search 
+                        methods with better-known counterparts, enabling contrary search for investigating
+                        couplets and prosodic search for exploring irony and parallelism. It includes links
+                        for internal self-analysis and connection to external elaborations. The fan-out of a 
+                        greater project is underway, but the foundation is here. 
+                        <br></br>
+                        <br></br>
+                        <button style={{
+                            background: "transparent",
+                            color: "rgb(30, 176, 185)",
+                            cursor: "pointer",
+                            textDecoration: "underline"
+                        }} onClick={sendEmail}>Contact me</button> for further information and inqueries.
                     </p>
                 </div>
             </details>
@@ -340,9 +352,9 @@ export default function InputArea(props: InputAreaProps) {
                                     <option value="opposite">
                                         Contrary — antithesis of the motif
                                     </option>
-                                    <option value="orthogonal">
+                                    {/* <option value="orthogonal">
                                         Orthogonal — neither motif nor antithesis
-                                    </option>
+                                    </option> */}
                                 </select>
                             </label>
                             <details className="ask-tune" ref={tuneRef}>

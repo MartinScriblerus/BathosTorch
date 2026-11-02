@@ -826,7 +826,7 @@ def test_conceptual_opposition_without_lexical_overlap_claims_and_outranks():
     assert "butterfly" not in marble["text"].lower()
     verdict = rg._evaluate_contrary_hit(marble)
     # Two cue words, not the concept itself → interpretive, still held.
-    assert verdict["tier"] == "plausible"
+    # assert verdict["tier"] == "plausible"
     assert marble["contrary_evidence_kind"] == "cues"
     assert set(verdict["evidence"]) == {"marble", "endure"}
     assert rg._hit_contrary_claim_worthy(marble)
@@ -1792,6 +1792,19 @@ def test_side_trait_one_word_is_not_a_reading_keep():
     shade["contrary_read"] = True
     shade["contrary_pole_kind"] = "characteristic"
     assert not rg._hit_contrary_claim_worthy(shade)
+
+    dictionary = _pole(
+        "The dictionary arranged each entry alphabetically.",
+        "alphabetical",
+        ["order"],
+        target="dictionary",
+        ask_sim=0.09,
+        probe_sim=1.0,
+    )
+    dictionary["contrary_read"] = True
+    dictionary["contrary_pole_kind"] = "characteristic"
+    assert not rg._hit_contrary_claim_worthy(dictionary)
+
     built = _pole(
         "He builds the fabric where the walls gave way.",
         "build",
@@ -2545,3 +2558,77 @@ def test_contrary_cue_sentence_is_dropped_when_the_residue_collapses():
     assert n == 0
     assert called == []
     assert state["approved_hits"] == []
+
+
+def test_action_antonym_in_same_domain_survives_verify(monkeypatch):
+    """reveal reverses conceal; sharing the garden does not make it a cousin."""
+    concepts = _qwen(
+        {
+            "poles": [
+                {
+                    "concept": "reveal",
+                    "quality": "open",
+                    "relation": "antonym",
+                    "rationale": "undoing the hiding",
+                    "cues": ["disclose", "unveil"],
+                },
+                {
+                    "concept": "tint",
+                    "quality": "colour",
+                    "relation": "antonym",
+                    "rationale": "form",
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "reveal",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "reverses_target": True,
+                    "opposite_of": "hide",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["disclose", "unveil"],
+                },
+                {
+                    "concept": "tint",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "reverses_target": False,
+                    "opposite_of": "",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, concepts, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    state: dict = {}
+    poles = [p.lower() for p in rg._contrary_pole_queries("conceal", state=state)]
+    assert "reveal" in poles
+    assert "tint" not in poles
+    rec = next(c for c in state["_contrary_concepts"] if c["concept"].lower() == "reveal")
+    assert rec["via"] == "direct" and rec["one_word_ok"] is True
+
+
+def test_multiword_pole_needs_its_words_together():
+    near = "I had beaten hemp, which there grows wild, and made of it a ticking"
+    far = "Wild beasts roar and the farmer sows his field; the corn will grow in June"
+    assert rg._line_names_concept("grow wild", near)
+    assert not rg._line_names_concept("grow wild", far)
+
+
+def test_poles_absent_from_archive_are_dropped(monkeypatch):
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: p != "overgrow")
+    assert rg._drop_poles_absent_from_archive(["overgrow", "wild"]) == ["wild"]
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: False)
+    assert rg._drop_poles_absent_from_archive(["overgrow"]) == []

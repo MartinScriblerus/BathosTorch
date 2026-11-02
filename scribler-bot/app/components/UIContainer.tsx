@@ -24,12 +24,12 @@ export default function UIContainer() {
     const [currentUser, setCurrentUser] = useState<User | undefined>(undefined);
     const [users, setUsers] = useState<User[]>([]);
     const [posts, setPosts] = useState<Post[]>([]);    
-    const [sources,setSources] = useState<string[]>([]);
+    // const [sources,setSources] = useState<string[]>([]);
     const [appMode, setAppMode] = useState<AppMode>("research");
     const [createDataTab, setCreateDataTab] = useState<CreateDataTab>("sound");
 
 
-    const [currentText, setCurrentText] = useState<string>("");
+    // const [currentText, setCurrentText] = useState<string>("");
     const [currentStory, setCurrentStory] = useState<string>("");
 
     const [currentSoundText, setCurrentSoundText] = useState<string>("");
@@ -82,8 +82,7 @@ export default function UIContainer() {
 
     const applyAskProgress = (ev: AskProgressEvent, gen: number) => {
         if (askGenRef.current !== gen) return;
-        const preview = (ev.preview || "").trim();
-        console.log("preview??? ", preview);
+        const preview = ev?.preview?.includes("Searching") ? `Considering ${ev.preview.split(" ")[1]}` : (ev.preview || "").trim();
         if (preview) setSearchPreview(preview);
         setSearchProgress((prev) => {
             if (askGenRef.current !== gen) return prev;
@@ -789,10 +788,11 @@ export default function UIContainer() {
                         <div className="research-hero-veil" />
                     </div>
                     <div className="research-hero-copy">
-                        <p className="research-hero-kicker">Pope · Swift · Gay · Scriblerus Club</p>
+                        <p className="research-hero-kicker">Pope · Swift · Gay · Arbuthnot · Parnell</p>
                         <h1 className="research-brand">Echo to the Sense</h1>
                         <p className="research-brand-sub">
-                            A Semantic and Prosodic Concordance to Writings by the Scriblerus Club.
+                            {/* A Dynamic Concordance to Eighteenth-Century Club Satire. */}
+                            A concordance to Scriblerian satire with semantic, prosodic, and antithetical retrieval
                             {/* // Motif and prosodic neighbors search for literary scholars, applied AI research, and satire readers. */}
                         </p>
                         <nav className="workspace-nav research-hero-nav" aria-label="Workspace">
@@ -823,7 +823,7 @@ export default function UIContainer() {
                     <p className="min-w-0">
                         Echo to the Sense: <br />
                         <span id="site-subtitle">
-                        A Semantic and Prosodic Concordance to Writings by the Scriblerus Club.
+                        A Dual Concordance to Writings by the Scriblerus Club.
                         </span>
                     </p>
                 </div>

@@ -39,12 +39,15 @@ CATEGORY_TITLES: dict[str, str] = {
     "essay_on_criticism_poem": "An Essay on Criticism",
     "essay_on_criticism_contents": "An Essay on Criticism",
     "elwin_preface_essay_on_criticism": "An Essay on Criticism",
-    "warburton_essay_on_eoc": "An Essay on Criticism",
+    "warburton_essay_on_eoc": "Warburton's Notes on An Essay on Criticism",
     "warburton_essay_on_eoc_elwin_intro": "An Essay on Criticism",
     "epistle_1": "Essay on Man, Epistle I",
     "epistle_2": "Essay on Man, Epistle II",
     "epistle_3": "Essay on Man, Epistle III",
     "epistle_4": "Essay on Man, Epistle IV",
+    "warburton_essay_on_man_appendix": "Warburton's Appendix to Essay on Man",
+    "warburton_essay_on_man_notes": "Warburton's Notes on Essay on Man",
+    "warburton_universal_prayer_notes": "Warburton's Notes on Universal Prayer",
     "universal_prayer": "Universal Prayer",
     "eloisa_poem": "Eloisa to Abelard",
     "eloisa_elwin_intro": "Eloisa to Abelard",
@@ -115,9 +118,25 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "source": "essay_on_man_1751",
         "categories": [
             "epistle_1", "epistle_2", "epistle_3", "epistle_4", "universal_prayer",
-            "warburton_essay_on_man_appendix", "warburton_essay_on_man_notes",
-            "warburton_universal_prayer_notes",
         ],
+    },
+    "warburton_essay_on_man_appendix": {
+        "id": "warburton_essay_on_man_appendix",
+        "title": "Warburton's Appendix to Essay on Man",
+        "source": "essay_on_man_1751",
+        "categories": ["warburton_essay_on_man_appendix"],
+    },
+    "warburton_essay_on_man_notes": {
+        "id": "warburton_essay_on_man_notes",
+        "title": "Warburton's Notes on Essay on Man",
+        "source": "essay_on_man_1751",
+        "categories": ["warburton_essay_on_man_notes"],
+    },
+    "warburton_universal_prayer_notes": {
+        "id": "warburton_universal_prayer_notes",
+        "title": "Warburton's Notes on Universal Prayer",
+        "source": "essay_on_man_1751",
+        "categories": ["warburton_universal_prayer_notes"],
     },
     "dunciad": {
         "id": "dunciad",
@@ -156,6 +175,11 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "title": "An Essay on Criticism",
         "source": "elwin_popeworks",
         "category_prefixes": ["essay_on_criticism_"],
+    },
+    "warburton_essay_on_criticism": {
+        "id": "warburton_essay_on_criticism",
+        "title": "Warburton's Notes on An Essay on Criticism",
+        "source": "elwin_popeworks",
         "categories": ["warburton_essay_on_eoc"],
     },
     "early_shorter_poems": {
@@ -493,4 +517,3 @@ def lump_title_for_hit(hit: dict[str, Any]) -> str:
     if m:
         return m.group(1).strip()
     return fine
-

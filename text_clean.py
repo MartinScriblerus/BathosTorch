@@ -108,6 +108,35 @@ def repair_split_n(text: str) -> str:
     return "".join(parts)
 
 
+def should_join_split_word(left: str, right: str) -> bool:
+    """Join two chunks only when a hyphen or corpus evidence supports one word."""
+    a = (left or "").rstrip()
+    b = (right or "").lstrip()
+    if a.endswith(("-", "\u00ad")):
+        return True
+
+    left_match = re.search(r"([A-Za-z']+)$", a)
+    right_match = re.match(r"([A-Za-z']+)", b)
+    if not left_match or not right_match or not right_match.group(1)[:1].islower():
+        return False
+
+    left_word = left_match.group(1)
+    right_word = right_match.group(1)
+    if not 1 <= len(left_word) <= 4:
+        return False
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return False
+
+    if ecco_freq(left_word + right_word) < _N_SPLIT_HEALED_MIN:
+        return False
+    return not (
+        ecco_freq(left_word) >= _N_SPLIT_FRAGMENT_MIN
+        and ecco_freq(right_word) >= _N_SPLIT_FRAGMENT_MIN
+    )
+
+
 def repair_dropped_leading_n(text: str) -> str:
     """Put back an opening n that the scrape dropped: ``uptial`` → ``nuptial``.
 
@@ -214,6 +243,8 @@ def clean_display_text(text: str) -> str:
     if not text:
         return ""
     cleaned = str(text)
+    # Historical long-s (ſ) is a typographic s, not the letter f.
+    cleaned = cleaned.replace("\u017f", "s")
     # Soft-wrap markers in ECCO dumps → spaces (not the letter n, not hard breaks).
     cleaned = _ESCAPED_NEWLINE.sub(" ", cleaned)
     cleaned = cleaned.replace("\\t", " ")

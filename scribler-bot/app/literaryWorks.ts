@@ -1,6 +1,7 @@
 /** Single Club author, or jointly written Club work. */
 export type ClubAuthorId =
     | "pope"
+    | "warburton"
     | "swift"
     | "gay"
     | "arbuthnot"
@@ -9,6 +10,7 @@ export type ClubAuthorId =
 
 export const CLUB_AUTHOR_LABELS: Record<ClubAuthorId, string> = {
     pope: "Pope",
+    warburton: "William Warburton",
     swift: "Swift",
     gay: "Gay",
     arbuthnot: "Arbuthnot",
@@ -18,6 +20,7 @@ export const CLUB_AUTHOR_LABELS: Record<ClubAuthorId, string> = {
 
 const CLUB_AUTHOR_ORDER: ClubAuthorId[] = [
     "pope",
+    "warburton",
     "swift",
     "gay",
     "arbuthnot",
@@ -57,6 +60,11 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
             { id: "rape_of_the_lock", title: "The Rape of the Lock" },
             { id: "eloisa", title: "Eloisa to Abelard" },
             { id: "essay_on_criticism", title: "An Essay on Criticism" },
+            {
+                id: "warburton_essay_on_criticism",
+                title: "Warburton's Notes on An Essay on Criticism",
+                author: "warburton",
+            },
             { id: "early_shorter_poems", title: "Early Shorter Poems" },
         ],
     },
@@ -71,7 +79,29 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
             { id: "messiah", title: "Messiah" },
         ],
     },
-    { id: "essay_on_man_1751", title: "Essay on Man", author: "pope" },
+    {
+        id: "essay_on_man_1751",
+        title: "Essay on Man",
+        author: "pope",
+        works: [
+            { id: "essay_on_man", title: "Essay on Man" },
+            {
+                id: "warburton_essay_on_man_appendix",
+                title: "Warburton's Appendix to Essay on Man",
+                author: "warburton",
+            },
+            {
+                id: "warburton_essay_on_man_notes",
+                title: "Warburton's Notes on Essay on Man",
+                author: "warburton",
+            },
+            {
+                id: "warburton_universal_prayer_notes",
+                title: "Warburton's Notes on Universal Prayer",
+                author: "warburton",
+            },
+        ],
+    },
     {
         id: "moral_essays",
         title: "Moral Epistles & Imitations",
@@ -210,7 +240,13 @@ export function clubWorkGroups(): { label: string; options: ClubPick[] }[] {
         if (!mixed) {
             add(c.author, { id: c.id, title: `${c.title} (whole)` });
         } else {
-            add(c.author, { id: c.id, title: c.title });
+            const duplicateChildTitle = nested.some(
+                (w) => foldTitle(w.title) === foldTitle(c.title)
+            );
+            add(c.author, {
+                id: c.id,
+                title: duplicateChildTitle ? `${c.title} (whole collection)` : c.title,
+            });
         }
         for (const w of nested) {
             add(workAuthor(c, w), { id: w.id, title: w.title });
@@ -310,12 +346,15 @@ const CATEGORY_TITLES: Record<string, string> = {
     essay_on_criticism_poem: "An Essay on Criticism",
     essay_on_criticism_contents: "An Essay on Criticism",
     elwin_preface_essay_on_criticism: "An Essay on Criticism",
-    warburton_essay_on_eoc: "An Essay on Criticism",
+    warburton_essay_on_eoc: "Warburton's Notes on An Essay on Criticism",
     warburton_essay_on_eoc_elwin_intro: "An Essay on Criticism",
     epistle_1: "Essay on Man, Epistle I",
     epistle_2: "Essay on Man, Epistle II",
     epistle_3: "Essay on Man, Epistle III",
     epistle_4: "Essay on Man, Epistle IV",
+    warburton_essay_on_man_appendix: "Warburton's Appendix to Essay on Man",
+    warburton_essay_on_man_notes: "Warburton's Notes on Essay on Man",
+    warburton_universal_prayer_notes: "Warburton's Notes on Universal Prayer",
     universal_prayer: "Universal Prayer",
     eloisa_poem: "Eloisa to Abelard",
     eloisa_elwin_intro: "Eloisa to Abelard",
@@ -386,4 +425,3 @@ export const workTitle = (source?: string, category?: string): string => {
     }
     return collectionTitle(src);
 };
-

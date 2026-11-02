@@ -122,6 +122,12 @@ def test_ascii_pipe_soft_hyphen():
     assert "|" not in clean_display_text("seem|ingly-uncharitable")
 
 
+def test_historical_long_s_normalizes_to_s():
+    assert clean_display_text(
+        "perſwaded, ſpeak, moſt, reaſon, Parſons"
+    ) == "perswaded, speak, most, reason, Parsons"
+
+
 def test_coalesce_dunciad_fleet_ditch_crumbs():
     crumbs = [
         "(As morning-pray'r and flagellation end)",
@@ -191,6 +197,159 @@ def test_cent_abbrev_period_not_crumb_barrier():
         ]
     )
     assert any("cent. per cent" in L for L in joined)
+
+
+def test_page_break_word_join_requires_evidence():
+    from training import period_vocab
+    from text_clean import should_join_split_word
+
+    period_vocab.set_freq_dicts(
+        {
+            "tell": 5000,
+            "you": 5000,
+            "tellyou": 0,
+            "pre": 1,
+            "ferment": 200,
+            "preferment": 500,
+        }
+    )
+    try:
+        assert not should_join_split_word("tell", "you my opinion")
+        assert should_join_split_word("pre", "ferment")
+        assert should_join_split_word("well-","founded")
+        from scrapers import _misc_should_glue_words
+
+        assert not _misc_should_glue_words("tell", "you my opinion")
+        assert _misc_should_glue_words("well-", "founded")
+    finally:
+        period_vocab.reset_cache()
+
+
+def test_prose_display_restores_sentence_start_and_word_boundary():
+    from types import SimpleNamespace
+
+    from scriblerus_search import expand_display_unit
+
+    records = [
+        {
+            "id": 814,
+            "source": "pope_letters",
+            "category": "letters",
+            "text": "If I had met with any fault in your performance, "
+            "I should freely now tell",
+        },
+        {
+            "id": 815,
+            "source": "pope_letters",
+            "category": "letters",
+            "text": "you my opinion; which I have frequently ventur'd to give you, "
+            "rather in compliance with your desires than that I could think it "
+            "reasonable.",
+        },
+        {
+            "id": 8678,
+            "source": "memoirs_scriblerus",
+            "category": "memoirs",
+            "text": "His stature was tall; his brows were",
+        },
+        {
+            "id": 8679,
+            "source": "memoirs_scriblerus",
+            "category": "memoirs",
+            "text": "black and even; his countenance was grave.",
+        },
+    ]
+
+    class FakeResult:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchall(self):
+            return [SimpleNamespace(_mapping={"text": row["text"]}) for row in self.rows]
+
+    class FakeDb:
+        def execute(self, statement, params):
+            sql = str(statement)
+            matches = [
+                row
+                for row in records
+                if row["source"] == params["source"]
+                and row["category"] == params.get("category")
+            ]
+            if "id < :id" in sql:
+                matches = [row for row in matches if row["id"] < params["id"]]
+                matches.sort(key=lambda row: row["id"], reverse=True)
+            else:
+                matches = [row for row in matches if row["id"] > params["id"]]
+                matches.sort(key=lambda row: row["id"])
+            return FakeResult(matches[: params["lim"]])
+
+    db = FakeDb()
+    letter, _ = expand_display_unit(
+        db,
+        "short_general_nodes",
+        814,
+        "pope_letters",
+        "letters",
+        records[0]["text"],
+    )
+    assert "tell you my opinion" in letter
+    assert "tellyou" not in letter
+
+    memoir, _ = expand_display_unit(
+        db,
+        "chapter_prose_nodes",
+        8679,
+        "memoirs_scriblerus",
+        "memoirs",
+        records[3]["text"],
+    )
+    assert memoir.startswith("His stature was tall")
+    assert memoir.endswith("grave.")
+
+
+def test_long_unterminated_prose_is_not_clipped_mid_sentence():
+    from scriblerus_search import clip_to_sentence_end
+
+    text = "An unfinished prose passage " * 90
+    assert clip_to_sentence_end(text, soft_max=100, hard_max=200) == text.strip()
+
+
+def test_verse_display_keeps_a_couplet_when_seed_closes():
+    from unittest.mock import patch
+
+    from scriblerus_search import expand_verse_rhyme_unit
+
+    with (
+        patch("scriblerus_search.rhyme_unit_for_work", return_value=(2, "couplet")),
+        patch(
+            "scriblerus_search._fetch_line_run",
+            return_value=([], ["Another line follows,"], "A closed seed line."),
+        ),
+    ):
+        shown, meta = expand_verse_rhyme_unit(
+            object(), "poem_nodes", 1, "test_work", "test_category", "A closed seed line."
+        )
+
+    assert shown.splitlines() == ["A closed seed line.", "Another line follows,"]
+    assert meta["line_count"] == 2
+
+
+def test_motif_embedding_reuses_the_query_vector():
+    from unittest.mock import patch
+
+    import torch
+
+    from scriblerus_search import content_keyword_spans, motif_query_embeddings
+
+    query_vector = torch.tensor([1.0, 0.0])
+    token_vector = torch.tensor([0.0, 1.0])
+    query = "tribal horde"
+    with patch("scriblerus_search.embed_text", return_value=token_vector) as embed:
+        vectors = motif_query_embeddings(query, query_embedding=query_vector)
+
+    assert embed.call_count == len(content_keyword_spans(query))
+    assert torch.equal(vectors[0], query_vector)
 
 
 def test_editor_prose_in_verse_rejects_elwin_philips():
@@ -268,7 +427,8 @@ def test_split_exclamation_expands_and_a_finished_line_stays():
         )
         assert paper.startswith("Blest paper-credit!")
         assert "last and best supply" in paper
-        assert "lighter wings" not in paper
+        # Verse displays as its whole couplet; the sentence finishes on line two.
+        assert paper.rstrip().endswith("lighter wings to fly!")
         assert is_searchable_sense_text(paper)
 
         short = db.execute(
