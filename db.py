@@ -90,6 +90,7 @@ class PoemAnnotationNodeRow(Base):
     book_number = Column(Integer)
     line_number = Column(Integer)
     text = Column(Text)
+    author = Column(String)  # signed author of a note, when known
     embedding = Column(ARRAY(Float))
     inserted_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
@@ -219,6 +220,7 @@ def _row_for_node(source: str, category: str, node):
             source=source, category=category,
             book_number=node.book_number, line_number=node.line_number,
             text=_clean_text(node.text),
+            author=getattr(node, "author", None),
         )
     if isinstance(node, nodes.PlayNode):
         line = _clean_text(node.line)

@@ -86,11 +86,6 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
         works: [
             { id: "essay_on_man", title: "Essay on Man" },
             {
-                id: "warburton_essay_on_man_appendix",
-                title: "Warburton's Appendix to Essay on Man",
-                author: "warburton",
-            },
-            {
                 id: "warburton_essay_on_man_notes",
                 title: "Warburton's Notes on Essay on Man",
                 author: "warburton",
@@ -118,7 +113,7 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
             { id: "epistle_to_bolingbroke", title: "To Bolingbroke" },
             { id: "epistle_to_murray", title: "To Murray" },
             { id: "epistle_to_augustus", title: "To Augustus" },
-            { id: "second_horatian_epistle", title: "Horace, Epistle II" },
+            { id: "second_horatian_epistle", title: "Horatian Imitations" },
             { id: "epilogue_to_the_satires", title: "Epilogue to the Satires" },
             { id: "donne_imitations", title: "Imitations of Donne" },
         ],
@@ -238,15 +233,17 @@ export function clubWorkGroups(): { label: string; options: ClubPick[] }[] {
         const authors = new Set(nested.map((w) => workAuthor(c, w)));
         const mixed = authors.size > 1 || !authors.has(c.author);
         if (!mixed) {
-            add(c.author, { id: c.id, title: `${c.title} (whole)` });
+            // add(c.author, { id: c.id, title: `${c.title} (whole)` });
+                        add(c.author, { id: c.id, title: `${c.title}` });
         } else {
-            const duplicateChildTitle = nested.some(
-                (w) => foldTitle(w.title) === foldTitle(c.title)
+            // A same-titled child already stands for the collection's own
+            // author; listing the lump too would show the title twice.
+            const sameTitledChild = nested.some(
+                (w) =>
+                    foldTitle(w.title) === foldTitle(c.title) &&
+                    workAuthor(c, w) === c.author
             );
-            add(c.author, {
-                id: c.id,
-                title: duplicateChildTitle ? `${c.title} (whole collection)` : c.title,
-            });
+            if (!sameTitledChild) add(c.author, { id: c.id, title: c.title });
         }
         for (const w of nested) {
             add(workAuthor(c, w), { id: w.id, title: w.title });
@@ -296,7 +293,7 @@ export const SOURCE_LUMP_TITLES: Record<string, string> = {
     elwin_popeworks: "Pope Early Poems",
     volume_one: "Pope Volume One",
     essay_on_man_1751: "Essay on Man",
-    moral_essays: "Pope Moral Poetry",
+    moral_essays: "Moral Satire and Epistles",
     pope_iliad: "Pope's Iliad",
     dunciad: "The Dunciad",
     gulliver: "Gulliver's Travels",
@@ -308,8 +305,8 @@ export const SOURCE_LUMP_TITLES: Record<string, string> = {
     three_hours: "Three Hours After Marriage",
     tale_of_a_tub: "A Tale of a Tub",
     parnell_hermit: "Parnell — The Hermit",
-    gay_trivia: "Gay — Trivia",
-    gay_shepherds_week: "Gay — The Shepherd's Week",
+    gay_trivia: "Trivia",
+    gay_shepherds_week: "The Shepherd's Week",
     mechanical_operation: "Mechanical Operation of the Spirit",
     battle_of_the_books: "Battle of the Books",
 };
@@ -352,7 +349,7 @@ const CATEGORY_TITLES: Record<string, string> = {
     epistle_2: "Essay on Man, Epistle II",
     epistle_3: "Essay on Man, Epistle III",
     epistle_4: "Essay on Man, Epistle IV",
-    warburton_essay_on_man_appendix: "Warburton's Appendix to Essay on Man",
+    warburton_essay_on_man_appendix: "Warburton's Notes on Essay on Man",
     warburton_essay_on_man_notes: "Warburton's Notes on Essay on Man",
     warburton_universal_prayer_notes: "Warburton's Notes on Universal Prayer",
     universal_prayer: "Universal Prayer",
@@ -377,7 +374,7 @@ const CATEGORY_TITLES: Record<string, string> = {
     epistle_to_murray: "To Murray",
     epistle_to_augustus: "To Augustus",
     epistle_to_augustus_advertisement: "To Augustus",
-    second_horatian_epistle: "Horace, Epistle II",
+    second_horatian_epistle: "Horatian Imitations",
     epilogue_dialogue_one: "Epilogue to the Satires, I",
     epilogue_dialogue_two: "Epilogue to the Satires, II",
     donne_satire_two: "Imitation of Donne, Satire II",

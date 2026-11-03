@@ -515,3 +515,45 @@ if __name__ == "__main__":
     test_shepherd_week_keeps_real_n()
     test_strip_annotator_attribution()
     print("ok")
+
+
+def test_clean_display_text_heals_contents_artifacts():
+    from text_clean import clean_display_text
+
+    out = clean_display_text(
+        "H Appiness ill defined by the philosophers , ver . 19. That\u200b it is"
+    )
+    assert out == "Happiness ill defined by the philosophers, ver. 19. That it is"
+    assert clean_display_text("A Man is here .") == "A Man is here."
+
+
+def test_verse_line_keeps_standalone_initial_words_apart():
+    from scrapers import _clean_verse_line
+    assert _clean_verse_line("O may the muse inspire").startswith("O may")
+    assert _clean_verse_line("A youth came posting").startswith("A youth")
+    assert _clean_verse_line("W hoever thou art").startswith("Whoever")
+
+
+def test_verse_display_finishes_partner_line_mid_sentence():
+    from unittest.mock import patch
+
+    from scriblerus_search import expand_verse_rhyme_unit
+
+    after = [
+        "The lights and shades, whose well-accorded strife",
+        "Gives all the strength and colour of our life.",
+        "Next sentence begins here.",
+    ]
+    with (
+        patch("scriblerus_search.rhyme_unit_for_work", return_value=(2, "couplet")),
+        patch(
+            "scriblerus_search._fetch_line_run",
+            return_value=([], after, "Make and maintain the balance of the mind:"),
+        ),
+    ):
+        shown, _ = expand_verse_rhyme_unit(
+            object(), "poem_nodes", 1, "w", "c", "Make and maintain the balance of the mind:"
+        )
+
+    assert shown.splitlines()[-1] == "Gives all the strength and colour of our life."
+    assert "Next sentence" not in shown

@@ -12,6 +12,8 @@ import re
 import threading
 import time
 import uuid
+import logging
+import sys
 from types import SimpleNamespace
 from typing import Any, Literal, Optional, TypedDict
 
@@ -23,6 +25,16 @@ load_dotenv()
 import scriblerus_search
 import scriblerus_sound
 import literary_works
+
+# Set up logging for structure-term debugging
+_logger = logging.getLogger(__name__)
+_logger.setLevel(logging.DEBUG)
+if not _logger.handlers:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setLevel(logging.DEBUG)
+    formatter = logging.Formatter('%(message)s')
+    handler.setFormatter(formatter)
+    _logger.addHandler(handler)
 
 # ~1.9 GB Q4 — fits beside MiniLM + Next on an 8 GB Apple Silicon Mac.
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
@@ -340,6 +352,7 @@ def _chat(
     temperature: float = 0.3,
     num_predict: int | None = None,
     num_ctx: int | None = None,
+    repeat_penalty: float | None = None,
 ) -> str:
     """Local Ollama round-trip. Never raises — empty string on miss/timeout.
 
@@ -365,6 +378,8 @@ def _chat(
     }
     if num_predict is not None:
         options["num_predict"] = int(num_predict)
+    if repeat_penalty is not None:
+        options["repeat_penalty"] = float(repeat_penalty)
     payload: dict[str, Any] = {
         "model": OLLAMA_MODEL,
         "stream": False,
@@ -1267,6 +1282,13 @@ _CONTRARY_CONCEPT_FIELDS = (
     "not the target, not the characteristic's other pole)."
 )
 _CONTRARY_USE_N = 5
+# A target that names an order, ranking or system has no antonym among its
+# own members: a rung or rank inside it is the same kind, not its contrary.
+_CONTRARY_STRUCTURE_RULE = (
+    "If the target names an order, hierarchy, scale, chain or system, a "
+    "member, rank or position inside it is wrong. The contrary is what "
+    "negates the order itself: its absence, break, levelling or confusion. "
+)
 _CONTRARY_POLE_FORK_PROMPT = (
     "You invent Contrary Motif poles for an 18th-century English archive. "
     "Decide from the target term. "
@@ -1289,6 +1311,7 @@ _CONTRARY_POLE_FORK_PROMPT = (
     "primary characteristics of the target. "
     "A word whose ordinary opposite is some other word is not a contrast "
     "unless that other word is a primary trait of the target. "
+    + _CONTRARY_STRUCTURE_RULE
     + _CONTRARY_CONCEPT_FIELDS
 )
 _CONTRARY_POLE_RETRY_PROMPT = (
@@ -1298,6 +1321,20 @@ _CONTRARY_POLE_RETRY_PROMPT = (
     "is not the opposite of the target. If a compelling synonym or "
     "direct antonym exists, use that. Otherwise name antonyms of several "
     "primary characteristics — the inversion is their combination. "
+    + _CONTRARY_STRUCTURE_RULE
+    + _CONTRARY_CONCEPT_FIELDS
+)
+_CONTRARY_POLE_PERIOD_PROMPT = (
+    "You invent Contrary Motif poles for an 18th-century English archive "
+    "of Scriblerian satire (Pope, Swift, Arbuthnot, Gay). Name the words "
+    "such a satirist would actually set against the target: the foil in "
+    "period diction, as it appears in their verse and prose, not a modern "
+    "or textbook antonym. Prefer the specific vice, virtue, condition, "
+    "institution or figure of speech the period used for the reverse, over "
+    "a broad safe word. "
+    "A pole is wrong if it is the same kind as the target, a near-synonym, "
+    "a part, or a habitat, or if it does not reverse the target. "
+    + _CONTRARY_STRUCTURE_RULE
     + _CONTRARY_CONCEPT_FIELDS
 )
 _CONTRARY_RELATIONS = ("antonym", "contrary")
@@ -1352,6 +1389,11 @@ _CONTRARY_VERIFY_PROMPT = (
     "set same_kind true if it is the same kind as the target, a near-synonym, "
     "a related species or same-class living thing, "
     "or a word for the target's own condition. "
+    "A member, rank or position inside an order, scale or system the "
+    "target names is the same kind: same_kind true. "
+    "When the target is itself an order, hierarchy, scale, chain or system, "
+    "any other such structure word (order, hierarchy, rank, tier, degree, "
+    "system, arrangement) is the same kind: same_kind true. "
     "same_kind is false for an opposing being or quality "
     "(war against peace). "
     "A word that undoes the target's action or result is an opposite even "
@@ -1881,6 +1923,7 @@ def _llm_contrary_concepts(
     state: "ResearchState | None" = None,
     *,
     retry: bool = False,
+    period: bool = False,
 ) -> list[dict[str, Any]]:
     """Ollama opposing concepts (structured) — invent without a Motif hardcode map.
 
@@ -1902,6 +1945,8 @@ def _llm_contrary_concepts(
             step="ollama-poles-retry" if retry else "ollama-poles",
         )
     system = _CONTRARY_POLE_RETRY_PROMPT if retry else _CONTRARY_POLE_FORK_PROMPT
+    if period:
+        system = _CONTRARY_POLE_PERIOD_PROMPT
     raw = _chat(
         system,
         _contrary_invent_user(q, state),
@@ -1911,22 +1956,23 @@ def _llm_contrary_concepts(
         temperature=0.2 if retry else 0.1,
         num_predict=_OLLAMA_CONCEPT_NUM_PREDICT,
         num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+        repeat_penalty=1.3,
     )
     concepts = _parse_contrary_concepts(raw, q)
     _remember_contrary_tried([c["concept"] for c in concepts])
     if concepts and state is not None:
-        print(BRIGHT_GREEN, "CONCEPTS! ", concepts, RESET)
-        print(BRIGHT_MAGENTA, "STATE! ", state, RESET)
+        # print(BRIGHT_GREEN, "CONCEPTS! ", c for c in concepts, RESET)
+        print(BRIGHT_MAGENTA, "STATE! ", state.get("_contrary_uses", ""), RESET)
         names = ", ".join(c["concept"] for c in concepts[:4])
         _emit_ollama_wait(
             state,
-            f"trying contraries: {names}…",
+            f"assessing contraries: {names}…",
             step="contrary-trying",
         )
     if raw and not concepts and _last_ollama_status == "ok":
         _last_ollama_status = "malformed"
         _last_ollama_detail = " ".join(raw.split())[:240]
-    print(BRIGHT_BLUE, "this is all that matters! ** Q / CONCEPTS: ", q, [c["concept"] for c in concepts], RESET)
+    print(BRIGHT_BLUE, "question & angles: ", q, [c["concept"] for c in concepts], RESET)
     _remember_contrary_concepts(q, concepts)
     return concepts
 
@@ -1936,10 +1982,12 @@ def _llm_contrary_pole_forks(
     state: "ResearchState | None" = None,
     *,
     retry: bool = False,
+    period: bool = False,
 ) -> list[str]:
     """Concept names only — the pole list the retrieve loop iterates."""
     return [
-        c["concept"] for c in _llm_contrary_concepts(ask, state=state, retry=retry)
+        c["concept"]
+        for c in _llm_contrary_concepts(ask, state=state, retry=retry, period=period)
     ]
 
 
@@ -2069,9 +2117,9 @@ def _filter_contrary_poles(
             continue
         low = t.lower()
         
-        print(GREEN, "UCK low: ", low, RESET)
-        print(RED, "UCK ask_l: ", ask_l, RESET)
-        print(YELLOW, "UCK block: ", block, RESET)
+        # print(GREEN, "low (contrary hit): ", low, RESET)
+        # print(RED, "ask_l: ", ask_l, RESET)
+        # print(YELLOW, "cousins (block): ", block, RESET)
         if low == ask_l or low in seen:
             continue
         if low in block:
@@ -2111,7 +2159,18 @@ def _scrub_concept_cues(ask: str, poles: list[str]) -> None:
         rec = bucket.get(p.lower())
         if rec:
             rec["cues"] = [c for c in rec.get("cues") or [] if _stem_bucket(c) not in block]
-            print(BRIGHT_BLUE, "AYAYAY ", rec, RESET)
+
+
+def _verdict_is_blank(v: dict[str, Any]) -> bool:
+    """True when the verifier said nothing: every flag False and no evidence."""
+    flags = ("same_kind", "primary", "opposes_quality", "reverses_target", "opposes")
+    if any(v.get(f) is True for f in flags):
+        return False
+    return not (
+        _short_field(v.get("opposite_of"), 40)
+        or _short_field(v.get("period_term"), 40)
+        or v.get("cues")
+    )
 
 
 def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
@@ -2129,58 +2188,77 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
     recs = [bucket[p.lower()] for p in poles if p.lower() in bucket]
     if not recs or _ollama_preflight() != "ok":
         return poles
-    user = json.dumps(
-        {
-            "target": key,
-            "candidates": [
-                {
-                    "concept": r["concept"],
-                    "sense": r.get("sense") or "",
-                    "pos": r.get("pos") or "",
-                    "relation": r.get("relation") or "",
-                    "rationale": r.get("rationale") or "",
-                    "cues": list(r.get("cues") or []),
-                }
-                for r in recs
-            ],
-        }
-    )
-    raw = _chat(
-        _CONTRARY_VERIFY_PROMPT,
-        user,
-        json_mode=True,
-        json_schema=_CONTRARY_VERIFY_SCHEMA,
-        timeout=_OLLAMA_CONCEPT_TIMEOUT,
-        temperature=0.0,
-        num_predict=_OLLAMA_CONCEPT_NUM_PREDICT,
-        num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
-    )
-    data = _parse_json(raw)
-    print(BRIGHT_CYAN, "DATA! ", data, RESET)
-    verdicts = data.get("verdicts") if isinstance(data, dict) else None
-    if not isinstance(verdicts, list):
+    def _ask_verifier(batch: list[dict[str, Any]]) -> list[Any] | None:
+        user = json.dumps(
+            {
+                "target": key,
+                "candidates": [
+                    {
+                        "concept": r["concept"],
+                        "sense": r.get("sense") or "",
+                        "pos": r.get("pos") or "",
+                        "relation": r.get("relation") or "",
+                        "rationale": r.get("rationale") or "",
+                        "cues": list(r.get("cues") or []),
+                    }
+                    for r in batch
+                ],
+            }
+        )
+        raw = _chat(
+            _CONTRARY_VERIFY_PROMPT,
+            user,
+            json_mode=True,
+            json_schema=_CONTRARY_VERIFY_SCHEMA,
+            timeout=_OLLAMA_CONCEPT_TIMEOUT,
+            temperature=0.0,
+            num_predict=_OLLAMA_CONCEPT_NUM_PREDICT,
+            num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+        )
+        data = _parse_json(raw)
+        print(BRIGHT_YELLOW, "CONTRARY VERIFY DATA: ", data, RESET)
+        out = data.get("verdicts") if isinstance(data, dict) else None
+        return out if isinstance(out, list) else None
+
+    verdicts = _ask_verifier(recs)
+    if verdicts is None:
         return poles
     by_concept: dict[str, dict[str, Any]] = {}
     ask_stems = {_stem_bucket(t) for t in _evidence_tokens(key)}
     for v in verdicts:
-        # print("VERDICTS: ")
-        # print(BRIGHT_CYAN + "concept: ", v.get("concept"), RESET)
-        # print(BRIGHT_YELLOW + "same kind: ", v.get("same_kind"), RESET) 
-        # print(BRIGHT_MAGENTA + "opposes quality: ", v.get("opposes_quality"), RESET)
-        
         if isinstance(v, dict) and isinstance(v.get("same_kind"), bool):
-            by_concept[_short_field(v.get("concept"), 40).lower()] = v
+            concept_lower = _short_field(v.get("concept"), 40).lower()
+            by_concept[concept_lower] = v
+            # Debug logging for structure-term candidates
+            if concept_lower in {"order", "hierarchy", "system", "rank", "tier"}:
+                _logger.debug(
+                    f"{BRIGHT_YELLOW}[VERIFY VERDICT] ask={ask} concept={concept_lower} "
+                    f"same_kind={v.get('same_kind')} primary={v.get('primary')} "
+                    f"opposes_quality={v.get('opposes_quality')}{RESET}"
+                )
+    # A verifier that returns nothing for the whole batch gave no signal; a blank
+    # verdict beside substantive ones is a real rejection.
+    batch_blank = bool(by_concept) and all(
+        _verdict_is_blank(x) for x in by_concept.values()
+    )
     kept: list[str] = []
     for p in poles:
         rec = bucket.get(p.lower())
         v = by_concept.get(p.lower())
+        p_lower = p.lower()
+        is_structure_term = p_lower in {"order", "hierarchy", "system", "rank", "tier"}
         if rec is None:
             continue
         # Invented record without a usable verdict → drop (fail closed).
         if v is None:
+            if is_structure_term:
+                _logger.debug(f"{BRIGHT_RED}[GATE DROP NO_VERDICT] p={p}{RESET}")
             continue
         if v["same_kind"]:
+            if is_structure_term:
+                _logger.debug(f"{BRIGHT_RED}[GATE DROP SAME_KIND] p={p}{RESET}")
             continue
+        abstained = batch_blank
         synonym = str(rec.get("ask_synonym") or "")
         allow = ask_stems | {_stem_bucket(t) for t in _evidence_tokens(synonym)}
         opposite = _short_field(v.get("opposite_of"), 40)
@@ -2208,22 +2286,40 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                 rec["via"] = "characteristic"
                 rec["one_word_ok"] = False
         if pasted_target and not sense_pair:
+            if is_structure_term:
+                _logger.debug(f"{BRIGHT_RED}[GATE DROP PASTED_TARGET] p={p}{RESET}")
             continue
         quality = str(rec.get("sense") or "").strip().lower()
         if rec.get("via") != "direct" and quality == "the term":
+            if is_structure_term:
+                _logger.debug(f"{BRIGHT_RED}[GATE DROP THE_TERM] p={p}{RESET}")
             continue
-        if rec.get("via") != "direct":
+        if rec.get("via") != "direct" and abstained:
+            # Blank verdict is an abstention, not a rejection.
+            rec["verifier_abstained"] = True
+        elif rec.get("via") != "direct":
             # Legacy verdicts only have ``opposes``. New verdicts must say the
             # quality is primary AND the concept reverses that quality.
             if "primary" in v or "opposes_quality" in v:
                 if v.get("primary") is not True or v.get("opposes_quality") is not True:
+                    if is_structure_term:
+                        _logger.debug(
+                            f"{BRIGHT_RED}[GATE DROP PRIMARY_OPPOSES] p={p} primary={v.get('primary')} "
+                            f"opposes_quality={v.get('opposes_quality')} via={rec.get('via')}{RESET}"
+                        )
                     continue
             elif v.get("opposes") is not True:
+                if is_structure_term:
+                    _logger.debug(f"{BRIGHT_RED}[GATE DROP LEGACY_OPPOSES] p={p}{RESET}")
                 continue
             # Concept whose stated opposite is some other word, and that word
             # is not the target: only keep when the quality itself was primary.
             if opposite and opp_stems and not (opp_stems & allow):
                 if v.get("primary") is not True:
+                    if is_structure_term:
+                        _logger.debug(
+                            f"{BRIGHT_RED}[GATE DROP OPPOSITE_NOT_PRIMARY] p={p} opposite={opposite} primary={v.get('primary')}{RESET}"
+                        )
                     continue
         given = list(rec.get("cues") or [])
         returned = v.get("cues")
@@ -2501,9 +2597,9 @@ def _reject_cousin_only_poles(
     if not usable:
         return False
     survivors = _filter_contrary_poles(ask, usable)
-    print(BRIGHT_YELLOW, "SURVIVORS! ", survivors or "NO SURVIVORS! ", RESET)
+    print(BRIGHT_CYAN, "SURVIVORS! ", survivors or "NO SURVIVORS! ", RESET)
     survivors = _prune_unverified_ask_cousin_poles(ask, survivors)
-    print(BRIGHT_BLUE, "SURVIVORS! ", survivors or "NO SURVIVORS! ", RESET)
+    # print(BRIGHT_BLUE, "SURVIVORS! ", survivors or "NO SURVIVORS! ", RESET)
     if survivors:
         _remember_contrary_tried(usable)
         return False
@@ -2514,6 +2610,49 @@ def _reject_cousin_only_poles(
 
 
 def _discover_contrary_poles(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """Generic poles plus period-diction poles. The period pass only adds."""
+    base = _discover_generic_contrary_poles(ask, state)
+    if not base:
+        return base
+    return list(base) + _discover_period_contrary_poles(ask, state, base)
+
+
+def _discover_period_contrary_poles(
+    ask: str, state: "ResearchState | None", have: list[str]
+) -> list[str]:
+    """Extra poles in an 18th-century satirist's diction; never replaces `have`.
+
+    Runs once per Ask. A failed or empty answer yields nothing, and the
+    invent status set by the generic pass is left as it was.
+    """
+    global _last_ollama_status, _last_ollama_detail
+    if state is not None:
+        if state.get("_contrary_period_done"):
+            return []
+        state["_contrary_period_done"] = True
+    saved = (_last_ollama_status, _last_ollama_detail)
+    try:
+        named = _llm_contrary_pole_forks(ask, state=state, period=True)
+        kept = _vet_invented_poles(ask, named) if named else []
+    except Exception:
+        kept = []
+    finally:
+        _last_ollama_status, _last_ollama_detail = saved
+    seen = {str(p).strip().lower() for p in have}
+    extra: list[str] = []
+    for pole in kept:
+        key = str(pole).strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            extra.append(pole)
+    if extra:
+        _note_unsearched_neighbors(state, list(named), list(have) + extra)
+    return extra
+
+
+def _discover_generic_contrary_poles(
     ask: str, state: "ResearchState | None" = None
 ) -> list[str]:
     """Find antithesis poles without a Motif hardcode (LLM − MiniLM cousins).
@@ -2631,7 +2770,6 @@ def _contrary_evidenced_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]
     """Lines that show the opposition. A low Ask cosine alone is not one."""
     held: list[dict[str, Any]] = []
     for hit in hits:
-        # print("OOF BEFORE CONTRARY SENTENCE HOLD: ", hit.keys())
         if _contrary_sentence_hold(hit) or (hit.get("contrary_relation", "") == "curated"):
             held.append(hit)
             continue
@@ -2850,7 +2988,7 @@ def _contrary_pole_queries(
             state["_contrary_neighbor_poles"] = list(neighbors or [])
         return done(list(poles), list(cousins))
     raw_curated = _motif_antonym_queries(ask)
-    print(BRIGHT_RED, "** OOF IN CONTRARY POLES QUERIES ask >> ", ask, "raw_curated >> ", raw_curated, RESET)
+    print(BRIGHT_RED, "contrary poles query -- ask >> ", ask, "raw_curated >> ", raw_curated, RESET)
     curated = _filter_contrary_poles(ask, raw_curated)
     kept_l = {c.lower() for c in curated}
     cousins = [p for p in raw_curated if p.lower() not in kept_l]
@@ -3127,6 +3265,48 @@ def _content_words(text: str) -> list[str]:
     ]
 
 
+def _load_word_vecs(ml, words: list[str]):
+    """Word-bank vectors from disk when the model, calibration and words match.
+
+    Embedding ~30,000 words takes about 50 seconds on CPU, and used to be paid
+    again by the first search after every restart. The key covers the model
+    name, the calibration file and the word list, so any change re-embeds.
+    """
+    import hashlib
+
+    import torch
+
+    try:
+        h = hashlib.sha256()
+        h.update(str(ml.MODEL_NAME).encode())
+        try:
+            h.update(ml.CALIBRATION_FILE.read_bytes())
+        except OSError:
+            pass
+        h.update("\n".join(words).encode())
+        path = ml._LOCAL_HUB.parent / f"word_bank_{h.hexdigest()[:16]}.pt"
+    except Exception:
+        return ml.embed(words).detach().cpu()
+    try:
+        if path.exists():
+            vecs = torch.load(path, map_location="cpu")
+            if getattr(vecs, "shape", (0,))[0] == len(words):
+                return vecs
+    except Exception:
+        pass
+    vecs = ml.embed(words).detach().cpu()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for old in path.parent.glob("word_bank_*.pt"):
+            old.unlink(missing_ok=True)
+        tmp = path.with_suffix(".tmp")
+        torch.save(vecs, tmp)
+        tmp.replace(path)
+    except Exception:
+        pass
+    return vecs
+
+
 def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
     """The model's whole word vocabulary, plus ECCO words it never learned.
 
@@ -3180,7 +3360,7 @@ def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
                     words.append(w)
         except Exception:
             pass
-        vecs = ml.embed(words).detach().cpu()
+        vecs = _load_word_vecs(ml, words)
         _WORD_BANK, _WORD_VECS = words, vecs
         return _WORD_BANK, _WORD_VECS
     except Exception:
@@ -4054,7 +4234,7 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
     # print(BRIGHT_YELLOW, "IN CONTRARY SENTENCE HOLD HERE >>> hit: ", hit, RESET)
     """The opposing sentence kept this line. It need not spell the pole."""
     if not hit.get("concept_hold"):
-        print(BRIGHT_RED, "FAILED CONCEPT HOLD! ", RESET)
+        print(BRIGHT_RED, "FAILED CONCEPT HOLD! ", hit.get("match_text"), RESET)
         return False
     if hit.get("contrary_via") != "antithesis_probe":
         print(BRIGHT_RED, "FAILED ANTITHESIS HOLD! ", RESET)
@@ -4180,7 +4360,7 @@ def _keep_contrary_sentence_hits(
                     tagged["concept_hold"] = True
                     tagged["concept_sentence"] = sentence
             for tagged in batch:
-                print("@@ 1 tagged probe query: ", tagged.get("probe_query", "_"), "probe similarity: ", tagged.get("probe_similarity"), "text: ", tagged.get("text"), "similarity: ", tagged.get("similarity"), "sentence similarity: ", tagged.get("sentence_similarity"))
+                # print("@@ 1 tagged probe query: ", tagged.get("probe_query", "_"), "probe similarity: ", tagged.get("probe_similarity"), "text: ", tagged.get("text"), "similarity: ", tagged.get("similarity"), "sentence similarity: ", tagged.get("sentence_similarity"))
                 _tag_contrary_concept(
                     tagged,
                     pole,
@@ -4238,7 +4418,7 @@ def _keep_contrary_sentence_hits(
             tagged["concept_sentence"] = sentence
             tagged["legible"] = True
             tagged["valid"] = True
-            print("@@ 2 tagged ", tagged)
+            # print("@@ 2 tagged ", tagged)
             _tag_contrary_concept(
                 tagged,
                 pole,
@@ -4398,7 +4578,10 @@ def _rank_probes_by_sentence(
 def _sentence_meta_for(ask: str, word: str) -> dict[str, Any]:
     key = _interest_label(ask).strip().lower()
     bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
-    print("returning from bucket >>> : ", dict(bucket.get((word or "").strip().lower()) or {}))
+    dataObj = dict(bucket.get((word or "").strip().lower()) or {})
+    if dataObj != {} and dataObj.get("sentence_rank") > 0.0:
+        print(BRIGHT_MAGENTA,  "word from bucket : ", RESET)
+        print(BRIGHT_CYAN, dict(bucket.get((word or "").strip().lower()) or {}), RESET)
     return dict(bucket.get((word or "").strip().lower()) or {})
 
 
@@ -4510,7 +4693,7 @@ def _judged_neighbor_words(
     if not key:
         return []
     cached = _probe_sentence_cache.get(key)
-    print("HEY LOOK GOT CACHED! ** HERE >> ", cached)
+    print(YELLOW, "CACHED: ", cached, RESET)
     if cached is not None:
         return list(cached.get("order") or [])
     scored = _hf_nearby_scored(
@@ -4925,10 +5108,9 @@ def _hit_contrary_claim_worthy(
     when present. MiniLM cousins (butterfly→moth) are never antonyms.
     """
     # print(RED, "HIT!! category: ", hit.get("category", ""), RESET)
-    print(YELLOW, "similarity: ", hit.get("match_text", ""), RESET)
-    print(GREEN, "hit similarity: ", hit.get("similarity", ""), RESET)
+    print(YELLOW, "hit match text: ", hit.get("match_text", "") or hit.get("text", ""), RESET)
+    print(GREEN, "hit similarity score: ", hit.get("similarity", ""), RESET)
  
-
     if ceiling is None:
         ceiling = contrary_ceiling()
     # Soft fill is the nearest-Ask backfill; it never claims a contrary.
@@ -4941,21 +5123,11 @@ def _hit_contrary_claim_worthy(
         hit["concept_similarity"] = hit.get("similarity", 0.0)
     # if hit.get("soft_fill"):
     #     return False
-    print(YELLOW, "SANITY SOFT FILL? ", hit.get("soft_fill"))
+    # print(YELLOW, "SANITY SOFT FILL? ", hit.get("soft_fill"))
     from text_clean import is_editor_prose_in_verse
 
     body = str(hit.get("match_text") or hit.get("full_text") or hit.get("text") or "")
 
-    # print("OOF WHAT IS BODY HERE? ** BODY >> ", body)
-    print(YELLOW, hit.get("contrary_relation"), RESET) 
-    print(GREEN, hit.get("contrary_concept"), RESET)
-    
-    # A footnote ("Ver . 473. … ] This relates") is not a contrary passage.
-    # if is_editor_prose_in_verse(body):
-    #     return False
-    # The opposing sentence kept the line. It does not have to spell the pole.
-    ## THE EDIT TO CONTRARY_SENTENCE_HOLD expands results considerably... pay attention to further tests with this one...
-    # if _contrary_sentence_hold(hit) or (hit.get("contrary_concept") and hit.get("contrary_relation") == "antonym"):
     if _contrary_sentence_hold(hit):
         # if _contrary_sentence_hold(hit) and not (hit.get("contrary_concept") and hit.get("contrary_relation") == "antonym"):
         print(BRIGHT_BLUE, "HOLDING A CONTRARY SENTENCE! : ", hit, RESET)
@@ -4976,10 +5148,17 @@ def _hit_contrary_claim_worthy(
             # stanza are that failure: Ask above −0.14 and no pole word.
             verdict = _evaluate_contrary_hit(hit)
             evidence = list(verdict.get("evidence") or [])
+            # The opposite of a phrase Ask ("scale of beings") is often one
+            # word (levelling). That word written in the line is the hold; the
+            # two-word rule guards side traits of a one-word Ask.
+            phrase_ask = (
+                len(_evidence_tokens(str(hit.get("contrary_target") or ""))) >= 2
+            )
             two_ok = not (
                 _keep_needs_two_evidence(hit)
                 and len(evidence) < 2
                 and not _hit_names_pole_compound(hit)
+                and not (phrase_ask and verdict["tier"] == "strong" and evidence)
             )
             print(YELLOW, verdict, RESET) 
             print(GREEN, hit.get("text", ""), RESET)
@@ -4997,7 +5176,7 @@ def _hit_contrary_claim_worthy(
                 print(BRIGHT_GREEN, "KEEPING WITH 2 PIECES OF EVIDENCE: ", RESET)
                 reading_keep = True
         if reading_keep:
-            print(BRIGHT_GREEN, "READING KEEP IS TRUE: ", RESET)
+            print(BRIGHT_GREEN, "****** >>>>>> READING KEEP IS TRUE: ", RESET)
             return True
         # A failed reading does not drop a line that already cleared the cosine bar.
         return ask_sim <= float(ceiling)
@@ -5506,7 +5685,7 @@ def _park_as_unfollowed(
     n = 0
     for h in hits:
         print(BRIGHT_GREEN, "WHY UNFOLLOWED? ", RESET)
-        print(h)
+        print(h.get("text"))
         key = _hit_key(h)
         fp = _text_fingerprint(h)
         if key in seen or (fp and fp in seen_fp):
@@ -6329,9 +6508,9 @@ def _tag_contrary_concept(
     hit.setdefault("contrary_cue_map", {})[concept.lower()] = list(record.get("cues") or [])
     hit.setdefault("contrary_target", ask)
     # print(GREEN, "HIT >>> ", hit.get("text", ""), RESET) 
-    print(YELLOW, "concept: ", concept, RESET)
-    print(BRIGHT_MAGENTA, "display unit: ", hit.get("display_unit", ""))
-    print(GREEN, "source: ", hit.get("source", ""), "category: ", hit.get("category", ""), RESET) 
+    # print(YELLOW, "concept: ", concept, RESET)
+    # print(BRIGHT_MAGENTA, "display unit: ", hit.get("display_unit", ""))
+    # print(GREEN, "source: ", hit.get("source", ""), "category: ", hit.get("category", ""), RESET) 
  
     cousins = _ask_cousin_stem_cache.get(_interest_label(ask).strip().lower())
     if cousins:
@@ -7655,7 +7834,6 @@ def _best_held_sentence(ask: str) -> tuple[str, float] | None:
     """
     key = _interest_label(ask).strip().lower()
     bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
-    print("VERY IMPORTANT BUCKET IN BEST HELD SENTENCE!!! (key is... ", key, ") ", bucket.get("word_sim"), bucket.get("similarity"))
     best: tuple[str, float] | None = None
     for _word, meta in bucket.items():
         if not isinstance(meta, dict) or not meta.get("sentence_hold"):
@@ -7952,7 +8130,6 @@ def _rank_hits_by_sense(
             ),
             reverse=True,
         )
-    print("BOOOOO 2")
     return sorted(
         hits,
         key=lambda h: (
@@ -8785,7 +8962,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             bar = [h for h in this_pass if _clears_contrary_cosine_bar(h)]
             if bar:
                 _approve_hits(state, bar)
-            print("** BLAM!! not clearing cosine: ", [h for h in this_pass if not _clears_contrary_cosine_bar(h)])
+            print("@@ not clearing cosine: ", [[h.get("match_text", ""), h.get("similarity", "")] for h in this_pass if not _clears_contrary_cosine_bar(h)])
             parked = _park_as_unfollowed(
                 state,
                 [h for h in this_pass if not _clears_contrary_cosine_bar(h)],
@@ -11066,7 +11243,6 @@ def _lg_node(fn):
             hits=len(result.get("hits") or []),
             held=len([h for h in (result.get("approved_hits") or []) if h.get("approved")]),
         )
-        # print("OOF RESULT ", result)
         return result
     wrapped.__name__ = getattr(fn, "__name__", "node")
     return wrapped

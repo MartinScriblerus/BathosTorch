@@ -378,7 +378,7 @@ def test_verify_drops_same_kind_and_prunes_wrong_pole_cues(monkeypatch):
     )
     calls = _stub_chat(monkeypatch, concepts, verdict)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
-    state: dict = {}
+    state: dict = {"_contrary_period_done": True}
     assert rg._contrary_pole_queries("butterfly", state=state) == ["weight"]
     assert calls["n"] == 2
     rec = state["_contrary_concepts"][0]
@@ -738,6 +738,51 @@ def test_verify_drops_stock_motif_that_does_not_oppose(monkeypatch):
     state: dict = {}
     assert rg._contrary_pole_queries("butterfly", state=state) == ["permanence"]
     assert "chaos" not in {c["concept"].lower() for c in state["_contrary_concepts"]}
+
+
+def test_blank_verdict_abstains_and_trusts_substantive_rationale(monkeypatch):
+    """An all-False, empty verdict is no signal, so it is not a rejection."""
+    concepts = _qwen(
+        {
+            "concepts": [
+                {
+                    "sense": "leveling",
+                    "concept": "levelling",
+                    "relation": "contrary",
+                    "rationale": "a uniform measure contradicts graded order among beings",
+                    "cues": ["equal", "level"],
+                },
+                {
+                    "sense": "noun",
+                    "concept": "tier",
+                    "relation": "antonym",
+                    "rationale": "noun sense",
+                    "cues": ["rung", "step"],
+                },
+            ]
+        }
+    )
+    blank = {
+        "same_kind": False,
+        "primary": False,
+        "opposes_quality": False,
+        "reverses_target": False,
+        "later_sense": False,
+        "period_term": "",
+        "cues": [],
+    }
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {"concept": "levelling", **blank},
+                {"concept": "tier", **blank},
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, concepts, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    state: dict = {}
+    assert rg._contrary_pole_queries("scale of beings", state=state) == ["levelling", "tier"]
 
 
 def test_pasted_target_is_not_a_contrast(monkeypatch):
@@ -2632,3 +2677,31 @@ def test_poles_absent_from_archive_are_dropped(monkeypatch):
     assert rg._drop_poles_absent_from_archive(["overgrow", "wild"]) == ["wild"]
     monkeypatch.setattr(rg, "_pole_in_archive", lambda p: False)
     assert rg._drop_poles_absent_from_archive(["overgrow"]) == []
+
+
+def test_period_poles_only_add(monkeypatch):
+    import research_graph as rg
+
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["modesty"])
+
+    def fake(ask, state=None, retry=False, period=False):
+        return ["humility", "Modesty", "dulness"] if period else ["modesty"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
+    state = {}
+    out = rg._discover_contrary_poles("self-love", state)
+    assert out == ["modesty", "humility", "dulness"]
+    assert rg._discover_contrary_poles("self-love", state) == ["modesty"]
+
+
+def test_period_failure_keeps_generic(monkeypatch):
+    import research_graph as rg
+
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["modesty"])
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", boom)
+    assert rg._discover_contrary_poles("self-love", {}) == ["modesty"]

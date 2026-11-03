@@ -54,6 +54,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 import nodes as nodes
+import dunciad_notes
 from text_clean import (
     is_volume_one_poem_line_leak,
     should_join_split_word,
@@ -1094,8 +1095,8 @@ async def scraper_dunciad(divs, sent_tokenize):
             "dunciad_essays_scriblerus_of_poem": scriblerus_data["dunciad_essays_scriblerus_of_poem"],
             "dunciad_essays_testimonies_of_authors": scriblerus_data["dunciad_essays_testimonies_of_authors"],
             "dunciad_appendices": sentences_dunciad_appendices,
-            "dunciad_ftns": scriblerus_data["dunciad_ftns"],
-            "dunciad_ftns_remarks": scriblerus_data["dunciad_ftns_remarks"],
+            "dunciad_ftns": dunciad_notes.assemble_note_nodes(scriblerus_data["dunciad_ftns"]),
+            "dunciad_ftns_remarks": dunciad_notes.assemble_note_nodes(scriblerus_data["dunciad_ftns_remarks"]),
             "dunciad_index": index_hash,
         }
     }
@@ -1234,8 +1235,8 @@ async def scraper_dunciad_book4(divs, sent_tokenize):
         'fourbk_dunciad': {
             'dunciad_summaries': summaries,
             'dunciad_poem': poem_lines,
-            'dunciad_ftns': ftns,
-            'dunciad_ftns_remarks': remarks,
+            'dunciad_ftns': dunciad_notes.assemble_note_nodes(ftns),
+            'dunciad_ftns_remarks': dunciad_notes.assemble_note_nodes(remarks),
             'dunciad_appendices': appendices,
         }
     }
@@ -1654,6 +1655,14 @@ async def scraper_moral_essays(divs, sent_tokenize):
         ("in_volume_end", r'END OF THE PROJECT GUTENBERG EBOOK', False, None, None, "end"),
     ]
 
+    short_lines: dict[str, list[str]] = {}
+
+    def _flush_short():
+        import wrapped_prose
+        for k, ls in short_lines.items():
+            for sentence in wrapped_prose.join_wrapped_lines(ls):
+                scriblerus_data[k].append(nodes.ShortGeneralNode(title=k, text=sentence))
+
     sents = await _sents_from_divs(divs, sent_tokenize)
 
     for sent in sents:
@@ -1676,12 +1685,13 @@ async def scraper_moral_essays(divs, sent_tokenize):
             state, pattern, ignorecase, key, book_number, node_type = entry
 
             if node_type == "end":
+                _flush_short()
                 print(f"Elapsed time in Moral Essays: {time.time() - start:.4f}s")
                 return scriblerus_data
             elif node_type == "skip":
                 continue
             elif node_type == "short":
-                scriblerus_data[key].append(nodes.ShortGeneralNode(title=key, text=line))
+                short_lines.setdefault(key, []).append(line)
             elif node_type == "poem":
                 if matched == state:
                     current_line_num = 0  # reset on the line that triggered this state
@@ -1690,6 +1700,7 @@ async def scraper_moral_essays(divs, sent_tokenize):
                     book_number=book_number, line_number=current_line_num, line=line
                 ))
 
+    _flush_short()
     print(f"Elapsed time in Moral Essays: {time.time() - start:.4f}s")
     return scriblerus_data
 
@@ -2806,6 +2817,18 @@ def _squash_drop_initials(root) -> None:
         span.replace_with(letter)
 
 
+def _joined_initial_is_word(letter: str, rest: str) -> bool:
+    """True when letter + first word of rest is a form the period corpus knows."""
+    first = re.match(r"[A-Za-z']+", rest)
+    if not first:
+        return True
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return True
+    return ecco_freq((letter + first.group(0)).lower()) >= 5
+
+
 def _clean_verse_line(text: str) -> str:
     text = text.replace("\u00ad", "")  # soft hyphen
     text = re.sub(r"(\w)-\s+(\w)", r"\1\2", text)  # line-break hyphenation
@@ -2818,6 +2841,9 @@ def _clean_verse_line(text: str) -> str:
     #   "I T is" → "It is"
     #   "L O," → "LO,"
     m = re.match(r"^([A-Za-z])\s+(.+)$", text)
+    if m and m.group(1) in "OAIoai" and not _joined_initial_is_word(m.group(1), m.group(2)):
+        # "O may", "O Trivia": the letter is a word of its own.
+        m = None
     if m:
         letter, rest = m.group(1), m.group(2)
         if rest[:1].isalpha():

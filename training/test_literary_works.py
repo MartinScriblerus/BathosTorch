@@ -18,7 +18,6 @@ def test_pope_work_filters_do_not_include_warburton_notes():
 
 def test_warburton_notes_have_independent_work_filters_and_titles():
     note_work_ids = [
-        "warburton_essay_on_man_appendix",
         "warburton_essay_on_man_notes",
         "warburton_universal_prayer_notes",
         "warburton_essay_on_criticism",
@@ -36,3 +35,13 @@ def test_warburton_notes_have_independent_work_filters_and_titles():
     assert title_for_hit(
         "elwin_popeworks", "warburton_essay_on_eoc"
     ) == "Warburton's Notes on An Essay on Criticism"
+
+
+def test_warburton_eom_appendix_shares_the_notes_dropdown_entry():
+    assert "warburton_essay_on_man_appendix" not in LITERARY_WORKS
+    assert "warburton_essay_on_man_appendix" in LITERARY_WORKS[
+        "warburton_essay_on_man_notes"
+    ]["categories"]
+    assert title_for_hit(
+        "essay_on_man_1751", "warburton_essay_on_man_appendix"
+    ) == "Warburton's Notes on Essay on Man"

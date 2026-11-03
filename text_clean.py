@@ -238,6 +238,30 @@ def is_title_or_contents_line(text: str | None) -> bool:
     return False
 
 
+_ZERO_WIDTH = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_SPACE_BEFORE_PUNCT = re.compile(r"(?<=[A-Za-z0-9)\u201d\u2019'])\s+([,;:.!?])(?=\s|$)")
+_SPLIT_DROP_CAP = re.compile(r"^(\s*)([A-Z]) ([A-Z][a-z]{3,})\b")
+
+
+def repair_split_drop_cap(text: str) -> str:
+    """Rejoin an initial capital stored apart (``H Appiness`` → ``Happiness``).
+
+    Joined only when the corpus knows the whole word and does not know
+    the capital as a word of its own (``A Man`` stays).
+    """
+    match = _SPLIT_DROP_CAP.match(text or "")
+    if not match or match.group(2) in {"A", "I", "O"}:
+        return text
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return text
+    word = match.group(2) + match.group(3).lower()
+    if ecco_freq(word.lower()) < _N_SPLIT_HEALED_MIN:
+        return text
+    return match.group(1) + match.group(2) + match.group(3).lower() + text[match.end():]
+
+
 def clean_display_text(text: str) -> str:
     """Normalize scraper junk but keep poetic line breaks."""
     if not text:
@@ -248,6 +272,7 @@ def clean_display_text(text: str) -> str:
     # Soft-wrap markers in ECCO dumps → spaces (not the letter n, not hard breaks).
     cleaned = _ESCAPED_NEWLINE.sub(" ", cleaned)
     cleaned = cleaned.replace("\\t", " ")
+    cleaned = _ZERO_WIDTH.sub("", cleaned)
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
     cleaned = re.sub(r"[\u00ad¬∣]\n?", "", cleaned)
@@ -269,8 +294,9 @@ def clean_display_text(text: str) -> str:
     cleaned = re.sub(r"\s+p\.\s*\d+\.?\s*$", "", cleaned, flags=re.MULTILINE | re.IGNORECASE)
 
     lines = [re.sub(r" +", " ", line).strip(" \\") for line in cleaned.split("\n")]
+    lines = [_SPACE_BEFORE_PUNCT.sub(r"\1", line) for line in lines]
     lines = [line for line in lines if line and not re.fullmatch(r"\[?\d{1,4}\]?", line)]
-    return "\n".join(lines)
+    return repair_split_drop_cap("\n".join(lines))
 
 
 _STRONG_VERSE_STOP = re.compile(r"[.!?…;:][\"'”’)\]]*\s*$")

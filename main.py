@@ -212,30 +212,36 @@ def search_scriblerus(
     
     Returns ranked results with similarity scores and metadata.
     """
-    kwargs: dict = {
-        "db": db,
-        "query": req.query,
-        "sources": req.sources,
-        "categories": req.categories,
-        "works": req.works,
-        "limit": req.limit,
-        "include_vectors": req.include_vectors,
-        "relation": req.relation,
-        "max_syllables": req.max_syllables,
-        "exclude_table": req.exclude_table,
-        "exclude_id": req.exclude_id,
-        "drop_near_query": req.drop_near_query,
-    }
-    if req.name_lock is not None:
-        kwargs["name_lock"] = req.name_lock
-    if req.lexical_strict is not None:
-        kwargs["lexical_strict"] = req.lexical_strict
-    results = scriblerus_search.search_literature(**kwargs)
-    return {
-        "query": req.query,
-        "results": results,
-        "count": len(results)
-    }
+    try:
+        kwargs: dict = {
+            "db": db,
+            "query": req.query,
+            "sources": req.sources,
+            "categories": req.categories,
+            "works": req.works,
+            "limit": req.limit,
+            "include_vectors": req.include_vectors,
+            "relation": req.relation,
+            "max_syllables": req.max_syllables,
+            "exclude_table": req.exclude_table,
+            "exclude_id": req.exclude_id,
+            "drop_near_query": req.drop_near_query,
+        }
+        if req.name_lock is not None:
+            kwargs["name_lock"] = req.name_lock
+        if req.lexical_strict is not None:
+            kwargs["lexical_strict"] = req.lexical_strict
+        results = scriblerus_search.search_literature(**kwargs)
+        return {
+            "query": req.query,
+            "results": results,
+            "count": len(results)
+        }
+    except Exception as e:
+        import traceback
+        print(f"ERROR in search_scriblerus: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/scriblerus/sources")
@@ -1092,4 +1098,10 @@ def ask_corpus(req: AskRequest, request: Request):
                 "X-Accel-Buffering": "no",
             },
         )
-    return research_graph.step_research(req.thread_id, payload)
+    try:
+        return research_graph.step_research(req.thread_id, payload)
+    except Exception as e:
+        import traceback
+        print(f"ERROR in ask_corpus: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))

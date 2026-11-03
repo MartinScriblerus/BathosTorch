@@ -95,12 +95,11 @@ function clipToSentenceEnd(text: string, softMax = 280, hardMax = 480): string {
 }
 
 function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
-    console.log("CONUNDRUM! ", hit);
-    const hitMatchText = hit?.match_text || "";
-    const hitFullText = hit?.full_text || ""
-    if ((hitMatchText.length ?? 0) > (hitFullText.length ?? 0)) {
-        console.log("**** @@@@ SHOULD HAVE USED HITMATCH TEXT!!! ", hit);
-    }
+    // const hitMatchText = hit?.match_text || "";
+    // const hitFullText = hit?.full_text || ""
+    // if ((hitMatchText.length ?? 0) > (hitFullText.length ?? 0)) {
+    //     console.log("**** @@@@ SHOULD HAVE USED HITMATCH TEXT!!! ", hit);
+    // }
     const raw =
         // hit.display_unit?.display_kind === "prose" && "match_text" in hit && typeof hit.full_text === "string" && hit.full_text 
         //     ? hit.match_text
@@ -117,7 +116,7 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
             })
             : null;
 
-    console.log("@@@ RAW: ", raw, "UNIT: ", unit);
+    // console.log("@@@ RAW: ", raw, "UNIT: ", unit);
     // Footnote / note: seed only — never pad with neighbors.
     if (unit?.display_kind === "footnote") {
         return (raw || "").trim();

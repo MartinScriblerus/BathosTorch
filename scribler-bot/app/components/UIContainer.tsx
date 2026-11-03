@@ -82,7 +82,7 @@ export default function UIContainer() {
 
     const applyAskProgress = (ev: AskProgressEvent, gen: number) => {
         if (askGenRef.current !== gen) return;
-        const preview = ev?.preview?.includes("Searching") ? `Considering ${ev.preview.split(" ")[1]}` : (ev.preview || "").trim();
+        const preview = (ev.preview || "").trim();
         if (preview) setSearchPreview(preview);
         setSearchProgress((prev) => {
             if (askGenRef.current !== gen) return prev;

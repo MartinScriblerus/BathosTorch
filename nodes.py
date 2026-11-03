@@ -26,10 +26,11 @@ class PoemNode:
 
 
 class PoemAnnotationNode:
-    def __init__(self, book_number, line_number, text):
+    def __init__(self, book_number, line_number, text, author=None):
         self.book_number = book_number
         self.line_number = line_number
         self.text = text
+        self.author = author
 
     def __eq__(self, other):
         if not isinstance(other, PoemAnnotationNode):

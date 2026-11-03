@@ -2,6 +2,9 @@ import json
 import os
 from pathlib import Path
 
+# Disable tqdm's default progress bar behavior to avoid broken pipe errors in non-interactive contexts
+os.environ["TQDM_DISABLE"] = "1"
+
 from sentence_transformers import SentenceTransformer
 import torch
 

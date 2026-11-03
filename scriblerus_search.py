@@ -1062,6 +1062,14 @@ def expand_verse_rhyme_unit(
         partner_i = seed_i + 1 if seed_i + 1 < len(neighborhood) else seed_i - 1
         lo, hi = sorted((seed_i, partner_i))
         unit_lines = [L for L in neighborhood[lo : hi + 1] if (L or "").strip()]
+        # The partner line can itself be mid-sentence; finish it.
+        if unit_lines and not _strong_verse_stop(unit_lines[-1]):
+            for L in neighborhood[hi + 1 : hi + 1 + period * 3]:
+                if not (L or "").strip():
+                    continue
+                unit_lines.append(L)
+                if _strong_verse_stop(L):
+                    break
 
     text = "\n".join(unit_lines).strip() or seed
     cell_closed = bool(unit_lines) and _strong_verse_stop(unit_lines[-1])
