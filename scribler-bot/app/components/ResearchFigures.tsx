@@ -1,13 +1,44 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { SearchDecision, SearchGlance, SearchHit } from "../constants";
+import type { SearchGlance, SearchHit } from "../constants";
 import DualSpaceChart from "../lab/DualSpaceChart";
-import FeedbackPrefsChart from "../lab/FeedbackPrefsChart";
 import HeldAskCharts from "../lab/HeldAskCharts";
-import PathsAsideCharts from "../lab/PathsAsideCharts";
+import SoundAtKFigure from "./SoundAtKFigure";
+import SoundSenseFigure from "./SoundSenseFigure";
+import { loadLastSenseCheck } from "./SenseCheck";
+import { loadTrainPrefs } from "./trainPrefs";
 
-type FigureId = "held" | "dual" | "paths" | "prefs";
+type FigureId = "held" | "dual" | "sound-sense" | "sound-k";
+
+function FiguresChannelNote() {
+    const [note, setNote] = useState("");
+    useEffect(() => {
+        const mix = loadTrainPrefs().lastMix;
+        const sense = loadLastSenseCheck();
+        const soundOk = Boolean(mix?.savedAt || mix?.roundId);
+        const senseOk = Boolean(sense?.at && sense.similarMrr != null);
+        if (soundOk && senseOk) {
+            setNote(
+                `Channels checked · Sound mix saved · Sense@k Similar MRR ${sense!.similarMrr}. Richer figure ideas can build on both.`
+            );
+        } else if (soundOk) {
+            setNote(
+                "Sound mix is saved. Run Check Sense on the pad so Motif gold is measured before inventing denser figures."
+            );
+        } else if (senseOk) {
+            setNote(
+                `Sense@k ran (Similar MRR ${sense!.similarMrr}). Save a Sound mix from the Sound desk so both channels are trustworthy.`
+            );
+        } else {
+            setNote(
+                "Richer figures wait on two checks: Sound desk → Calibrate Sound → Save mix, and Check Sense (measure only)."
+            );
+        }
+    }, []);
+    if (!note) return null;
+    return <p className="research-figures-channel-note">{note}</p>;
+}
 
 type FigureDef = {
     id: FigureId;
@@ -15,13 +46,9 @@ type FigureDef = {
     title: string;
     blurb: string;
     detail: string[];
-    /** Live Ask only vs persistent store (tuning / exploration). */
-    needsLive?: boolean;
-    /** Needs unfollowed / trail / tried — not just held hits. */
-    needsAside?: boolean;
 };
 
-/** Research desk figures — live Ask + preference store. Chicago priors → Calibrate Sound. */
+/** Research desk figures — live Sense scores (+ Sound after Explore). */
 const FIGURES: FigureDef[] = [
     {
         id: "held",
@@ -29,10 +56,9 @@ const FIGURES: FigureDef[] = [
         title: "What Sense matched",
         blurb: "Works, score spread, and what was left aside — from the current Search.",
         detail: [
-            "Filled only from lines kept as Matches for this Ask — not Chicago lab scores.",
+            "Filled from lines kept as Matches for this Ask.",
             "Split bar = Matches vs Not followed. Histogram = how close each Match is. Work bars = count of Matches from each book (not a quality score).",
         ],
-        needsLive: true,
     },
     {
         id: "dual",
@@ -41,91 +67,35 @@ const FIGURES: FigureDef[] = [
         blurb: "Match scores as a graph. Sound scatter appears after Explore sound on a card.",
         detail: [
             "Bars = MiniLM cosine to your Ask (closest at the top). Click a bar to inspect one line.",
-            "After Explore sound, a Meaning × Sound scatter joins the same points — not a second match list.",
+            "After Explore sound, a Meaning × Sound scatter joins the same points — separate channels, not a fused score.",
         ],
-        needsLive: true,
     },
     {
-        id: "paths",
-        kicker: "Debug · auto steps",
-        title: "Paths not taken",
-        blurb: "Lines scored but not kept as Matches, plus each automatic search step.",
+        id: "sound-sense",
+        kicker: "Archive · verse",
+        title: "Sound neighbors and sense",
+        blurb: "Run the bar sweep or the couplet test, or read the thirty highest stored couplet pairs.",
         detail: [
-            "Shows once Sense leaves lines in Not followed, or runs more than one auto step.",
-            "Green = how many lines stayed on Matches that step. Red = how many went to Not followed. Click a line or step query to load it into Ask.",
+            "A couplet is two end words. The test asks whether another instance is closer in meaning, including when the match sits on either line.",
+            "The highest pairs are couplets the same printing says again. A second edition is left off. The Similar bar is a floor, so a cosine near 1 still clears 0.56 and 0.70.",
+            "Real poem lines and stored MiniLM vectors. Nothing here changes Search. The reserved fifth is not scored.",
         ],
-        needsAside: true,
     },
     {
-        id: "prefs",
-        kicker: "Store · tuning",
-        title: "Dismiss & rank prefs",
-        blurb: "“Not a match” and ↑↓ nudges from the desk — charted from the preference store.",
+        id: "sound-k",
+        kicker: "Measure",
+        title: "Sound@k",
+        blurb: "Partner rank on the saved mix. Open a work or a quiz line.",
         detail: [
-            "Pulls from the persistent preference log (JSONL now; same API for DB/cache later). Filterable to this Ask or all Asks.",
-            "Useful for tuning exploration: where Sense looked strong but you dismissed it, and which ranks get nudged.",
+            "The marked partner should land near the top of the sound list for that line.",
+            "Each mix is scored on the same quiz lines. Open a work or a line to see the rank.",
+            "This reads the saved Calibrate Sound mix. It does not change Sense Ask order.",
         ],
-        needsLive: false,
     },
 ];
 
-function FigureBody({
-    id,
-    hits,
-    unfollowed,
-    query,
-    trail,
-    triedQueries,
-    feedbackEpoch,
-    prefsScope,
-    onTuneAsk,
-}: {
-    id: FigureId;
-    hits: SearchHit[];
-    unfollowed: SearchGlance[];
-    query: string;
-    trail: SearchDecision[];
-    triedQueries: string[];
-    feedbackEpoch: number;
-    prefsScope: "ask" | "all";
-    onTuneAsk?: (text: string) => void;
-}) {
-    switch (id) {
-        case "held":
-            return <HeldAskCharts hits={hits} unfollowed={unfollowed} query={query} />;
-        case "dual":
-            return <DualSpaceChart height={280} liveHits={hits} allowSketch={false} />;
-        case "paths":
-            return (
-                <PathsAsideCharts
-                    unfollowed={unfollowed}
-                    held={hits}
-                    trail={trail}
-                    triedQueries={triedQueries}
-                    query={query}
-                    onTuneAsk={onTuneAsk}
-                />
-            );
-        case "prefs":
-            return (
-                <FeedbackPrefsChart
-                    ask={prefsScope === "ask" ? query : undefined}
-                    mode="all"
-                    refreshKey={feedbackEpoch}
-                    scopeNote={
-                        prefsScope === "ask" && query
-                            ? `Filtered to this Ask (“${query}”). Switch scope for the full store — later: user vs public exploration modes.`
-                            : "All stored dismiss / rank prefs. Later the same endpoint can serve user or public exploration modes from DB/cache."
-                    }
-                />
-            );
-        default:
-            return null;
-    }
-}
-
 /**
- * Floating figure popups over the Research desk — live Ask + preference store.
+ * Floating figure popups over the Research desk — Sense (and Sound) scoring HUD.
  */
 export default function ResearchFiguresDialog({
     open,
@@ -133,46 +103,29 @@ export default function ResearchFiguresDialog({
     hits = [],
     unfollowed = [],
     query = "",
-    trail = [],
-    triedQueries = [],
+    relation = "similar",
     initialFigure = null,
-    feedbackEpoch = 0,
-    onTuneAsk,
+    onOpenSenseCheck,
 }: {
     open: boolean;
     onClose: () => void;
     hits?: SearchHit[];
     unfollowed?: SearchGlance[];
     query?: string;
-    trail?: SearchDecision[];
-    triedQueries?: string[];
-    initialFigure?: FigureId | null;
-    /** Bump when the user records Not a match / rank prefs. */
-    feedbackEpoch?: number;
-    onTuneAsk?: (text: string) => void;
+    relation?: "similar" | "opposite" | "orthogonal";
+    initialFigure?: "held" | "dual" | null;
+    onOpenSenseCheck?: () => void;
 }) {
     const [active, setActive] = useState<FigureId | null>(null);
-    const [prefsScope, setPrefsScope] = useState<"ask" | "all">("all");
     const hasLive = hits.length > 0 || unfollowed.length > 0;
-    const hasAside =
-        unfollowed.length > 0 ||
-        trail.length > 0 ||
-        triedQueries.some((q) => q.trim() && q.trim() !== query.trim());
-
-    const catalog = FIGURES.filter((f) => !(f.needsAside && !hasAside));
 
     useEffect(() => {
         if (!open) {
             setActive(null);
             return;
         }
-        const want = initialFigure ?? null;
-        if (want === "paths" && !hasAside) {
-            setActive(null);
-            return;
-        }
-        setActive(want);
-    }, [open, initialFigure, hasAside]);
+        setActive(initialFigure ?? null);
+    }, [open, initialFigure]);
 
     useEffect(() => {
         if (!open) return;
@@ -208,15 +161,15 @@ export default function ResearchFiguresDialog({
                     <header className="research-figures-popup-head">
                         <div>
                             <p className="lab-kicker" style={{ marginBottom: "0.2rem" }}>
-                                Figures · Ask + forks + prefs
+                                Figures · Sense scores
                             </p>
                             <h2 id="research-figures-title" className="research-figures-title">
                                 Figures
                             </h2>
                             <p className="research-figures-lede">
-                                Live match graphs, optional fork debug, and dismiss / rank
-                                prefs from the store.
+                                Live match graphs, the couplet test, Sound@k, and Sense@k.
                             </p>
+                            <FiguresChannelNote />
                         </div>
                         <button
                             type="button"
@@ -230,16 +183,13 @@ export default function ResearchFiguresDialog({
 
                     <div className="research-figures-popup-body">
                         <div className="research-figures-catalog">
-                            {catalog.map((f) => {
-                                const ready = f.id === "prefs" ? true : hasLive;
-                                const pill =
-                                    f.id === "prefs"
-                                        ? "from store"
-                                        : f.id === "paths"
-                                          ? `${unfollowed.length || trail.length} aside`
-                                          : hasLive
-                                            ? `${hits.length} matches`
-                                            : "needs Ask";
+                            {FIGURES.map((f) => {
+                                const isTest = f.id === "sound-sense" || f.id === "sound-k";
+                                const pill = isTest
+                                    ? "run"
+                                    : hasLive
+                                      ? `${hits.length} matches`
+                                      : "needs Ask";
                                 return (
                                     <button
                                         key={f.id}
@@ -251,7 +201,7 @@ export default function ResearchFiguresDialog({
                                             {f.kicker}
                                             <span
                                                 className={
-                                                    ready
+                                                    isTest || hasLive
                                                         ? "research-figure-pill on"
                                                         : "research-figure-pill"
                                                 }
@@ -268,18 +218,34 @@ export default function ResearchFiguresDialog({
                                     </button>
                                 );
                             })}
+                            {onOpenSenseCheck ? (
+                                <button
+                                    type="button"
+                                    className="research-figure-card"
+                                    onClick={onOpenSenseCheck}
+                                >
+                                    <span className="research-figure-card-kicker">
+                                        Measure
+                                        <span className="research-figure-pill on">pad</span>
+                                    </span>
+                                    <span className="research-figure-card-title">Check Sense</span>
+                                    <span className="research-figure-card-blurb">
+                                        Sense@k on the pad gold. Measure only. The pad still has this too.
+                                    </span>
+                                </button>
+                            ) : null}
                         </div>
                     </div>
 
-                    <footer className="research-figures-popup-foot">
-                        <p className="research-figures-more" style={{ margin: 0, opacity: 0.65 }}>
-                            Couplet / Sound@k priors → Calibrate Sound
-                        </p>
-                    </footer>
+                    <footer className="research-figures-popup-foot" />
                 </div>
             ) : (
                 <div
-                    className="research-figures-popup research-figures-popup--figure"
+                    className={
+                        fig.id === "sound-sense" || fig.id === "sound-k"
+                            ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
+                            : "research-figures-popup research-figures-popup--figure"
+                    }
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="research-figure-active-title"
@@ -324,42 +290,11 @@ export default function ResearchFiguresDialog({
                                         {p}
                                     </p>
                                 ))}
-                                {fig.id === "prefs" ? (
-                                    <div className="research-figure-prefs-scope">
-                                        <button
-                                            type="button"
-                                            className={
-                                                prefsScope === "all"
-                                                    ? "research-figure-scope is-active"
-                                                    : "research-figure-scope"
-                                            }
-                                            onClick={() => setPrefsScope("all")}
-                                        >
-                                            All Asks
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className={
-                                                prefsScope === "ask"
-                                                    ? "research-figure-scope is-active"
-                                                    : "research-figure-scope"
-                                            }
-                                            disabled={!query.trim()}
-                                            onClick={() => setPrefsScope("ask")}
-                                            title={
-                                                query.trim()
-                                                    ? "Filter store to this Ask"
-                                                    : "Run an Ask first"
-                                            }
-                                        >
-                                            This Ask
-                                        </button>
-                                    </div>
-                                ) : fig.needsLive && !hasLive ? (
+                                {fig.id === "sound-sense" || fig.id === "sound-k" ? null : !hasLive ? (
                                     <p className="lab-panel-body research-figure-live-gap">
                                         No matches yet — run Search on the desk, then reopen.
                                     </p>
-                                ) : fig.id !== "paths" ? (
+                                ) : (
                                     <p className="lab-panel-body research-figure-live-ok">
                                         Live for{query ? ` “${query}”` : " this Ask"} ·{" "}
                                         {hits.length} matches
@@ -367,25 +302,27 @@ export default function ResearchFiguresDialog({
                                             ? ` · ${unfollowed.length} not followed`
                                             : ""}
                                     </p>
-                                ) : (
-                                    <p className="lab-panel-body research-figure-live-ok">
-                                        {unfollowed.length} not followed
-                                        {trail.length ? ` · ${trail.length} forks` : ""}
-                                    </p>
                                 )}
                             </div>
                             <div className="research-figure-detail-chart">
-                                <FigureBody
-                                    id={fig.id}
-                                    hits={hits}
-                                    unfollowed={unfollowed}
-                                    query={query}
-                                    trail={trail}
-                                    triedQueries={triedQueries}
-                                    feedbackEpoch={feedbackEpoch}
-                                    prefsScope={prefsScope}
-                                    onTuneAsk={onTuneAsk}
-                                />
+                                {fig.id === "sound-sense" ? (
+                                    <SoundSenseFigure />
+                                ) : fig.id === "sound-k" ? (
+                                    <SoundAtKFigure />
+                                ) : fig.id === "held" ? (
+                                    <HeldAskCharts
+                                        hits={hits}
+                                        unfollowed={unfollowed}
+                                        query={query}
+                                        relation={relation}
+                                    />
+                                ) : (
+                                    <DualSpaceChart
+                                        height={280}
+                                        liveHits={hits}
+                                        allowSketch={false}
+                                    />
+                                )}
                             </div>
                         </article>
                     </div>

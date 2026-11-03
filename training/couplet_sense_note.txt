@@ -1,0 +1,77 @@
+Couplet sense
+19 October 2026
+Exploratory poems only. One poem group in five is reserved and was not scored.
+
+What the test asks
+A couplet is two lines whose end words rhyme and sit one or two line numbers apart. The couplet type is the pair of end words, such as breath/death. The question is whether another instance of that same pair is closer in meaning than a couplet that shares only one of the two end words.
+
+Meaning is the MiniLM cosine of the two whole lines. 0 is unrelated and 1 is the same line. The lines compared are the ones that end on the same word: the breath line with the other breath line, and the death line with the other death line. Those two cosines are averaged.
+
+Slant rhyme, eye rhyme, interior rhyme, alliteration, assonance, stress, and meter are not computed. Sound in this test is the end-word couplet only, detected by CMUdict from the last stressed vowel onward.
+
+Three places the other couplet can sit
+Same book or epistle. These pairs were counted and then left out of the table below. There were 1,985 of them.
+Another book or epistle of the same work.
+A different work.
+
+Data
+Poem rows read: 34,662. Exploratory rows: 28,348. Indexed verse lines: 26,285.
+Notes, footnotes, indexes, and Latin lines are already dropped.
+Two-line couplets: 10,036.
+Couplet types that occur once: 2,211.
+Couplet types that occur more than once: 1,579.
+Of those, 1,522 occur in more than one poem, and 1,492 have a one-word comparison available.
+Exact duplicate couplets set aside: 45.
+fed/led does not occur.
+
+The comparison that was tested
+For each repeated couplet type, average the instances, then average the types. One common pair cannot outweigh a rare pair. The interval is a 95% bootstrap over couplet types, 1,000 draws. A gap is significant when that interval stays above zero.
+
+End words still in the line
+
+Another book or epistle of the same work. Types: 1,106.
+  Both end words 0.361
+  One end word 0.314
+  Both minus one 0.047, interval 0.040 to 0.054. Significant.
+
+A different work. Types: 907.
+  Both end words 0.301
+  One end word 0.299
+  Neither end word 0.158
+  Both minus one 0.002, interval -0.002 to 0.006. Not significant.
+
+End words deleted, and the lines share no other content word
+This is the check for one subject under different names. The end word is removed, the remainder is embedded again, and a pair is kept only when the two lines share no other content word. Stored embeddings were not changed.
+
+Another book or epistle of the same work. Types: 986.
+  Both minus one 0.018, interval 0.015 to 0.021. Significant.
+
+A different work. Types: 873.
+  Both end words 0.168
+  One end word 0.168
+  Neither end word 0.153
+  Both minus one -0.001, interval -0.004 to 0.003. Not significant.
+
+What is worth writing
+The 0.018 is the number a writeup can stand on. It is the extra similarity from matching both end words, inside one work, after the end words themselves have been removed and the lines share no other content word. It is small and it is significant.
+
+The 0.361 versus 0.301 is the picture of where a full couplet sits: higher in another book of the same work than in a different work. That drop was not given its own interval. Both of those scores still contain the end words, so part of each score is the shared word. Use them to say where the matches live. Do not use them as the proof that the couplet carries a subject.
+
+Across works, one end word and both end words are the same. The second end word does not matter there.
+
+How to run it
+From the repository, with Postgres up and the verse embeddings loaded:
+
+  PYTHONSAFEPATH=1 PYTHONPATH=. ./venv/bin/python -m training.couplet_pair_sense
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONSAFEPATH=1 PYTHONPATH=. ./venv/bin/python -m training.couplet_pair_sense topic
+
+The first command scores the lines as stored. The second deletes the end words and embeds the remainders. The code is training/couplet_pair_sense.py. A small fixture test, with no database, is training/test_couplet_pair_sense.py.
+
+The desks
+The scansion desk and the sense pad do not enter this test. Finishing the sense pad will not raise these cosines.
+
+The sense pad is a pile of human judgments: an Ask, a passage, and Similar or Contrary. The eval scores whether stock MiniLM already ranks those passages highly. It does not retune MiniLM, and it does not change live search. A finished pad tells you whether this embedding agrees with your judgments. It does not make two couplet lines more alike.
+
+The scansion desk is human meter and human rhyme links, including slant, eye, and interior rhymes this test never computed. Calibrate Sound reweights sound search. It does not change the MiniLM cosine. A finished desk would let a later couplet test use your rhyme links instead of CMUdict. That would change which pairs count as couplets. It would not, by itself, change how similar two lines are in sense.
+
+They sit in the same orbit as instruments and as gold, and they stay separate. This test is the automatic rhyme detector crossed with the automatic meaning score. The desks are the human record of those two things. Search uses the meaning score for Sense and the sound weights for Sound. The pad and the desk audit those machines. They do not rewrite this table.

@@ -1,0 +1,782 @@
+"""Sentence judge for widen probes. No model, no database."""
+
+from __future__ import annotations
+
+import research_graph as rg
+
+
+def test_residue_collapse_ranks_below_the_word():
+    assert rg._probe_sentence_rank(0.57, 0.40, 0.10) == 0.10
+
+
+def test_residue_that_holds_keeps_the_tighter_word_score():
+    assert rg._probe_sentence_rank(0.70, 0.50, 0.46) == 0.70
+
+
+def test_residue_that_holds_and_outranks_the_word_becomes_the_rank():
+    assert rg._probe_sentence_rank(0.40, 0.55, 0.50) == 0.50
+
+
+def test_weak_sentence_cannot_count_as_a_hold():
+    assert rg._probe_sentence_rank(0.60, 0.10, 0.09) == 0.09
+
+
+def test_missing_sentence_is_not_a_rank():
+    assert rg._probe_sentence_rank(0.50, None, 0.20) is None
+
+
+def test_strip_removes_the_stem_family_and_leaves_the_rest():
+    stripped = rg._strip_path_word(
+        "Flatulency is wind pent up in the belly",
+        "flatulence",
+    )
+    assert "flatulency" not in stripped.lower()
+    assert "belly" in stripped.lower()
+    other = rg._strip_path_word("Call for the farce and the farthing", "farce")
+    assert "farce" not in other.lower().split()
+    assert "farthing" in other.lower()
+    kept = rg._strip_path_word("credit and credence differ here now", "credit")
+    assert "credit" not in kept.lower().split()
+    assert "credence" in kept.lower()
+
+
+def test_long_stem_is_the_archive_prefix_and_a_short_one_is_not():
+    assert rg._path_match_prefix("flatulence") == "flatule"
+    assert rg._path_match_prefix("farce") == "farce"
+
+
+def test_collapsed_word_sorts_below_a_sentence_that_stays():
+    probes = [
+        ("beta", 0.57),
+        ("gamma", 0.48),
+        ("delta", 0.52),
+        ("fear", 0.70),
+        ("echo", 0.90),
+    ]
+    sentences = {
+        "beta": ["The beta was a public entertainment on the stage"],
+        "gamma": ["Gamma is wind pent in the belly and the bowels"],
+        "delta": ["A delta is a small copper coin in the purse"],
+        "fear": ["Fear is a great dread of harm and danger"],
+    }
+
+    def score(_ask, texts):
+        out = []
+        for text in texts:
+            low = text.lower()
+            if "entertainment" in low and "beta" in low:
+                out.append(0.40)
+            elif "entertainment" in low:
+                out.append(0.10)
+            elif "bowels" in low and "gamma" in low:
+                out.append(0.47)
+            elif "bowels" in low:
+                out.append(0.33)
+            elif "copper" in low and "delta" in low:
+                out.append(0.27)
+            elif "copper" in low:
+                out.append(0.08)
+            elif "dread" in low and "fear" in low:
+                out.append(0.50)
+            elif "dread" in low:
+                out.append(0.46)
+            else:
+                out.append(0.0)
+        return out
+
+    order, meta = rg._rank_probes_by_sentence(
+        "alpha",
+        probes,
+        sentences_for=lambda _words: sentences,
+        score_texts=score,
+    )
+    assert order == ["fear", "gamma", "beta", "delta", "echo"]
+    assert meta["fear"]["sentence_hold"] is True
+    assert meta["gamma"]["sentence_hold"] is False
+    assert meta["gamma"]["sentence_rank"] == 0.33
+    assert meta["beta"]["sentence_rank"] == 0.10
+    assert "echo" not in meta
+
+
+def test_no_sentences_keeps_word_order():
+    order, meta = rg._rank_probes_by_sentence(
+        "alpha",
+        [("beta", 0.5), ("gamma", 0.4)],
+        sentences_for=lambda _words: {},
+        score_texts=lambda _ask, texts: [0.0 for _ in texts],
+    )
+    assert order == ["beta", "gamma"]
+    assert meta == {}
+
+
+def test_next_query_follows_the_sentence_order(monkeypatch):
+    monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_judged_neighbor_words", lambda *_a, **_k: ["gamma", "beta"])
+    monkeypatch.setattr(rg, "_judged_relation", lambda _word: "period_vocab")
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "tried_queries": ["alpha"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [],
+    }
+    assert rg._next_sense_query(state) == "gamma"
+    assert state.get("_widen_pick_relation") == "period_vocab"
+
+
+def test_period_spelling_still_wins_before_the_sentence():
+    """A judged neighbor must not jump a period spelling."""
+    monkeypatch_state = {
+        "relation": "similar",
+        "research_interest": "convergence",
+        "tried_queries": ["convergence"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [],
+    }
+    called = {"judge": False}
+
+    def boom(*_a, **_k):
+        called["judge"] = True
+        return ["limit"]
+
+    import research_graph as graph
+    from training import period_vocab
+
+    period_vocab.set_freq_dicts({"concurrence": 1837})
+    graph._period_spelling_cache.pop("convergence", None)
+    orig = graph._text_cosine
+    orig_judge = graph._judged_neighbor_words
+    graph._text_cosine = lambda a, b: 0.37 if str(b).lower() == "concurrence" else 0.05
+    graph._judged_neighbor_words = boom
+    try:
+        nxt = graph._next_sense_query(monkeypatch_state)
+    finally:
+        graph._text_cosine = orig
+        graph._judged_neighbor_words = orig_judge
+        period_vocab.reset_cache()
+        graph._period_spelling_cache.pop("convergence", None)
+    assert nxt == "concurrence"
+    assert called["judge"] is False
+
+
+def _held_meta(**extra):
+    meta = {
+        "sentence_hold": True,
+        "sentence_full": 0.34,
+        "sentence_rank": 0.48,
+        "sentence_residue": 0.29,
+        "word_sim": 0.48,
+    }
+    meta.update(extra)
+    return meta
+
+
+def test_bare_cosine_hit_does_not_cancel_the_sentence_judge(monkeypatch):
+    monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_surface_phone_false_sense", lambda *_a, **_k: False)
+    monkeypatch.setattr(rg, "_judged_neighbor_words", lambda *_a, **_k: ["gamma"])
+    monkeypatch.setattr(rg, "_judged_relation", lambda _word: "semantic_cousin")
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "tried_queries": ["alpha"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [
+            {
+                "approved": True,
+                "table": "poem_nodes",
+                "id": 1,
+                "text": "Headlong deep echoing groan the thickets brown",
+                "similarity": 0.41,
+            }
+        ],
+    }
+    assert rg._next_sense_query(state) == "gamma"
+
+
+def test_sentence_that_clears_is_the_concept_score():
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {"gamma": _held_meta(sentence_full=0.47, sentence_residue=0.40)},
+    }
+    try:
+        assert rg._concept_score_for("alpha", "gamma") == 0.47
+    finally:
+        rg._probe_sentence_cache.pop("alpha", None)
+
+
+def test_word_score_is_not_a_concept_score_when_the_sentence_stays_under_the_bar():
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {"gamma": _held_meta()},
+    }
+    try:
+        assert rg._concept_score_for("alpha", "gamma") is None
+    finally:
+        rg._probe_sentence_cache.pop("alpha", None)
+
+
+def test_collapsed_sentence_is_not_a_concept_score():
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["beta"],
+        "meta": {
+            "beta": {
+                "sentence_hold": False,
+                "sentence_full": 0.47,
+                "sentence_rank": 0.21,
+                "sentence_residue": 0.21,
+                "word_sim": 0.57,
+            }
+        },
+    }
+    try:
+        assert rg._concept_score_for("alpha", "beta") is None
+    finally:
+        rg._probe_sentence_cache.pop("alpha", None)
+
+
+def test_held_sentence_keeps_the_line_that_names_the_path():
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {
+            "gamma": _held_meta(sentence_full=0.47, sentence_residue=0.40),
+        },
+    }
+    try:
+        prepared = rg._prepare_probe_claim_hits(
+            [
+                {
+                    "table": "poem_nodes",
+                    "id": 3,
+                    "text": "Gamma is wind pent in the belly and the bowels",
+                    "similarity": 0.22,
+                    "legible": True,
+                    "valid": True,
+                }
+            ],
+            "gamma",
+            ask="alpha",
+        )
+    finally:
+        rg._probe_sentence_cache.pop("alpha", None)
+    assert len(prepared) == 1
+    assert prepared[0]["concept_hold"] is True
+    assert prepared[0]["concept_similarity"] == 0.47
+    assert rg._hit_hold_worthy(prepared[0], ask="alpha")
+
+
+def test_bare_cosine_hit_yields_to_the_sentence():
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [
+            {
+                "approved": True,
+                "table": "poem_nodes",
+                "id": 1,
+                "text": "Headlong deep echoing groan the thickets brown",
+                "similarity": 0.31,
+            },
+            {
+                "approved": True,
+                "concept_hold": True,
+                "concept_similarity": 0.48,
+                "table": "poem_nodes",
+                "id": 3,
+                "text": "Gamma is wind pent in the belly and the bowels.",
+                "similarity": 0.22,
+                "widen_probe": "gamma",
+            },
+        ],
+        "_unfollowed": [],
+    }
+    assert rg._park_bare_under_concept(state) == 1
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in held] == [3]
+    assert any(h.get("id") == 1 for h in state["_unfollowed"])
+
+
+def test_floor_clearing_line_stays_beside_a_concept_hit():
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [
+            {
+                "approved": True,
+                "table": "poem_nodes",
+                "id": 1,
+                "text": "Headlong deep echoing groan the thickets brown.",
+                "similarity": 0.41,
+            },
+            {
+                "approved": True,
+                "concept_hold": True,
+                "concept_similarity": 0.48,
+                "table": "poem_nodes",
+                "id": 3,
+                "text": "Gamma is wind pent in the belly and the bowels.",
+                "similarity": 0.22,
+                "widen_probe": "gamma",
+            },
+        ],
+        "_unfollowed": [],
+    }
+    assert rg._park_bare_under_concept(state) == 0
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert {h["id"] for h in held} == {1, 3}
+
+
+def test_not_followed_line_is_boosted_by_its_sentence():
+    rg._sentence_clip_cache.clear()
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 9,
+                "text": "For food digested takes another name in the body.",
+                "similarity": 0.30,
+                "legible": True,
+                "valid": True,
+            }
+        ],
+    }
+    n = rg._sentence_boost_considered(
+        state, score_against=lambda _anchor, texts: [0.46 for _ in texts]
+    )
+    assert n == 1
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in held] == [9]
+    assert held[0]["concept_similarity"] == 0.46
+    assert state["_unfollowed"] == []
+
+
+def test_sentence_check_does_not_lower_a_line():
+    rg._sentence_clip_cache.clear()
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 4,
+                "text": "A line already scored above its sentence stays put here.",
+                "similarity": 0.50,
+                "legible": True,
+                "valid": True,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 5,
+                "text": "A weaker line stays aside when its sentence is lower too.",
+                "similarity": 0.30,
+                "legible": True,
+                "valid": True,
+            },
+        ],
+    }
+    n = rg._sentence_boost_considered(
+        state, score_against=lambda _anchor, texts: [0.20 for _ in texts]
+    )
+    assert n == 1
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in held] == [4]
+    assert held[0]["similarity"] == 0.50
+    assert "concept_similarity" not in held[0]
+    aside = state["_unfollowed"]
+    assert [h["id"] for h in aside] == [5]
+    assert aside[0]["similarity"] == 0.30
+    assert "concept_similarity" not in aside[0]
+
+
+def test_unsigned_floor_clear_moves_onto_matches():
+    """Not Followed never received the language stamp. The bar still counts."""
+    rg._sentence_clip_cache.clear()
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 8,
+                "text": "Headlong deep echoing groan the thickets brown and deep.",
+                "similarity": 0.42,
+            }
+        ],
+    }
+    n = rg._sentence_boost_considered(
+        state, score_against=lambda _anchor, texts: [0.20 for _ in texts]
+    )
+    assert n == 1
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in held] == [8]
+    assert held[0]["legible"] is True
+    assert state["_unfollowed"] == []
+
+
+def test_unsigned_sentence_clear_moves_onto_matches():
+    rg._sentence_clip_cache.clear()
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 12,
+                "text": "For food digested takes another name in the body.",
+                "similarity": 0.30,
+            }
+        ],
+    }
+    n = rg._sentence_boost_considered(
+        state, score_against=lambda _anchor, texts: [0.46 for _ in texts]
+    )
+    assert n == 1
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert held[0]["id"] == 12
+    assert held[0]["concept_hold"] is True
+    assert held[0]["concept_similarity"] == 0.46
+    assert state["_unfollowed"] == []
+
+
+def test_illegible_line_stays_aside_even_above_the_bar():
+    rg._sentence_clip_cache.clear()
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 13,
+                "text": "This line was already rejected as not readable verse",
+                "similarity": 0.55,
+                "legible": False,
+                "valid": False,
+            }
+        ],
+    }
+    n = rg._sentence_boost_considered(
+        state, score_against=lambda _anchor, texts: [0.60 for _ in texts]
+    )
+    assert n == 0
+    assert state["approved_hits"] == []
+    assert state["_unfollowed"][0]["id"] == 13
+
+
+def test_summary_carry_keeps_digestion_and_drops_the_smell_failures():
+    """A high cosine is not the summary. The line has to carry its claim."""
+    summary = (
+        "Sense, past through him, no longer is the same; "
+        "For food digested takes another name."
+    )
+    nurse = (
+        "No, Nurse, thou must certainly have eaten some meats of ill "
+        "digestion the day before, and that was the real cause of his disorder."
+    )
+    assert rg._carries_summary({"text": nurse}, summary)
+    assert rg._carries_summary({"text": summary}, summary)
+    for text in (
+        "With crumbled bread I thicken'd well thy mess.",
+        "Sprung it from piety, or from despair?",
+        "Disorder'd stops to shun the danger near, "
+        "Then walks with faintness on, and looks with fear;",
+        "Madam, said the Doctor, all these are strong symptoms, "
+        "but there remain a few more.",
+        "And but more relish'd as the more distress'd:",
+    ):
+        assert not rg._carries_summary({"text": text}, summary)
+    assert rg._carries_summary({"text": summary}, nurse)
+
+
+def test_line_keeps_its_own_cosine_to_the_conceptual_sentence():
+    rg._sentence_clip_cache.clear()
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {
+            "gamma": _held_meta(
+                sentence_full=0.47,
+                sentence_residue=0.40,
+                sentence_text="Food digested in the belly takes another name.",
+            )
+        },
+    }
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 11,
+                "text": "Digested food takes a new name once the meal is done.",
+                "similarity": 0.31,
+                "legible": True,
+                "valid": True,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 12,
+                "text": "Sprung it from piety, or from despair?",
+                "similarity": 0.18,
+                "legible": True,
+                "valid": True,
+            },
+        ],
+    }
+
+    def score(anchor, texts):
+        if "digested" in str(anchor).lower():
+            return [0.55 if "digested" in t.lower() else 0.22 for t in texts]
+        return [0.31 if "digested" in t.lower() else 0.18 for t in texts]
+
+    try:
+        n = rg._sentence_boost_considered(state, score_against=score)
+    finally:
+        rg._probe_sentence_cache.pop("alpha", None)
+        rg._sentence_clip_cache.clear()
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert n == 1
+    assert [h["id"] for h in held] == [11]
+    assert held[0]["concept_similarity"] == 0.55
+    aside = state["_unfollowed"]
+    assert [h["id"] for h in aside] == [12]
+    assert aside[0].get("concept_similarity") != 0.47
+
+
+def test_cut_sentence_does_not_become_a_concept_match():
+    rg._sentence_clip_cache.clear()
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {
+            "gamma": _held_meta(
+                sentence_full=0.47,
+                sentence_residue=0.40,
+                sentence_text="Gamma is wind pent in the belly and the bowels.",
+            )
+        },
+    }
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [
+            {
+                "approved": True,
+                "concept_hold": True,
+                "concept_similarity": 0.48,
+                "table": "poem_nodes",
+                "id": 2,
+                "text": "Of his purging and vomiting, see a full",
+                "similarity": 0.30,
+                "legible": True,
+                "valid": True,
+            }
+        ],
+        "_unfollowed": [],
+    }
+
+    def score(_anchor, texts):
+        return [0.60 for _ in texts]
+
+    try:
+        rg._sentence_boost_considered(state, score_against=score)
+    finally:
+        rg._probe_sentence_cache.pop("alpha", None)
+        rg._sentence_clip_cache.clear()
+    assert state["approved_hits"] == []
+    aside = state["_unfollowed"]
+    assert aside[0]["id"] == 2
+    assert aside[0]["aside_reason"] == "fragment"
+    assert aside[0].get("concept_hold") is not True
+    assert aside[0]["sentence_similarity"] == 0.60
+
+
+def test_summary_line_survives_a_speaker_name_echo():
+    """A speaker name that phones with the Ask does not drop a summary line."""
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+    }
+    hit = {
+        "table": "play_nodes",
+        "id": 68,
+        "text": (
+            "Foss. My disorder now begins to dissipate: it was only a little "
+            "flatulency, occasion'd by something hard of digestion."
+        ),
+        "similarity": 0.37,
+        "concept_similarity": 0.71,
+        "concept_hold": True,
+        "legible": True,
+        "valid": True,
+    }
+    orig = rg._surface_phone_false_sense
+    rg._surface_phone_false_sense = lambda *_a, **_k: True
+    try:
+        rg._approve_hits(state, [hit])
+        worthy = rg._hit_claim_worthy(hit, ask="alpha")
+    finally:
+        rg._surface_phone_false_sense = orig
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in held] == [68]
+    assert worthy is True
+
+
+def test_under_bar_summary_is_still_the_conceptual_query():
+    """A summary under the claim bar is still asked. Lines that carry it are kept."""
+    rg._concept_retrieval_cache.clear()
+    rg._claim_stem_cache.clear()
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {
+            "gamma": _held_meta(
+                sentence_full=0.34,
+                sentence_residue=0.29,
+                sentence_text="Gamma is food digested in the belly today.",
+            )
+        },
+    }
+    held = rg._best_held_sentence("alpha")
+    assert held is not None
+    assert held[1] == 0.34
+    assert rg._concept_score_for("alpha", "gamma") is None
+
+    def search(sentence):
+        assert "digested" in sentence
+        return [
+            {
+                "table": "poem_nodes",
+                "id": 9,
+                "text": "For food digested takes another name.",
+                "similarity": 0.35,
+                "source": "donne",
+            },
+            {
+                "table": "poem_nodes",
+                "id": 8,
+                "text": "Disorder'd stops to shun the danger near, and looks with fear.",
+                "similarity": 0.40,
+                "source": "hermit",
+            },
+        ]
+
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [],
+    }
+    orig_claim = rg._claim_stems
+    rg._claim_stems = lambda *_a, **_k: {"digest"}
+    try:
+        n = rg._keep_concept_sentence_hits(state, search=search)
+    finally:
+        rg._claim_stems = orig_claim
+        rg._probe_sentence_cache.pop("alpha", None)
+        rg._concept_retrieval_cache.clear()
+        rg._claim_stem_cache.clear()
+    assert n == 1
+    matches = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in matches] == [9]
+    assert matches[0]["concept_similarity"] == 0.35
+    assert matches[0]["concept_hold"] is True
+
+
+def test_claim_stems_are_the_words_the_summary_score_depends_on():
+    rg._claim_stem_cache.clear()
+    sentence = "My disorder comes from hard digestion today."
+
+    def score(_ask, texts):
+        return [0.29 if "digestion" not in t.lower() else 0.34 for t in texts]
+
+    try:
+        stems = rg._claim_stems("alpha", sentence, score_against=score)
+    finally:
+        rg._claim_stem_cache.clear()
+    assert "digest" in stems
+    assert "disorde" not in stems
+
+
+def test_conceptual_sentence_keeps_lines_the_ask_cosine_missed():
+    """The held sentence is the query. A line near it is kept at that cosine."""
+    rg._concept_retrieval_cache.clear()
+    rg._claim_stem_cache.clear()
+    rg._probe_sentence_cache["alpha"] = {
+        "order": ["gamma"],
+        "meta": {
+            "gamma": _held_meta(
+                sentence_full=0.51,
+                sentence_text="Food digested in the belly takes another name.",
+            )
+        },
+    }
+    seen: dict[str, str] = {}
+
+    def search(sentence):
+        seen["q"] = sentence
+        return [
+            {
+                "table": "poem_nodes",
+                "id": 9,
+                "text": "For food digested takes another name.",
+                "full_text": "For food digested takes another name.",
+                "similarity": 0.52,
+                "source": "donne",
+            },
+            {
+                "table": "poem_nodes",
+                "id": 8,
+                "text": "Sprung it from piety, or from despair?",
+                "similarity": 0.55,
+                "source": "eloisa",
+            },
+            {
+                "table": "poem_nodes",
+                "id": 2,
+                "text": "Of his purging and vomiting, see a full",
+                "similarity": 0.61,
+                "source": "dunciad",
+            },
+            {
+                "table": "poem_nodes",
+                "id": 4,
+                "text": "A line too far from the conceptual sentence here.",
+                "similarity": 0.20,
+                "source": "misc",
+            },
+        ]
+
+    state = {
+        "relation": "similar",
+        "research_interest": "alpha",
+        "approved_hits": [],
+        "_unfollowed": [],
+    }
+    orig_claim = rg._claim_stems
+    rg._claim_stems = lambda *_a, **_k: {"digest"}
+    try:
+        n = rg._keep_concept_sentence_hits(state, search=search)
+    finally:
+        rg._claim_stems = orig_claim
+        rg._probe_sentence_cache.pop("alpha", None)
+        rg._concept_retrieval_cache.clear()
+        rg._claim_stem_cache.clear()
+    assert seen["q"] == "Food digested in the belly takes another name."
+    assert n == 1
+    held = [h for h in state["approved_hits"] if h.get("approved")]
+    assert [h["id"] for h in held] == [9]
+    assert held[0]["concept_hold"] is True
+    assert held[0]["concept_similarity"] == 0.52
+    assert all(h.get("id") != 8 for h in held)
+    assert all(h.get("id") != 2 for h in state.get("_unfollowed") or [])

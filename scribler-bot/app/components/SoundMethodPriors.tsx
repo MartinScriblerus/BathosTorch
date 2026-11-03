@@ -39,7 +39,7 @@ const PANELS: {
         id: "soundk",
         tab: "Sound@k",
         title: "How often the right rhyme neighbor sits near the top",
-        why: "This is the eval Calibrate Sound runs on holdout pairs. After you upload JSONL, the live Sound@k numbers on this page replace the sketch — rhyme / partial-phone / meter weights chase that curve.",
+        why: "A sketch of the curve. The Sound@k numbers are the quiz on Calibrate Sound (Try quiz, or Save mix). This chart does not run that test.",
         caption: EVAL_NOTE,
     },
     {
@@ -53,7 +53,7 @@ const PANELS: {
 ];
 
 export default function SoundMethodPriors() {
-    const [open, setOpen] = useState(true);
+    const [open, setOpen] = useState(false);
     const [active, setActive] = useState<PanelId>("couplet");
     const panel = PANELS.find((p) => p.id === active) || PANELS[0];
 

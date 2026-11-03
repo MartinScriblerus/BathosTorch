@@ -11,13 +11,10 @@ export default function IssuesPage() {
                 Forthcoming
             </h1>
             <p className="lab-lede" style={{ marginLeft: "auto", marginRight: "auto" }}>
-                Editorial notes will land here. For now, open Figures from Research, or use
-                the lab page when sharing a specific research set.
+                Editorial notes will land here.
             </p>
             <p className="lab-nav">
-                <Link href="/">Research</Link>
-                <span aria-hidden> · </span>
-                <Link href="/lab">Lab (share) →</Link>
+                <Link href="/">← Research</Link>
             </p>
         </div>
     );

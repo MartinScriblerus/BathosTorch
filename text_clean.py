@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import re
 
-# Conservative repairs only: literal newline-as-`n` after punctuation / before a capital.
-# Aggressive mid-word glues (inthe → it the, innocent → in ocent) destroyed real English
-# in Pope's letters and similar prose.
-_NEWLINE_AS_N_AFTER_PUNCT = re.compile(
-    r"(?<=[.!?;:,…\"'”’)\]])n(?=[A-Za-z“\"'‘])"
-)
-_NEWLINE_AS_N_BEFORE_CAP = re.compile(r"(?<=[a-z,.!?;:\"'”’)])n(?=[A-Z])")
-_NEWLINE_AS_N_LEADING = re.compile(r"(?:(?<=\s)|^)n\s*(?=[A-Z“\"'])")
+# ECCO / UMich dumps often embed the two-character sequence \n as a soft
+# line-wrap marker inside a sentence (not a real newline). Treat those as
+# spaces — never as the letter "n", and never as a hard break.
+_ESCAPED_NEWLINE = re.compile(r"\\r\\n|\\n|\\r")
+
+# Memoirs-style glued newline-as-n — only when `n` is clearly not a letter
+# of an English word. Broad patterns like (?<=[a-z])n(?=[A-Z]) ate "in"/"an";
+# (?<=["”])n(?=[a-z]) ate "never"/"nine" after opening quotes.
+_NEWLINE_AS_N_AFTER_STOP = re.compile(r"(?<=[.!?…])n(?=[A-Z“\"'‘])")
+_NEWLINE_AS_N_LEADING = re.compile(r"(?:(?<=\s)|^)n(?=[A-Z“\"'‘])")
 # Memoirs-style glued starts: "nfirst hint…" / "nFaithfully…"
 _NEWLINE_AS_N_LEADING_LOWER = re.compile(
     r"(?:(?<=\s)|^)n(?=("
@@ -43,18 +45,140 @@ _NEWLINE_AS_N_MODAL = re.compile(
     re.IGNORECASE,
 )
 # "Portraitsnby" — proper noun glued to a short preposition.
-_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{4,})n(by|in|of|to|at|on)\b")
+_NEWLINE_AS_N_AFTER_PROPER = re.compile(r"([A-Z][a-z]{4,})n(by|of|to|at)\b")
+
+
+# A fragment counts as its own word only when ECCO has seen it often.
+# "tion" (a few hundred) is the broken half of "mention", not a word.
+# The healed form can be rarer ("threatning", "sonnets").
+_N_SPLIT_FRAGMENT_MIN = 1000
+_N_SPLIT_HEALED_MIN = 100
+_N_SPLIT = re.compile(r"\b([A-Za-z][A-Za-z']{0,14}) ([A-Za-z][A-Za-z']{1,14})\b")
+# A dropped opening n leaves a lowercase token ECCO has barely seen
+# (uptial, ightly). A real word stays (omen, ether). Five is the
+# period-vocab floor for "this form exists."
+_LEADING_N_BARE_MAX = 5
+_LEADING_N_WORD = re.compile(r"\b([a-z][a-z']{4,})\b")
+_APOSTROPHE = frozenset({"'", "’", "‘", "´"})
+
+
+def _join_split_n(match: re.Match[str]) -> str:
+    """Put back an n that a soft-wrap stored as a space: ``me tion`` → ``mention``."""
+    left, right = match.group(1), match.group(2)
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return match.group(0)
+    healed = f"{left}n{right}"
+    if ecco_freq(healed) < _N_SPLIT_HEALED_MIN:
+        return match.group(0)
+    left_word = ecco_freq(left) >= _N_SPLIT_FRAGMENT_MIN
+    right_word = ecco_freq(right) >= _N_SPLIT_FRAGMENT_MIN
+    if left_word and right_word:
+        return match.group(0)
+    letter = "N" if left.isupper() and right.isupper() else "n"
+    return f"{left}{letter}{right}"
+
+
+def repair_split_n(text: str) -> str:
+    """Rejoin a word whose letter n was saved as a space.
+
+    Peri Bathous stored ``me tion`` and ``whe ever``. Two real words
+    (``in deed``) stay apart. A pair that does not rejoin does not
+    swallow the next word (``mother to gue`` is tongue, not mothernto).
+    """
+    if not text or " " not in text:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    while cursor < len(text):
+        match = _N_SPLIT.search(text, cursor)
+        if match is None:
+            parts.append(text[cursor:])
+            break
+        joined = _join_split_n(match)
+        if joined == match.group(0):
+            # The right token may be the left half of the real split.
+            parts.append(text[cursor : match.start() + len(match.group(1))])
+            cursor = match.start() + len(match.group(1))
+            continue
+        parts.append(text[cursor : match.start()])
+        parts.append(joined)
+        cursor = match.end()
+    return "".join(parts)
+
+
+def should_join_split_word(left: str, right: str) -> bool:
+    """Join two chunks only when a hyphen or corpus evidence supports one word."""
+    a = (left or "").rstrip()
+    b = (right or "").lstrip()
+    if a.endswith(("-", "\u00ad")):
+        return True
+
+    left_match = re.search(r"([A-Za-z']+)$", a)
+    right_match = re.match(r"([A-Za-z']+)", b)
+    if not left_match or not right_match or not right_match.group(1)[:1].islower():
+        return False
+
+    left_word = left_match.group(1)
+    right_word = right_match.group(1)
+    if not 1 <= len(left_word) <= 4:
+        return False
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return False
+
+    if ecco_freq(left_word + right_word) < _N_SPLIT_HEALED_MIN:
+        return False
+    return not (
+        ecco_freq(left_word) >= _N_SPLIT_FRAGMENT_MIN
+        and ecco_freq(right_word) >= _N_SPLIT_FRAGMENT_MIN
+    )
+
+
+def repair_dropped_leading_n(text: str) -> str:
+    """Put back an opening n that the scrape dropped: ``uptial`` → ``nuptial``.
+
+    Only a lowercase token ECCO does not know, whose n-form it does.
+    ``umber'd`` stays (the apostrophe-d is umbered, not numbered).
+    ``in oxious`` is left for the space-n join (innoxious).
+    """
+    if not text:
+        return text
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return text
+
+    def repl(match: re.Match[str]) -> str:
+        tok = match.group(1)
+        nxt = text[match.end() : match.end() + 2]
+        if nxt[:1] in _APOSTROPHE and nxt[1:2].lower() == "d":
+            return tok
+        if ecco_freq(tok) >= _LEADING_N_BARE_MAX:
+            return tok
+        healed = "n" + tok
+        if ecco_freq(healed) < _N_SPLIT_HEALED_MIN:
+            return tok
+        prev = re.search(r"([A-Za-z']+)\s+$", text[: match.start()])
+        # "in oxious" is innoxious; "or atus" is ornatus. Prefixing n
+        # would make a different word.
+        if prev and ecco_freq(prev.group(1) + "n" + tok) >= _LEADING_N_BARE_MAX:
+            return tok
+        return healed
+
+    return _LEADING_N_WORD.sub(repl, text)
 
 
 def repair_newline_as_n(text: str) -> str:
     """Turn scrapers' literal 'n' stand-ins for newlines back into spaces.
 
-    Kept narrow on purpose: broader glues deleted real letters (in/on/an/men)
-    from Pope letters and other prose.
+    Kept narrow on purpose: broader glues deleted real letters (in/on/an,
+    never/nine after quotes) from Gulliver, Tub, Miscellanies, etc.
     """
     t = text
-    t = _NEWLINE_AS_N_AFTER_PUNCT.sub(" ", t)
-    t = _NEWLINE_AS_N_BEFORE_CAP.sub(" ", t)
+    t = _NEWLINE_AS_N_AFTER_STOP.sub(" ", t)
     t = _NEWLINE_AS_N_LEADING.sub("", t)
     t = _NEWLINE_AS_N_LEADING_LOWER.sub("", t)
     t = _NEWLINE_AS_N_BEFORE_LONG.sub(" ", t)
@@ -114,18 +238,54 @@ def is_title_or_contents_line(text: str | None) -> bool:
     return False
 
 
+_ZERO_WIDTH = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_SPACE_BEFORE_PUNCT = re.compile(r"(?<=[A-Za-z0-9)\u201d\u2019'])\s+([,;:.!?])(?=\s|$)")
+_SPLIT_DROP_CAP = re.compile(r"^(\s*)([A-Z]) ([A-Z][a-z]{3,})\b")
+
+
+def repair_split_drop_cap(text: str) -> str:
+    """Rejoin an initial capital stored apart (``H Appiness`` → ``Happiness``).
+
+    Joined only when the corpus knows the whole word and does not know
+    the capital as a word of its own (``A Man`` stays).
+    """
+    match = _SPLIT_DROP_CAP.match(text or "")
+    if not match or match.group(2) in {"A", "I", "O"}:
+        return text
+    try:
+        from training.period_vocab import ecco_freq
+    except Exception:
+        return text
+    word = match.group(2) + match.group(3).lower()
+    if ecco_freq(word.lower()) < _N_SPLIT_HEALED_MIN:
+        return text
+    return match.group(1) + match.group(2) + match.group(3).lower() + text[match.end():]
+
+
 def clean_display_text(text: str) -> str:
     """Normalize scraper junk but keep poetic line breaks."""
     if not text:
         return ""
     cleaned = str(text)
-    cleaned = cleaned.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n").replace("\\t", " ")
+    # Historical long-s (ſ) is a typographic s, not the letter f.
+    cleaned = cleaned.replace("\u017f", "s")
+    # Soft-wrap markers in ECCO dumps → spaces (not the letter n, not hard breaks).
+    cleaned = _ESCAPED_NEWLINE.sub(" ", cleaned)
+    cleaned = cleaned.replace("\\t", " ")
+    cleaned = _ZERO_WIDTH.sub("", cleaned)
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
     cleaned = re.sub(r"[\u00ad¬∣]\n?", "", cleaned)
     cleaned = re.sub(r"(\w)∣(\w)", r"\1\2", cleaned)
+    # ECCO/TCP soft hyphen is often a plain ASCII pipe: Foun|dation → Foundation.
+    cleaned = re.sub(r"(?<=[A-Za-z])\|(?=[A-Za-z])", "", cleaned)
 
     cleaned = repair_newline_as_n(cleaned)
+    # ``me\ntion`` has already become ``me tion``. Put the letter back
+    # when the two halves are one word.
+    cleaned = repair_split_n(cleaned)
+    cleaned = repair_dropped_leading_n(cleaned)
+    # Stray "n The" after a soft wrap that lost its backslash.
     cleaned = re.sub(r"(?:(?<=\s)|^)(?:n\s+){1,}(?=[A-Z“\"'])", "", cleaned)
 
     cleaned = re.sub(r"\s*\[\d{1,4}\]\s*$", "", cleaned, flags=re.MULTILINE)
@@ -134,5 +294,239 @@ def clean_display_text(text: str) -> str:
     cleaned = re.sub(r"\s+p\.\s*\d+\.?\s*$", "", cleaned, flags=re.MULTILINE | re.IGNORECASE)
 
     lines = [re.sub(r" +", " ", line).strip(" \\") for line in cleaned.split("\n")]
+    lines = [_SPACE_BEFORE_PUNCT.sub(r"\1", line) for line in lines]
     lines = [line for line in lines if line and not re.fullmatch(r"\[?\d{1,4}\]?", line)]
-    return "\n".join(lines)
+    return repair_split_drop_cap("\n".join(lines))
+
+
+_STRONG_VERSE_STOP = re.compile(r"[.!?…;:][\"'”’)\]]*\s*$")
+_DANGLING_LINE_END = re.compile(
+    r"(?i)\b(to|of|and|or|a|an|the|in|on|with|from|by|where|than|as|for|at|"
+    r"into|unto|upon|over|under|their|his|her|its|our|your|my)$"
+)
+# Soft max words for one coalesced pentameter-ish cell (allows alexandrines).
+_VERSE_CRUMB_MAX_WORDS = 14
+
+# Period after these tokens is abbreviation, not a Sense/verse sentence stop.
+# ``cent.`` (per cent.) is the Sir Balaam / Moral Essays case.
+_ABBREV_BEFORE_DOT = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "st",
+        "prof",
+        "rev",
+        "hon",
+        "gen",
+        "col",
+        "sgt",
+        "viz",
+        "etc",
+        "vol",
+        "&c",
+        "cent",
+        "esq",
+        "jr",
+        "sr",
+    }
+)
+_ABBREV_PERIOD_TAIL = re.compile(
+    r"([A-Za-z&]+)\.[\s\"'\u201c\u201d\u2018\u2019)\]]*$"
+)
+
+
+def ends_with_abbrev_period(text: str | None) -> bool:
+    """True when the line's final ``.`` is ``Mr.`` / ``cent.`` / ``&c.`` &c., not a stop."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    m = _ABBREV_PERIOD_TAIL.search(t)
+    if not m:
+        return False
+    return m.group(1).lower() in _ABBREV_BEFORE_DOT
+
+
+def _verse_word_count(line: str) -> int:
+    return len(re.findall(r"[A-Za-z']+", line or ""))
+
+
+def short_exclamation_head(line: str) -> bool:
+    """True for a shard like ``Blest paper-credit!``, not a finished verse line."""
+    a = (line or "").strip()
+    if not a or a.rstrip()[-1:] not in "!?":
+        return False
+    if re.match(r"(?i)^(\d+\b|[A-Z]\.\s)|inline\b", a):
+        return False
+    return _verse_word_count(a) <= 3
+
+
+def should_join_verse_crumb(left: str, right: str) -> bool:
+    """True when ``left`` + ``right`` look like one broken scrape line, not two verses."""
+    a = (left or "").strip()
+    b = (right or "").strip()
+    if not a or not b:
+        return False
+    # ``…cent.`` + ``per cent.,`` — abbrev period is not a crumb barrier.
+    if ends_with_abbrev_period(a):
+        if _verse_word_count(a) + _verse_word_count(b) <= _VERSE_CRUMB_MAX_WORDS:
+            return True
+    elif _STRONG_VERSE_STOP.search(a):
+        # A short exclamation split from the rest of its own line
+        # ("Blest paper-credit!" / "last and best supply!").
+        # A short period is a citation crumb ("Virg." / "ibid."), not that split.
+        if (
+            short_exclamation_head(a)
+            and b[:1].islower()
+            and _verse_word_count(a) + _verse_word_count(b) <= _VERSE_CRUMB_MAX_WORDS
+        ):
+            return True
+        return False
+    if _verse_word_count(a) + _verse_word_count(b) > _VERSE_CRUMB_MAX_WORDS:
+        return False
+    if _DANGLING_LINE_END.search(a):
+        return True
+    if _verse_word_count(a) <= 3:
+        return True
+    if _verse_word_count(b) <= 2:
+        return True
+    # Continuation of an open line (enjambed lowercase start).
+    if b[:1].islower():
+        return True
+    return False
+
+
+def coalesce_verse_crumbs(lines: list[str]) -> list[str]:
+    """Join HTML-wrap shards into reading lines (Dunciad ``…dogs to`` + ``Thames,``)."""
+    out: list[str] = []
+    for raw in lines:
+        line = clean_display_text(raw or "").strip()
+        if not line:
+            continue
+        if out and should_join_verse_crumb(out[-1], line):
+            out[-1] = f"{out[-1].rstrip()} {line.lstrip()}"
+            out[-1] = re.sub(r" +", " ", out[-1]).strip()
+        else:
+            out.append(line)
+    return out
+
+
+def looks_like_index_blob(text: str | None) -> bool:
+    """True for TOC/index dump rows that landed in poem_nodes (Dunciad apparatus)."""
+    t = (text or "").strip()
+    if len(t) < 120:
+        return False
+    if re.search(r"(?i)its nymphs|\bibid\b|good sense grammar", t):
+        return True
+    # Dense page-number debris: many bare integers in one "line".
+    nums = re.findall(r"\b\d{2,4}\b", t)
+    if len(t) > 160 and len(nums) >= 4:
+        return True
+    return False
+
+
+# Later-editor life/notes that leak into Volume One poem buckets (Elwin,
+# Johnson, Wakefield attributions, Guardian criticism, &c.).
+_EDITOR_PROSE_IN_VERSE = re.compile(
+    r"(?i)\b("
+    r"pope'?s?|philips|johnson|warburton|bowles|warton|wakefield|spence|"
+    r"voltaire|tonson|guardian|biograph|criticism|versification|"
+    r"de\s*quincey|caryll|theocritus|ecologues?|versifiers|satirist|"
+    r"scoffing critic|indubitably|oversights|english critics|"
+    r"especial credit|lyric measure|warbler|accuser|"
+    r"inferior to the pastorals|mr\.\s*pope|dr\.\s*johnson|eulogium|"
+    r"contemporary criticism|self-love is blind|anonymously|conjectures|"
+    r"biographers|table talk|cowper|lord kames|gray remarks|"
+    r"mechanic art|harsh cadence|harmonious poet|english trumpet|"
+    r"tuning his lines|later pieces|stock ideas|sarcastic vein|"
+    r"incongruities|commenced with no\.?|again at ver"
+    r")\b"
+)
+_PAGE_MARKER = re.compile(r"(?i)^\[?\s*pg\.?\s*\d+\s*\]?$")
+# Dunciad-style footnote stored as a poem row: "Ver . 473. Make Nature still ] …"
+_EDITOR_NOTE_LEAD = re.compile(r"(?i)^\s*ver\s*\.\s*\d+\b")
+_EDITOR_FRAGMENT = re.compile(
+    r"(?i)^("
+    r"a freedom, a flow|"
+    r"these papers|"
+    r"in no\.|"
+    r"\d+, and in no|"
+    r"said voltaire|"
+    r"this i had from|"
+    r"nature scarce affords|"
+    r"the english critics|"
+    r"the absurdities|"
+    r"the nicest observers|"
+    r"the defence, which|"
+    r"this part, however|"
+    r"in true poetic|"
+    r"he told spence|"
+    r"he certainly went|"
+    r"he has reduced|"
+    r"he has employed|"
+    r"he does, indeed|"
+    r"he took especial|"
+    r"his eclogues|"
+    r"his stanza"
+    r")"
+)
+_ANNOTATOR_NAMES = r"(?:Wakefield|Warburton|Bowles|Warton|Johnson|Elwin)"
+# ``appears.—Wakefield.`` → keep the verse stop.
+_ANNOTATOR_AFTER_STOP = re.compile(
+    rf"\s*\.\s*[—–\-]\s*{_ANNOTATOR_NAMES}\.?\s*$",
+    re.IGNORECASE,
+)
+# ``appears—Wakefield.`` / ``appears — Wakefield``
+_ANNOTATOR_DASH_TAIL = re.compile(
+    rf"\s*[—–\-]\s*{_ANNOTATOR_NAMES}\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_annotator_attribution(text: str | None) -> str:
+    """Drop trailing ``.—Wakefield.``-style editor tags from otherwise good verse."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if _ANNOTATOR_AFTER_STOP.search(t):
+        return _ANNOTATOR_AFTER_STOP.sub(".", t).strip()
+    return _ANNOTATOR_DASH_TAIL.sub("", t).strip()
+
+
+# Volume One poem ingest only — long Elwin essay rows; not a Sense search gate
+# (couplets / prose Motif poles are routinely >95 chars).
+_VOLUME_ONE_POEM_MAX_CHARS = 95
+
+
+def is_editor_prose_in_verse(text: str | None) -> bool:
+    """True for later-editor prose / page crumbs wrongly stored as poem lines.
+
+    Volume One Gutenberg HTML nests Elwin/Johnson notes inside pastoral
+    poem spans; those must not become Club Sense hits. Length is *not*
+    checked here — that would kill real couplets at search time.
+    """
+    if text is None:
+        return True
+    t = str(text).strip()
+    if not t:
+        return True
+    if is_apparatus_line(t):
+        return True
+    if _PAGE_MARKER.match(t) or _EDITOR_NOTE_LEAD.match(t):
+        return True
+    if _EDITOR_PROSE_IN_VERSE.search(t):
+        return True
+    if _EDITOR_FRAGMENT.search(t):
+        return True
+    return False
+
+
+def is_volume_one_poem_line_leak(text: str | None) -> bool:
+    """Ingest-only: editor prose *or* overlong row in Volume One poem buckets."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if is_editor_prose_in_verse(t):
+        return True
+    return len(t) > _VOLUME_ONE_POEM_MAX_CHARS

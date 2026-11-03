@@ -16,8 +16,8 @@ import { fetchData } from "../utils/utils";
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const teal = "#3d9b8f";
-const amber = "#c4a574";
+const teal = "#1EB0B9";
+const amber = "#4d6a9e";
 const rose = "#c47878";
 const sky = "#6b9ec4";
 const mute = "rgba(232,236,244,0.45)";

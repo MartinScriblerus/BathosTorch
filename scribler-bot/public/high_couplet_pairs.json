@@ -1,0 +1,648 @@
+{
+  "floor": 0.7,
+  "above": 132,
+  "labels": {
+    "said again in the same book": 60,
+    "said again in another book": 59,
+    "another work": 2,
+    "Thursday refrain": 11
+  },
+  "cross_edition": [
+    {
+      "score": 0.9033,
+      "shared": 10,
+      "jaccard": 0.77,
+      "place": "cross",
+      "label": "another work",
+      "detail": "The couplet is quoted in a different work.",
+      "words": "chance/dance",
+      "left": [
+        {
+          "source": "elwin_popeworks",
+          "category": "essay_on_criticism_poem",
+          "book": 360,
+          "line_number": 362,
+          "end_word": "chance",
+          "text": "True ease in writing comes from art, not chance,"
+        },
+        {
+          "source": "elwin_popeworks",
+          "category": "essay_on_criticism_poem",
+          "book": 360,
+          "line_number": 363,
+          "end_word": "dance",
+          "text": "As those move easiest who have learned to dance."
+        }
+      ],
+      "right": [
+        {
+          "source": "moral_essays",
+          "category": "second_horatian_epistle",
+          "book": 7,
+          "line_number": 324,
+          "end_word": "chance",
+          "text": "\u201cBut ease in writing flows from art, not chance;"
+        },
+        {
+          "source": "moral_essays",
+          "category": "second_horatian_epistle",
+          "book": 7,
+          "line_number": 326,
+          "end_word": "dance",
+          "text": "As those move easiest who have learned to dance.\u201d"
+        }
+      ]
+    },
+    {
+      "score": 0.8947,
+      "shared": 5,
+      "jaccard": 0.5,
+      "place": "cross",
+      "label": "another work",
+      "detail": "The couplet is quoted in a different work.",
+      "words": "abhor/war",
+      "left": [
+        {
+          "source": "dunciad",
+          "category": "threebk_dunciad.dunciad_poem",
+          "book": 3,
+          "line_number": 658,
+          "end_word": "abhor",
+          "text": "Blockheads with reason wicked wits abhor,"
+        },
+        {
+          "source": "dunciad",
+          "category": "threebk_dunciad.dunciad_poem",
+          "book": 3,
+          "line_number": 660,
+          "end_word": "war",
+          "text": "But fool with fool is barb'rous civil war."
+        }
+      ],
+      "right": [
+        {
+          "source": "three_hours",
+          "category": "three_hours_prologue",
+          "book": 1,
+          "line_number": 5,
+          "end_word": "abhor",
+          "text": "Blockheads with reason, men of sense abhor;"
+        },
+        {
+          "source": "three_hours",
+          "category": "three_hours_prologue",
+          "book": 1,
+          "line_number": 6,
+          "end_word": "war",
+          "text": "But fool 'gainst fool is barb'rous civil war."
+        }
+      ]
+    }
+  ],
+  "note": "Stored MiniLM cosine, rhyme words still in the line. These are couplets the same printing says again. A second edition of The Rape of the Lock is left off, and so is the four-book Dunciad where it rewrites the three-book ending. Gay\u2019s Thursday refrain is one row. The Similar bar is a floor, so these lines still clear 0.56 and 0.70. Sound here is the end word only. The reserved fifth is not scored.",
+  "pairs": [
+    {
+      "score": 0.9978,
+      "shared": 8,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "exceed/speed",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 163,
+          "end_word": "exceed",
+          "text": "(Rich were the man whose ample stores exceed"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 164,
+          "end_word": "speed",
+          "text": "The prizes purchased by their winged speed;)"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 351,
+          "end_word": "exceed",
+          "text": "(Rich were the man, whose ample stores exceed"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 352,
+          "end_word": "speed",
+          "text": "The prizes purchased by their winged speed;)"
+        }
+      ]
+    },
+    {
+      "score": 0.9963,
+      "shared": 8,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "soil/toil",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 204,
+          "end_word": "soil",
+          "text": "Bold are the men, and generous is the soil;"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 203,
+          "end_word": "toil",
+          "text": "There heifers graze, and labouring oxen toil;"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 392,
+          "end_word": "soil",
+          "text": "Bold are the men, and generous is the soil."
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 391,
+          "end_word": "toil",
+          "text": "There heifers graze, and labouring oxen toil;"
+        }
+      ]
+    },
+    {
+      "score": 0.995,
+      "shared": 8,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "race/space",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_24",
+          "book": 24,
+          "line_number": 363,
+          "end_word": "race",
+          "text": "Let the strong sovereign of the plumy race"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_24",
+          "book": 24,
+          "line_number": 364,
+          "end_word": "space",
+          "text": "Tower on the right of yon ethereal space."
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_24",
+          "book": 24,
+          "line_number": 383,
+          "end_word": "race",
+          "text": "Let the strong sovereign of the plumy race"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_24",
+          "book": 24,
+          "line_number": 384,
+          "end_word": "space",
+          "text": "Tower on the right of yon ethereal space;"
+        }
+      ]
+    },
+    {
+      "score": 0.9949,
+      "shared": 7,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "gold/mould",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 157,
+          "end_word": "gold",
+          "text": "Ten weighty talents of the purest gold,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 158,
+          "end_word": "mould",
+          "text": "And twice ten vases of refulgent mould:"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 345,
+          "end_word": "gold",
+          "text": "Ten weighty talents of the purest gold,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 346,
+          "end_word": "mould",
+          "text": "And twice ten vases of refulgent mould;"
+        }
+      ]
+    },
+    {
+      "score": 0.9946,
+      "shared": 7,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "dart/depart",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_11",
+          "book": 11,
+          "line_number": 247,
+          "end_word": "dart",
+          "text": "But when, or wounded by the spear or dart,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_11",
+          "book": 11,
+          "line_number": 248,
+          "end_word": "depart",
+          "text": "That chief shall mount his chariot, and depart,"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_11",
+          "book": 11,
+          "line_number": 263,
+          "end_word": "dart",
+          "text": "But when, or wounded by the spear or dart,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_11",
+          "book": 11,
+          "line_number": 264,
+          "end_word": "depart",
+          "text": "The chief shall mount his chariot, and depart,"
+        }
+      ]
+    },
+    {
+      "score": 0.994,
+      "shared": 6,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "crown'd/renown'd",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 197,
+          "end_word": "crown'd",
+          "text": "Cardamyle with ample turrets crown\u2019d,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 198,
+          "end_word": "renown'd",
+          "text": "And sacred Pedasus for vines renown\u2019d;"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 385,
+          "end_word": "crown'd",
+          "text": "Cardamyle with ample turrets crown\u2019d,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 386,
+          "end_word": "renown'd",
+          "text": "And sacred Pedasus, for vines renown\u2019d:"
+        }
+      ]
+    },
+    {
+      "score": 0.9934,
+      "shared": 7,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "fields/yields",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 200,
+          "end_word": "fields",
+          "text": "And rich Antheia with her flowery fields:"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 199,
+          "end_word": "yields",
+          "text": "\u00c6pea fair, the pastures Hira yields,"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 388,
+          "end_word": "fields",
+          "text": "And rich Antheia with her flowery fields;"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 387,
+          "end_word": "yields",
+          "text": "\u00c6pea fair, the pastures Hira yields,"
+        }
+      ]
+    },
+    {
+      "score": 0.9932,
+      "shared": 5,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "said again in the same book",
+      "detail": "The same printing says the couplet twice.",
+      "words": "fair/hair",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 189,
+          "end_word": "fair",
+          "text": "Laodice and Iphigenia fair,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 190,
+          "end_word": "hair",
+          "text": "And bright Chrysothemis with golden hair;"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 377,
+          "end_word": "fair",
+          "text": "Laodice and Iphigenia fair,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_09",
+          "book": 9,
+          "line_number": 378,
+          "end_word": "hair",
+          "text": "And bright Chrysothemis with golden hair:"
+        }
+      ]
+    },
+    {
+      "score": 0.9984,
+      "shared": 8,
+      "jaccard": 1.0,
+      "place": "same_work",
+      "label": "said again in another book",
+      "detail": "The same printing says the couplet in two books.",
+      "words": "die/lie",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_05",
+          "book": 5,
+          "line_number": 656,
+          "end_word": "die",
+          "text": "The brave live glorious, or lamented die;"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_05",
+          "book": 5,
+          "line_number": 655,
+          "end_word": "lie",
+          "text": "On valour\u2019s side the odds of combat lie,"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_15",
+          "book": 15,
+          "line_number": 672,
+          "end_word": "die",
+          "text": "The brave live glorious, or lamented die;"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_15",
+          "book": 15,
+          "line_number": 671,
+          "end_word": "lie",
+          "text": "On valour\u2019s side the odds of combat lie;"
+        }
+      ]
+    },
+    {
+      "score": 0.9982,
+      "shared": 8,
+      "jaccard": 1.0,
+      "place": "same_work",
+      "label": "said again in another book",
+      "detail": "The same printing says the couplet in two books.",
+      "words": "command/stand",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_05",
+          "book": 5,
+          "line_number": 931,
+          "end_word": "command",
+          "text": "The sun\u2019s bright portals and the skies command,"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_05",
+          "book": 5,
+          "line_number": 930,
+          "end_word": "stand",
+          "text": "Commission\u2019d in alternate watch they stand,"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_08",
+          "book": 8,
+          "line_number": 481,
+          "end_word": "command",
+          "text": "The sun\u2019s bright portals and the skies command;"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_08",
+          "book": 8,
+          "line_number": 480,
+          "end_word": "stand",
+          "text": "Commission\u2019d in alternate watch they stand,"
+        }
+      ]
+    },
+    {
+      "score": 0.9931,
+      "shared": 8,
+      "jaccard": 1.0,
+      "place": "same_work",
+      "label": "said again in another book",
+      "detail": "The same printing says the couplet in two books.",
+      "words": "flies/skies",
+      "left": [
+        {
+          "source": "pope_iliad",
+          "category": "book_06",
+          "book": 6,
+          "line_number": 657,
+          "end_word": "flies",
+          "text": "His mane dishevell\u2019d o\u2019er his shoulders flies;"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_06",
+          "book": 6,
+          "line_number": 656,
+          "end_word": "skies",
+          "text": "His head now freed, he tosses to the skies;"
+        }
+      ],
+      "right": [
+        {
+          "source": "pope_iliad",
+          "category": "book_15",
+          "book": 15,
+          "line_number": 304,
+          "end_word": "flies",
+          "text": "His mane dishevell\u2019d o\u2019er his shoulders flies:"
+        },
+        {
+          "source": "pope_iliad",
+          "category": "book_15",
+          "book": 15,
+          "line_number": 303,
+          "end_word": "skies",
+          "text": "His head, now freed, he tosses to the skies;"
+        }
+      ]
+    },
+    {
+      "score": 0.9976,
+      "shared": 7,
+      "jaccard": 1.0,
+      "place": "same_book",
+      "label": "Thursday refrain, 12 times",
+      "detail": "The burden occurs 12 times in Thursday. Those sayings are one refrain, so they take one row.",
+      "words": "around/ground",
+      "left": [
+        {
+          "source": "gay_shepherds_week",
+          "category": "shepherds_thursday",
+          "book": 4,
+          "line_number": 15,
+          "end_word": "around",
+          "text": "And turn me thrice around, around, around."
+        },
+        {
+          "source": "gay_shepherds_week",
+          "category": "shepherds_thursday",
+          "book": 4,
+          "line_number": 14,
+          "end_word": "ground",
+          "text": "With my sharp heel I three times mark the ground,"
+        }
+      ],
+      "right": [
+        {
+          "source": "gay_shepherds_week",
+          "category": "shepherds_thursday",
+          "book": 4,
+          "line_number": 37,
+          "end_word": "around",
+          "text": "And turn me thrice around, around, around."
+        },
+        {
+          "source": "gay_shepherds_week",
+          "category": "shepherds_thursday",
+          "book": 4,
+          "line_number": 36,
+          "end_word": "ground",
+          "text": "With my sharp heel I three times mark the ground."
+        }
+      ]
+    }
+  ],
+  "exploratory_rows": 28348,
+  "poem_rows": 34662,
+  "split": "poem group (edition, text, and book). The text-family reserved rows are not in this list and are not scored."
+}

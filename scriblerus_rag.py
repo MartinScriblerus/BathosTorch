@@ -19,7 +19,7 @@ load_dotenv()
 os.environ.setdefault("LANGCHAIN_TRACING_V2", os.environ.get("LANGCHAIN_TRACING_V2", "false"))
 os.environ.setdefault("LANGCHAIN_PROJECT", os.environ.get("LANGCHAIN_PROJECT", "scriblerbot"))
 
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 
 
@@ -200,6 +200,7 @@ def build_graph():
     graph.add_edge("analyze", "synthesize")
     graph.add_edge("synthesize", END)
     _graph = graph.compile(checkpointer=_checkpointer)
+    print("** WHAT IS IT THIS GRAPH? ", graph)
     return _graph
 
 
@@ -267,6 +268,7 @@ def status() -> dict[str, Any]:
             db.close()
     except Exception as e:
         coverage["error"] = str(e)
+    print("** DO WE GET COVERAGE? ", coverage)
     return {
         "postgres_vectors": coverage,
         "chroma": chroma_ready(),

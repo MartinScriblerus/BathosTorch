@@ -1,7 +1,10 @@
 "use client"
 import { useMemo, useState } from "react";
 import { SourcesAreaProps } from "../constants";
-import { nestedWorksInCollection, SOURCE_COLLECTIONS } from "../literaryWorks";
+import {
+    collectionsGroupedByAuthor,
+    nestedWorksInCollection,
+} from "../literaryWorks";
 
 export default function SourcesArea(props: SourcesAreaProps) {
     const {
@@ -17,17 +20,19 @@ export default function SourcesArea(props: SourcesAreaProps) {
         let lumps = 0;
         let works = 0;
         let excluded = 0;
-        for (const c of SOURCE_COLLECTIONS) {
-            const lumpOn = availableSources?.get(c.id) ?? false;
-            const nested = nestedWorksInCollection(c);
-            if (lumpOn) {
-                lumps += 1;
-                for (const w of nested) {
-                    if (selectedWorks.get(w.id) === false) excluded += 1;
-                }
-            } else {
-                for (const w of nested) {
-                    if (selectedWorks.get(w.id)) works += 1;
+        for (const group of collectionsGroupedByAuthor()) {
+            for (const c of group.collections) {
+                const lumpOn = availableSources?.get(c.id) ?? false;
+                const nested = nestedWorksInCollection(c);
+                if (lumpOn) {
+                    lumps += 1;
+                    for (const w of nested) {
+                        if (selectedWorks.get(w.id) === false) excluded += 1;
+                    }
+                } else {
+                    for (const w of nested) {
+                        if (selectedWorks.get(w.id)) works += 1;
+                    }
                 }
             }
         }
@@ -77,7 +82,10 @@ export default function SourcesArea(props: SourcesAreaProps) {
                         Leave unchecked for the whole corpus. Checks combine with OR.
                         Under a checked collection, uncheck a work to leave it out.
                     </p> */}
-                    {SOURCE_COLLECTIONS.map((collection) => {
+                    {collectionsGroupedByAuthor().map((group) => (
+                    <div key={group.id} className="sources-author-group">
+                        <p className="sources-author">{group.label}</p>
+                    {group.collections.map((collection) => {
                         const lumpChecked = availableSources?.get(collection.id) ?? false;
                         const nested = nestedWorksInCollection(collection);
                         const hasWorks = nested.length > 0;
@@ -211,6 +219,8 @@ export default function SourcesArea(props: SourcesAreaProps) {
                             </div>
                         );
                     })}
+                    </div>
+                    ))}
                 </div>
             ) : null}
         </div>

@@ -10,7 +10,7 @@ import { POPE_SCHEME_LENGTHS, POPE_TOP_SCHEMES } from "./data";
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const brass = "#d4af6e";
+const brass = "#233b74";
 const mute = "rgba(232,236,244,0.45)";
 
 function Chart({ width, height }: { width: number; height: number }) {
@@ -39,7 +39,7 @@ function Chart({ width, height }: { width: number; height: number }) {
                 <GridRows
                     scale={y}
                     width={xMax}
-                    stroke="rgba(212,175,110,0.1)"
+                    stroke="rgba(30,176,185,0.1)"
                     numTicks={4}
                 />
                 <AreaClosed

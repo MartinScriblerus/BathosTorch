@@ -6,18 +6,24 @@ import { Bar } from "@visx/shape";
 import { scaleBand, scaleLinear } from "@visx/scale";
 import { AxisBottom, AxisLeft } from "@visx/axis";
 import type { SearchGlance, SearchHit } from "../constants";
+import { lumpTitleForHit } from "../literaryWorks";
 import ChartFrame from "./ChartFrame";
 
+function shownScore(hit: { similarity?: number; concept_similarity?: number }): number {
+    return Math.max(Number(hit.similarity) || 0, Number(hit.concept_similarity) || 0);
+}
+
 const ink = "#e8ecf4";
-const brass = "#d4af6e";
-const teal = "#3d9b8f";
-const amber = "#c4a574";
+const brass = "#233b74";
+const teal = "#1EB0B9";
+const amber = "#4d6a9e";
 const mute = "rgba(232,236,244,0.45)";
 
-function workLabel(hit: SearchHit | SearchGlance): string {
-    if ("work_title" in hit && hit.work_title) return String(hit.work_title);
-    if ("work" in hit && hit.work) return String(hit.work);
-    return "Untitled";
+function workLabel(hit: SearchHit): string {
+    return lumpTitleForHit({
+        source: hit.source,
+        work_title: hit.work_title,
+    });
 }
 
 function WorksBars({
@@ -112,16 +118,90 @@ function WorksBars({
     );
 }
 
+const TOP_K = 20;
+
+function FloorStrip({
+    scores,
+    floor,
+    higherIsBetter,
+}: {
+    scores: number[];
+    floor: number;
+    higherIsBetter: boolean;
+}) {
+    const width = 320;
+    const height = 72;
+    const padX = 4;
+    const padY = 8;
+    const n = scores.length;
+    const gap = n > 1 ? 2 : 0;
+    const barW = Math.max(2, (width - padX * 2 - gap * (n - 1)) / n);
+    const lo = higherIsBetter ? 0 : -0.4;
+    const hi = higherIsBetter ? 1 : 0.4;
+    const yOf = (score: number) => {
+        const t = (Math.max(lo, Math.min(hi, score)) - lo) / (hi - lo);
+        return height - padY - t * (height - padY * 2);
+    };
+    const floorY = yOf(floor);
+    return (
+        <svg
+            width="100%"
+            viewBox={`0 0 ${width} ${height}`}
+            role="img"
+            aria-label={
+                higherIsBetter
+                    ? `Highest ${n} Ask cosines. Floor ${floor.toFixed(2)}.`
+                    : `Strongest ${n} contrary Ask cosines. Ceiling ${floor.toFixed(2)}.`
+            }
+        >
+            <line
+                x1={padX}
+                x2={width - padX}
+                y1={floorY}
+                y2={floorY}
+                stroke={teal}
+                strokeWidth={1.25}
+            />
+            {scores.map((score, i) => {
+                const kept = higherIsBetter ? score >= floor - 1e-9 : score <= floor + 1e-9;
+                const y = yOf(score);
+                const base = height - padY;
+                const top = Math.min(y, base - 1);
+                return (
+                    <rect
+                        key={`${i}-${score.toFixed(3)}`}
+                        x={padX + i * (barW + gap)}
+                        y={top}
+                        width={barW}
+                        height={Math.max(1, base - top)}
+                        fill={kept ? teal : mute}
+                    />
+                );
+            })}
+        </svg>
+    );
+}
+
 function SenseHist({
     width,
     height,
     bins,
+    /** When false, skip the axis title (desk inset uses an HTML caption instead). */
+    showAxisLabel = true,
+    axisLabel = "Ask cosine to your Motif",
 }: {
     width: number;
     height: number;
     bins: { label: string; n: number }[];
+    showAxisLabel?: boolean;
+    axisLabel?: string;
 }) {
-    const margin = { top: 8, right: 12, bottom: 40, left: 40 };
+    const margin = {
+        top: 8,
+        right: 12,
+        bottom: showAxisLabel ? 36 : 22,
+        left: 40,
+    };
     const xMax = Math.max(0, width - margin.left - margin.right);
     const yMax = Math.max(0, height - margin.top - margin.bottom);
     const x = scaleBand({
@@ -175,14 +255,18 @@ function SenseHist({
                         dy: 4,
                         fontFamily: "var(--font-inter), system-ui, sans-serif",
                     })}
-                    label="How close to your Ask"
-                    labelOffset={28}
-                    labelProps={{
-                        fill: mute,
-                        fontSize: 11,
-                        textAnchor: "middle",
-                        fontFamily: "var(--font-inter), system-ui, sans-serif",
-                    }}
+                    {...(showAxisLabel
+                        ? {
+                              label: axisLabel,
+                              labelOffset: 28,
+                              labelProps: {
+                                  fill: mute,
+                                  fontSize: 11,
+                                  textAnchor: "middle" as const,
+                                  fontFamily: "var(--font-inter), system-ui, sans-serif",
+                              },
+                          }
+                        : {})}
                 />
             </Group>
         </svg>
@@ -200,30 +284,61 @@ function FollowedSplit({
     held: number;
     aside: number;
 }) {
-    const margin = { top: 12, right: 16, bottom: 36, left: 16 };
+    const margin = { top: 12, right: 16, bottom: 40, left: 16 };
     const innerW = Math.max(0, width - margin.left - margin.right);
     const barH = Math.max(18, height - margin.top - margin.bottom);
     const total = Math.max(1, held + aside);
     const heldW = (held / total) * innerW;
     const asideW = (aside / total) * innerW;
+    // In-bar labels need ~70px; a 2-vs-48 split is ~4% wide — never paint
+    // "matches 2" and "aside 48" on top of each other at the left edge.
+    const labelMin = 72;
+    const heldInBar = heldW >= labelMin;
+    const asideInBar = asideW >= labelMin;
 
     return (
-        <svg width={width} height={height} role="img" aria-label="Matches versus not followed">
+        <svg
+            width={width}
+            height={height}
+            role="img"
+            aria-label={`Matches ${held} versus not followed ${aside}`}
+        >
             <Group left={margin.left} top={margin.top}>
                 <Bar x={0} y={0} width={heldW} height={barH} fill={teal} />
-                <Bar x={heldW} y={0} width={asideW} height={barH} fill={amber} fillOpacity={0.75} />
-                <text
-                    x={4}
-                    y={barH / 2}
-                    dy="0.35em"
-                    fill="#0c1220"
-                    fontSize={11}
-                    fontFamily="var(--font-inter), system-ui, sans-serif"
-                    fontWeight={600}
-                >
-                    matches {held}
-                </text>
-                {asideW > 48 ? (
+                <Bar
+                    x={heldW}
+                    y={0}
+                    width={asideW}
+                    height={barH}
+                    fill={amber}
+                    fillOpacity={0.75}
+                />
+                {heldInBar ? (
+                    <text
+                        x={4}
+                        y={barH / 2}
+                        dy="0.35em"
+                        fill="#0c1220"
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        matches {held}
+                    </text>
+                ) : (
+                    <text
+                        x={0}
+                        y={barH + 22}
+                        textAnchor="start"
+                        fill={teal}
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        matches {held}
+                    </text>
+                )}
+                {asideInBar ? (
                     <text
                         x={heldW + 4}
                         y={barH / 2}
@@ -235,17 +350,31 @@ function FollowedSplit({
                     >
                         aside {aside}
                     </text>
+                ) : (
+                    <text
+                        x={innerW}
+                        y={barH + 22}
+                        textAnchor="end"
+                        fill={amber}
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                        fontWeight={600}
+                    >
+                        aside {aside}
+                    </text>
+                )}
+                {heldInBar && asideInBar ? (
+                    <text
+                        x={innerW / 2}
+                        y={barH + 22}
+                        textAnchor="middle"
+                        fill={mute}
+                        fontSize={11}
+                        fontFamily="var(--font-inter), system-ui, sans-serif"
+                    >
+                        Matches (kept) vs Not followed
+                    </text>
                 ) : null}
-                <text
-                    x={innerW / 2}
-                    y={barH + 22}
-                    textAnchor="middle"
-                    fill={mute}
-                    fontSize={11}
-                    fontFamily="var(--font-inter), system-ui, sans-serif"
-                >
-                    This Ask · kept as Matches vs left in Not followed
-                </text>
             </Group>
         </svg>
     );
@@ -255,18 +384,23 @@ export default function HeldAskCharts({
     hits,
     unfollowed = [],
     query = "",
+    relation = "similar",
     compact = false,
+    claimSim,
 }: {
     hits: SearchHit[];
     unfollowed?: SearchGlance[];
     query?: string;
+    relation?: "similar" | "opposite" | "orthogonal";
     /** Desk inset: charts only, no essay copy. */
     compact?: boolean;
+    /** Contrary claim ceiling from retrieval (Ask-cosine ≤ this). */
+    claimSim?: number;
 }) {
     const works = useMemo(() => {
         const counts = new Map<string, number>();
         for (const h of hits) {
-            const w = workLabel(h);
+            const w = workLabel(h) || "Unknown";
             counts.set(w, (counts.get(w) || 0) + 1);
         }
         return [...counts.entries()]
@@ -279,12 +413,72 @@ export default function HeldAskCharts({
             .slice(0, 8);
     }, [hits]);
 
-    const bins = useMemo(() => {
+    const { bins, histCaption, histAxis } = useMemo(() => {
+        if (relation === "opposite") {
+            const edges = [-1.01, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 1.01];
+            const labels = [
+                "≤−.3",
+                "−.3–−.2",
+                "−.2–−.1",
+                "−.1–0",
+                "0–.1",
+                ".1–.2",
+                ">.2",
+            ];
+            const counts = labels.map((label) => ({ label, n: 0 }));
+            for (const h of hits) {
+                const s = shownScore(h);
+                for (let i = 0; i < edges.length - 1; i++) {
+                    if (s >= edges[i] && s < edges[i + 1]) {
+                        counts[i].n += 1;
+                        break;
+                    }
+                }
+            }
+            const ceiling =
+                typeof claimSim === "number" && Number.isFinite(claimSim)
+                    ? claimSim
+                    : -0.14;
+            const ceilingLabel = ceiling.toFixed(2);
+            return {
+                bins: counts,
+                histCaption: `Ask cosine for Matches — contrary keeps ≤ ${ceilingLabel}; lower is stronger opposition. Not followed lists lines from an opposing path that did not clear the hold.`,
+                histAxis: "Ask cosine (contrary: lower is better)",
+            };
+        }
+        if (relation === "orthogonal") {
+            const edges = [-0.5, -0.2, -0.1, -0.05, 0.05, 0.1, 0.2, 0.5];
+            const labels = [
+                "<−.2",
+                "−.2–−.1",
+                "−.1–−.05",
+                "±.05",
+                ".05–.1",
+                ".1–.2",
+                ">.2",
+            ];
+            const counts = labels.map((label) => ({ label, n: 0 }));
+            for (const h of hits) {
+                const s = shownScore(h);
+                for (let i = 0; i < edges.length - 1; i++) {
+                    if (s >= edges[i] && s < edges[i + 1]) {
+                        counts[i].n += 1;
+                        break;
+                    }
+                }
+            }
+            return {
+                bins: counts,
+                histCaption:
+                    "Ask cosine for Matches — neither aims near zero (not Similar, not Contrary).",
+                histAxis: "Ask cosine (neither: near zero)",
+            };
+        }
         const edges = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01];
         const labels = [".2–.3", ".3–.4", ".4–.5", ".5–.6", ".6–.7", ".7–.8", ".8+"];
         const counts = labels.map((label) => ({ label, n: 0 }));
         for (const h of hits) {
-            const s = Number(h.similarity) || 0;
+            const s = shownScore(h);
             for (let i = 0; i < edges.length - 1; i++) {
                 if (s >= edges[i] && s < edges[i + 1]) {
                     counts[i].n += 1;
@@ -292,8 +486,49 @@ export default function HeldAskCharts({
                 }
             }
         }
-        return counts;
-    }, [hits]);
+        const floor =
+            typeof claimSim === "number" && Number.isFinite(claimSim) ? claimSim : 0.4;
+        const sentence = hits.some((h) => typeof h.concept_similarity === "number");
+        return {
+            bins: counts,
+            histCaption: sentence
+                ? `Matches. A held sentence uses its sentence score. This search keeps a line at ${floor.toFixed(2)} or higher.`
+                : `Ask cosine for Matches. This search keeps a line at ${floor.toFixed(2)} or higher.`,
+            histAxis: "Ask cosine (similar: higher is better)",
+        };
+    }, [hits, relation, claimSim]);
+
+    const ranked = useMemo(() => {
+        if (relation === "orthogonal") return null;
+        const higherIsBetter = relation !== "opposite";
+        const floor =
+            typeof claimSim === "number" && Number.isFinite(claimSim)
+                ? claimSim
+                : higherIsBetter
+                  ? 0.4
+                  : -0.14;
+        const scores = [...hits, ...unfollowed]
+            .map((h) => shownScore(h))
+            .filter((s) => Number.isFinite(s));
+        scores.sort((a, b) => (higherIsBetter ? b - a : a - b));
+        const top = scores.slice(0, TOP_K);
+        if (top.length < 2) return null;
+        const caption = higherIsBetter
+            ? `Highest ${top.length} Ask cosines, Matches and Not followed. Teal clears the floor ${floor.toFixed(2)}.`
+            : `Strongest ${top.length} contrary scores, Matches and Not followed. Teal sits at or below ${floor.toFixed(2)}.`;
+        return { scores: top, floor, higherIsBetter, caption };
+    }, [hits, unfollowed, relation, claimSim]);
+
+    const floorStrip = ranked ? (
+        <div className="ask-desk-hist">
+            <FloorStrip
+                scores={ranked.scores}
+                floor={ranked.floor}
+                higherIsBetter={ranked.higherIsBetter}
+            />
+            <p className="ask-desk-hist-caption">{ranked.caption}</p>
+        </div>
+    ) : null;
 
     if (!hits.length) {
         return (
@@ -308,17 +543,18 @@ export default function HeldAskCharts({
         return (
             <div className="ask-desk-charts">
                 <p className="research-ui-label" style={{ marginBottom: "0.25rem" }}>
-                    Kept vs left aside
+                    Matches vs Not followed
                 </p>
-                <p
+                {/* <p
                     className="research-aside-hint"
                     style={{ margin: "0 0 0.35rem", fontSize: "0.68rem", opacity: 0.7 }}
                 >
-                    Left bar: lines on Matches. Right bar: scored but put in Not followed.
-                    Histogram: how close each Match is to your Ask (higher = nearer).
-                </p>
+                    Left: lines kept on the Matches list. Right: scored but parked in Not
+                    followed. Histogram: score bands for the Matches only — a useful Ask
+                    spikes high (.6+); a weak one piles up near the floor (.3–.5).
+                </p> */}
                 <div className="ask-desk-charts-grid">
-                    <ChartFrame height={100}>
+                    <ChartFrame height={112}>
                         {({ width, height }) => (
                             <FollowedSplit
                                 width={width}
@@ -328,10 +564,22 @@ export default function HeldAskCharts({
                             />
                         )}
                     </ChartFrame>
-                    <ChartFrame height={100}>
-                        {({ width, height }) => <SenseHist width={width} height={height} bins={bins} />}
-                    </ChartFrame>
+                    <div className="ask-desk-hist">
+                        <ChartFrame height={112}>
+                            {({ width, height }) => (
+                                <SenseHist
+                                    width={width}
+                                    height={height}
+                                    bins={bins}
+                                    showAxisLabel={false}
+                                    axisLabel={histAxis}
+                                />
+                            )}
+                        </ChartFrame>
+                        <p className="ask-desk-hist-caption">{histCaption}</p>
+                    </div>
                 </div>
+                {floorStrip}
             </div>
         );
     }
@@ -344,9 +592,13 @@ export default function HeldAskCharts({
                 {query ? ` · Ask “${query}”` : ""}
             </p>
             <p className="lab-panel-body" style={{ marginTop: 0, opacity: 0.7, fontSize: "0.78rem" }}>
-                Left: how many lines stayed on Matches vs went to Not followed. Right: how close
-                each Match is to your Ask. Below: how many Matches came from each work (bar length
-                = count of lines, not a quality score).
+                Left: Matches vs Not followed. Right: Ask cosine for Matches only
+                {relation === "opposite"
+                    ? " (contrary: lower is better)."
+                    : relation === "orthogonal"
+                      ? " (neither: near zero)."
+                      : " (similar: higher is better)."}{" "}
+                Below: Matches per work (count, not quality).
             </p>
             <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
                 <ChartFrame height={160}>
@@ -359,10 +611,21 @@ export default function HeldAskCharts({
                         />
                     )}
                 </ChartFrame>
-                <ChartFrame height={160}>
-                    {({ width, height }) => <SenseHist width={width} height={height} bins={bins} />}
-                </ChartFrame>
+                <div className="ask-desk-hist">
+                    <ChartFrame height={160}>
+                        {({ width, height }) => (
+                            <SenseHist
+                                width={width}
+                                height={height}
+                                bins={bins}
+                                axisLabel={histAxis}
+                            />
+                        )}
+                    </ChartFrame>
+                    <p className="ask-desk-hist-caption">{histCaption}</p>
+                </div>
             </div>
+            {floorStrip}
             {works.length > 0 ? (
                 <>
                     <p className="lab-kicker" style={{ marginBottom: "0.35rem" }}>

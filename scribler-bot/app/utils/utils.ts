@@ -112,6 +112,22 @@ export const fetchData = async(endpoint: string, method: string, args?: any) => 
 /** Same-origin App Router proxy — Next rewrites buffer SSE. */
 export const askStreamUrl = (): string => "/api/scriblerus/ask";
 
+const SEARCH_MARK = "scribler:search";
+
+function clipTrace(value: unknown, n = 100): string {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    return text.length <= n ? text : `${text.slice(0, n - 1)}…`;
+}
+
+function searchTrace(step: string, fields: Record<string, unknown>) {
+    const parts = [`${SEARCH_MARK} step=${clipTrace(step, 40)}`];
+    for (const [key, value] of Object.entries(fields)) {
+        if (value == null || value === "") continue;
+        parts.push(`${key}=${clipTrace(value)}`);
+    }
+    console.log(parts.join(" "));
+}
+
 export type AskProgressEvent = {
     type: "preview" | "status" | "partial" | "done";
     preview?: string;
@@ -128,6 +144,7 @@ export type AskProgressEvent = {
     note?: string;
     tried_queries?: string[];
     looking_at?: { title: string; n: number }[];
+    aside_works?: { title: string; n: number }[];
     glances?: {
         text: string;
         work?: string;
@@ -166,6 +183,7 @@ export type AskProgressEvent = {
     citations?: unknown[];
     step?: string | number;
     decision_trail?: import("../constants").SearchDecision[];
+    contrary_fan?: import("../constants").ContraryFanReceipt | null;
 };
 
 export type AskProgressFn = (event: AskProgressEvent) => void;
@@ -177,18 +195,35 @@ export const streamAsk = async (
     signal?: AbortSignal,
 ) => {
     const url = askStreamUrl();
-    const response = await fetch(url, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            Accept: "text/event-stream",
-        },
-        body: JSON.stringify(args),
-        cache: "no-store",
-        signal,
+    searchTrace("browser.ask", {
+        relation: args.relation,
+        ask: args.question,
     });
+    let response: Response;
+    try {
+        response = await fetch(url, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Accept: "text/event-stream",
+            },
+            body: JSON.stringify(args),
+            cache: "no-store",
+            signal,
+        });
+    } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+            throw err;
+        }
+        searchTrace("browser.cut", {
+            error: err instanceof Error ? err.message : err,
+        });
+        throw err;
+    }
+    searchTrace("browser.upstream", { status: response.status });
     if (!response.ok) {
         const raw = await response.text();
+        searchTrace("browser.upstream", { status: response.status, body: raw });
         console.error("Ask stream failed:", response.status, raw.slice(0, 300));
         throw new Error(`Response status: ${response.status}`);
     }
@@ -203,10 +238,20 @@ export const streamAsk = async (
     const decoder = new TextDecoder();
     let buf = "";
     let doneSnap: Record<string, unknown> | null = null;
+    let lastStep = "";
     const takeFrame = (frame: string) => {
         for (const line of frame.split("\n")) {
             if (!line.startsWith("data:")) continue;
             const payload = JSON.parse(line.slice(5).trim()) as AskProgressEvent;
+            const stepKey = `${payload?.type || ""}|${payload?.phase || ""}|${payload?.preview || ""}`;
+            if (stepKey !== lastStep) {
+                lastStep = stepKey;
+                searchTrace("browser.step", {
+                    type: payload?.type,
+                    phase: payload?.phase,
+                    preview: payload?.preview,
+                });
+            }
             if (payload?.type === "done") {
                 doneSnap = payload as unknown as Record<string, unknown>;
                 // Land final asides on the live desk before the spinner clears.
@@ -243,7 +288,11 @@ export const streamAsk = async (
             err.name = "AbortError";
             throw err;
         }
-        throw e;
+        searchTrace("browser.cut", {
+            error: e instanceof Error ? e.message : e,
+        });
+        if (doneSnap) return doneSnap;
+        throw new Error("Search stream cut before a result");
     }
     if (buf.trim()) takeFrame(buf);
     if (!doneSnap) {

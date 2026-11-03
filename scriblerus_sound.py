@@ -11,6 +11,31 @@ import scriblerus_search
 from sqlalchemy import text as sql_text
 
 
+def _resolve_sound_ranker(req) -> Optional[dict[str, Any]]:
+    """Active-round ranker for Ask-adjacent Sound — not Explore-from-line.
+
+    Explore (``from_line=True``) must stay on the legacy poetic scorer unless
+    the client passes an explicit ``sound_ranker`` (Train smoke-test). Auto-
+    applying a couplet-fit ranker collapses Explore into partial-phone dumps
+    the same way auto weights did.
+    """
+    override = getattr(req, "sound_ranker", None)
+    if isinstance(override, Mapping) and override.get("weights"):
+        return dict(override)
+    if bool(getattr(req, "from_line", False)):
+        return None
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+        ranker = (active or {}).get("sound_ranker")
+        if isinstance(ranker, Mapping) and ranker.get("weights"):
+            return dict(ranker)
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_sound_weights(req) -> tuple[Optional[dict[str, float]], Optional[str]]:
     """
     Prefer explicit req.sound_weights; else active training round; else defaults.
@@ -68,6 +93,26 @@ def _resolve_rhyme_prior(req) -> Optional[dict]:
     return None
 
 
+def _resolve_scansion_prior(req) -> Optional[dict[str, Any]]:
+    override = getattr(req, "scansion_prior", None)
+    if isinstance(override, Mapping) and (
+        override.get("by_form") or override.get("follow")
+    ):
+        return dict(override)
+    try:
+        from training import round as train_round
+
+        active = train_round.load_active_round()
+        prior = (active or {}).get("scansion_prior")
+        if isinstance(prior, Mapping) and (
+            prior.get("by_form") or prior.get("follow")
+        ):
+            return dict(prior)
+    except Exception:
+        pass
+    return None
+
+
 def run_sound_search(db, req) -> dict[str, Any]:
     """Phonetic search over the Scriblerus tables. `req` is attribute-shaped (Pydantic or SimpleNamespace)."""
     import literary_works
@@ -103,7 +148,9 @@ def run_sound_search(db, req) -> dict[str, Any]:
     MAX_SCORE = 2500
 
     sound_weights, weights_round_id = _resolve_sound_weights(req)
+    sound_ranker = _resolve_sound_ranker(req)
     rhyme_prior = _resolve_rhyme_prior(req)
+    scansion_prior = _resolve_scansion_prior(req)
     # Display ints ~100 for the UI (fractions → percents).
     display_weights = sound_weights or prosody_analyzer.normalize_sound_weights(None)
     weights_display = {
@@ -133,6 +180,10 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 poetic=from_line,
                 sound_weights=sound_weights,
                 rhyme_prior=rhyme_prior,
+                sound_ranker=sound_ranker,
+                scansion_prior=scansion_prior,
+                # Explore Pass A: frame first; in-line chime re-ranks later.
+                defer_inline=from_line,
             )
             phonetics.append(phonetic)
             if phonetic > best_ph:
@@ -143,12 +194,28 @@ def run_sound_search(db, req) -> dict[str, Any]:
         )
         lexical = scriblerus_search.lexical_match_score(req.query, text_content)
         name_echo = prosody_analyzer.name_echo_score(req.query, text_content)
+        poetic = 0.0
         if from_line:
-            # Exploring from a known line: poetic sound only — not Queen/fairies word overlap.
-            score = phonetic
+            try:
+                from training.sound_tape import poetic_similarity
+
+                poetic = float(
+                    poetic_similarity(
+                        req.query,
+                        text_content,
+                        scansion_prior=scansion_prior,
+                        meter=str(meter or "iambic"),
+                        defer_inline=True,
+                    )
+                )
+            except Exception:
+                poetic = 0.0
+        if from_line:
+            # Pass A: frame (rhyme / phones / meter tape) — not mid-line chime.
+            score = (0.70 * phonetic + 0.30 * poetic) if poetic else phonetic
         else:
             score = scriblerus_search.blend_sound_score(phonetic, lexical, name_echo)
-        return score, phonetic, lexical, name_echo, match_span
+        return score, phonetic, lexical, name_echo, match_span, poetic
 
     # Verse first. Paragraph tables only for named queries that need a window.
     # Explore-from-line: poem + play lines only — short_general essays were
@@ -165,7 +232,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         for hit in scriblerus_search.fetch_lexical_hits(
             db, req.query, req.sources, req.works, req.categories
         ):
-            score, phonetic, lexical, name_echo, match_span = _score_candidate(hit['text'], hit, hit['table'])
+            score, phonetic, lexical, name_echo, match_span, poetic = _score_candidate(hit['text'], hit, hit['table'])
             if lexical < 0.5 and name_echo < 0.55:
                 continue
             key = (hit['table'], hit['id'])
@@ -187,6 +254,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 '_phonetic': phonetic,
                 '_lexical': lexical,
                 '_name_echo': name_echo,
+                '_poetic': poetic,
             })
 
     for table_name, text_field in tables:
@@ -254,7 +322,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                     continue
                 if from_line and scriblerus_search.text_overlap_ratio(req.query, text_content) >= 0.75:
                     continue
-                score, phonetic, lexical, name_echo, match_span = _score_candidate(text_content, row_map, table_name)
+                score, phonetic, lexical, name_echo, match_span, poetic = _score_candidate(text_content, row_map, table_name)
                 phonetic_floor = 0.52 if from_line else (0.50 if cascade_query else 0.55)
                 if from_line:
                     if phonetic < phonetic_floor:
@@ -277,6 +345,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                     '_phonetic': phonetic,
                     '_lexical': lexical,
                     '_name_echo': name_echo,
+                    '_poetic': poetic,
                 })
 
             offset += len(rows)
@@ -299,6 +368,15 @@ def run_sound_search(db, req) -> dict[str, Any]:
             and (r.get("table"), r.get("id")) != exclude_key
             and scriblerus_search.text_overlap_ratio(req.query, r.get("text") or "") < 0.75
         ]
+        # Pass B: in-line chime as evidence among Pass A survivors only.
+        try:
+            from training.sound_passes import apply_inline_pass_b
+
+            scored_results = apply_inline_pass_b(
+                scored_results, str(req.query or "")
+            )
+        except Exception:
+            pass
     else:
         scored_results = [
             r for r in scored_results
@@ -325,7 +403,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         ranked = name_or_echo + others
         ranked.sort(key=lambda x: x.get("similarity", 0), reverse=True)
     elif from_line:
-        ranked.sort(key=lambda x: x.get("_phonetic") or x.get("similarity") or 0, reverse=True)
+        ranked.sort(key=lambda x: x.get("similarity") or 0, reverse=True)
         # Diversify: Explore-from-line should not dump one work's meter clones.
         seed_source = getattr(req, "exclude_source", None) or None
         diversified: list[dict[str, Any]] = []
@@ -355,16 +433,82 @@ def run_sound_search(db, req) -> dict[str, Any]:
     for r in ranked:
         r["channel"] = "sound"
         r["role"] = "sound"
+        # Keep score parts for ranking / Train calibration — do not strip.
+        ph = float(r.get("_phonetic") or 0)
+        lx = float(r.get("_lexical") or 0)
+        ne = float(r.get("_name_echo") or 0)
+        poetic = float(r.get("_poetic") or 0)
+        r["phonetic"] = round(ph, 4)
+        if from_line:
+            if r.get("_pass_a") is not None:
+                r["pass_a"] = float(r.get("_pass_a") or 0)
+            if r.get("_inline") is not None:
+                r["inline"] = float(r.get("_inline") or 0)
+        if from_line and poetic:
+            r["poetic"] = round(poetic, 4)
+            try:
+                from training.sound_tape import (
+                    box_labels,
+                    line_tape,
+                    tape_overlap,
+                    tension_boxes,
+                )
+
+                seed_t = line_tape(
+                    text=str(req.query or ""),
+                    meter="iambic",
+                    scansion_prior=scansion_prior,
+                )
+                cand_t = line_tape(
+                    text=str(r.get("text") or r.get("match_text") or ""),
+                    meter=str(r.get("meter") or "iambic"),
+                    scansion_prior=scansion_prior,
+                )
+                ov = tape_overlap(seed_t, cand_t)
+                keys = tension_boxes(ov, sound_score=ph)
+                labs = box_labels(keys)
+                if labs:
+                    r["sound_boxes"] = labs
+            except Exception:
+                pass
+        if not from_line:
+            r["lexical"] = round(lx, 4)
+            r["name_echo"] = round(ne, 4)
         r.pop("_phonetic", None)
         r.pop("_lexical", None)
         r.pop("_name_echo", None)
+        r.pop("_poetic", None)
+        r.pop("_pass_a", None)
+        r.pop("_inline", None)
+    # Strict score order before dedupe/cluster (rank is the contract).
+    ranked.sort(
+        key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+        reverse=True,
+    )
     clustered = scriblerus_search.dedupe_results(ranked)
     if not from_line:
         clustered = scriblerus_search.cluster_overlapping_results(clustered)
-    take = req.limit if not from_line else min(req.limit or 8, 8)
-    final_results = scriblerus_search.enrich_results_with_sentence_context(
-        db, clustered[:take], query=req.query
+    clustered.sort(
+        key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+        reverse=True,
     )
+    take = req.limit if not from_line else min(req.limit or 8, 8)
+    # Explore-from-line: adjacent couplet mates often both score, then expand to the
+    # same rhyme round — pull a wider pool, enrich, then collapse identical display units.
+    pool_n = min(len(clustered), take * 3 if from_line else take)
+    final_results = scriblerus_search.enrich_results_with_sentence_context(
+        db, clustered[:pool_n], query=req.query
+    )
+    if from_line:
+        final_results = scriblerus_search.dedupe_results(final_results)
+        final_results.sort(
+            key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+            reverse=True,
+        )
+        final_results = final_results[:take]
+    for i, r in enumerate(final_results, start=1):
+        r["rank"] = i
+        r["sound_score"] = round(float(r.get("similarity") or 0), 4)
     
     return {
         "query": req.query,
@@ -376,6 +520,15 @@ def run_sound_search(db, req) -> dict[str, Any]:
         "results": final_results,
         "count": len(final_results),
         "total_candidates": total_candidates,
+        "ranked_by": "sound_score_pass_b" if from_line else "sound_score",
+        "sound_passes": (
+            {
+                "pass_a": "frame (end-rhyme, distinctive phones, meter tape)",
+                "pass_b": "in-line chime re-rank among Pass A survivors",
+            }
+            if from_line
+            else None
+        ),
         "sound_weights": weights_display if sound_weights is not None else None,
         "sound_weights_round_id": weights_round_id,
         "sound_weights_source": (

@@ -12,8 +12,8 @@ import {
 import ChartFrame from "./ChartFrame";
 
 const ink = "#e8ecf4";
-const brass = "#d4af6e";
-const teal = "#3d9b8f";
+const brass = "#233b74";
+const teal = "#1EB0B9";
 const mist = "#8aa0c8";
 const mute = "rgba(232,236,244,0.45)";
 

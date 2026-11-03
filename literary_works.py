@@ -16,7 +16,7 @@ SOURCE_TITLES: dict[str, str] = {
     "elwin_popeworks": "Pope Early Poems",
     "volume_one": "Pope Volume One",
     "essay_on_man_1751": "Essay on Man",
-    "moral_essays": "Pope Moral Poetry",
+    "moral_essays": "Moral Satires and Epistles",
     "pope_iliad": "Pope's Iliad",
     "dunciad": "The Dunciad",
     "gulliver": "Gulliver's Travels",
@@ -28,8 +28,8 @@ SOURCE_TITLES: dict[str, str] = {
     "three_hours": "Three Hours After Marriage",
     "tale_of_a_tub": "A Tale of a Tub",
     "parnell_hermit": "Parnell — The Hermit",
-    "gay_trivia": "Gay — Trivia",
-    "gay_shepherds_week": "Gay — The Shepherd's Week",
+    "gay_trivia": "Trivia",
+    "gay_shepherds_week": "The Shepherd's Week",
     "mechanical_operation": "Mechanical Operation of the Spirit",
     "battle_of_the_books": "Battle of the Books",
 }
@@ -39,12 +39,15 @@ CATEGORY_TITLES: dict[str, str] = {
     "essay_on_criticism_poem": "An Essay on Criticism",
     "essay_on_criticism_contents": "An Essay on Criticism",
     "elwin_preface_essay_on_criticism": "An Essay on Criticism",
-    "warburton_essay_on_eoc": "An Essay on Criticism",
+    "warburton_essay_on_eoc": "Warburton's Notes on An Essay on Criticism",
     "warburton_essay_on_eoc_elwin_intro": "An Essay on Criticism",
     "epistle_1": "Essay on Man, Epistle I",
     "epistle_2": "Essay on Man, Epistle II",
     "epistle_3": "Essay on Man, Epistle III",
     "epistle_4": "Essay on Man, Epistle IV",
+    "warburton_essay_on_man_appendix": "Warburton's Notes on Essay on Man",
+    "warburton_essay_on_man_notes": "Warburton's Notes on Essay on Man",
+    "warburton_universal_prayer_notes": "Warburton's Notes on Universal Prayer",
     "universal_prayer": "Universal Prayer",
     "eloisa_poem": "Eloisa to Abelard",
     "eloisa_elwin_intro": "Eloisa to Abelard",
@@ -67,7 +70,7 @@ CATEGORY_TITLES: dict[str, str] = {
     "epistle_to_murray": "To Murray",
     "epistle_to_augustus": "To Augustus",
     "epistle_to_augustus_advertisement": "To Augustus",
-    "second_horatian_epistle": "Horace, Epistle II",
+    "second_horatian_epistle": "Horatian Imitations",
     "epilogue_dialogue_one": "Epilogue to the Satires, I",
     "epilogue_dialogue_two": "Epilogue to the Satires, II",
     "donne_satire_two": "Imitation of Donne, Satire II",
@@ -75,7 +78,7 @@ CATEGORY_TITLES: dict[str, str] = {
     "horatian_satires_advertisement": "Horace imitations",
     "cannot_rain": "It Cannot Rain but It Pours",
     "modest_proposal": "A Modest Proposal",
-    "origin_of_sciences": "Origin of Sciences",
+    "origin_of_sciences": "Pope & Arbuthnot: Origin of Sciences",
     # Tub section keys (avoid generic "preface"/"advertisement" — those collide with other sources)
     "dedication_somers": "A Tale of a Tub — Dedication to Somers",
     "dedication_posterity": "A Tale of a Tub — Dedication to Posterity",
@@ -115,9 +118,19 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "source": "essay_on_man_1751",
         "categories": [
             "epistle_1", "epistle_2", "epistle_3", "epistle_4", "universal_prayer",
-            "warburton_essay_on_man_appendix", "warburton_essay_on_man_notes",
-            "warburton_universal_prayer_notes",
         ],
+    },
+    "warburton_essay_on_man_notes": {
+        "id": "warburton_essay_on_man_notes",
+        "title": "Warburton's Notes on Essay on Man",
+        "source": "essay_on_man_1751",
+        "categories": ["warburton_essay_on_man_notes", "warburton_essay_on_man_appendix"],
+    },
+    "warburton_universal_prayer_notes": {
+        "id": "warburton_universal_prayer_notes",
+        "title": "Warburton's Notes on Universal Prayer",
+        "source": "essay_on_man_1751",
+        "categories": ["warburton_universal_prayer_notes"],
     },
     "dunciad": {
         "id": "dunciad",
@@ -156,6 +169,11 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "title": "An Essay on Criticism",
         "source": "elwin_popeworks",
         "category_prefixes": ["essay_on_criticism_"],
+    },
+    "warburton_essay_on_criticism": {
+        "id": "warburton_essay_on_criticism",
+        "title": "Warburton's Notes on An Essay on Criticism",
+        "source": "elwin_popeworks",
         "categories": ["warburton_essay_on_eoc"],
     },
     "early_shorter_poems": {
@@ -257,7 +275,7 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
     },
     "second_horatian_epistle": {
         "id": "second_horatian_epistle",
-        "title": "Horace, Epistle II",
+        "title": "Horatian Imitations",
         "source": "moral_essays",
         "categories": ["second_horatian_epistle", "horatian_satires_advertisement"],
     },
@@ -304,7 +322,7 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
     },
     "origin_of_sciences": {
         "id": "origin_of_sciences",
-        "title": "Origin of Sciences",
+        "title": "Pope & Arbuthnot: Origin of Sciences",
         "source": "miscellanies",
         "categories": ["origin_of_sciences"],
     },
@@ -466,3 +484,30 @@ def stamp_work_title(hit: dict[str, Any], seed: dict[str, Any] | None = None) ->
     hit["work_title"] = title
     return title
 
+
+def lump_title_for_hit(hit: dict[str, Any]) -> str:
+    """Collection lump for work breakdowns — features roll into their source.
+
+    Hit cards keep the fine ``work_title`` (Modest Proposal, Tub §VII, …);
+    Matches-by-work bars / looking_at must not count those beside the parent.
+    """
+    source = str(hit.get("source") or "").strip()
+    if source and source in SOURCE_TITLES:
+        return SOURCE_TITLES[source]
+    if source:
+        return source.replace("_", " ").title()
+    fine = str(hit.get("work_title") or "").strip()
+    if not fine:
+        return "Untitled"
+    # "A Tale of a Tub — Section VII"
+    m = re.match(r"^(.+?)\s*[—–]\s+", fine)
+    if m:
+        return m.group(1).strip()
+    m = re.match(
+        r"^(Essay on Man|Trivia|Epilogue to the Satires|Shepherd's Week)\s*,",
+        fine,
+        re.I,
+    )
+    if m:
+        return m.group(1).strip()
+    return fine

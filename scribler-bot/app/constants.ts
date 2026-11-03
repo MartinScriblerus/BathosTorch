@@ -15,6 +15,10 @@ export type SearchGlance = {
     text: string;
     work?: string;
     similarity?: number;
+    /** Sentence check against the Ask. Shown even when it did not raise the line. */
+    sentence_similarity?: number;
+    /** Sentence check, when it scored higher than the line's Ask cosine. */
+    concept_similarity?: number;
     /** false = Sense retrieved it but the graph did not hold it */
     followed?: boolean;
     table?: string;
@@ -64,6 +68,10 @@ export type SearchDecision = {
     why: string;
     sense_query?: string;
     next_query?: string;
+    /** Typed widen edge: curated_motif | period_vocab | semantic_cousin | … */
+    relation?: string;
+    /** ECCO attestation count when relation is period_vocab. */
+    ecco_n?: number;
     held_n?: number;
     aside_n?: number;
     mean_sim?: number;
@@ -75,6 +83,8 @@ export type SearchDecision = {
 export type SearchProgress = {
     preview: string;
     phase?: string;
+    /** Greimas axis for this live Ask (similar / opposite / orthogonal). */
+    relation?: "similar" | "opposite" | "orthogonal";
     motive?: string;
     scope?: string;
     sense_query?: string;
@@ -85,6 +95,8 @@ export type SearchProgress = {
     loop?: number;
     tried_queries?: string[];
     looking_at?: SearchWorkCount[];
+    /** Mid-search / final: works among Not followed (not Matches). */
+    aside_works?: SearchWorkCount[];
     glances?: SearchGlance[];
     /** Mid-search pool edges — not yet Not-Followed. */
     scoring?: SearchGlance[];
@@ -94,6 +106,7 @@ export type SearchProgress = {
     log?: SearchLogEntry[];
     unfollowed_n?: number;
     decision_trail?: SearchDecision[];
+    contrary_fan?: ContraryFanReceipt | null;
 };
 
 export type PreviewAreaProps = {
@@ -140,7 +153,13 @@ export type SearchHitVariant = {
     full_text?: string;
     match_text?: string;
     similarity: number;
+    rank?: number;
+    sound_score?: number;
+    phonetic?: number;
+    lexical?: number;
+    name_echo?: number;
     channel?: "sense" | "sound";
+    role?: string;
     context?: string;
     work_title?: string;
     speaker?: string;
@@ -156,6 +175,14 @@ export type SearchHit = {
     full_text?: string;
     match_text?: string;
     similarity: number;
+    /** 1-based rank when channel is sound (strict score order). */
+    rank?: number;
+    /** Same as similarity for sound hits — explicit prosody score. */
+    sound_score?: number;
+    /** Phonetic component (rhyme / meter / stress blend). */
+    phonetic?: number;
+    lexical?: number;
+    name_echo?: number;
     syllable_count?: number;
     meter?: string;
     channel?: "sense" | "sound";
@@ -170,6 +197,48 @@ export type SearchHit = {
     /** Play cue when the held span is a speech unit. */
     speaker?: string;
     display_unit?: HitDisplayUnit;
+    /** Sound vs Ask (prosody). Does not replace Sense similarity. */
+    sound_to_ask?: number;
+    /** echo_fit | sense_only | echo_contrary | bridge_out */
+    sound_role?: string;
+    /** Plain-English hop label on Ask hits (not only after Explore sound). */
+    sound_label?: string;
+    /** Reading unit Sound bound: line | couplet | triplet */
+    sound_bind?: "line" | "couplet" | "triplet";
+    sound_bind_n?: number;
+    /** Plain-English Sound tape kinship (variation, spine, join) — not Sense. */
+    sound_boxes?: string[];
+    poetic?: number;
+    /** Explore-from-line Pass A frame score (before in-line re-rank). */
+    pass_a?: number;
+    /** Explore-from-line Pass B in-line chime among Pass A survivors. */
+    inline?: number;
+    /** Contrary: cosine to the opposing concept that retrieved this line (not to the Ask). */
+    probe_similarity?: number;
+    /** Contrary: "antithesis_probe" when an opposing concept retrieved the line. */
+    contrary_via?: string;
+    /** Contrary: concept the evidence matched (or that retrieved the line). */
+    contrary_concept?: string;
+    /** Contrary: every concept that retrieved this passage. */
+    contrary_concepts?: string[];
+    contrary_relation?: string;
+    contrary_sense?: string;
+    contrary_rationale?: string;
+    /** strong | plausible | semantic (line reading) · geometric · association */
+    contrary_tier?: "strong" | "plausible" | "semantic" | "geometric" | "association";
+    /** Words quoted from this passage that express the opposing concept. */
+    contrary_evidence?: string[];
+    /** "concept" = the concept's own word; "cues" = model-suggested cue words only. */
+    contrary_evidence_kind?: "concept" | "cues" | "";
+    /** Widen word that retrieved this line, when it is a period spelling. */
+    widen_probe?: string;
+    /** Held sentence score. The line names that path, so this ranks it. */
+    concept_similarity?: number;
+    /** Sentence check against the Ask, including when it stayed below the line. */
+    sentence_similarity?: number;
+    concept_hold?: boolean;
+    /** Archive spelling of the Ask. A MiniLM cousin is not a lane. */
+    vocab_lane?: "period";
 };
 
 /** One step on the Research hop stack (Ask → Sound → Sense bridge). */
@@ -209,7 +278,7 @@ export type InputAreaProps = {
     updateSelectedWorks: (nextMap: Map<string, boolean>) => void;
     askResult?: AskResult | null;
     liveResults?: SearchHit[];
-    onOpenFigures?: (figure?: "held" | "dual" | "paths" | "prefs") => void;
+    onOpenFigures?: (figure?: "held" | "dual") => void;
     onDismissHit?: (hit: SearchHit) => void;
     onRankFeedback?: (
         hit: SearchHit,
@@ -271,11 +340,18 @@ export type AskResult = {
     research_interest?: string;
     /** Ask axis used for this run — drives Sound-bridge panel. */
     relation?: "similar" | "opposite" | "orthogonal";
+    /** Period Sense candidates when the Ask has no archive claim — reader chooses. */
+    sense_forks?: string[];
+    qualitative?: string;
     decision_trail?: SearchDecision[];
     tried_queries?: string[];
-    /** Works that showed up in asides / last pass — kept after Search settles. */
+    /** Works in the current pass / held Matches (not Not followed). */
     looking_at?: SearchWorkCount[];
+    /** Works among Not followed asides — separate from Matches. */
+    aside_works?: SearchWorkCount[];
     sense_query?: string;
+    /** This Contrary run: lines read, words ignored, paths and caps. Session proof. */
+    contrary_fan?: ContraryFanReceipt | null;
     stats?: {
         count?: number;
         target?: number;
@@ -287,6 +363,24 @@ export type AskResult = {
         backend?: string;
         nearby_queries?: number;
     };
+};
+
+export type ContraryFanPath = {
+    factor: string;
+    pole: string;
+    cap: number | null;
+    held: number;
+    capped: boolean;
+};
+
+/** Visible receipt of one Contrary rendering. Session-only; not gold. */
+export type ContraryFanReceipt = {
+    ask: string;
+    uses: string[];
+    neighbors: string[];
+    ignored: string[];
+    paths: ContraryFanPath[];
+    dropped: string[];
 };
 
 export type AskQuery = {
@@ -302,6 +396,18 @@ export type AskQuery = {
     min_syllables?: number;
     max_syllables?: number;
     limit?: number;
+    /** Similar claim bar. Default 0.40 when omitted. */
+    similar_min?: number;
+    /** Geometric contrary ceiling. Default −0.14 when omitted. */
+    contrary_max?: number;
+    /** Cap on Matches. Omit for no cap. */
+    result_limit?: number | null;
+    /** Session Contrary Ignore bag. Applied only to this user's next Contrary run. */
+    contrary_ignore?: string[];
+    /** Max passages to keep from one pole or factor. */
+    contrary_caps?: Record<string, number>;
+    /** Poles already on this rendering. Searched as-is. */
+    contrary_poles?: string[];
 };
 
 export type Story = {

@@ -16,7 +16,17 @@ import json
 import os
 import re
 
-from text_clean import clean_display_text, is_apparatus_line, is_title_or_contents_line
+from text_clean import (
+    clean_display_text,
+    coalesce_verse_crumbs,
+    ends_with_abbrev_period,
+    is_apparatus_line,
+    is_editor_prose_in_verse,
+    is_title_or_contents_line,
+    should_join_verse_crumb,
+    should_join_split_word,
+    short_exclamation_head,
+)
 import literary_works
 
 if TYPE_CHECKING:
@@ -59,6 +69,12 @@ EXCLUDED_SENSE_CATEGORIES = (
     "elwin_intro",
     "_contents",
     "_index",
+    # Volume One Gutenberg buckets mixed later editor life/notes (e.g. Johnson)
+    # into “intro” under Temple of Fame / Pastorals / etc. Not Club Motif text.
+    "temple_of_fame_intro",
+    "pastorals_intro",
+    "messiah_intro",
+    "windsor_forest_intro",
 )
 EXCLUDED_SOUND_CATEGORIES = EXCLUDED_SENSE_CATEGORIES + (
     "_ftns",
@@ -68,7 +84,9 @@ EXCLUDED_SOUND_CATEGORIES = EXCLUDED_SENSE_CATEGORIES + (
 )
 
 MIN_SENSE_WORDS = 5
-MIN_SENSE_CHARS = 40
+# Char floor is a crumb guard only — real verse can be short
+# ("Horror of horrors! what! his only son!" is 38 chars).
+MIN_SENSE_CHARS = 24
 MIN_SOUND_WORDS = 2
 MIN_SOUND_CHARS = 4
 # Sound is line-shaped. Paragraphs win by lucky windows, not cadence.
@@ -80,6 +98,13 @@ TEXT_OVERLAP_THRESHOLD = 0.82
 # Cluster only a ranked pool so we never do O(n²) on the full corpus.
 CLUSTER_POOL = 80
 
+# A scribe's gap, not a sentence: "Desunt cœtera" means "the rest is missing."
+_LACUNA_TOKENS = frozenset({
+    "and", "now", "hic", "pauca", "desunt", "coetera", "caetera", "cetera",
+    "nonnulla",
+})
+_SENSE_WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
+
 
 def load_model():
     global _model
@@ -89,17 +114,14 @@ def load_model():
             _model = ml.load_model()
         except Exception:
             from sentence_transformers import SentenceTransformer
-            _model = SentenceTransformer("all-MiniLM-L6-v2")
+            _model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
     return _model
 
 
 def embed_text(text: str):
     """Generate embedding for a text string (always on CPU for DB vector compare)."""
-    import torch
-    model = load_model()
-    with torch.no_grad():
-        vec = model.encode([text], convert_to_tensor=True)[0]
-    return vec.detach().cpu()
+    import ml
+    return ml.embed([text])[0].detach().cpu()
 
 
 def get_cached_embedding(cache_key: str, text: str):
@@ -156,26 +178,84 @@ def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) ->
     """
     Truncate long prose so the snippet ends on sentence punctuation.
     Stretches past soft_max to the next . ! ? … ; rather than cutting mid-clause.
+    Does not treat .!? inside an open quotation as a sentence end (Tub &c.).
     """
     t = (text or "").strip()
     if not t or len(t) <= soft_max:
         return t
 
-    window = t[:hard_max]
+    # Allow a second stretch so long quoted clauses can finish (Miscellanies).
+    stretch_max = max(hard_max * 2, hard_max + 600, 1600)
+    window = t[: min(len(t), stretch_max)]
+    openers = "\"\u201c\u2018'"
+    closers = "\"\u201d\u2019'"
+    def _quote_delta(ch: str, in_quote: bool) -> bool:
+        """Toggle in-quote; straight \" and ' are self-closing pairs."""
+        if ch in "\"'":
+            return not in_quote
+        if not in_quote and ch in "\u201c\u2018":
+            return True
+        if in_quote and ch in "\u201d\u2019":
+            return False
+        return in_quote
+
+    def _scan_state_until(end: int) -> bool:
+        in_quote = False
+        for i in range(min(end, len(window))):
+            in_quote = _quote_delta(window[i], in_quote)
+        return in_quote
+
+    def _is_abbrev_stop(end: int) -> bool:
+        return ends_with_abbrev_period(window[max(0, end - 16) : end])
+
+    def _next_terminator(start: int) -> int | None:
+        in_quote = _scan_state_until(start)
+        i = start
+        while i < len(window):
+            ch = window[i]
+            if ch in openers + closers:
+                in_quote = _quote_delta(ch, in_quote)
+                i += 1
+                continue
+            if not in_quote and ch in ".!?…;":
+                end = i + 1
+                while end < len(window) and window[end] in "\"\u201c\u201d')\u2019]":
+                    end += 1
+                if ch == "." and _is_abbrev_stop(end):
+                    i += 1
+                    continue
+                return end
+            i += 1
+        return None
+
     # Prefer first terminator at/after the soft limit (stretch forward).
-    match = re.search(r'[.!?…;]["\')\]]*', window[soft_max:])
-    if match:
-        return window[: soft_max + match.end()].rstrip()
+    forward = _next_terminator(soft_max)
+    if forward is not None:
+        return window[:forward].rstrip()
 
-    # Else last terminator in the window (still a complete sentence if possible).
-    for i in range(len(window) - 1, max(soft_max // 2, 0), -1):
-        if window[i] in ".!?…;":
+    # Else last terminator before soft_max (still a complete sentence if possible).
+    floor = max(soft_max // 2, 0)
+    in_quote = False
+    last_end = None
+    i = 0
+    while i < soft_max and i < len(window):
+        ch = window[i]
+        if ch in openers + closers:
+            in_quote = _quote_delta(ch, in_quote)
+            i += 1
+            continue
+        if not in_quote and ch in ".!?…;" and i >= floor:
             end = i + 1
-            while end < len(window) and window[end] in "\"')]":
+            while end < len(window) and window[end] in "\"\u201c\u201d')\u2019]":
                 end += 1
-            return window[:end].rstrip()
+            if not (ch == "." and _is_abbrev_stop(end)):
+                last_end = end
+        i += 1
+    if last_end is not None:
+        return window[:last_end].rstrip()
 
-    return window.rstrip()
+    # No safe stop — a complete result matters more than the display target.
+    return t
 
 
 # Colon counts: Pope verse often ends a complete line with :
@@ -183,10 +263,66 @@ def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) ->
 _SENTENCE_END_RE = re.compile(r'[.!?…;:]["\u201c\u201d\'\u2018\u2019)\]]*\s*$')
 
 
+def _verse_period_stop(line: str) -> bool:
+    """A real sentence end (.!?), not a couplet pause (;:)."""
+    L = (line or "").strip()
+    if not L or ends_with_abbrev_period(L):
+        return False
+    return bool(re.search(r'[.!?…]["\'\u201c\u201d\u2018\u2019)\]]*\s*$', L))
+
+
+def _verse_couplet_pause(line: str) -> bool:
+    L = (line or "").strip()
+    if not L or _verse_period_stop(L):
+        return False
+    return bool(re.search(r'[;:]["\'\u201c\u201d\u2018\u2019)\]]*\s*$', L))
+
+
+def _verse_image_span(lines: list[str], seed_i: int) -> tuple[int, int] | None:
+    """The picture a semicolon line belongs to, as [start, end).
+
+    A couplet pause is not the end of the description. Include the sentence
+    that names it, the paused line, and the following pauses through the
+    next sentence end.
+    """
+    if seed_i < 0 or seed_i >= len(lines):
+        return None
+    if not _verse_couplet_pause(lines[seed_i]):
+        return None
+    lo = seed_i
+    j = seed_i - 1
+    while j >= 0 and seed_i - j <= 6:
+        if _verse_period_stop(lines[j]):
+            lo = j
+            break
+        if _verse_couplet_pause(lines[j]):
+            lo = j
+            j -= 1
+            continue
+        break
+    hi = seed_i
+    j = seed_i + 1
+    while j < len(lines) and j - seed_i <= 6:
+        if _verse_period_stop(lines[j]):
+            hi = j
+            break
+        if not _verse_couplet_pause(lines[j]):
+            break
+        hi = j
+        j += 1
+    return lo, hi + 1
+
+
 def _strong_verse_stop(line: str) -> bool:
-    """Sentence end (.!?) or closed-couplet stop (;:) — Sense display may cut here."""
+    """Sentence end (.!?) or closed-couplet stop (;:) — Sense display may cut here.
+
+    Abbreviation periods (``cent.``, ``Mr.``, ``&c.``) are not stops — otherwise
+    Echo amputates ``shower of cent. per cent.,`` at the first dot.
+    """
     L = (line or "").strip()
     if not L:
+        return False
+    if ends_with_abbrev_period(L):
         return False
     return bool(
         re.search(r"[.!?…]\s*$", L)
@@ -200,6 +336,7 @@ TABLE_TEXT_FIELDS = {
     "play_nodes": "line",
     "short_general_nodes": "text",
     "chapter_prose_nodes": "text",
+    "general_nodes": "text",
 }
 
 
@@ -225,26 +362,82 @@ def expand_to_period(
 ) -> str:
     """
     Grow a short hit forward through following rows in the same source
-    until the snippet ends on . ! ? … ; or :.
+    until the snippet ends on . ! ? … (or ; : for verse-like stops). For a
+    lowercase continuation, include preceding rows back to the sentence start.
     Do not swallow one-word enjambment crumbs as fake context.
     """
     seed = clean_display_text(seed_text)
-    if not seed or ends_with_sentence_punct(seed):
+    if not seed:
         return seed
 
     text_field = TABLE_TEXT_FIELDS.get(table)
     if not text_field:
         return seed
 
+    prose_join = table in {
+        "chapter_prose_nodes",
+        "short_general_nodes",
+        "general_nodes",
+        "misc_rows",
+    } or (source or "").lower() in {
+        "gulliver",
+        "miscellanies",
+        "tale_of_a_tub",
+        "mechanical_operation",
+        "memoirs_scriblerus",
+    }
+
+    parts = [seed]
+    if prose_join and seed[:1].islower():
+        before_params: Dict[str, Any] = {
+            "source": source,
+            "id": row_id,
+            "lim": max(1, max_extra_lines),
+        }
+        before_filters = [
+            "source = :source",
+            "id < :id",
+            f"{text_field} IS NOT NULL",
+            "category IS NOT DISTINCT FROM :category",
+        ]
+        before_params["category"] = category
+        try:
+            previous_rows = db.execute(
+                text(
+                    f"SELECT id, {text_field} AS text FROM {table} "
+                    f"WHERE {' AND '.join(before_filters)} "
+                    "ORDER BY id DESC LIMIT :lim"
+                ),
+                before_params,
+            ).fetchall()
+        except Exception:
+            previous_rows = []
+
+        for row in previous_rows:
+            prev = clean_display_text(row._mapping["text"] or "")
+            if not prev or not _looks_like_display_line(prev):
+                break
+            if re.search(r"[.!?…][\"'”’)\]]*\s*$", prev) and not ends_with_abbrev_period(prev):
+                break
+            parts.insert(0, prev)
+
+    if ends_with_sentence_punct(seed):
+        return (" " if prose_join else "\n").join(
+            re.sub(r"\s+", " ", part).strip() if prose_join else part for part in parts
+        )
+
     params: Dict[str, Any] = {
         "source": source,
         "id": row_id,
         "lim": max_extra_lines,
     }
-    filters = ["source = :source", "id > :id", f"{text_field} IS NOT NULL"]
-    if category is not None:
-        filters.append("category = :category")
-        params["category"] = category
+    filters = [
+        "source = :source",
+        "id > :id",
+        f"{text_field} IS NOT NULL",
+        "category IS NOT DISTINCT FROM :category",
+    ]
+    params["category"] = category
 
     sql = f"""
         SELECT id, {text_field} AS text
@@ -253,11 +446,12 @@ def expand_to_period(
         ORDER BY id ASC
         LIMIT :lim
     """
-    parts = [seed]
     try:
         rows = db.execute(text(sql), params).fetchall()
     except Exception:
-        return seed
+        if prose_join:
+            return " ".join(re.sub(r"\s+", " ", part).strip() for part in parts)
+        return "\n".join(parts)
 
     for row in rows:
         nxt = clean_display_text(row._mapping["text"] or "")
@@ -265,12 +459,28 @@ def expand_to_period(
             continue
         if not _looks_like_display_line(nxt):
             break
-        parts.append(nxt)
-        joined = "\n".join(parts)
-        if ends_with_sentence_punct(nxt) or len(joined) >= max_chars:
+        prev = parts[-1]
+        if prose_join and should_join_split_word(prev, nxt):
+            parts[-1] = prev.rstrip("-\u00ad") + nxt.lstrip()
+        else:
+            parts.append(nxt)
+        join_parts = (
+            [re.sub(r"\s+", " ", part).strip() for part in parts]
+            if prose_join
+            else parts
+        )
+        joined = (" " if prose_join else "\n").join(join_parts)
+        # Prefer strong stops for prose page healing; ;/: alone often mid-clause.
+        if prose_join:
+            done = bool(re.search(r"[.!?…][\"'”’)\]]*\s*$", nxt))
+        else:
+            done = ends_with_sentence_punct(nxt) or len(joined) >= max_chars
+        if done:
             break
 
-    return "\n".join(parts)
+    if prose_join:
+        parts = [re.sub(r"\s+", " ", part).strip() for part in parts]
+    return (" " if prose_join else "\n").join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -374,15 +584,16 @@ def focus_prose_unit(
 
 
 def _sentence_containing_lexical(text: str, query: str) -> Optional[str]:
-    """Return the first sentence/clause span that lexically matches ``query``."""
+    """Return the first sentence that lexically matches ``query``.
+
+    Only strong stops (.!?…) end a sentence. Augustan ``:`` / ``;`` often
+    continue the same period (Memoirs Nuremberg hydraulick Engine … muscles:
+    And we are perswaded…) — splitting there amputates the citation.
+    """
     t = clean_display_text(text)
     if not t or lexical_match_score(query, t) < 0.5:
         return None
-    # Split on strong stops while keeping the delimiter with the left span.
-    parts = re.split(r'(?<=[.!?…])\s+', t)
-    if len(parts) <= 1:
-        # Try semicolon clauses for long Augustan prose.
-        parts = re.split(r'(?<=[;:])\s+', t)
+    parts = re.split(r"(?<=[.!?…])\s+", t)
     for part in parts:
         p = part.strip()
         if p and lexical_match_score(query, p) >= 0.5:
@@ -694,6 +905,40 @@ def _align_period_start(neighborhood: list[str], seed_i: int, period: int) -> in
     return max(0, start)
 
 
+def _immediate_following_line(
+    db: Session,
+    table: str,
+    row_id: int,
+    source: str,
+    category: Optional[str],
+) -> str:
+    """Next non-empty row in this work, including a shard under four words."""
+    text_field = TABLE_TEXT_FIELDS.get(table)
+    if not text_field or row_id is None or not source:
+        return ""
+    params: Dict[str, Any] = {"source": source, "id": int(row_id)}
+    filters = ["source = :source", "id > :id", f"{text_field} IS NOT NULL"]
+    if category:
+        filters.append("category = :category")
+        params["category"] = category
+    sql = f"""
+        SELECT {text_field} AS text
+        FROM {table}
+        WHERE {' AND '.join(filters)}
+        ORDER BY id ASC
+        LIMIT 4
+    """
+    try:
+        rows = db.execute(text(sql), params).fetchall()
+    except Exception:
+        return ""
+    for row in rows:
+        nxt = clean_display_text(row._mapping.get("text") or "").strip()
+        if nxt:
+            return nxt
+    return ""
+
+
 def expand_verse_rhyme_unit(
     db: Session,
     table: str,
@@ -720,8 +965,29 @@ def expand_verse_rhyme_unit(
     )
     if seed_row:
         seed = seed_row
-    neighborhood = before + ([seed] if seed else []) + after
-    seed_i = len(before)
+    # Neighbor fetch skips a row under four words. A split exclamation's
+    # other half is often that short ("sir, politely so!"). Pull the
+    # immediate next row so the join can see it. A line that already
+    # clears the sense floor never takes this branch.
+    if short_exclamation_head(seed):
+        nxt = _immediate_following_line(db, table, row_id, source, category)
+        if nxt and should_join_verse_crumb(seed, nxt) and nxt not in after:
+            after = [nxt, *after]
+    # HTML-wrap shards (…dogs to / Thames,) must join before rhyme cells.
+    raw_neighborhood = before + ([seed] if seed else []) + after
+    neighborhood = coalesce_verse_crumbs(raw_neighborhood)
+    if seed and neighborhood:
+        # Re-locate seed after coalesce (may have been absorbed into a longer line).
+        seed_i = 0
+        for i, L in enumerate(neighborhood):
+            if L == seed or seed in L or L in seed:
+                seed_i = i
+                seed = L
+                break
+        else:
+            seed_i = min(len(before), len(neighborhood) - 1)
+    else:
+        seed_i = len(before)
     if seed_i >= len(neighborhood):
         seed_i = max(0, len(neighborhood) - 1)
 
@@ -784,6 +1050,27 @@ def expand_verse_rhyme_unit(
                 break
         unit_lines = grown
 
+    # A semicolon closes the couplet line and leaves the picture open.
+    span = _verse_image_span(neighborhood, seed_i)
+    if span is not None:
+        lo, hi = span
+        wider = [L for L in neighborhood[lo:hi] if (L or "").strip()]
+        if wider and any(seed == L or (seed and seed in L) for L in wider):
+            unit_lines = wider
+
+    if len(unit_lines) < 2 and len(neighborhood) > 1:
+        partner_i = seed_i + 1 if seed_i + 1 < len(neighborhood) else seed_i - 1
+        lo, hi = sorted((seed_i, partner_i))
+        unit_lines = [L for L in neighborhood[lo : hi + 1] if (L or "").strip()]
+        # The partner line can itself be mid-sentence; finish it.
+        if unit_lines and not _strong_verse_stop(unit_lines[-1]):
+            for L in neighborhood[hi + 1 : hi + 1 + period * 3]:
+                if not (L or "").strip():
+                    continue
+                unit_lines.append(L)
+                if _strong_verse_stop(L):
+                    break
+
     text = "\n".join(unit_lines).strip() or seed
     cell_closed = bool(unit_lines) and _strong_verse_stop(unit_lines[-1])
 
@@ -804,14 +1091,20 @@ def expand_verse_rhyme_unit(
 
 
 def ensure_sentence_unit(text: str) -> str:
-    """Sense chunk: every prose-facing output contains at least one sentence span."""
+    """Sense chunk: every prose-facing output contains at least one sentence span.
+
+    Skips abbreviation dots (``cent. per cent.``) so the first ``.`` is not a false cut.
+    """
     t = (text or "").strip()
     if not t:
         return t
-    if ends_with_sentence_punct(t):
+    if ends_with_sentence_punct(t) and not ends_with_abbrev_period(t):
         return t
-    m = re.search(r'[.!?…;:]["\')\]]*', t)
-    if m and m.end() >= 12:
+    for m in re.finditer(r'[.!?…;:]["\')\]]*', t):
+        if m.end() < 12:
+            continue
+        if t[m.start()] == "." and ends_with_abbrev_period(t[: m.end()]):
+            continue
         return t[: m.end()].rstrip()
     return t
 
@@ -984,16 +1277,36 @@ def expand_display_unit(
         # Do NOT call expand_to_period here — that was swallowing extra couplets.
         return verse_text, meta
 
-    # Chapter / Miscellanies / Gulliver prose: one focused sentence, no neighbor pad.
-    # Miscellanies paragraphs are long ECCO dumps — same treatment as Gulliver.
+    # Chapter / Miscellanies / Gulliver prose: focus one sentence, but first
+    # heal ECCO page splits (seed ending mid-clause → pull following rows).
     src = (source or "").lower()
     if table in _PROSE_TABLES or src in {"gulliver", "miscellanies"}:
         if src in {"gulliver", "miscellanies"} or table == "chapter_prose_nodes":
             soft, hard = (240, 400) if src == "gulliver" else (280, 480)
             if src == "miscellanies":
-                soft, hard = (260, 420)
+                soft, hard = (520, 1100)
+            if src in {"tale_of_a_tub", "mechanical_operation", "memoirs_scriblerus"}:
+                soft, hard = (480, 1000)
+            working = seed
+            # Page-broken prose: grow forward until a real stop (.!?), not ;/: alone.
+            if working and (
+                working[:1].islower()
+                or not re.search(r"[.!?…][\"'”’)\]]*\s*$", working)
+            ):
+                working = expand_to_period(
+                    db,
+                    table,
+                    row_id,
+                    source,
+                    category,
+                    working,
+                    max_extra_lines=6 if src == "miscellanies" else 4,
+                    max_chars=max(hard * 2, 1600),
+                )
+                # ECCO page joins are the same sentence — prefer spaces over newlines.
+                working = re.sub(r"\s*\n\s*", " ", working).strip()
             text = focus_prose_unit(
-                seed, soft_max=soft, hard_max=hard, contain_query=contain_query
+                working, soft_max=soft, hard_max=hard, contain_query=contain_query
             )
         else:
             expanded = expand_to_period(
@@ -1341,21 +1654,46 @@ def is_excluded_sound_category(category: str) -> bool:
     return any(marker in cat for marker in EXCLUDED_SOUND_CATEGORIES)
 
 
+def is_lacuna_stub(text: str | None) -> bool:
+    """True for a manuscript gap: stars, then ``Desunt cœtera``.
+
+    That Latin means "the rest is missing." It is not a sentence, and the
+    one word ``Desunt`` sits near other ``des-`` words in MiniLM.
+    """
+    raw = text or ""
+    if raw.count("*") < 6:
+        return False
+    kept = 0
+    for word in _SENSE_WORD.findall(raw):
+        low = word.lower().replace("œ", "oe").replace("æ", "ae")
+        if low not in _LACUNA_TOKENS:
+            kept += 1
+            if kept > 2:
+                return False
+    return True
+
+
 def is_searchable_sense_text(text: str) -> bool:
     cleaned = clean_display_text(text)
     if is_apparatus_line(cleaned):
         return False
     if is_title_or_contents_line(cleaned):
         return False
+    if is_editor_prose_in_verse(cleaned):
+        return False
+    if is_lacuna_stub(cleaned):
+        return False
     if len(cleaned) < MIN_SENSE_CHARS:
         return False
-    words = re.findall(r"[a-zA-Z']+", cleaned)
+    words = _SENSE_WORD.findall(cleaned)
     return len(words) >= MIN_SENSE_WORDS
 
 
 def is_searchable_sound_text(text: str) -> bool:
     cleaned = clean_display_text(text)
     if is_apparatus_line(cleaned):
+        return False
+    if is_editor_prose_in_verse(cleaned):
         return False
     if len(cleaned) < MIN_SOUND_CHARS:
         return False
@@ -1470,7 +1808,12 @@ def content_keyword_spans(query: str) -> List[str]:
 
 
 def _english_inflection_variants(token: str) -> List[str]:
-    """Singular/plural surface forms so \"farts\" still finds \"fart\" in the archive."""
+    """Surface forms for Motif lexical lock (plural ±s, light -al → noun).
+
+    Whole-token only — not substring stemming (demon must not claim demonstrate).
+    Adjective -al → related noun (tribal→tribe, national→nation) so archive lemmas
+    still count as Ask claims when MiniLM alone is weak.
+    """
     t = (token or "").lower().strip()
     if len(t) < 3 or not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", t):
         return [t] if t else []
@@ -1484,26 +1827,39 @@ def _english_inflection_variants(token: str) -> List[str]:
         seen.add(f)
         out.append(f)
 
-    add(t)
-    # plural → singular
-    if t.endswith("ies") and len(t) > 4:
-        add(t[:-3] + "y")
-    elif t.endswith(("sses", "xes", "zes", "ches", "shes")) and len(t) > 4:
-        add(t[:-2])
-    elif t.endswith("ves") and len(t) > 4:
-        add(t[:-3] + "f")
-        add(t[:-3] + "fe")
-    elif t.endswith("s") and not t.endswith("ss") and len(t) > 3:
-        add(t[:-1])
-    # singular → plural (also search the other direction)
-    base = out[0]
-    if not base.endswith("s"):
+    def add_plural(base: str) -> None:
+        if not base or base.endswith("s"):
+            return
         if base.endswith("y") and len(base) > 3 and base[-2] not in "aeiou":
             add(base[:-1] + "ies")
         elif base.endswith(("s", "x", "z")) or base.endswith(("ch", "sh")):
             add(base + "es")
         else:
             add(base + "s")
+
+    def add_singular(form: str) -> None:
+        if form.endswith("ies") and len(form) > 4:
+            add(form[:-3] + "y")
+        elif form.endswith(("sses", "xes", "zes", "ches", "shes")) and len(form) > 4:
+            add(form[:-2])
+        elif form.endswith("ves") and len(form) > 4:
+            add(form[:-3] + "f")
+            add(form[:-3] + "fe")
+        elif form.endswith("s") and not form.endswith("ss") and len(form) > 3:
+            add(form[:-1])
+
+    add(t)
+    # Adjective -al → noun stems (tribal→tribe / trib; national→nation).
+    if t.endswith("al") and len(t) >= 5:
+        stem = t[:-2]
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem)
+            add(stem + "e")
+    add_singular(t)
+    # Pluralize every singular form collected (tribe→tribes, not only the Ask token).
+    for form in list(out):
+        add_singular(form)
+        add_plural(form)
     return out
 
 
@@ -1557,7 +1913,7 @@ def distinctive_query_tokens(query: str) -> List[str]:
                 tokens.append(f"{parts[i]}-{parts[i + 1]}")
         elif len(parts) == 2:
             tokens.append(span)
-        # Surface-form variants (farts ↔ fart) — hyphenated names stay as-is.
+        # Surface-form variants (plural ↔ singular) — hyphenated names stay as-is.
         if "-" not in span:
             tokens.extend(_english_inflection_variants(span))
     seen = set()
@@ -1572,12 +1928,27 @@ def distinctive_query_tokens(query: str) -> List[str]:
 def lexical_search_patterns(query: str) -> List[str]:
     """ILIKE patterns for names and short keyword motifs (incl. plural/singular)."""
     patterns: List[str] = []
-    for token in distinctive_query_tokens(query):
-        patterns.append(token)
-        patterns.append(token.replace("-", " "))
-        compact = token.replace("-", "")
-        if len(compact) >= 6:
-            patterns.append(compact)
+    spans = content_keyword_spans(query)
+    # Two-word Motifs: the phrase itself, then a hyphen of the first word
+    # (paper money → paper-credit). Do not search the later word as a
+    # hyphen head (brazen head must not flood on head-ache / head-dress).
+    if len(spans) >= 2:
+        patterns.append(" ".join(spans))
+        patterns.append("-".join(spans))
+        head = spans[0]
+        if "-" not in head and len(head) >= 4:
+            patterns.append(f"{head}-")
+        for span in spans:
+            patterns.append(span)
+            if "-" not in span:
+                patterns.extend(_english_inflection_variants(span))
+    else:
+        for token in distinctive_query_tokens(query):
+            patterns.append(token)
+            patterns.append(token.replace("-", " "))
+            compact = token.replace("-", "")
+            if len(compact) >= 6:
+                patterns.append(compact)
     seen = set()
     out = []
     for p in patterns:
@@ -1587,11 +1958,121 @@ def lexical_search_patterns(query: str) -> List[str]:
     return out
 
 
+def _span_lexical_hit(
+    span: str, hay: str, hay_compact: str, hay_folded: str
+) -> float:
+    """Best score for one anchor span in text (0..1). Whole-token only."""
+    best = 0.0
+    forms = _english_inflection_variants(span) if "-" not in span else [span]
+    for form in forms:
+        compact = form.replace("-", "")
+        spaced = form.replace("-", " ")
+        token_hit = bool(
+            re.search(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])", hay)
+        )
+        hyphen_head = bool(
+            re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay)
+        )
+        if token_hit or hyphen_head:
+            return 1.0
+        if "-" in span or "-" in form:
+            spaced_hit = bool(
+                re.search(
+                    rf"(?<![a-z0-9]){re.escape(spaced)}(?![a-z0-9])", hay
+                )
+            )
+            compact_hit = bool(
+                len(compact) >= 6
+                and re.search(
+                    rf"(?<![a-z0-9]){re.escape(compact)}(?![a-z0-9])",
+                    hay_compact,
+                )
+            )
+            if spaced_hit or compact_hit:
+                best = max(best, 1.0 if form == span else 0.92)
+    if best >= 0.92:
+        return float(best)
+    parts = [p for p in span.split("-") if p]
+    if len(parts) >= 2:
+        hit_compounds = 0
+        compounds = [f"{parts[i]}-{parts[i + 1]}" for i in range(len(parts) - 1)]
+        for comp in compounds:
+            if (
+                re.search(rf"(?<![a-z0-9]){re.escape(comp)}(?![a-z0-9])", hay_folded)
+                or re.search(
+                    rf"(?<![a-z0-9]){re.escape(comp.replace('-', ' '))}(?![a-z0-9])",
+                    hay,
+                )
+            ):
+                hit_compounds += 1
+        if compounds:
+            best = max(best, 0.45 * (hit_compounds / len(compounds)))
+    return float(min(1.0, best))
+
+
+def query_span_is_hyphen_head(span: str, text: str) -> bool:
+    """True when ``span`` is the first element of a hyphenated compound in ``text``.
+
+    ``paper`` in ``paper-credit``. A lone ``paper`` with no hyphen is not.
+    """
+    hay = clean_display_text(text).lower()
+    if not span or not hay:
+        return False
+    forms = _english_inflection_variants(span) if "-" not in span else [span.lower()]
+    for form in forms:
+        if re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay):
+            return True
+    return False
+
+
+def _adjacent_phrase_hit(query: str, hay: str) -> bool:
+    """True when the two content words sit next to each other (space or hyphen)."""
+    spans = content_keyword_spans(query)
+    if len(spans) < 2:
+        return False
+    forms_a = (
+        _english_inflection_variants(spans[0]) if "-" not in spans[0] else [spans[0]]
+    )
+    forms_b = (
+        _english_inflection_variants(spans[1]) if "-" not in spans[1] else [spans[1]]
+    )
+    for a in forms_a:
+        for b in forms_b:
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(a)}[\s\-]+{re.escape(b)}(?![a-z0-9])",
+                hay,
+            ):
+                return True
+    return False
+
+
+def phrase_named_by_hyphen_compound(query: str, text: str) -> bool:
+    """True when a two-word prompt is written as a hyphen compound of its first word.
+
+    ``paper money`` / ``Blest paper-credit!`` — the archive names the first
+    word as the head of a compound. ``brazen head`` / ``head-ache`` is not
+    that: a later prompt word as a hyphen head is a different compound.
+    ``tribal horde`` / ``the tribe`` is not: tribe is not a hyphen head.
+    """
+    spans = content_keyword_spans(query)
+    if len(spans) < 2:
+        return False
+    hay = clean_display_text(text).lower()
+    if _adjacent_phrase_hit(query, hay):
+        return True
+    return query_span_is_hyphen_head(spans[0], text)
+
+
 def lexical_match_score(query: str, text: str) -> float:
     """
-    1.0 if a lexical-anchor span (or its plural/singular) is present as a
-    whole token (or hyphenated head: cat-call). Short forms never score on
-    bare substring — otherwise ``cats`` → ``cat`` lights up catch / delicate.
+    Lexical Motif *lock* score (whole-token; never bare substring).
+
+    One content span: 1.0 if that token (or inflection) is on the line.
+    Two+ content spans (\"tribal horde\"): 1.0 only if the words sit together
+    (or a hyphen compound of the first word, ``paper-credit``). Otherwise a
+    partial fraction capped below 0.5 so tribe-alone / head-ache cannot
+    wipe MiniLM neighbors for the full Motif. Claim/inject use
+    ``content_stem_match_score`` instead when the Motif is multi-word.
     """
     spans = lexical_anchor_spans(query)
     if not spans:
@@ -1600,45 +2081,94 @@ def lexical_match_score(query: str, text: str) -> float:
     hay_compact = re.sub(r"[^a-z0-9]", "", hay)
     hay_folded = re.sub(r"[\s\-]+", "-", hay)
 
-    best = 0.0
+    per = [
+        _span_lexical_hit(span, hay, hay_compact, hay_folded) for span in spans
+    ]
+    if len(per) == 1:
+        return float(per[0])
+    if _adjacent_phrase_hit(query, hay) or phrase_named_by_hyphen_compound(
+        query, text
+    ):
+        return 1.0
+    matched = sum(1 for s in per if s >= 0.92)
+    if matched == 0:
+        return float(max(per) if per else 0.0)
+    # Partial (1 of 2, …) — below inject/lock threshold (0.5).
+    return float(0.25 * (matched / len(per)))
+
+
+def content_stem_match_score(query: str, text: str) -> float:
+    """Best single content-span hit (inflection OK). Multi-word Motif claim fuel."""
+    spans = content_keyword_spans(query)
+    if not spans:
+        return 0.0
+    hay = clean_display_text(text).lower()
+    hay_compact = re.sub(r"[^a-z0-9]", "", hay)
+    hay_folded = re.sub(r"[\s\-]+", "-", hay)
+    return float(
+        max(
+            (_span_lexical_hit(span, hay, hay_compact, hay_folded) for span in spans),
+            default=0.0,
+        )
+    )
+
+
+def matched_content_stem(query: str, text: str) -> str:
+    """First content span (or inflection) that is whole-token on the line."""
+    spans = content_keyword_spans(query)
+    if not spans:
+        return ""
+    hay = clean_display_text(text).lower()
+    hay_compact = re.sub(r"[^a-z0-9]", "", hay)
+    hay_folded = re.sub(r"[\s\-]+", "-", hay)
     for span in spans:
-        forms = _english_inflection_variants(span) if "-" not in span else [span]
-        for form in forms:
-            compact = form.replace("-", "")
-            spaced = form.replace("-", " ")
-            # Whole token, or token before hyphen (cat-calls). Not catch/delicate.
-            token_hit = bool(
-                re.search(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])", hay)
-            )
-            hyphen_head = bool(
-                re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay)
-            )
-            if token_hit or hyphen_head:
-                best = max(best, 1.0 if form == span or token_hit or hyphen_head else 0.92)
-                break
-            # Longer names / compounds may still use folded / compact overlap.
-            if len(form) >= 5 and (
-                form in hay_folded
-                or spaced in hay
-                or (len(compact) >= 6 and compact in hay_compact)
-            ):
-                best = max(best, 1.0 if form == span else 0.92)
-                break
-        if best >= 0.92:
-            continue
-        parts = [p for p in span.split("-") if p]
-        if len(parts) >= 2:
-            hit_compounds = 0
-            compounds = [f"{parts[i]}-{parts[i + 1]}" for i in range(len(parts) - 1)]
-            for comp in compounds:
-                if (
-                    re.search(rf"(?<![a-z0-9]){re.escape(comp)}(?![a-z0-9])", hay_folded)
-                    or comp.replace("-", " ") in hay
+        if _span_lexical_hit(span, hay, hay_compact, hay_folded) >= 0.92:
+            # Prefer the surface form actually on the line when an inflection hit.
+            forms = _english_inflection_variants(span) if "-" not in span else [span]
+            for form in forms:
+                if re.search(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])", hay) or re.search(
+                    rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay
                 ):
-                    hit_compounds += 1
-            if compounds:
-                best = max(best, 0.45 * (hit_compounds / len(compounds)))
-    return float(min(1.0, best))
+                    return form
+            return span
+    return ""
+
+
+def motif_query_embeddings(query: str, query_embedding=None):
+    """Ask vector plus per-content-token vectors for multi-word Motifs.
+
+    Phrase-only MiniLM often underscores collocations (\"tribal horde\" ≈ 0.16
+    on tribe lines). Scoring max(phrase, tokens) keeps Motif neighbors honest.
+    """
+    import torch
+
+    q = (query or "").strip()
+    if not q:
+        return torch.empty(0)
+    vecs = [query_embedding if query_embedding is not None else embed_text(q)]
+    content = content_keyword_spans(q)
+    if len(content) >= 2:
+        for span in content:
+            vecs.append(embed_text(span))
+    return torch.stack(vecs)
+
+
+def max_motif_cosine(query_vecs, row_embeddings):
+    """Row-wise max cosine against Ask phrase and content-token vectors."""
+    import torch
+    import torch.nn.functional as F
+
+    if query_vecs is None or getattr(query_vecs, "numel", lambda: 0)() == 0:
+        return None
+    if query_vecs.ndim == 1:
+        query_vecs = query_vecs.unsqueeze(0)
+    # [k, n]
+    import ml
+
+    sims = ml.cosine_similarity(
+        query_vecs.unsqueeze(1), row_embeddings.unsqueeze(0), dim=2
+    )
+    return sims.max(dim=0).values
 
 
 def blend_sound_score(phonetic: float, lexical: float, name_echo: float = 0.0) -> float:
@@ -1683,7 +2213,48 @@ SOUND_TEXT_TABLES = [
     ("play_nodes", "line"),
     ("short_general_nodes", "text"),
     ("chapter_prose_nodes", "text"),
+    ("general_nodes", "text"),
 ]
+
+
+def _multiword_lexical_sql(
+    text_field: str, query: str, params: Dict[str, Any]
+) -> tuple[str, str]:
+    """Phrase first, then first-word hyphen, then both tokens — never OR %head%."""
+    spans = content_keyword_spans(query)
+    col = f"CAST({text_field} AS TEXT)"
+    clauses: List[str] = []
+    params["ph"] = f"%{' '.join(spans)}%"
+    params["jh"] = f"%{'-'.join(spans)}%"
+    clauses.append(f"{col} ILIKE :ph")
+    clauses.append(f"{col} ILIKE :jh")
+    head = spans[0]
+    has_head_hyphen = "-" not in head and len(head) >= 4
+    if has_head_hyphen:
+        params["hd"] = f"%{head}-%"
+        clauses.append(f"{col} ILIKE :hd")
+    and_parts: List[str] = []
+    for i, span in enumerate(spans):
+        forms = _english_inflection_variants(span) if "-" not in span else [span]
+        ors = []
+        for j, form in enumerate(forms):
+            key = f"t{i}_{j}"
+            params[key] = f"%{form}%"
+            ors.append(f"{col} ILIKE :{key}")
+        and_parts.append("(" + " OR ".join(ors) + ")")
+    if and_parts:
+        clauses.append("(" + " AND ".join(and_parts) + ")")
+    where = "(" + " OR ".join(clauses) + ")"
+    if has_head_hyphen:
+        order = (
+            f"(CASE WHEN {col} ILIKE :ph OR {col} ILIKE :jh THEN 0 "
+            f"WHEN {col} ILIKE :hd THEN 1 ELSE 2 END), id"
+        )
+    else:
+        order = (
+            f"(CASE WHEN {col} ILIKE :ph OR {col} ILIKE :jh THEN 0 ELSE 1 END), id"
+        )
+    return where, order
 
 
 def fetch_lexical_hits(
@@ -1700,17 +2271,32 @@ def fetch_lexical_hits(
     patterns = lexical_search_patterns(query)
     if not patterns:
         return []
+    spans = content_keyword_spans(query)
 
     hits: List[Dict[str, Any]] = []
     for table_name, text_field in SOUND_TEXT_TABLES:
         filters = [f"{text_field} IS NOT NULL"]
         params: Dict[str, Any] = {}
-        like_clauses = []
-        for i, pat in enumerate(patterns):
-            key = f"p{i}"
-            like_clauses.append(f"CAST({text_field} AS TEXT) ILIKE :{key}")
-            params[key] = f"%{pat}%"
-        filters.append("(" + " OR ".join(like_clauses) + ")")
+        if len(spans) >= 2:
+            where, order = _multiword_lexical_sql(text_field, query, params)
+            filters.append(where)
+        else:
+            like_clauses = []
+            for i, pat in enumerate(patterns):
+                key = f"p{i}"
+                like_clauses.append(f"CAST({text_field} AS TEXT) ILIKE :{key}")
+                params[key] = f"%{pat}%"
+            filters.append("(" + " OR ".join(like_clauses) + ")")
+            hyphen_pats = [p for p in patterns if p.endswith("-") and " " not in p]
+            order = "id"
+            if hyphen_pats:
+                cases = " OR ".join(
+                    f"CAST({text_field} AS TEXT) ILIKE :h{i}"
+                    for i in range(len(hyphen_pats))
+                )
+                for i, pat in enumerate(hyphen_pats):
+                    params[f"h{i}"] = f"%{pat}%"
+                order = f"(CASE WHEN {cases} THEN 0 ELSE 1 END), id"
 
         scope_clause, scope_params = literary_works.build_scope_filter(sources, works)
         if scope_clause:
@@ -1720,17 +2306,27 @@ def fetch_lexical_hits(
             filters.append("category = ANY(:categories)")
             params["categories"] = categories
 
+        # general_nodes has no scansion columns. Selecting them aborts the
+        # transaction; a contrary probe reuses this session, so the next
+        # query would die with InFailedSqlTransaction.
+        scansion = ""
+        if table_name in TABLES_WITH_SYLLABLES:
+            scansion = ", meter, syllable_count, stress_notation"
         sql = f"""
-            SELECT id, source, category, {text_field} AS text,
-                   meter, syllable_count, stress_notation
+            SELECT id, source, category, {text_field} AS text{scansion}
             FROM {table_name}
             WHERE {" AND ".join(filters)}
+            ORDER BY {order}
             LIMIT :lim
         """
         params["lim"] = limit_per_table
         try:
             rows = db.execute(text(sql), params).fetchall()
         except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             continue
         for row in rows:
             row_map = row._mapping
@@ -1740,6 +2336,8 @@ def fetch_lexical_hits(
             if not text_content:
                 continue
             # ILIKE %cat% also hits catch — require a real lexical score.
+            # Multi-word Motifs: only the full AND Motif (every stem) injects /
+            # crowns 1.00 — tribe-alone must not latch \"tribal horde\".
             if lexical_match_score(query, text_content) < 0.5:
                 continue
             hits.append({
@@ -1764,7 +2362,6 @@ def rank_by_relation(
     """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0)."""
     rel = (relation or "similar").lower()
     if rel == "opposite":
-        print("handling in opposite: ", [i[score_key] for i in results])
         results.sort(key=lambda x: x[score_key])
     elif rel == "orthogonal":
         results.sort(key=lambda x: abs(x[score_key]))
@@ -1828,6 +2425,51 @@ def diversify_by_source(
             break
         out.append(r)
     return out
+
+
+def reserve_verse_hits(
+    results: List[Dict[str, Any]],
+    relation: str,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Keep verse in a shortlist when higher-scoring prose would fill it.
+
+    A contrary probe ranks by the pole word. A long prose passage about that
+    word outscores a couplet that writes it, and the couplet never reaches
+    the hold check.
+    """
+    if limit <= 0 or not results:
+        return []
+    verse = [r for r in results if str(r.get("table") or "") in _VERSE_TABLES]
+    prose = [r for r in results if str(r.get("table") or "") not in _VERSE_TABLES]
+    verse_seats = min(len(verse), limit if not prose else limit // 2)
+    if verse and prose and verse_seats < 1:
+        verse_seats = 1
+    prose_seats = max(0, limit - verse_seats)
+    if len(verse) < verse_seats:
+        prose_seats += verse_seats - len(verse)
+        verse_seats = len(verse)
+    if len(prose) < prose_seats:
+        verse_seats = min(len(verse), verse_seats + (prose_seats - len(prose)))
+        prose_seats = len(prose)
+    seated_v = diversify_by_source(
+        rank_by_relation(verse, relation, max(verse_seats * 4, verse_seats)),
+        verse_seats,
+    )
+    seated_p = diversify_by_source(
+        rank_by_relation(prose, relation, max(prose_seats * 4, prose_seats)),
+        prose_seats,
+    )
+    out = seated_v + seated_p
+    if len(out) < limit:
+        taken = {(r.get("table"), r.get("id")) for r in out}
+        rest = [
+            r
+            for r in rank_by_relation(list(results), relation, len(results))
+            if (r.get("table"), r.get("id")) not in taken
+        ]
+        out.extend(rest[: limit - len(out)])
+    return out[:limit]
 
 
 EMBED_TABLES = (
@@ -1894,6 +2536,13 @@ def search_literature(
     min_similarity: Optional[float] = None,
     name_lock: bool = True,
     lexical_strict: Optional[bool] = None,
+    inject_lexical: Optional[bool] = None,
+    lexical_limit: Optional[int] = None,
+    retain: Optional[int] = None,
+    enrich_results: bool = True,
+    exclude_table: Optional[str] = None,
+    exclude_id: Optional[int] = None,
+    drop_near_query: bool = False,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> List[Dict[str, Any]]:
     """
@@ -1913,6 +2562,14 @@ def search_literature(
         name_lock: if True, named queries keep lexical hits and drop embedding-only neighbors
         lexical_strict: None → strict for keyword/name anchors; False keeps embedding
             neighbors for synonym-seed probes; True always requires exact-text
+        inject_lexical: None → inject exact-text boosts for similar Asks; False skips
+            (Motif-pole antithesis probes — avoid flooding probe_sim to ~1.0 on "land")
+        lexical_limit: per-table cap for that exact-text inject (default 80)
+        retain: keep this many probe neighbors instead of ``limit`` (Contrary heap)
+        enrich_results: expand each hit to its display sentence. The Contrary
+            heap turns this off and expands only the lines it keeps.
+        exclude_table / exclude_id: drop this row (Sense · same seed)
+        drop_near_query: drop hits that largely reprint the query text
         on_progress: optional callback with {table, offset, candidates, step, message}
     
     Returns:
@@ -1921,16 +2578,25 @@ def search_literature(
     import literary_works
 
     query_embedding = embed_text(query)
-    candidate_cap = max(limit * 4, CLUSTER_POOL)
+    # Multi-word Motif: also embed each content token so tribe lines are not
+    # underscored by a weak \"tribal horde\" phrase vector alone.
+    motif_vecs = motif_query_embeddings(query, query_embedding=query_embedding)
+    # Contrary heap: scan a wider pool, then diversify down to ``retain``.
+    # Cutting to ``retain`` by score alone lets chapter prose evict verse
+    # before a poem source gets a seat.
+    candidate_cap = (
+        max(int(retain) * 4, CLUSTER_POOL) if retain else max(limit * 4, CLUSTER_POOL)
+    )
     
-    # Each table with its text column and whether it's JSONB
-    # Verse/prose the reader quotes. Skip annotation / general / misc — those
-    # tables are slow to scan and rarely the Sense hit we want.
+    # Verse and the prose the reader quotes. general_nodes holds the
+    # Dunciad's own prose (the letter, Scriblerus, Aristarchus, the
+    # testimonies). Annotation and misc stay out.
     tables = [
         ('poem_nodes',            'line', False),
         ('play_nodes',            'line', False),
         ('short_general_nodes',   'text', False),
         ('chapter_prose_nodes',   'text', False),
+        ('general_nodes',         'text', True),
     ]
     
     results = []
@@ -1962,6 +2628,7 @@ def search_literature(
         "play_nodes": "plays",
         "short_general_nodes": "short prose",
         "chapter_prose_nodes": "prose",
+        "general_nodes": "prose",
     }
 
     _search_debug(f"[search_literature] relation received = {relation!r}")
@@ -2032,17 +2699,30 @@ def search_literature(
             if embeddings:
                 import torch
                 row_embeddings = torch.tensor(embeddings, dtype=torch.float32)
-                similarities = torch.nn.functional.cosine_similarity(
-                    query_embedding.unsqueeze(0), row_embeddings
-                )
+                if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
+                    similarities = max_motif_cosine(motif_vecs, row_embeddings)
+                else:
+                    import ml
+
+                    similarities = ml.cosine_similarity(
+                        query_embedding.unsqueeze(0), row_embeddings
+                    )
                 sim_list = similarities.tolist()
                 del row_embeddings, similarities, embeddings
 
                 for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
+                    if (
+                        exclude_table
+                        and exclude_id is not None
+                        and table == exclude_table
+                        and int(row_map["id"]) == int(exclude_id)
+                    ):
+                        continue
                     similarity = float(sim_list[i])
                     if name_lock:
+                        # Full Motif lock only — never crown 1.00 from one stem
+                        # of a multi-word Ask (tribal ⊂ \"tribal horde\").
                         lexical = lexical_match_score(query, text_content)
-                        # print("lexical score 1 ", lexical)
                         if lexical >= 0.5:
                             similarity = max(similarity, 0.5 + 0.5 * lexical)
                     floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
@@ -2071,8 +2751,15 @@ def search_literature(
                 break
 
         # Trim early so results don't grow to the full corpus.
+        # A score-only cut here lets the Iliad fill every seat before Gulliver
+        # is scanned, and before the per-work fairness step can keep the
+        # Dunciad. Diversify keeps each work's best lines.
         if len(results) > candidate_cap * 3:
-            results = rank_by_relation(results, relation, candidate_cap * 2)
+            if retain is not None:
+                results = reserve_verse_hits(results, relation, candidate_cap * 2)
+            else:
+                ranked = rank_by_relation(results, relation, len(results))
+                results = diversify_by_source(ranked, candidate_cap * 2)
         # print("oy vey 1 : ", [i for i in results])
     
     if on_progress:
@@ -2084,12 +2771,30 @@ def search_literature(
     _search_debug(f"[search_literature] after per-table loop: {len(results)} results, relation={relation!r}")
 
     # Names and short keywords (automaton, Ebn-Hai) often miss MiniLM.
-    # Always inject exact-text hits for similar; when the Ask is a lexical
-    # anchor and those rows exist, drop embedding-only neighbors (Iliad "train").
-    # name_lock=True forces the drop path even for longer queries with name spans.
-    if (relation or "similar").lower() == "similar" and lexical_search_patterns(query):
+    # Inject exact-text boosts for similar Asks unless the caller opts out
+    # (antithesis Motif poles: "land" must not flood probe_sim to ~1.0).
+    do_inject = (
+        inject_lexical
+        if inject_lexical is not None
+        else (relation or "similar").lower() == "similar"
+    )
+    if do_inject and (relation or "similar").lower() == "similar" and lexical_search_patterns(query):
         seen = {(r.get("table"), r.get("id")) for r in results}
-        for hit in fetch_lexical_hits(db, query, sources, works, categories):
+        for hit in fetch_lexical_hits(
+            db,
+            query,
+            sources,
+            works,
+            categories,
+            limit_per_table=int(lexical_limit) if lexical_limit else 80,
+        ):
+            if (
+                exclude_table
+                and exclude_id is not None
+                and hit.get("table") == exclude_table
+                and int(hit.get("id") or 0) == int(exclude_id)
+            ):
+                continue
             lex = lexical_match_score(query, hit["text"])
             if lex < 0.5:
                 continue
@@ -2113,19 +2818,27 @@ def search_literature(
                     "syllable_count": hit.get("syllable_count"),
                 })
 
+        # Multi-word Motifs: never wipe MiniLM for a partial stem latch —
+        # only a true full-phrase lexical set may replace embedding neighbors.
+        multi_motif = len(content_keyword_spans(query)) >= 2
         lock = (
             lexical_strict
             if lexical_strict is not None
-            else (name_lock or query_is_lexical_anchor(query))
+            else (
+                False
+                if multi_motif
+                else (name_lock or query_is_lexical_anchor(query))
+            )
         )
         if lock:
+            # Wipe embedding-only only when the *full* Motif is on the line.
             lexical_kept = [
                 r for r in results
                 if lexical_match_score(query, r.get("text") or "") >= 0.5
             ]
             # Keyword / name Ask: prefer exact-text (incl. plural/singular variants).
             # If the surface form misses the archive entirely, keep embedding neighbors
-            # rather than returning an empty desk (\"farts\" with only \"fart\" in text).
+            # rather than returning an empty desk (plural Ask, singular only in text).
             if lexical_kept:
                 results = lexical_kept
             else:
@@ -2133,20 +2846,52 @@ def search_literature(
                     f"[search_literature] lexical anchor {query!r}: "
                     "no exact-text hits after inflection variants — keeping Sense neighbors"
                 )
+    if exclude_table and exclude_id is not None:
+        results = [
+            r
+            for r in results
+            if not (
+                r.get("table") == exclude_table
+                and int(r.get("id") or 0) == int(exclude_id)
+            )
+        ]
     deduped = dedupe_results(results)
     _search_debug(f"[##search_literature] after dedupe_results: {len(deduped)}")
 
-    ranked = rank_by_relation(dedupe_results(results), relation, max(limit * 4, CLUSTER_POOL))
-    ranked = diversify_by_source(ranked, max(limit * 4, CLUSTER_POOL))
+    # Source seats, and for a contrary heap a reserved verse half.
+    # Score-only top-k was all prose.
+    pool = int(retain) if retain is not None else max(limit * 4, CLUSTER_POOL)
+    if drop_near_query:
+        pool = max(pool, limit * 6)
+    if retain is not None:
+        ranked = reserve_verse_hits(deduped, relation, pool)
+    else:
+        ranked = diversify_by_source(rank_by_relation(deduped, relation, pool), pool)
     _search_debug(
         f"[##search_literature] after rank+diversify: {len(ranked)}, "
         f"sample sources: {[r.get('source') for r in ranked[:8]]}"
     )
 
-    clustered = cluster_overlapping_results(ranked)
+    # Pairwise clustering is for the desk-sized Similar list. The Contrary
+    # heap is only a few dozen lines, and distinct sentences of one concept
+    # must not collapse into a single card.
+    clustered = ranked if retain is not None else cluster_overlapping_results(ranked)
     _search_debug(f"[##search_literature] after cluster_overlapping_results: {len(clustered)}")
 
-    enriched = enrich_results_with_sentence_context(db, clustered[:limit], query=query)
+    enrich_n = limit * 3 if drop_near_query else limit
+    if not enrich_results:
+        enriched = clustered[: int(retain) if retain is not None else limit]
+    else:
+        enriched = enrich_results_with_sentence_context(
+            db, clustered[:enrich_n], query=query
+        )
+    if drop_near_query:
+        enriched = [
+            r
+            for r in enriched
+            if text_overlap_ratio(query, r.get("text") or "") < 0.75
+        ]
+        enriched = enriched[:limit]
     _search_debug(f"[##search_literature] after enrich: {len(enriched)}")
 
     final = finalize_results(enriched, include_vectors=include_vectors)

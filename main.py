@@ -2,7 +2,8 @@ import datetime
 
 import json
 
-from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
+from typing import Optional
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 import models, schemas
@@ -59,8 +60,6 @@ app.add_middleware(
 
 @app.post("/generate")
 def generate(req: PromptRequest):
-    print("what is req? ", req)
-    print("TOKEN LOADED:", HF_TOKEN[:8] if HF_TOKEN else "MISSING TOKEN!")
     # placeholder call — swap in your actual HF endpoint
     response = requests.post(
         "https://router.huggingface.co/v1/chat/completions",
@@ -140,7 +139,6 @@ def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends
         setattr(user, field, value)
     db.commit()
     db.refresh(user)
-    print("CONSOLE LOG WHAT IS USER? ", user)
     return user
 
 @app.patch("/posts/{post_id}")
@@ -156,7 +154,22 @@ def update_post(post_id: int, payload: schemas.PostUpdate, db: Session = Depends
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    """API liveness + research-sidecar Ollama (Motif poles / widen forks)."""
+    try:
+        from scriblerus_rag import ollama_ready
+
+        ollama_ok, ollama_detail = ollama_ready()
+    except Exception:
+        ollama_ok, ollama_detail = False, "Ollama status unavailable"
+    return {
+        "status": "ok",
+        "ollama": ollama_ok,
+        "ollama_detail": ollama_detail,
+        "research": (
+            "MiniLM+Postgres Spine; Ollama invents Motif poles / period forks "
+            "(not Matches)."
+        ),
+    }
 
 
 # ============================================================================
@@ -174,6 +187,12 @@ class ScriblerusSearchRequest(BaseModel):
     include_vectors: bool = False
     relation: str = "similar"  # similar | opposite | orthogonal
     max_syllables: int | None = None
+    # Sense · same from a Sound line: drop the seed + don't lexical-lock a verse dump.
+    exclude_table: str | None = None
+    exclude_id: int | None = None
+    name_lock: bool | None = None
+    lexical_strict: bool | None = None
+    drop_near_query: bool = False
 
 
 @app.post("/scriblerus/search")
@@ -193,22 +212,36 @@ def search_scriblerus(
     
     Returns ranked results with similarity scores and metadata.
     """
-    results = scriblerus_search.search_literature(
-        db=db,
-        query=req.query,
-        sources=req.sources,
-        categories=req.categories,
-        works=req.works,
-        limit=req.limit,
-        include_vectors=req.include_vectors,
-        relation=req.relation,
-        max_syllables=req.max_syllables,
-    )
-    return {
-        "query": req.query,
-        "results": results,
-        "count": len(results)
-    }
+    try:
+        kwargs: dict = {
+            "db": db,
+            "query": req.query,
+            "sources": req.sources,
+            "categories": req.categories,
+            "works": req.works,
+            "limit": req.limit,
+            "include_vectors": req.include_vectors,
+            "relation": req.relation,
+            "max_syllables": req.max_syllables,
+            "exclude_table": req.exclude_table,
+            "exclude_id": req.exclude_id,
+            "drop_near_query": req.drop_near_query,
+        }
+        if req.name_lock is not None:
+            kwargs["name_lock"] = req.name_lock
+        if req.lexical_strict is not None:
+            kwargs["lexical_strict"] = req.lexical_strict
+        results = scriblerus_search.search_literature(**kwargs)
+        return {
+            "query": req.query,
+            "results": results,
+            "count": len(results)
+        }
+    except Exception as e:
+        import traceback
+        print(f"ERROR in search_scriblerus: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/scriblerus/sources")
@@ -308,7 +341,16 @@ class AskRequest(BaseModel):
     relation: str = "similar"
     min_syllables: int | None = None
     max_syllables: int | None = None
-    limit: int = 12
+    limit: int | None = None
+    # Tune popout. None keeps 0.40, −0.14, and no result cap.
+    similar_min: float | None = None
+    contrary_max: float | None = None
+    result_limit: int | None = None
+    # Session-only Contrary steering. Not stored as gold.
+    contrary_ignore: list[str] | None = None
+    contrary_caps: dict[str, int] | None = None
+    # Poles already on this rendering. Searched as-is; not a new invent.
+    contrary_poles: list[str] | None = None
 
 
 class MotifSuggestRequest(BaseModel):
@@ -473,9 +515,10 @@ class TrainTestRequest(BaseModel):
 
 
 class TrainWeightsRequest(BaseModel):
-    rhyme: float = 55
-    partial_phone: float = 25
-    meter: float = 20
+    rhyme: float = 40
+    internal_rhyme: float = 25
+    partial_phone: float = 20
+    meter: float = 15
 
 
 @app.post("/scriblerus/train/weights")
@@ -493,6 +536,7 @@ def train_set_weights(req: TrainWeightsRequest):
         raise HTTPException(400, "No active round — run a training ingest first.")
     w = {
         "rhyme": int(req.rhyme),
+        "internal_rhyme": int(req.internal_rhyme),
         "partial_phone": int(req.partial_phone),
         "meter": int(req.meter),
     }
@@ -500,7 +544,8 @@ def train_set_weights(req: TrainWeightsRequest):
     w = {k: int(round(100 * v / total)) for k, v in w.items()}
     feel = (
         "Explore sound / Echo / Sound bridges use this blend "
-        f"(rhyme {w['rhyme']}, partial {w['partial_phone']}, meter {w['meter']}). "
+        f"(rhyme {w['rhyme']}, internal {w['internal_rhyme']}, "
+        f"partial {w['partial_phone']}, meter {w['meter']}). "
         "Updated from Calibrate Sound. Plain Sense Ask is still MiniLM."
     )
     active["sound_weights"] = w
@@ -611,6 +656,267 @@ def train_test(req: TrainTestRequest, db: Session = Depends(get_db)):
         "sound_weights_source": result.get("sound_weights_source") if isinstance(result, dict) else None,
         "script": "training.round.prepare_smoke_test → scriblerus_sound.run_sound_search (active_round weights)",
     }
+
+
+@app.get("/scriblerus/train/rounds")
+def train_rounds():
+    """Persisted calibration rounds (newest first). Does not change the active slot."""
+    from training import registry as train_registry
+
+    return {"ok": True, "rounds": train_registry.list_rounds()}
+
+
+@app.post("/scriblerus/train/activate")
+def train_activate(req: dict):
+    """Point Sound weights at an earlier ingested round."""
+    from training import registry as train_registry
+
+    rid = str((req or {}).get("round_id") or "").strip()
+    if not rid:
+        raise HTTPException(400, "round_id required")
+    try:
+        meta = train_registry.activate_round(rid)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return {"ok": True, "active": True, **meta}
+
+
+@app.get("/scriblerus/train/compare")
+def train_compare_rounds(a: str, b: str):
+    """A/B two ingested rounds on shared seed lines (paired bootstrap)."""
+    from training import registry as train_registry
+
+    try:
+        return {"ok": True, **train_registry.compare_rounds(a, b)}
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/scriblerus/train/compare-exports")
+async def train_compare_exports(
+    file_a: UploadFile = File(...),
+    file_b: UploadFile = File(...),
+):
+    """
+    Compare two ScansionDesk JSONL exports (two experts or two passes).
+    Writes nothing — agreement + inventories only.
+    """
+    from training import registry as train_registry
+
+    raw_a, raw_b = await file_a.read(), await file_b.read()
+    if not raw_a.strip() or not raw_b.strip():
+        raise HTTPException(400, "Both files must be non-empty JSONL.")
+    return train_registry.compare_exports(
+        raw_a,
+        raw_b,
+        name_a=file_a.filename or "a.jsonl",
+        name_b=file_b.filename or "b.jsonl",
+    )
+
+
+@app.post("/scriblerus/train/inspect")
+async def train_inspect(file: UploadFile = File(...)):
+    """
+    Read a ScansionDesk JSONL and say what jobs it can support.
+    Writes nothing — no active_round, no Research weight change.
+    """
+    from training import inspect as train_inspect
+
+    name = file.filename or "corpus.jsonl"
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    recs, bad = train_inspect.parse_jsonl_bytes(raw)
+    report = train_inspect.inspect_records(recs, bad_lines=bad)
+    report["source_filename"] = name
+    return report
+
+
+@app.post("/scriblerus/train/rhyme-kinds")
+async def train_rhyme_kinds(
+    file: UploadFile = File(...),
+    high_only: bool = False,
+):
+    """
+    Write a new JSONL with dictionary rhyme types on plain end-rhyme marks.
+    Does not overwrite the upload and does not change the active round.
+    """
+    from pathlib import Path
+
+    from training.inspect import parse_jsonl_bytes
+    from training.rhyme_kinds import apply_to_records, records_to_jsonl
+
+    name = file.filename or "corpus.jsonl"
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    recs, _bad = parse_jsonl_bytes(raw)
+    new_recs, summary = apply_to_records(recs, high_only=high_only)
+    stem = Path(name).stem or "corpus"
+    return {
+        "ok": True,
+        "persisted": False,
+        "summary": summary,
+        "filename": f"{stem}.rhyme-names.jsonl",
+        "jsonl": records_to_jsonl(new_recs),
+    }
+
+
+@app.post("/scriblerus/train/dry-run")
+async def train_dry_run(file: UploadFile = File(...)):
+    """
+    In-memory tests on an upload: inventory, syntax-vs-Sound, optional Sound@k.
+    Does not write active_round or change live search.
+    """
+    from training import inspect as train_inspect
+
+    name = file.filename or "corpus.jsonl"
+    raw = await file.read()
+    if not raw.strip():
+        raise HTTPException(400, "Empty file.")
+    try:
+        return train_inspect.dry_run(raw, filename=name)
+    except Exception as e:
+        raise HTTPException(500, f"Dry-run failed: {e}") from e
+
+
+@app.post("/scriblerus/sense/pad-eval")
+async def sense_pad_eval(
+    file: Optional[UploadFile] = File(None),
+    use_baseline: bool = Form(False),
+    skip_embed: bool = Form(False),
+    test_ratio: float = Form(0.2),
+    seed: int = Form(42),
+):
+    """
+    Hermetic Sense@k on a Sense pad JSONL (measure only).
+
+    Upload sense_pad.jsonl, or set use_baseline=true to score the repo team
+    baseline. Does not write Research floors, MiniLM weights, or Save-mix.
+    """
+    from pathlib import Path
+
+    from training.eval_sense_pad import (
+        DEFAULT_PAD,
+        load_sense_pad,
+        load_sense_pad_text,
+        run_hermetic_sense_k,
+    )
+
+    source = "upload"
+    rows: list = []
+    if use_baseline or file is None or not (file.filename or "").strip():
+        public = (
+            Path(__file__).resolve().parent
+            / "scribler-bot"
+            / "public"
+            / "sense_pad.jsonl"
+        )
+        path = DEFAULT_PAD if DEFAULT_PAD.is_file() else public
+        if not path.is_file():
+            raise HTTPException(
+                400,
+                "No team baseline pad found. Upload a sense_pad.jsonl from Create Data → Sense pad.",
+            )
+        rows = load_sense_pad(path)
+        source = f"baseline:{path.name}"
+    else:
+        raw = await file.read()
+        if not raw.strip():
+            raise HTTPException(400, "Empty file.")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise HTTPException(400, f"File must be UTF-8 JSONL ({e})") from e
+        rows = load_sense_pad_text(text)
+        source = file.filename or "sense_pad.jsonl"
+
+    if not rows:
+        raise HTTPException(
+            400,
+            "No Similar/Contrary sense_gold rows in that file.",
+        )
+
+    try:
+        report = run_hermetic_sense_k(
+            rows,
+            test_ratio=float(test_ratio),
+            seed=int(seed),
+            skip_embed=bool(skip_embed),
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Sense@k failed: {e}") from e
+
+    report["source"] = source
+    report["persisted"] = False
+    report["changes_research"] = False
+    report["judge"] = (
+        "Measure only. Similar = can MiniLM put your Similar gold near the top "
+        "among other pad passages? Contrary = do Similar Ask↔passage pairs "
+        "score closer than Contrary pairs (works when each Ask has one pole)? "
+        "Same-Ask both-pole checks appear when you mark both. Mid-similarity "
+        "beat-rate is constructed hard-case pressure. Does not change Research."
+    )
+    return report
+
+
+class SoundSenseRun(BaseModel):
+    test: str = "rhyme"
+
+
+@app.post("/scriblerus/figures/sound-sense")
+def figures_sound_sense(req: SoundSenseRun | None = None):
+    """
+    Verse-only sound and sense tests. Does not change Search.
+
+    ``rhyme`` is the short comparison a reader can finish in one sitting.
+    ``seed`` is the long mid-line battery. Neither scores the reserved fifth.
+    """
+    from database import SessionLocal
+    from training.rhyme_pair_sense import iter_rhyme_tests, iter_seed_test
+    from training.sound_sense_hypothesis import _RUN_LOCK
+
+    which = (req.test if req else "rhyme").strip().lower()
+    if which not in {"rhyme", "seed", "couplet", "bar"}:
+        which = "rhyme"
+
+    def gen():
+        if not _RUN_LOCK.acquire(blocking=False):
+            yield _sse({"type": "error", "error": "A run is already in progress."})
+            yield _sse({"type": "done"})
+            return
+        db = SessionLocal()
+        try:
+            if which == "couplet":
+                from training.couplet_pair_sense import iter_couplet_tests
+
+                stream = iter_couplet_tests(db)
+            elif which == "bar":
+                from training.couplet_bar_sweep import iter_bar_sweep
+
+                stream = iter_bar_sweep(db)
+            elif which == "seed":
+                stream = iter_seed_test(db)
+            else:
+                stream = iter_rhyme_tests(db)
+            for ev in stream:
+                yield _sse(ev)
+        except Exception as exc:
+            yield _sse({"type": "error", "error": str(exc)[:240]})
+            yield _sse({"type": "done"})
+        finally:
+            db.close()
+            _RUN_LOCK.release()
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/scriblerus/train/eval")
@@ -766,8 +1072,23 @@ def ask_corpus(req: AskRequest, request: Request):
     accept = (request.headers.get("accept") or "").lower()
     if "text/event-stream" in accept:
         def gen():
-            for ev in research_graph.iter_research(req.thread_id, payload):
-                yield _sse(ev)
+            try:
+                for ev in research_graph.iter_research(req.thread_id, payload):
+                    yield _sse(ev)
+            except Exception as exc:
+                research_graph._search_trace(
+                    "api.cut",
+                    error=type(exc).__name__,
+                    detail=exc,
+                )
+                yield _sse(
+                    {
+                        "type": "done",
+                        "phase": "error",
+                        "error": str(exc)[:100],
+                        "preview": "Search stream cut",
+                    }
+                )
         return StreamingResponse(
             gen(),
             media_type="text/event-stream",
@@ -777,4 +1098,10 @@ def ask_corpus(req: AskRequest, request: Request):
                 "X-Accel-Buffering": "no",
             },
         )
-    return research_graph.step_research(req.thread_id, payload)
+    try:
+        return research_graph.step_research(req.thread_id, payload)
+    except Exception as e:
+        import traceback
+        print(f"ERROR in ask_corpus: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))

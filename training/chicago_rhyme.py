@@ -3,7 +3,8 @@ Chicago Rhyming Poetry Corpus → Sound prior for the PROSODIC pipeline.
 
 Roles in Scriblerus
 -------------------
-1. **Couplet weight prior** — AA end-word pairs bias calibration toward rhyme.
+1. **Couplet comparison row** — AA end-word pairs are a 70/20/10 guess in the
+   eval table only. They do not count toward the mix written from your upload.
 2. **Expected-rhyme table** — rhyme-phone class frequencies from Pope (and peers).
    Common classes (day/way/say…) = “expected” couplet chime (EoC-aware).
    Rare classes = sound anomaly / marked rhyme — boosted in scoring.

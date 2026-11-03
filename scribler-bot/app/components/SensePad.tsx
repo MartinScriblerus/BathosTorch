@@ -1,0 +1,1115 @@
+"use client";
+
+/**
+ * Sense@k gold pad — Ask↔passage judgments (not Save-mix / MiniLM / poem import).
+ * Greimas axis only on the front door. Optional holdout / provenance.
+ *
+ * Note: “work / play / ironic / earnest” were example *Asks*, not metadata axes.
+ */
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+    clubWorkGroups,
+    ILIAD_SOURCE,
+    type ClubPick,
+} from "../literaryWorks";
+
+const STORAGE_KEY = "scribler:sense_pad:bag";
+/** Shared-row ids hidden in this browser until Download replaces the repo file. */
+const TOMBSTONE_KEY = "scribler:sense_pad:tombstones";
+const SHARED_URL = "/sense_pad.jsonl";
+/** Repo-root filename when authors commit the shared pad back. */
+const SHARED_FILENAME = "sense_pad.jsonl";
+
+/** One Club source for Pope's Iliad. Nested poem/preface ids are the same translation. */
+const ILIAD_TITLE = "Iliad translation";
+const ILIAD_SOURCE_IDS = new Set(["pope_iliad", "iliad", "iliad_preface"]);
+
+function canonicalClubRef(
+    source?: string,
+    workTitle?: string
+): { source?: string; work_title?: string } {
+    const src = (source || "").trim();
+    const title = (workTitle || "").trim();
+    if (ILIAD_SOURCE_IDS.has(src)) {
+        return { source: ILIAD_SOURCE, work_title: ILIAD_TITLE };
+    }
+    return {
+        source: src || undefined,
+        work_title: title || undefined,
+    };
+}
+
+const CLUB_GROUPS: { label: string; options: ClubPick[] }[] = clubWorkGroups();
+
+const CLUB_SOURCES: ClubPick[] = CLUB_GROUPS.flatMap((g) => g.options);
+
+export type SenseRelation = "similar" | "opposite" | "orthogonal";
+export type SenseUnit = "line" | "sentence" | "paragraph";
+export type SenseSplit = "train" | "dev" | "test";
+export type SenseOrigin = "shared" | "local";
+
+export type SenseGoldRow = {
+    record_type: "sense_gold";
+    id: string;
+    ask: string;
+    relation: SenseRelation;
+    line_text: string;
+    unit: SenseUnit;
+    /** Legacy optional fields — not collected in UI (were never Ask metadata). */
+    stance?: string;
+    register?: string;
+    space?: string;
+    figurative: boolean;
+    fanout_notes: string;
+    split: SenseSplit;
+    /** Club scrape source key (e.g. peri_bathous) — scientific join, not free text. */
+    source?: string;
+    /** Display title derived from Club source (or legacy free text). */
+    work_title?: string;
+    table?: string;
+    source_id?: number | string;
+    note?: string;
+    created_at: string;
+    /** shared = from repo pad; local = marked here / imported as growth */
+    origin?: SenseOrigin;
+};
+
+/** Pad marking axes — Similar / Contrary only. Research may still retrieve mid-cosine. */
+export type SensePadRelation = "similar" | "opposite";
+
+/**
+ * Tiered N for Sense gold. 25 Asks is a *pilot* floor (procedure smoke), not a paper.
+ * Targets rise when you clear a tier — UI shows current barrier + next.
+ */
+
+export type SensePadTier = "pilot" | "workshop" | "paper";
+
+export const TIERS: Record<
+    SensePadTier,
+    {
+        label: string;
+        distinctAsks: number;
+        similar: number;
+        opposite: number;
+        blurb: string;
+    }
+> = {
+    pilot: {
+        label: "Pilot",
+        distinctAsks: 25,
+        similar: 15,
+        opposite: 15,
+        blurb: "Enough to debug the pad and a first Sense@k smoke — not for peer review.",
+    },
+    workshop: {
+        label: "Workshop / demo",
+        distinctAsks: 60,
+        similar: 40,
+        opposite: 40,
+        blurb: "Shareable method sketch; still thin for a full SLM retrieval claim.",
+    },
+    paper: {
+        label: "Paper-facing",
+        distinctAsks: 120,
+        similar: 80,
+        opposite: 80,
+        blurb: "Minimum serious pad for Sense@k + ablations vs MiniLM; hold out Asks in eval code.",
+    },
+};
+
+const TIER_ORDER: SensePadTier[] = ["pilot", "workshop", "paper"];
+
+const AXIS_LABEL: Record<SenseRelation, string> = {
+    similar: "Similar",
+    opposite: "Contrary",
+    orthogonal: "Legacy neither",
+};
+
+const AXIS_HINT: Record<SensePadRelation, string> = {
+    similar: "Same idea / motif echo",
+    opposite: "Antithesis / contrary pole",
+};
+
+type AxisFilter = SensePadRelation | "all";
+
+type PoleGap = {
+    ask: string;
+    askNorm: string;
+    hasSimilar: boolean;
+    hasContrary: boolean;
+    missing: SensePadRelation;
+    sampleClub?: string;
+};
+
+function newId(): string {
+    return `sg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeAsk(ask: string): string {
+    return ask.trim().toLowerCase();
+}
+
+/** Asks that have only one Motif pole — candidates for a second mark. */
+function computePoleGaps(rows: SenseGoldRow[]): {
+    both: number;
+    gaps: PoleGap[];
+} {
+    type Acc = {
+        ask: string;
+        hasSimilar: boolean;
+        hasContrary: boolean;
+        sampleClub?: string;
+    };
+    const by = new Map<string, Acc>();
+    for (const r of rows) {
+        if (r.relation !== "similar" && r.relation !== "opposite") continue;
+        const askNorm = normalizeAsk(r.ask);
+        if (!askNorm) continue;
+        let acc = by.get(askNorm);
+        if (!acc) {
+            acc = { ask: r.ask, hasSimilar: false, hasContrary: false };
+            by.set(askNorm, acc);
+        }
+        if (r.relation === "similar") acc.hasSimilar = true;
+        if (r.relation === "opposite") acc.hasContrary = true;
+        if (!acc.sampleClub && r.source) acc.sampleClub = r.source;
+        // Prefer Title Case display already on the row
+        if (r.ask && r.ask !== acc.ask && r.ask[0] === r.ask[0].toUpperCase()) {
+            acc.ask = r.ask;
+        }
+    }
+    const gaps: PoleGap[] = [];
+    let both = 0;
+    for (const [askNorm, acc] of by) {
+        if (acc.hasSimilar && acc.hasContrary) {
+            both += 1;
+            continue;
+        }
+        if (acc.hasSimilar || acc.hasContrary) {
+            gaps.push({
+                ask: acc.ask,
+                askNorm,
+                hasSimilar: acc.hasSimilar,
+                hasContrary: acc.hasContrary,
+                missing: acc.hasSimilar ? "opposite" : "similar",
+                sampleClub: acc.sampleClub,
+            });
+        }
+    }
+    gaps.sort((a, b) => a.ask.localeCompare(b.ask));
+    return { both, gaps };
+}
+
+function parseJsonl(text: string, defaultOrigin: SenseOrigin): SenseGoldRow[] {
+    const rows: SenseGoldRow[] = [];
+    for (const line of text.split("\n")) {
+        const t = line.trim();
+        if (!t) continue;
+        let obj: Record<string, unknown>;
+        try {
+            obj = JSON.parse(t);
+        } catch {
+            continue;
+        }
+        if (obj?.record_type !== "sense_gold" || !obj.ask || !obj.line_text) continue;
+        const rel = obj.relation as string;
+        const relation: SenseRelation =
+            rel === "contrary" || rel === "opposite"
+                ? "opposite"
+                : rel === "orthogonal"
+                  ? "orthogonal"
+                  : "similar";
+        rows.push({
+            record_type: "sense_gold",
+            id: String(obj.id || newId()),
+            ask: String(obj.ask),
+            relation,
+            line_text: String(obj.line_text),
+            unit: (obj.unit as SenseUnit) || "line",
+            stance: obj.stance ? String(obj.stance) : undefined,
+            register: obj.register ? String(obj.register) : undefined,
+            space: obj.space ? String(obj.space) : undefined,
+            figurative: Boolean(obj.figurative),
+            fanout_notes: String(obj.fanout_notes || ""),
+            split: (obj.split as SenseSplit) || "train",
+            ...canonicalClubRef(
+                obj.source ? String(obj.source) : undefined,
+                obj.work_title ? String(obj.work_title) : undefined
+            ),
+            table: obj.table ? String(obj.table) : undefined,
+            source_id: obj.source_id as number | string | undefined,
+            note: obj.note ? String(obj.note) : undefined,
+            created_at: String(obj.created_at || new Date().toISOString()),
+            origin: (obj.origin as SenseOrigin) || defaultOrigin,
+        });
+    }
+    return rows;
+}
+
+function loadLocalBag(): SenseGoldRow[] {
+    if (typeof window === "undefined") return [];
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.map((r: SenseGoldRow) => ({
+            ...r,
+            origin: r.origin || "local",
+        }));
+    } catch {
+        return [];
+    }
+}
+
+function saveLocalBag(rows: SenseGoldRow[]) {
+    const localOnly = rows.filter((r) => r.origin === "local");
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(localOnly));
+}
+
+function loadTombstones(): Set<string> {
+    if (typeof window === "undefined") return new Set();
+    try {
+        const raw = localStorage.getItem(TOMBSTONE_KEY);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return new Set();
+        return new Set(parsed.map(String));
+    } catch {
+        return new Set();
+    }
+}
+
+function saveTombstones(ids: Set<string>) {
+    localStorage.setItem(TOMBSTONE_KEY, JSON.stringify([...ids]));
+}
+
+function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[] {
+    // Shared baseline, then local overlays (local wins on id clash = research growth).
+    // Empty local fanout_notes do not wipe shared notes.
+    const tombstones = loadTombstones();
+    const out = new Map<string, SenseGoldRow>();
+    for (const r of shared) {
+        if (tombstones.has(r.id)) continue;
+        out.set(r.id, { ...r, origin: "shared" });
+    }
+    for (const r of local) {
+        if (tombstones.has(r.id)) continue;
+        const prev = out.get(r.id);
+        const localNote = (r.fanout_notes || "").trim();
+        const sharedNote = (prev?.fanout_notes || "").trim();
+        out.set(r.id, {
+            ...r,
+            origin: "local",
+            fanout_notes: localNote || sharedNote || "",
+        });
+    }
+    return [...out.values()].sort((a, b) =>
+        (b.created_at || "").localeCompare(a.created_at || "")
+    );
+}
+
+function jsonlBody(rows: SenseGoldRow[]): string {
+    return (
+        rows.map((r) => JSON.stringify({ ...r, origin: undefined })).join("\n") +
+        (rows.length ? "\n" : "")
+    );
+}
+
+function downloadJsonl(rows: SenseGoldRow[], filename: string) {
+    const body = jsonlBody(rows);
+    const blob = new Blob([body], { type: "application/x-ndjson" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+}
+
+type QualityGate = {
+    id: string;
+    label: string;
+    detail: string;
+    met: boolean;
+    current: number;
+    target: number;
+};
+
+function tierMet(
+    tier: SensePadTier,
+    asks: number,
+    byRelation: Record<SensePadRelation, number>,
+): boolean {
+    const t = TIERS[tier];
+    return (
+        asks >= t.distinctAsks &&
+        byRelation.similar >= t.similar &&
+        byRelation.opposite >= t.opposite
+    );
+}
+
+function computeQuality(bag: SenseGoldRow[]): {
+    gates: QualityGate[];
+    readyCount: number;
+    allReady: boolean;
+    byRelation: Record<SensePadRelation, number>;
+    distinctAsks: number;
+    clearedTier: SensePadTier | null;
+    activeTier: SensePadTier;
+    nextTier: SensePadTier | null;
+} {
+    const byRelation: Record<SensePadRelation, number> = {
+        similar: 0,
+        opposite: 0,
+    };
+    const asksAll = new Set<string>();
+
+    for (const r of bag) {
+        if (r.relation === "similar" || r.relation === "opposite") {
+            byRelation[r.relation] += 1;
+            asksAll.add(normalizeAsk(r.ask));
+        }
+    }
+    const asks = asksAll.size;
+
+    let clearedTier: SensePadTier | null = null;
+    for (const id of TIER_ORDER) {
+        if (tierMet(id, asks, byRelation)) clearedTier = id;
+        else break;
+    }
+    const activeTier: SensePadTier =
+        clearedTier === "paper"
+            ? "paper"
+            : clearedTier === "workshop"
+              ? "paper"
+              : clearedTier === "pilot"
+                ? "workshop"
+                : "pilot";
+    const nextTier: SensePadTier | null =
+        clearedTier === "paper"
+            ? null
+            : clearedTier === "workshop"
+              ? "paper"
+              : clearedTier === "pilot"
+                ? "workshop"
+                : "pilot";
+
+    const t = TIERS[activeTier];
+    const gates: QualityGate[] = [
+        {
+            id: "asks",
+            label: "Distinct Asks",
+            detail: "Different motifs — not one Ask with many lines",
+            met: asks >= t.distinctAsks,
+            current: asks,
+            target: t.distinctAsks,
+        },
+        {
+            id: "similar",
+            label: "Similar",
+            detail: AXIS_HINT.similar,
+            met: byRelation.similar >= t.similar,
+            current: byRelation.similar,
+            target: t.similar,
+        },
+        {
+            id: "contrary",
+            label: "Contrary",
+            detail: AXIS_HINT.opposite,
+            met: byRelation.opposite >= t.opposite,
+            current: byRelation.opposite,
+            target: t.opposite,
+        },
+    ];
+
+    const readyCount = gates.filter((g) => g.met).length;
+    return {
+        gates,
+        readyCount,
+        allReady: readyCount === gates.length,
+        byRelation,
+        distinctAsks: asks,
+        clearedTier,
+        activeTier,
+        nextTier,
+    };
+}
+
+type Props = {
+    onGoSenseCheck?: () => void;
+};
+
+export default function SensePad({ onGoSenseCheck }: Props) {
+    const [bag, setBag] = useState<SenseGoldRow[]>([]);
+    const [sharedCount, setSharedCount] = useState(0);
+    const [status, setStatus] = useState("");
+    const [loadingShared, setLoadingShared] = useState(true);
+    const [axisFilter, setAxisFilter] = useState<AxisFilter>("all");
+
+    const [ask, setAsk] = useState("");
+    const [relation, setRelation] = useState<SensePadRelation>("similar");
+    const [lineText, setLineText] = useState("");
+    const [unit, setUnit] = useState<SenseUnit>("line");
+    const [clubSource, setClubSource] = useState("");
+    const [fanoutNotes, setFanoutNotes] = useState("");
+    /** After saving one pole, offer the other for the same Ask. */
+    const [pairNudge, setPairNudge] = useState<{
+        ask: string;
+        next: SensePadRelation;
+    } | null>(null);
+
+    const hydrate = useCallback(async (opts?: { quiet?: boolean }) => {
+        setLoadingShared(true);
+        const local = loadLocalBag();
+        let shared: SenseGoldRow[] = [];
+        try {
+            const res = await fetch(SHARED_URL, { cache: "no-store" });
+            if (res.ok) {
+                const text = await res.text();
+                shared = parseJsonl(text, "shared");
+            }
+        } catch {
+            /* empty shared is fine — local research origin */
+        }
+        setSharedCount(shared.length);
+        const merged = mergeById(shared, local);
+        setBag(merged);
+        setLoadingShared(false);
+        if (!opts?.quiet) {
+            setStatus(
+                `Shared ${shared.length} · local ${local.length} · bag ${merged.length}`
+            );
+        }
+    }, []);
+
+    useEffect(() => {
+        void hydrate();
+    }, [hydrate]);
+
+    const quality = useMemo(() => computeQuality(bag), [bag]);
+
+    const padBag = useMemo(
+        () =>
+            bag.filter(
+                (r) => r.relation === "similar" || r.relation === "opposite"
+            ),
+        [bag]
+    );
+
+    const poleCoverage = useMemo(() => computePoleGaps(padBag), [padBag]);
+
+    const localCount = useMemo(
+        () => padBag.filter((r) => r.origin === "local").length,
+        [padBag]
+    );
+
+    const visible = useMemo(() => {
+        if (axisFilter === "all") return padBag;
+        return padBag.filter((r) => r.relation === axisFilter);
+    }, [padBag, axisFilter]);
+
+    const persistLocal = (next: SenseGoldRow[]) => {
+        setBag(next);
+        saveLocalBag(next);
+    };
+
+    const beginOtherPole = (
+        askText: string,
+        nextRel: SensePadRelation,
+        clubId?: string
+    ) => {
+        setAsk(askText);
+        setRelation(nextRel);
+        setAxisFilter(nextRel);
+        setLineText("");
+        setFanoutNotes("");
+        if (clubId) setClubSource(clubId);
+        setPairNudge(null);
+        setStatus(
+            `Same Ask · now mark ${AXIS_LABEL[nextRel]} — paste the opposite Motif passage.`
+        );
+        document
+            .getElementById("sense-pad-add")
+            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+
+    const addGold = () => {
+        const a = ask.trim();
+        const line = lineText.trim();
+        if (!a || !line) {
+            setStatus("Need an Ask and a passage.");
+            return;
+        }
+        const club = CLUB_SOURCES.find((c) => c.id === clubSource);
+        const cited = canonicalClubRef(club?.id, club?.title);
+        const row: SenseGoldRow = {
+            record_type: "sense_gold",
+            id: newId(),
+            ask: a,
+            relation,
+            line_text: line,
+            unit,
+            figurative: false,
+            fanout_notes: fanoutNotes.trim(),
+            split: "train",
+            // Nested epistle ids (epistle_to_cobham, …) or collection lumps.
+            // Iliad poem and preface both cite pope_iliad.
+            source: cited.source,
+            work_title: cited.work_title,
+            created_at: new Date().toISOString(),
+            origin: "local",
+        };
+        const nextBag = [row, ...bag];
+        persistLocal(nextBag);
+        setLineText("");
+        setFanoutNotes("");
+
+        const norm = normalizeAsk(a);
+        const poles = nextBag.filter(
+            (r) =>
+                normalizeAsk(r.ask) === norm &&
+                (r.relation === "similar" || r.relation === "opposite")
+        );
+        const hasSim = poles.some((r) => r.relation === "similar");
+        const hasOpp = poles.some((r) => r.relation === "opposite");
+        if (hasSim && hasOpp) {
+            setPairNudge(null);
+            setStatus(
+                `Saved · ${AXIS_LABEL[relation]} · “${a}” — both Motif poles marked for this Ask.`
+            );
+        } else {
+            const nextRel: SensePadRelation =
+                relation === "similar" ? "opposite" : "similar";
+            setPairNudge({ ask: a, next: nextRel });
+            setStatus(
+                `Saved · ${AXIS_LABEL[relation]} · “${a}” — still need ${AXIS_LABEL[nextRel]} for a full Motif pair.`
+            );
+        }
+    };
+
+    const removeRow = (id: string) => {
+        const row = bag.find((r) => r.id === id);
+        const next = bag.filter((r) => r.id !== id);
+        if (row?.origin === "shared") {
+            const tombs = loadTombstones();
+            tombs.add(id);
+            saveTombstones(tombs);
+            setBag(next);
+            saveLocalBag(next);
+            setStatus(
+                "Removed from this pad · Download examples + replace shared file to drop it for everyone."
+            );
+            return;
+        }
+        persistLocal(next);
+        setStatus("Removed local row.");
+    };
+
+    const exportBag = () => {
+        if (!padBag.length) {
+            setStatus("Bag is empty.");
+            return;
+        }
+        downloadJsonl(padBag, SHARED_FILENAME);
+        setStatus(
+            `Downloaded ${SHARED_FILENAME} (${padBag.length} examples). To make this the team baseline, replace both project copies of that file, then refresh.`
+        );
+    };
+
+    const saveBaseline = async () => {
+        if (!padBag.length) {
+            setStatus("Bag is empty.");
+            return;
+        }
+        if (
+            !window.confirm(
+                `Write these ${padBag.length} examples as the project's sense_pad.jsonl (both copies)? The current baseline is backed up first.`
+            )
+        )
+            return;
+        try {
+            const res = await fetch("/api/scriblerus/sense/pad-save", {
+                method: "POST",
+                headers: { "Content-Type": "application/x-ndjson" },
+                body: jsonlBody(padBag),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+                ok?: boolean;
+                message?: string;
+                rows?: number;
+                previous_rows?: number;
+            };
+            if (!res.ok || data.ok === false) {
+                setStatus(data.message || "Could not save the baseline.");
+                return;
+            }
+            // Everything is in the project file now; nothing is left only in the browser.
+            localStorage.removeItem(STORAGE_KEY);
+            await hydrate({ quiet: true });
+            setStatus(
+                `Saved ${data.rows} examples to the project baseline (was ${data.previous_rows ?? 0}). Check Sense and the eval now read them.`
+            );
+        } catch (e: unknown) {
+            setStatus(e instanceof Error ? e.message : "Could not save the baseline.");
+        }
+    };
+
+    const clearLocal = () => {
+        if (!localCount) return;
+        if (!window.confirm(`Clear ${localCount} local Sense gold rows? Shared baseline stays (hidden removals stay hidden).`))
+            return;
+        localStorage.removeItem(STORAGE_KEY);
+        void hydrate({ quiet: true });
+        setStatus("Local growth cleared · shared baseline reloaded.");
+    };
+
+    const importFile = async (file: File | null) => {
+        if (!file) return;
+        try {
+            const text = await file.text();
+            const rows = parseJsonl(text, "local");
+            if (!rows.length) {
+                setStatus("No sense_gold rows in that file.");
+                return;
+            }
+            const stamped = rows.map((r) => ({ ...r, origin: "local" as const }));
+            const merged = mergeById(
+                bag.filter((r) => r.origin === "shared"),
+                [...loadLocalBag(), ...stamped]
+            );
+            persistLocal(merged);
+            setStatus(
+                `Loaded ${rows.length} into this browser only · bag ${merged.length}. Press “Save as project baseline” to write it to the project files.`
+            );
+        } catch (e: unknown) {
+            setStatus(e instanceof Error ? e.message : "Import failed.");
+        }
+    };
+
+
+    return (
+        <div className="sense-pad create-data-pane">
+            <h1 className="sense-pad-title">Sense pad</h1>
+            <p className="sense-pad-lede">
+                Mark Motif pairs: an <strong>Ask</strong> and a <strong>passage</strong>{" "}
+                as <strong>Similar</strong> or <strong>Contrary</strong>. Prefer Club
+                passages and pick the Club work from the list. Outside-Club text is fine
+                for practice, but it will not join Club retrieve science.
+            </p>
+
+            <section className="sense-pad-howto" aria-label="How to save and share">
+                <p className="sense-pad-panel-title">How to save &amp; share</p>
+                <ol className="sense-pad-howto-list">
+                    <li>
+                        <strong>Mark here</strong> — new examples stay in{" "}
+                        <em>this browser</em> until you download or clear them.
+                    </li>
+                    <li>
+                        <strong>Save as project baseline</strong> — writes your pad
+                        into <code>sense_pad.jsonl</code> and{" "}
+                        <code>scribler-bot/public/sense_pad.jsonl</code> in one step
+                        (the old baseline is backed up). Check Sense and the eval read
+                        that file. Works on localhost.
+                    </li>
+                    <li>
+                        <strong>Download my pad file</strong> — a copy for your
+                        computer. <strong>Load a pad file</strong> reads one into this
+                        browser only; save it as the baseline to keep it.
+                    </li>
+                    <li>
+                        <strong>Check Sense</strong> — measure Sense@k on the baseline
+                        or your downloaded file (reports only; does not change Search).
+                    </li>
+                </ol>
+                {onGoSenseCheck ? (
+                    <p className="sense-pad-howto-cta">
+                        <button
+                            type="button"
+                            className="desk-export-strip-btn"
+                            onClick={onGoSenseCheck}
+                        >
+                            Check Sense →
+                        </button>
+                    </p>
+                ) : null}
+            </section>
+
+            <div className="desk-export-strip" role="region" aria-label="Sense pad bag">
+                <span className="desk-export-strip-status">
+                    {loadingShared
+                        ? "Loading…"
+                        : `${padBag.length} example${padBag.length === 1 ? "" : "s"}`}
+                    {localCount ? ` · ${localCount} only in this browser` : ""}
+                    {sharedCount
+                        ? ` · ${
+                              bag.filter(
+                                  (r) =>
+                                      r.origin === "shared" &&
+                                      (r.relation === "similar" ||
+                                          r.relation === "opposite")
+                              ).length
+                          } from team baseline`
+                        : ""}
+                </span>
+                <button
+                    type="button"
+                    className="desk-export-strip-btn"
+                    onClick={exportBag}
+                    disabled={!padBag.length}
+                    title="Save sense_pad.jsonl to your computer"
+                >
+                    Download my pad file
+                </button>
+                <button
+                    type="button"
+                    className="desk-export-strip-btn"
+                    onClick={() => void saveBaseline()}
+                    disabled={!padBag.length}
+                    title="Write this pad to sense_pad.jsonl in the project (both copies). Check Sense and the eval read it."
+                >
+                    Save as project baseline
+                </button>
+                <label
+                    className="desk-export-strip-btn desk-export-strip-btn--quiet"
+                    style={{ cursor: "pointer", position: "relative" }}
+                    title="Open a sense_pad.jsonl you already downloaded"
+                >
+                    Load a pad file
+                    <input
+                        type="file"
+                        accept=".jsonl,.json,.txt"
+                        style={{ position: "absolute", width: 1, height: 1, opacity: 0 }}
+                        onChange={(e) => {
+                            void importFile(e.target.files?.[0] ?? null);
+                            e.target.value = "";
+                        }}
+                    />
+                </label>
+                <button
+                    type="button"
+                    className="desk-export-strip-btn desk-export-strip-btn--quiet"
+                    onClick={clearLocal}
+                    disabled={!localCount}
+                    title="Remove only-in-this-browser examples; team baseline stays"
+                >
+                    Clear my additions
+                </button>
+            </div>
+
+            <section
+                className={
+                    quality.allReady
+                        ? "sense-pad-quality is-ready"
+                        : "sense-pad-quality"
+                }
+                aria-label="Progress"
+            >
+                <div className="sense-pad-quality-head">
+                    <p className="sense-pad-panel-title">
+                        Progress · {TIERS[quality.activeTier].label}
+                        {quality.clearedTier
+                            ? ` (cleared ${TIERS[quality.clearedTier].label})`
+                            : ""}
+                    </p>
+                    <span
+                        className={
+                            quality.clearedTier === "paper"
+                                ? "sense-pad-quality-score is-met"
+                                : "sense-pad-quality-score"
+                        }
+                    >
+                        {quality.readyCount}/{quality.gates.length} for this tier
+                    </span>
+                </div>
+                {/* <p className="sense-pad-optional-note"> */}
+                    {/* {TIERS[quality.activeTier].blurb} */}
+                    {/* {quality.nextTier && quality.allReady
+                        ? ` Next barrier: ${TIERS[quality.nextTier].label} (${TIERS[quality.nextTier].distinctAsks} Asks).`
+                        : quality.nextTier && !quality.allReady
+                          ? ` Numbers rise after you clear this tier.`
+                          : quality.clearedTier === "paper"
+                            ? " Paper floor met — still run held-out Sense@k in eval code."
+                            : ""} */}
+                {/* </p> */}
+                <ul className="sense-pad-quality-list">
+                    {quality.gates.map((g) => (
+                        <li
+                            key={g.id}
+                            className={g.met ? "sense-pad-gate is-met" : "sense-pad-gate"}
+                            title={g.detail}
+                        >
+                            <span className="sense-pad-gate-mark" aria-hidden>
+                                {g.met ? "✓" : "○"}
+                            </span>
+                            <span className="sense-pad-gate-label">{g.label}</span>
+                            <span className="sense-pad-gate-count">
+                                {g.current}/{g.target}
+                            </span>
+                        </li>
+                    ))}
+                </ul>
+            </section>
+
+            <div className="sense-pad-axes" role="tablist" aria-label="Filter by kind">
+                {(
+                    [
+                        [
+                            "all",
+                            "All",
+                            quality.byRelation.similar + quality.byRelation.opposite,
+                        ],
+                        ["similar", AXIS_LABEL.similar, quality.byRelation.similar],
+                        ["opposite", AXIS_LABEL.opposite, quality.byRelation.opposite],
+                    ] as const
+                ).map(([key, label, n]) => {
+                    const filter = key as AxisFilter;
+                    return (
+                        <button
+                            key={key}
+                            type="button"
+                            role="tab"
+                            aria-selected={axisFilter === filter}
+                            className={
+                                axisFilter === filter
+                                    ? "sense-pad-axis-tab is-active"
+                                    : "sense-pad-axis-tab"
+                            }
+                            onClick={() => {
+                                setAxisFilter(filter);
+                                if (filter !== "all") setRelation(filter);
+                            }}
+                        >
+                            {label}
+                            <span className="sense-pad-axis-n">{n}</span>
+                        </button>
+                    );
+                })}
+            </div>
+
+            <section className="sense-pad-panel sense-pad-pair-builder" aria-label="Motif pairs">
+                <p className="sense-pad-panel-title">Build Motif pairs</p>
+                <p className="sense-pad-pair-lede">
+                    Best for Sense check: the <em>same</em> Ask gets one{" "}
+                    <strong>Similar</strong> passage and one <strong>Contrary</strong>{" "}
+                    passage (opposite Motif). One pole alone is still valid gold;
+                    pairs unlock the stronger Contrary measure.
+                </p>
+                <p className="sense-pad-pair-stats">
+                    {poleCoverage.both} Ask
+                    {poleCoverage.both === 1 ? "" : "s"} with both poles
+                    {poleCoverage.gaps.length
+                        ? ` · ${poleCoverage.gaps.length} waiting for the other pole`
+                        : " · every Ask has both poles"}
+                </p>
+                {pairNudge ? (
+                    <div className="sense-pad-pair-nudge">
+                        <p>
+                            Continue “{pairNudge.ask}” with{" "}
+                            {AXIS_LABEL[pairNudge.next]}?
+                        </p>
+                        <button
+                            type="button"
+                            className="desk-export-strip-btn desk-export-strip-btn--go"
+                            onClick={() =>
+                                beginOtherPole(
+                                    pairNudge.ask,
+                                    pairNudge.next,
+                                    clubSource || undefined
+                                )
+                            }
+                        >
+                            Add {AXIS_LABEL[pairNudge.next]} for this Ask
+                        </button>
+                        <button
+                            type="button"
+                            className="desk-export-strip-btn desk-export-strip-btn--quiet"
+                            onClick={() => setPairNudge(null)}
+                        >
+                            Not now
+                        </button>
+                    </div>
+                ) : null}
+                {poleCoverage.gaps.length > 0 ? (
+                    <ul className="sense-pad-pair-gaps">
+                        {poleCoverage.gaps.slice(0, 12).map((g) => (
+                            <li key={g.askNorm}>
+                                <span className="sense-pad-pair-gap-ask">{g.ask}</span>
+                                <span className="sense-pad-pair-gap-need">
+                                    needs {AXIS_LABEL[g.missing]}
+                                </span>
+                                <button
+                                    type="button"
+                                    className="sense-pad-pair-gap-go"
+                                    onClick={() =>
+                                        beginOtherPole(
+                                            g.ask,
+                                            g.missing,
+                                            g.sampleClub
+                                        )
+                                    }
+                                >
+                                    Mark it →
+                                </button>
+                            </li>
+                        ))}
+                        {poleCoverage.gaps.length > 12 ? (
+                            <li className="sense-pad-pair-gap-more">
+                                +{poleCoverage.gaps.length - 12} more — filter the
+                                list or keep marking from this queue.
+                            </li>
+                        ) : null}
+                    </ul>
+                ) : null}
+            </section>
+
+            <section className="sense-pad-panel" id="sense-pad-add">
+                <p className="sense-pad-panel-title">Add an example</p>
+                <div className="sense-pad-grid">
+                    <label className="sense-pad-field sense-pad-field--wide">
+                        <span>Ask — the Search query in Research</span>
+                        <input
+                            value={ask}
+                            onChange={(e) => {
+                                setAsk(e.target.value);
+                                setPairNudge(null);
+                            }}
+                            placeholder=""
+                            autoComplete="off"
+                        />
+                    </label>
+                    <label className="sense-pad-field">
+                        <span>How does the passage relate?</span>
+                        <select
+                            value={relation}
+                            onChange={(e) => {
+                                const rel = e.target.value as SensePadRelation;
+                                setRelation(rel);
+                                setAxisFilter(rel);
+                            }}
+                        >
+                            <option value="similar">Similar — same idea</option>
+                            <option value="opposite">Contrary — opposite idea</option>
+                        </select>
+                    </label>
+                    <label className="sense-pad-field">
+                        <span>Sense unit (what you pasted)</span>
+                        <select
+                            value={unit}
+                            onChange={(e) => setUnit(e.target.value as SenseUnit)}
+                            title="Line = one verse line (Club retrieve grain). Sentence = to a strong stop — may be a couplet or more. Couplet is not a separate mark: paste the lines and pick line or sentence by the Motif span."
+                        >
+                            <option value="line">
+                                Verse line — one line (not a couplet)
+                            </option>
+                            <option value="sentence">
+                                Sentence — to a period (may span a couplet)
+                            </option>
+                            <option value="paragraph">
+                                Longer span — two+ sentences / stanza block
+                            </option>
+                        </select>
+                    </label>
+                    <label className="sense-pad-field sense-pad-field--wide">
+                        <span>Paste the passage</span>
+                        <textarea
+                            value={lineText}
+                            onChange={(e) => setLineText(e.target.value)}
+                            rows={4}
+                            placeholder=""
+                        />
+                    </label>
+                    <label className="sense-pad-field sense-pad-field--wide">
+                        <span>Note (optional)</span>
+                        <textarea
+                            value={fanoutNotes}
+                            onChange={(e) => setFanoutNotes(e.target.value)}
+                            rows={2}
+                            placeholder="Optional — Motif gloss, form note, stance…"
+                        />
+                    </label>
+                    <label className="sense-pad-field sense-pad-field--wide">
+                        <span>Club work (optional)</span>
+                        <select
+                            value={clubSource}
+                            onChange={(e) => setClubSource(e.target.value)}
+                        >
+                            <option value="">—</option>
+                            {CLUB_GROUPS.map((g) => (
+                                <optgroup key={g.label} label={g.label}>
+                                    {g.options.map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                            {c.title}
+                                        </option>
+                                    ))}
+                                </optgroup>
+                            ))}
+                        </select>
+                    </label>
+                </div>
+
+                <div className="sense-pad-actions">
+                    <button
+                        type="button"
+                        className="desk-export-strip-btn desk-export-strip-btn--go"
+                        onClick={addGold}
+                    >
+                        Save example
+                    </button>
+                    {status ? <span className="sense-pad-status">{status}</span> : null}
+                </div>
+            </section>
+
+            {visible.length > 0 ? (
+                <ul className="sense-pad-list">
+                    {visible.map((r) => (
+                        <li key={r.id}>
+                            <div className="sense-pad-list-meta">
+                                <span
+                                    className={`sense-pad-chip sense-pad-chip--${r.relation}`}
+                                >
+                                    {AXIS_LABEL[r.relation]}
+                                </span>
+                                <button
+                                    type="button"
+                                    className="sense-pad-x"
+                                    onClick={() => removeRow(r.id)}
+                                    title={
+                                        r.origin === "shared"
+                                            ? "Hide shared row here (Download to promote)"
+                                            : "Remove local row"
+                                    }
+                                >
+                                    ×
+                                </button>
+                            </div>
+                            <p className="sense-pad-ask">Ask · {r.ask}</p>
+                            <p className="sense-pad-passage">{r.line_text}</p>
+                            {r.fanout_notes ? (
+                                <p className="sense-pad-note">{r.fanout_notes}</p>
+                            ) : null}
+                            {r.work_title || r.source ? (
+                                <p className="sense-pad-work">
+                                    {r.work_title || r.source}
+                                    {r.source && r.source !== ILIAD_SOURCE ? (
+                                        <span className="sense-pad-fanout">
+                                            {" "}
+                                            · {r.source}
+                                        </span>
+                                    ) : null}
+                                </p>
+                            ) : null}
+                        </li>
+                    ))}
+                </ul>
+            ) : (
+                <p className="sense-pad-empty">
+                    {axisFilter === "all"
+                        ? "No examples yet. Type an Ask, paste a passage, choose Similar or Contrary, Save."
+                        : `No ${AXIS_LABEL[axisFilter]} examples yet.`}
+                </p>
+            )}
+        </div>
+    );
+}
