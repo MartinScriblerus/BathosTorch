@@ -116,6 +116,21 @@ We do **not** attribute ARPABET mixes, MiniLM, or Save-mix percents to any theor
 
 Run: `python -m pytest training/test_design_invariants.py training/test_sound_passes.py training/test_eval_design.py -q`
 
+**Pipeline eval** — `training/eval_pipeline.py` asks one question: does Research return the passages you marked in the Sense pad? Each (Ask, relation) pair is one query, and the passages you marked for it are the relevant set. The eval stores per-query rows and aggregate scores: MRR, MAP, Recall@k, Precision@k and Hit@k, with 95% bootstrap ranges across Asks. Precision@k is a floor, because only some good passages are marked. It also writes `report.html` with a headline bar chart, a recall-versus-k curve and a list of missed Asks.
+
+- `--mode retrieval` scores the search step alone and defaults to Similar. Raw retrieval finds Contrary by taking the farthest vectors, so it is not how Research finds Contrary, and Contrary is opt-in there.
+- `--mode full` runs the whole graph, including the Ollama poles, the verifier and the gates, so it is the real Contrary test. It needs Ollama running.
+
+Run (in the venv, from the repo root; results go to `training/out/pipeline_eval/<run>/`):
+
+```
+caffeinate -i python -m training.eval_pipeline --mode retrieval
+caffeinate -i python -m training.eval_pipeline --mode full --sample 40
+python -m training.eval_pipeline --report training/out/pipeline_eval/<run>
+```
+
+Earlier retrieval-only result on all 159 Similar Asks: passage recall 0.40, MRR 0.187, Recall@10 0.33, and 1.7% of returned passages were ones marked as the opposite pole. Raw farthest-vector Contrary found 1 of 172 marked passages. Full-graph results will be added after the full run.
+
 If a change breaks an invariant, either fix the code or rewrite the rhetoric — do not brand weights after a theorist. Live features are not removed by these ablations.
 
 ---
@@ -190,6 +205,7 @@ Gutenberg word freqs ship inside the vintage-words HF release; we **do not** loa
 | **Sense feedback log** | `training/out/sense_feedback.jsonl` | Optional Ask↔line marks from Research — persist only; do not treat as pad gold without review. |
 | **cmudict + g2p_en** | Fine-tune annotate path | Phone fill on desk JSONL (training), distinct from live `pronouncing`. |
 | **prosody_seed JSONL** | repo sample | Pipeline demo only. |
+| **sound_corpus.jsonl** | repo, hand-marked | The author's Sound markup: 976 lines and 967 links across the corpus. To use it, upload it in the Sound desk as the round's `corpus.jsonl`. |
 
 ### Present but not Ask
 

@@ -11,7 +11,7 @@ import ScansionDesk from "./ScansionDesk";
 import SensePad from "./SensePad";
 import SenseCheck from "./SenseCheck";
 import TrainFineTune from "./TrainFineTune";
-import ResearchFigures from "./ResearchFigures";
+import ResearchFigures, { type FigureId } from "./ResearchFigures";
 import "../../app/globals.css";
 
 type AppMode = "research" | "dataset" | "finetune" | "sensecheck";
@@ -52,7 +52,7 @@ export default function UIContainer() {
     const [searchPreview, setSearchPreview] = useState("");
     const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
     const [figuresOpen, setFiguresOpen] = useState(false);
-    const [figuresInitial, setFiguresInitial] = useState<"held" | "dual" | null>(null);
+    const [figuresInitial, setFiguresInitial] = useState<FigureId | null>(null);
     const [hopStack, setHopStack] = useState<HopFrame[]>([]);
     const [hopIndex, setHopIndex] = useState(0);
     const askAbortRef = useRef<AbortController | null>(null);
@@ -858,8 +858,8 @@ export default function UIContainer() {
                             searchProgress={searchProgress}
                             askResult={askResult}
                             liveResults={searchHits.results}
-                            onOpenFigures={(figure) => {
-                                setFiguresInitial(figure ?? "held");
+                            onOpenFigures={() => {
+                                setFiguresInitial(null);
                                 setFiguresOpen(true);
                             }}
                             onDismissHit={dismissHit}

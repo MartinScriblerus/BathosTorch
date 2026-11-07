@@ -104,7 +104,7 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
         // hit.display_unit?.display_kind === "prose" && "match_text" in hit && typeof hit.full_text === "string" && hit.full_text 
         //     ? hit.match_text
         //     :
-                "match_text" in hit && typeof hit.full_text === "string" && hit.full_text
+                typeof hit.full_text === "string" && hit.full_text
                     ? hit.full_text
                     : hit.text;
     const unit =
@@ -131,7 +131,7 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
                 : typeof unit.rhyme_unit === "number" && unit.rhyme_unit > 0
                     ? unit.rhyme_unit
                     : lines.length;
-        return lines.slice(0, Math.max(1, n)).join("\n").trim();
+        return lines.slice(0, Math.max(2, n)).join("\n").trim();
     }
     // Play speech: already clipped to one speaker on the backend.
     if (unit?.display_kind === "speech") {
@@ -1395,7 +1395,7 @@ export function MotifHud({
 
     return (
         <div className="not-followed-motifs" aria-label="Motif suggestions">
-            <p className="not-followed-motifs-label">Nearby motifs</p>
+            {/* <p className="not-followed-motifs-label">Nearby motifs</p>
             <div className="not-followed-motifs-chips">
                 {motifs.map((m) => (
                     <button
@@ -1408,7 +1408,7 @@ export function MotifHud({
                         {m}
                     </button>
                 ))}
-            </div>
+            </div> */}
         </div>
     );
 }
@@ -1632,7 +1632,7 @@ export function ResearchLiveDesk({
     askResult?: AskResult | null;
     live?: boolean;
     compact?: boolean;
-    onOpenFigures?: (figure?: "held" | "dual") => void;
+    onOpenFigures?: () => void;
     onDismissHit?: (hit: SearchHit) => void;
     onSoundEchoes?: (hit: SearchHit, echoes: SearchHit[]) => void;
     onBridgeSense?: (

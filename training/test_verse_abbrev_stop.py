@@ -48,3 +48,10 @@ if __name__ == "__main__":
     test_semicolon_line_keeps_the_picture_through_the_period()
     test_ensure_sentence_skips_cent_abbrev()
     print("ok")
+
+
+def test_lexical_sentence_keeps_dr_title_with_name():
+    import scriblerus_search as s
+
+    t = "Naut. Much joy to the learned Dr. Fossile. To have a mummy, all in one day."
+    assert s._sentence_containing_lexical(t, "Fossile") == "Much joy to the learned Dr. Fossile."

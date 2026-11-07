@@ -20,6 +20,7 @@ from text_clean import (
     clean_display_text,
     coalesce_verse_crumbs,
     ends_with_abbrev_period,
+    split_sentences,
     is_apparatus_line,
     is_editor_prose_in_verse,
     is_title_or_contents_line,
@@ -119,19 +120,15 @@ def load_model():
 
 
 def embed_text(text: str):
-    """Generate embedding for a text string (always on CPU for DB vector compare)."""
+    """Embed a string on CPU for DB vector compare; repeats hit a bounded cache."""
+    if text in _embedding_cache:
+        return _embedding_cache[text]
     import ml
-    return ml.embed([text])[0].detach().cpu()
-
-
-def get_cached_embedding(cache_key: str, text: str):
-    """Get or compute embedding with a bounded cache."""
-    if cache_key not in _embedding_cache:
-        if len(_embedding_cache) >= _MAX_EMBEDDING_CACHE:
-            # Drop an arbitrary older entry (dict preserves insertion order).
-            _embedding_cache.pop(next(iter(_embedding_cache)))
-        _embedding_cache[cache_key] = embed_text(text)
-    return _embedding_cache[cache_key]
+    vec = ml.embed([text])[0].detach().cpu()
+    if len(_embedding_cache) >= _MAX_EMBEDDING_CACHE:
+        _embedding_cache.pop(next(iter(_embedding_cache)))
+    _embedding_cache[text] = vec
+    return vec
 
 
 def clear_cache():
@@ -593,7 +590,7 @@ def _sentence_containing_lexical(text: str, query: str) -> Optional[str]:
     t = clean_display_text(text)
     if not t or lexical_match_score(query, t) < 0.5:
         return None
-    parts = re.split(r"(?<=[.!?…])\s+", t)
+    parts = split_sentences(t)
     for part in parts:
         p = part.strip()
         if p and lexical_match_score(query, p) >= 0.5:
@@ -2653,7 +2650,7 @@ def search_literature(
         _ping(
             table,
             0,
-            message=f"Searching {_TABLE_LABEL.get(table, table.replace('_', ' '))}",
+            message=f"Exploring {_TABLE_LABEL.get(table, table.replace('_', ' '))}",
         )
 
         # Stream rows in batches so we never hold ~34k Python float arrays at once.

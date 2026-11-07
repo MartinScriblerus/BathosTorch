@@ -243,7 +243,7 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                         </p>
                     ) : (
                         <p className="text-[0.72rem] opacity-50">
-                            Or run on the team baseline without uploading.
+                            Or score the team pad without uploading.
                         </p>
                     )}
 
@@ -251,27 +251,14 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                         <div className="flex flex-wrap items-center gap-2">
                             <button
                                 type="button"
-                                className="train-chip"
-                                disabled={busy !== null}
-                                onClick={() => void run("inventory")}
-                            >
-                                {busy === "inventory" ? "Counting…" : "Inventory only"}
-                            </button>
-                            <span className="text-[0.68rem] opacity-55 leading-snug">
-                                Counts Asks / rows — no MiniLM.
-                            </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                            <button
-                                type="button"
                                 className="train-save"
                                 disabled={busy !== null}
                                 onClick={() => void run("baseline")}
                             >
-                                {busy === "baseline" ? "Measuring…" : "Check team baseline"}
+                                {busy === "baseline" ? "Measuring…" : "Score the team pad"}
                             </button>
                             <span className="text-[0.68rem] opacity-55 leading-snug">
-                                Sense@k on the shared pad file.
+                                Uses the shared example pad; no upload needed.
                             </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -281,10 +268,10 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                                 disabled={busy !== null || !file}
                                 onClick={() => void run("upload")}
                             >
-                                {busy === "upload" ? "Measuring…" : "Check this file"}
+                                {busy === "upload" ? "Measuring…" : "Score my file"}
                             </button>
                             <span className="text-[0.68rem] opacity-55 leading-snug">
-                                Sense@k on your upload — still measure only.
+                                Uses the pad file you chose above.
                             </span>
                         </div>
                     </div>
@@ -296,144 +283,72 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                 {report ? (
                     <section className="train-panel space-y-3">
                         <p className="train-panel-kicker">Results</p>
-                        <p className="text-[0.72rem] opacity-70">
-                            Source · {report.source || "—"}
-                            {report.changes_research === false
-                                ? " · Research unchanged"
-                                : ""}
-                        </p>
                         {report.inventory ? (
                             <p className="text-[0.78rem] leading-relaxed">
-                                {report.inventory.n_rows} examples ·{" "}
+                                You marked {report.inventory.n_rows} passages across{" "}
                                 {report.inventory.n_asks} Asks
                                 {report.inventory.by_relation
-                                    ? ` · Similar ${report.inventory.by_relation.similar ?? 0} / Contrary ${report.inventory.by_relation.opposite ?? 0}`
-                                    : ""}
-                            </p>
-                        ) : null}
-                        {report.split ? (
-                            <p className="text-[0.72rem] opacity-60">
-                                Hold out {report.split.n_test_asks} Asks for the test
-                                (train {report.split.n_train_asks} unused for ranking).
+                                    ? `: ${report.inventory.by_relation.similar ?? 0} Similar and ${report.inventory.by_relation.opposite ?? 0} Contrary.`
+                                    : "."}
                             </p>
                         ) : null}
                         {report.skipped ? (
-                            <p className="text-[0.78rem]">Inventory only — no scores yet.</p>
+                            <p className="text-[0.78rem]">
+                                This was an inventory check only, so nothing was scored.
+                            </p>
                         ) : null}
                         {!report.skipped && report.similar ? (
-                            <div className="text-[0.78rem] leading-relaxed space-y-1">
-                                <p>
-                                    <strong>Similar</strong> · MRR{" "}
-                                    {m(report.similar).MRR ?? "—"} · R@5{" "}
-                                    {m(report.similar)["Recall@5"] ?? "—"} · R@10{" "}
-                                    {m(report.similar)["Recall@10"] ?? "—"}
-                                    <span className="opacity-55">
-                                        {" "}
-                                        ({report.similar.n_scored}/
-                                        {report.similar.n_queries} Asks)
-                                    </span>
+                            <div className="text-[0.78rem] leading-relaxed space-y-2">
+                                <p className="opacity-80">
+                                    For each Ask, the embedding model ranks every marked passage in the pad. The
+                                    bars show how highly your Similar passage ranks. All scores run from 0 to 1,
+                                    and higher is better.
                                 </p>
-                                {report.similar_all_asks?.metrics ? (
-                                    <p className="opacity-75">
-                                        All Asks · MRR {report.similar_all_asks.metrics.MRR ?? "—"}
-                                        {report.similar_all_asks.MRR_ci95
-                                            ? ` (${report.similar_all_asks.MRR_ci95[0]}–${report.similar_all_asks.MRR_ci95[1]}, resampling Asks)`
-                                            : ""}{" "}
-                                        · {report.similar_all_asks.n_scored} Asks
-                                    </p>
-                                ) : null}
+                                {(
+                                    [
+                                        ["First-rank score (MRR)", m(report.similar).MRR],
+                                        ["Found in the top 5", m(report.similar)["Recall@5"]],
+                                        ["Found in the top 10", m(report.similar)["Recall@10"]],
+                                    ] as [string, number | undefined][]
+                                ).map(([label, v]) => (
+                                    <div key={label} className="flex items-center gap-2">
+                                        <span className="w-40 shrink-0">{label}</span>
+                                        <span className="h-2 flex-1 rounded bg-white/10">
+                                            <span
+                                                className="block h-2 rounded bg-teal-400/80"
+                                                style={{ width: `${Math.round((v ?? 0) * 100)}%` }}
+                                            />
+                                        </span>
+                                        <span className="w-10 text-right tabular-nums">{v ?? "—"}</span>
+                                    </div>
+                                ))}
+                                <p className="opacity-60">
+                                    Scored on {report.similar.n_scored} held-out Asks.
+                                    {report.similar_all_asks?.metrics
+                                        ? ` Across all ${report.similar_all_asks.n_scored} Asks the first-rank score is ${report.similar_all_asks.metrics.MRR ?? "—"}.`
+                                        : ""}
+                                </p>
                                 {report.contrary?.pair_class_separation ? (
                                     <p>
-                                        <strong>Contrary</strong> · Similar pairs
-                                        average cosine{" "}
-                                        {
-                                            report.contrary.pair_class_separation
-                                                .mean_similar_cosine
-                                        }{" "}
-                                        vs Contrary{" "}
-                                        {
-                                            report.contrary.pair_class_separation
-                                                .mean_contrary_cosine
-                                        }{" "}
-                                        · Similar beats Contrary in{" "}
+                                        Passages you marked Similar sit closer to their Ask than passages you
+                                        marked Contrary: the average similarity is{" "}
+                                        {report.contrary.pair_class_separation.mean_similar_cosine} against{" "}
+                                        {report.contrary.pair_class_separation.mean_contrary_cosine}. A Similar
+                                        passage scored higher in{" "}
                                         {(
                                             (report.contrary.pair_class_separation
-                                                .rate_similar_pair_beats_contrary_pair ??
-                                                0) * 100
+                                                .rate_similar_pair_beats_contrary_pair ?? 0) * 100
                                         ).toFixed(0)}
-                                        % of pair comparisons
-                                        <span className="opacity-55">
-                                            {" "}
-                                            (one pole per Ask is fine)
-                                        </span>
+                                        % of pairs. This gap is expected, so it shows that the model separates
+                                        the two kinds of passage but not that it finds Contrary passages.
                                     </p>
                                 ) : null}
-                                {report.contrary?.pair_class_separation?.strata
-                                    ?.no_lexical_overlap?.mean_gap !== undefined ? (
-                                    <p className="opacity-75">
-                                        Mismatch cases (the passage uses none of the Ask&apos;s
-                                        words) · Similar{" "}
-                                        {
-                                            report.contrary.pair_class_separation.strata
-                                                .no_lexical_overlap.mean_similar_cosine
-                                        }{" "}
-                                        vs Contrary{" "}
-                                        {
-                                            report.contrary.pair_class_separation.strata
-                                                .no_lexical_overlap.mean_contrary_cosine
-                                        }
-                                        , gap{" "}
-                                        {
-                                            report.contrary.pair_class_separation.strata
-                                                .no_lexical_overlap.mean_gap
-                                        }
-                                        {report.contrary.pair_class_separation.strata
-                                            .no_lexical_overlap.mean_gap_ci95
-                                            ? ` (${report.contrary.pair_class_separation.strata.no_lexical_overlap.mean_gap_ci95[0]}–${report.contrary.pair_class_separation.strata.no_lexical_overlap.mean_gap_ci95[1]})`
-                                            : ""}
-                                    </p>
-                                ) : null}
-                                {(report.contrary?.axis_separation
-                                    ?.n_asks_with_both_axes ?? 0) > 0 ? (
-                                    <p className="opacity-75">
-                                        Same-Ask poles · Similar closer than
-                                        Contrary on{" "}
-                                        {(
-                                            (report.contrary?.axis_separation
-                                                ?.rate_similar_beats_contrary ??
-                                                0) * 100
-                                        ).toFixed(0)}
-                                        % (
-                                        {
-                                            report.contrary?.axis_separation
-                                                ?.n_asks_with_both_axes
-                                        }{" "}
-                                        Asks with both marks)
-                                    </p>
-                                ) : null}
-                                {report.hard_negatives ? (
-                                    <p className="opacity-75">
-                                        Hard cases · mid-similarity wrong passages beat
-                                        first gold on{" "}
-                                        {(
-                                            (report.hard_negatives.rate_beaten_by_mid ??
-                                                0) * 100
-                                        ).toFixed(0)}
-                                        % of Similar Asks (
-                                        {
-                                            report.hard_negatives
-                                                .n_first_gold_beaten_by_mid_cosine
-                                        }
-                                        /
-                                        {report.hard_negatives.n_queries_scored})
-                                    </p>
-                                ) : null}
+                                <p className="opacity-60">
+                                    To test whether Research finds your marked passages in the whole corpus,
+                                    including Contrary, run the pipeline eval from the command line. It writes a
+                                    chart report. The command is in TOOL_METHODS.md.
+                                </p>
                             </div>
-                        ) : null}
-                        {report.judge ? (
-                            <p className="text-[0.68rem] leading-relaxed opacity-55">
-                                {report.judge}
-                            </p>
                         ) : null}
                         {report.error ? (
                             <p className="text-xs text-amber-200/90">{report.error}</p>

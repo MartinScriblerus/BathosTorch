@@ -1529,7 +1529,9 @@ async def scraper_peri_bathous(divs, sent_tokenize):
             continue
         
         # Tokenize and store sentences
-        sentences = sent_tokenize(content_text, "english")
+        from text_clean import strip_note_markers
+
+        sentences = sent_tokenize(strip_note_markers(content_text), "english")
         for sent in sentences:
             sent = sent.strip()
             if len(sent) > 5:

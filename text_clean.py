@@ -348,6 +348,49 @@ def ends_with_abbrev_period(text: str | None) -> bool:
     return m.group(1).lower() in _ABBREV_BEFORE_DOT
 
 
+_NOTE_MARKER = re.compile(r"\s*\[\s*\d{1,3}\s*\]")
+
+
+def strip_note_markers(text: str) -> str:
+    """Drop editor footnote anchors (``[ 3 ]``) left inline by the web source."""
+    out = _NOTE_MARKER.sub("", text or "")
+    return re.sub(r"\s+([.,;:!?])", r"\1", out) if out != text else out
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split on . ! ? …, leaving abbreviation periods inside the sentence."""
+    t = " ".join((text or "").split())
+    if not t:
+        return []
+    parts: list[str] = []
+    start = 0
+    i = 0
+    closers = "\"'”’)”"
+    while i < len(t):
+        if t[i] in ".!?…":
+            end = i + 1
+            while end < len(t) and t[end] in closers:
+                end += 1
+            chunk = t[start:end]
+            if t[i] == "." and ends_with_abbrev_period(chunk):
+                i += 1
+                continue
+            if end == len(t) or t[end].isspace():
+                piece = chunk.strip()
+                if piece:
+                    parts.append(piece)
+                while end < len(t) and t[end].isspace():
+                    end += 1
+                start = end
+                i = end
+                continue
+        i += 1
+    tail = t[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def _verse_word_count(line: str) -> int:
     return len(re.findall(r"[A-Za-z']+", line or ""))
 

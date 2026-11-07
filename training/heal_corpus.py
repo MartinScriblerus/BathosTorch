@@ -314,16 +314,42 @@ def heal_wrapped_short_prose(*, dry_run: bool = False) -> dict[str, int]:
     return {"wrapped_rows_removed": removed, "sentences_created": created}
 
 
+def heal_note_markers(*, dry_run: bool = False) -> dict[str, int]:
+    """Strip inline ``[ N ]`` footnote anchors from Peri Bathous rows; re-embed afterwards."""
+    from text_clean import strip_note_markers
+
+    changed = 0
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, text FROM short_general_nodes "
+                "WHERE category = 'peri_bathous' AND text ~ '\\[ ?[0-9]+ ?\\]'"
+            )
+        ).mappings().all()
+        for r in rows:
+            new = strip_note_markers(r["text"])
+            if new == r["text"]:
+                continue
+            changed += 1
+            if not dry_run:
+                conn.execute(
+                    text("UPDATE short_general_nodes SET text = :t, embedding = NULL WHERE id = :i"),
+                    {"t": new, "i": r["id"]},
+                )
+    return {"note_markers_stripped": changed}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--soft-hyphen", action="store_true")
     ap.add_argument("--dunciad-crumbs", action="store_true")
     ap.add_argument("--dunciad-notes", action="store_true")
     ap.add_argument("--wrapped-prose", action="store_true")
+    ap.add_argument("--note-markers", action="store_true")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    if not (args.soft_hyphen or args.dunciad_crumbs or args.dunciad_notes or args.wrapped_prose or args.all):
+    if not (args.soft_hyphen or args.dunciad_crumbs or args.dunciad_notes or args.wrapped_prose or args.note_markers or args.all):
         ap.error("pass --soft-hyphen and/or --dunciad-crumbs (or --all)")
 
     if args.all or args.soft_hyphen:
@@ -340,6 +366,9 @@ def main() -> None:
     if args.wrapped_prose:
         stats = heal_wrapped_short_prose(dry_run=args.dry_run)
         print("wrapped-prose", stats, "(dry-run)" if args.dry_run else "")
+    if args.note_markers:
+        stats = heal_note_markers(dry_run=args.dry_run)
+        print("note-markers", stats, "(dry-run)" if args.dry_run else "")
     if not args.dry_run:
         print(
             "Next: python backfill_embeddings.py  "
