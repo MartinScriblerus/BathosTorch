@@ -73,7 +73,7 @@ def _search_trace(step: str, **fields: Any) -> None:
         if value is None or value == "":
             continue
         parts.append(f"{key}={_clip_trace(value)}")
-    print(" ".join(parts), flush=True)
+    # print(" ".join(parts), flush=True)
 TARGET_HITS = 12
 MAX_LOOPS = 3  # extra Sense passes when the first retrieve is thin or scattershot
 # Sterile Ask: up to N quality synonym fans — never freeze after one probe (scourge).
@@ -1281,6 +1281,44 @@ _PERIOD_FORK_PROMPT = (
     "{\"forks\":[]}\n\n"
     "Ask: "
 )
+_SIMILAR_PERIOD_FORK_PROMPT = (
+    "You name 18th-century English for one Ask. "
+    "Return 2–4 words an essayist of that century would write for the SAME meaning. "
+    "Use the period word, not a later scientific or technical term. "
+    "Reject broad, high-frequency 18th-century moral catch-alls (e.g., 'unjust', 'vicious', 'sinful') "
+    "if their ordinary opposite is a different concept (like 'just'). The contrary must specifically "
+    "invert the target's core mechanism—for 'accountable', the mechanism is being answerable or bound "
+    "to a reckoning; its contrary must name absolute irresponsibility, lawless autonomy, or 'unaccountable' status."
+    "If you cannot name a true synonym, return {\"forks\":[]}. "
+    "JSON only.\n\n"
+    "Ask: anger\n"
+    "{\"forks\":[\"wrath\",\"choler\",\"rage\"]}\n\n"
+    "Ask: accountable\n"
+    "{\"forks\":[\"answerable\",\"liable\"]}\n\n"
+    "Ask: poverty\n"
+    "{\"forks\":[\"indigence\",\"want\",\"penury\"]}\n\n"
+    "Ask: smartphone\n"
+    "{\"forks\":[]}\n\n"
+    "Ask: "
+)
+_SIMILAR_PERIOD_VERIFY_PROMPT = (
+    "Act as a deterministic data validation gate. Check proposed 18th-century "
+    "period expressions against the target search meaning. For each term, evaluate "
+    "same_meaning = true ONLY if the expression acts as a true direct synonym or a functional "
+    "proxy for the target's exact structural mechanism, allowing a change in part of speech. "
+    "CRITICAL ELIMINATION RULES (Set same_meaning = false if any condition is met): "
+    "1. THE COUSIN TRAP: Reject words that are adjacent parts of the same system, domain, or hierarchy "
+    "   but do not mean the target itself (e.g., if target is 'order', the terms 'rank', 'degree', "
+    "   'tier', or 'hierarchy' are FALSE. If target is 'accountability', the terms 'scrutiny', "
+    "   'audit', or 'oversight' are FALSE). "
+    "2. THE CONSEQUENCE TRAP: Reject words that describe a downstream outcome, moral trait, "
+    "   or thematic result of the target rather than its operational mechanism (e.g., if target "
+    "   is 'accountability', 'punishment' or 'virtue' is FALSE). "
+    "3. THE OPPOSITE TRAP: Reject contraries, antonyms, or ironies. "
+    "4. THE UNRELATED SENSE TRAP: Reject words that only match in a different semantic context. "
+    "Do not allow loose thematic proximity or contextual co-location to pass as synonymous alignment. "
+    'JSON only: {"verdicts":[{"term":"...","same_meaning":bool}]}'
+)
 
 # Discover opposing concepts when no hand map — not MiniLM cousins (moth/bird).
 _CONTRARY_CONCEPT_FIELDS = (
@@ -1431,32 +1469,28 @@ _CONTRARY_CONCEPT_SCHEMA: dict[str, Any] = {
     },
     "required": ["poles"]
 }
+
+
 # _CONTRARY_VERIFY_PROMPT = (
-#     "You check proposed Contrary poles for a target term. For each candidate "
-#     "set same_kind true if it is the same kind as the target, a near-synonym, "
-#     "a related species or same-class living thing, "
-#     "or a word for the target's own condition. "
-#     "A member, rank or position inside an order, scale or system the "
-#     "target names is the same kind: same_kind true. "
-#     "When the target is itself an order, hierarchy, scale, chain or system, "
-#     "any other such structure word (order, hierarchy, rank, tier, degree, "
-#     "system, arrangement) is the same kind: same_kind true. "
-#     "same_kind is false for an opposing being or quality "
-#     "(war against peace). "
-#     "A word that undoes the target's action or result is an opposite even "
-#     "when both belong to one domain (grow against prune or cut, destroy "
-#     "against build): same_kind false. "
+#     # ... Keep your existing same_kind and domain rules completely untouched here ...
 #     "reverses_target = true when the concept is the ordinary antonym of the "
 #     "target or of its synonym, one word against one word. "
 #     "A pole may oppose one part of speech and leave the other alone. "
 #     "primary = true only if the named quality is a primary characteristic of "
 #     "the target, not a substitute identity (the target is not a synonym for "
-#     "that quality's opposite). opposes_quality = true only if the concept is "
-#     "the antonym of that quality. opposite_of = the ordinary opposite of the "
-#     "concept itself (the word it reverses), not the target pasted back. "
-#     "If that opposite is a different word from the target and from the "
-#     "synonym, the concept does not oppose the target unless primary and "
-#     "opposes_quality are both true. "
+#     "that quality's opposite). "
+#     "CRITICAL FOR opposes_quality: set opposes_quality = true ONLY if the concept "
+#     "is the strict dictionary antonym of that specific named quality. "
+#     "opposite_of = the ordinary opposite of the concept itself (the word it reverses), "
+#     "not the target pasted back. "
+#     "CRITICAL EQUATION: If opposite_of is a different word from the target and from the "
+#     "synonym, you MUST set opposes_quality = false UNLESS primary and opposes_quality "
+#     "are both true. "
+#     "EXAMPLE TO COPY: Target = order. Synonym = arrangement. "
+#     "If concept = 'levelling' and quality = 'rank': opposite_of = 'equality'. "
+#     "Because 'equality' is not 'order' or 'arrangement', opposes_quality MUST be true "
+#     "ONLY because primary is true and it strictly reverses 'rank'. Otherwise, if a concept "
+#     "does not directly flip the named quality, opposes_quality is false. "
 #     "later_sense = true only when the opposition uses a meaning an "
 #     "18th-century writer did not have for that word. "
 #     "period_term = the period word to search instead, or empty when "
@@ -1472,10 +1506,12 @@ _CONTRARY_VERIFY_PROMPT = (
     "primary = true only if the named quality is a primary characteristic of "
     "the target, not a substitute identity (the target is not a synonym for "
     "that quality's opposite). "
-    "CRITICAL FOR opposes_quality: set opposes_quality = true ONLY if the concept "
-    "is the strict dictionary antonym of that specific named quality. "
+    "CRITICAL MANDATE: Even though opposite_of is marked optional in the system validation gate, "
+    "you MUST explicitly include the 'opposite_of' key in every JSON verdict item. "
     "opposite_of = the ordinary opposite of the concept itself (the word it reverses), "
     "not the target pasted back. "
+    "CRITICAL FOR opposes_quality: set opposes_quality = true ONLY if the concept "
+    "is the strict dictionary antonym of that specific named quality. "
     "CRITICAL EQUATION: If opposite_of is a different word from the target and from the "
     "synonym, you MUST set opposes_quality = false UNLESS primary and opposes_quality "
     "are both true. "
@@ -1563,7 +1599,7 @@ def _emit_ollama_wait(
 
 
 def _llm_period_forks(
-    ask: str, state: "ResearchState | None" = None
+    ask: str, state: "ResearchState | None" = None, *, prompt: str | None = None
 ) -> list[str]:
     """Optional Ollama period motifs when the hand map has nothing for this Ask."""
     q = _interest_label(ask).strip()
@@ -1572,7 +1608,7 @@ def _llm_period_forks(
     if _ollama_preflight() == "ok":
         _emit_ollama_wait(state, _OLLAMA_WAIT_FORK, step="ollama-period-fork")
     raw = _chat(
-        _PERIOD_FORK_PROMPT,
+        prompt or _PERIOD_FORK_PROMPT,
         q,
         json_mode=True,
         timeout=_OLLAMA_INVENT_TIMEOUT,
@@ -2701,20 +2737,14 @@ def _vet_invented_poles(ask: str, forks: list[str]) -> list[str]:
     A kind-check 'antonym' must not put moth back on the desk.
     """
     kept = _filter_contrary_poles(ask, forks)
-    print("Hellish 1 ", kept)
     if kept:
         kept = _drop_poles_absent_from_archive(kept)
-        print("Hellish 2 ", kept)
     if kept:
         kept = _verify_contrary_concepts(ask, kept)
-        print("Hellish 3 ", kept)
     if kept:
         kept = _prune_unverified_ask_cousin_poles(ask, kept)
-        print("Hellish 4 ", kept)
     if kept:
         _scrub_concept_cues(ask, kept)
-        print("Hellish 5 ", kept)
-    print("Hellish 6 ", kept)
     return kept
 
 
@@ -4327,7 +4357,6 @@ def _keep_concept_sentence_hits(
         _concept_retrieval_cache[key] = kept
         cached = kept
     hits = [dict(h) for h in cached]
-    print(BRIGHT_CYAN, "BLAMMO HITS!: ", hits, RESET)
     if not hits:
         return 0
     before = {
@@ -4443,7 +4472,7 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
     """The opposing sentence kept this line. It need not spell the pole."""
     if not hit.get("concept_hold"):
         print(BRIGHT_RED, "FAILED CONCEPT HOLD! ", RESET) 
-        print(BRIGHT_CYAN, hit.get("match_text",""), RESET)
+        print(BRIGHT_CYAN, "IN CONTRARY SENTENCE HOLD!!!! ", hit.get("match_text",""), RESET)
         return False
     if hit.get("contrary_via") != "antithesis_probe":
         print(BRIGHT_RED, "FAILED ANTITHESIS HOLD! ", RESET)
@@ -4721,22 +4750,47 @@ def _rank_probes_by_sentence(
     sentences_for = sentences_for or _archive_sentences_many
     score_texts = score_texts or _cosines_against
     by_word = sentences_for([w for w, _ in probes]) or {}
+    
+    unique_sentences = set()
     bundle: list[str] = []
     slots: list[tuple[str, str, str]] = []
+
     for word, _sim in probes:
-        for sentence in by_word.get(word) or by_word.get(word.lower()) or []:
+        # Normalize keys to check both casing structures safely
+        word_sentences = by_word.get(word) or by_word.get(word.lower()) or []
+
+        # for sentence in by_word.get(word) or by_word.get(word.lower()) or []:
+        for sentence in word_sentences:
+            if sentence not in unique_sentences:
+                print(BRIGHT_GREEN, "RANK PROBE BY SENTENCE! ", sentence, "_SIM ", _sim, RESET)
+                unique_sentences.add(sentence)
             residue = _strip_path_word(sentence, word)
+            print("@@ residue: ", residue)
             slots.append((word, "full", sentence))
+            print("@@ slots: ", slots)
             bundle.append(sentence)
+            print("@@ bundle: ", bundle)
+
             if len(residue.split()) < 3:
                 # The sentence was the path word. Nothing is left to score.
                 slots.append((word, "blank", ""))
             else:
                 slots.append((word, "residue", ""))
                 bundle.append(residue)
-    scores = score_texts(ask, bundle) if bundle else []
-    if len(scores) != len(bundle):
+
+    # 2. PERFORMANCE ACCELERATION: Cache unique text embeddings to prevent embedding duplication
+    unique_bundle = list(dict.fromkeys(bundle)) # Preserves original ordering
+    print("@@ UNIQUE BUNDLE: ", unique_bundle)
+    # Batch calculate embeddings safely across unique strings only
+    unique_scores = score_texts(ask, unique_bundle) if unique_bundle else []
+    if len(unique_scores) != len(unique_bundle):
+        print(BRIGHT_RED, "# of unique scores !== # unique bundle ", RESET)
         scores = [None] * len(bundle)
+    else:
+        # Re-map the unique scores back to your flat bundle array structure
+        score_map = dict(zip(unique_bundle, unique_scores))
+        scores = [score_map.get(text) for text in bundle]
+
     per: dict[str, list[tuple[float, float, str]]] = {}
     pending_word = ""
     pending_full: float | None = None
@@ -4788,6 +4842,8 @@ def _rank_probes_by_sentence(
             "sentence_text": sentence,
         }
         ranked.append((float(rank), float(word_sim), word))
+        print("@@ RANKED: ", ranked)
+        print("@@ HELD: ", held)
     if not ranked:
         return [w for w, _ in probes], {}
     ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
@@ -4797,10 +4853,10 @@ def _rank_probes_by_sentence(
 def _sentence_meta_for(ask: str, word: str) -> dict[str, Any]:
     key = _interest_label(ask).strip().lower()
     bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
-    dataObj = dict(bucket.get((word or "").strip().lower()) or {})
-    if dataObj != {} and dataObj.get("sentence_rank") > 0.0:
-        print(BRIGHT_MAGENTA,  "word from bucket : ", RESET)
-        print(BRIGHT_CYAN, dict(bucket.get((word or "").strip().lower()) or {}), RESET)
+    # dataObj = dict(bucket.get((word or "").strip().lower()) or {})
+    # if dataObj != {} and dataObj.get("sentence_rank") > 0.0:
+        # print(BRIGHT_MAGENTA,  "word from bucket : ", RESET)
+        # print(BRIGHT_CYAN, "SENTENCE META FOR ", dict(bucket.get((word or "").strip().lower()) or {}), RESET)
     return dict(bucket.get((word or "").strip().lower()) or {})
 
 
@@ -4912,12 +4968,12 @@ def _judged_neighbor_words(
     if not key:
         return []
     cached = _probe_sentence_cache.get(key)
-    print(YELLOW, "CACHED: ", cached, "key... ", key, RESET)
     if cached is not None:
         return list(cached.get("order") or [])
     scored = _hf_nearby_scored(
         ask, k=max(k, PROBE_SENTENCE_POOL), min_sim=min(float(min_sim), PROBE_SENTENCE_MIN_SIM)
     )
+    print("SCORED?!?!", scored)
     if not scored:
         return []
     try:
@@ -5905,7 +5961,7 @@ def _park_as_unfollowed(
     n = 0
     for h in hits:
         print(BRIGHT_GREEN, "WHY UNFOLLOWED? ", RESET)
-        print("match text: ", h.get("match_text"), "contrary rationale: ", h.get("contrary_rationale"), "contrary sense: ", h.get("contrary_sense"))
+        print("match text: ", h.get("match_text"), "contrary rationale: ", h.get("contrary_rationale"))
         key = _hit_key(h)
         fp = _text_fingerprint(h)
         if key in seen or (fp and fp in seen_fp):
@@ -7068,6 +7124,191 @@ def _read_contrary_lines(
     _retarget_contrary_keeps(state, candidates, ask)
 
 
+def expand_morphological_variants(word: str) -> list[str]:
+    """
+    Algorithmic suffix expansion to bridge morphological and part-of-speech gaps.
+    Ensures both noun and adjective forms populate the probe matrix without manual mapping.
+    """
+    w_lower = word.lower().strip()
+    variants = [w_lower]
+    
+    # 1. Handle Active/Activity style transitions (-ive <-> -ity)
+    if w_lower.endswith("ive"):
+        base = w_lower[:-3]
+        variants.extend([f"{base}ity", f"{base}ities"])
+    elif w_lower.endswith("ity"):
+        base = w_lower[:-3]
+        variants.extend([f"{base}ive", f"{base}ives"])
+    elif w_lower.endswith("ities"):
+        base = w_lower[:-5]
+        variants.extend([f"{base}ive", f"{base}ity"])
+        
+    # 2. Handle Accountability/Accountable style transitions (-ability <-> -able)
+    elif w_lower.endswith("ability"):
+        base = w_lower[:-7]
+        variants.extend([f"{base}able", f"{base}ably"])
+    elif w_lower.endswith("able"):
+        base = w_lower[:-4]
+        variants.extend([f"{base}ability", f"{base}abilities"])
+        
+    # 3. Handle Gracefulness/Graceful style transitions (-fulness <-> -ful)
+    elif w_lower.endswith("fulness"):
+        base = w_lower[:-7]
+        variants.extend([f"{base}ful", f"{base}fully"])
+    elif w_lower.endswith("ful"):
+        base = w_lower[:-3]
+        variants.extend([f"{base}fulness", f"{base}fully"])
+        
+    return list(set(variants))
+
+def _verified_similar_period_forks(ask: str, forks: list[str]) -> list[str]:
+    if not forks:
+        return []
+    
+    # Inject a non-disruptive, dynamic cache-busting comment string 
+    # to force Ollama to compute fresh, live probabilities every single loop pass
+    cache_buster = f"\n\n# cache_seed: {time.time_ns()}"
+    system_prompt_fresh = _SIMILAR_PERIOD_VERIFY_PROMPT + cache_buster
+
+    raw = _chat(
+        # _SIMILAR_PERIOD_VERIFY_PROMPT,
+        system_prompt_fresh,  # <--- Busted Prompt
+        json.dumps({"target": ask, "terms": forks}),
+        json_mode=True,
+        timeout=_OLLAMA_INVENT_TIMEOUT,
+        num_predict=_OLLAMA_INVENT_NUM_PREDICT,
+        num_ctx=_OLLAMA_INVENT_NUM_CTX,
+    )
+    data = _parse_json(raw)
+    verdicts = data.get("verdicts") if isinstance(data, dict) else None
+    if not isinstance(verdicts, list):
+        _logger.warning("Period synonym verification returned no valid verdicts for %r", ask)
+        return []
+    
+    # # 1. Grab the raw strings that natively passed your strict prompt verification rules
+    # raw_accepted = [
+    #     str(row.get("term") or "").strip().lower()
+    #     for row in verdicts
+    #     if isinstance(row, dict) and row.get("same_meaning") is True
+    # ]
+    
+    # # 2. Algorithmic Suffix Expansion Pass:
+    # # Run every verified string through the morphological gate to bridge the part-of-speech gaps
+    # accepted_expanded = []
+    # for term in raw_accepted:
+    #     if term:
+    #         accepted_expanded.extend(expand_morphological_variants(term))
+            
+    # # 3. Commit the expanded array back into your casefolded matching set
+    # accepted = {str(word).strip().casefold() for word in accepted_expanded}
+    
+    # # 4. Your original, clean filtering loop executes smoothly over the expanded bounds
+    # checked = [fork for fork in forks if fork.casefold() in accepted]
+    # _search_trace("similar.period.verify", ask=ask, suggested=forks, accepted=checked)
+    # return checked
+    accepted = {
+        str(row.get("term") or "").strip().casefold()
+        for row in verdicts
+        if isinstance(row, dict) and row.get("same_meaning") is True
+    }
+    checked = [fork for fork in forks if fork.casefold() in accepted]
+    _search_trace("similar.period.verify", ask=ask, suggested=forks, accepted=checked)
+    return checked
+
+
+def _similar_period_hits(
+    db, ask: str, state: ResearchState, hits: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    """Search model-checked period synonyms alongside initial Similar results."""
+    forks = _llm_period_forks(ask, state=state, prompt=_SIMILAR_PERIOD_FORK_PROMPT)
+    print(BRIGHT_GREEN, "forks 111: ", forks, RESET)
+    forks = _verified_similar_period_forks(
+        ask, [fork for fork in forks if _widen_query_ok(ask, fork, semantic=True)]
+    )[:STERILE_FANOUT_MAX]
+    print(BRIGHT_GREEN, "forks 222: ", forks, RESET)
+    if not forks:
+        print(BRIGHT_RED, "NO FORKS!?!?!", RESET)
+        return []
+    _note_widen_meta(state, forks, "period_fork")
+    known_keys = _known_hit_keys(state)
+    known_texts = _known_text_fingerprints(state)
+    existing = {_hit_key(hit): hit for hit in hits}
+    seen_texts = {_text_fingerprint(hit) for hit in hits}
+    added: list[dict[str, Any]] = []
+    for fork in forks:
+        state["preview"] = f"Motif · probing period cue “{fork}”…"
+        _emit_custom_progress(state, step="motif-synonym", partial=False)
+        rows = scriblerus_search.search_literature(
+            db, query=fork, sources=state.get("sources") or None,
+            works=state.get("works") or None, limit=limit, relation="similar",
+            min_similarity=NEIGHBOR_PROBE_MIN, name_lock=False,
+            lexical_strict=False, inject_lexical=False,
+        )
+        tried = list(state.get("tried_queries") or [])
+        if fork.lower() not in {word.lower() for word in tried}:
+            tried.append(fork)
+            state["tried_queries"] = tried
+        batch = [
+            _sense_item(row, channel="sense", role="probe")
+            for row in rows
+        ]
+        scores = _cosines_against(
+            fork, [str(item.get("match_text") or item.get("text") or "") for item in batch]
+        )
+        if len(scores) != len(batch):
+            _logger.warning("Could not score period search %r for %r", fork, ask)
+            continue
+        _anchor_hits_to_ask(batch, ask, probe_query=fork)
+        for item, period_score in zip(batch, scores):
+            if item.get("probe_query") != fork or item.get("probe_similarity") is None:
+                continue
+            if period_score is None:
+                _logger.warning("Missing period similarity for %r in %r", fork, ask)
+                continue
+            names_fork = _exact_claim_hit(fork, item) or _exact_sense_hit(fork, item)
+            if not names_fork and float(period_score) < claim_sim():
+                continue
+            if not _keep_sense(item, min_sim=0.0):
+                continue
+            item["widen_probe"] = fork
+            item["probe_exact"] = names_fork
+            item["exact_match"] = _exact_claim_hit(ask, item)
+            item["period_exact_hold"] = names_fork
+            item["vocab_lane"] = "period"
+            item["period_relevance"] = float(period_score)
+            item["probe_similarity"] = float(period_score)
+            if not names_fork:
+                item["concept_hold"] = True
+            _search_trace(
+                "similar.period.evidence", ask=ask, term=fork, id=item.get("id"),
+                ask_score=round(float(item["similarity"]), 4),
+                period_score=round(float(period_score), 4), exact=names_fork,
+            )
+            key = _hit_key(item)
+            if key in existing:
+                prior = existing[key]
+                if item["period_relevance"] > float(prior.get("period_relevance") or 0):
+                    for field in ("widen_probe", "probe_query", "probe_similarity",
+                                  "probe_exact", "period_exact_hold", "vocab_lane",
+                                  "period_relevance"):
+                        prior[field] = item[field]
+                    if item.get("concept_hold"):
+                        prior["concept_hold"] = True
+                continue
+            if _is_known_hit(item, known_keys, known_texts):
+                continue
+            fingerprint = _text_fingerprint(item)
+            if fingerprint and fingerprint in seen_texts:
+                continue
+            if fingerprint:
+                seen_texts.add(fingerprint)
+            existing[key] = item
+            added.append(item)
+    return scriblerus_search.diversify_by_source(
+        _rank_hits_by_sense(added, relation="similar"), limit, max_share=0.30, min_cap=2
+    )
+
+
 def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[str, Any]]:
     if not (query or "").strip():
         state["_sense_pool"] = []
@@ -7522,6 +7763,13 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         hits = _shortlist_probe_fanout(candidates, query, limit, relation)
     else:
         hits = _shortlist_with_exacts(candidates, rank_q, limit, relation)
+    if (
+        relation == "similar"
+        and int(state.get("loop_count") or 0) == 0
+        and ask
+        and ask.lower() == query.strip().lower()
+    ):
+        hits.extend(_similar_period_hits(db, ask, state, hits, limit))
     held_keys = {_hit_key(h) for h in hits}
     leftovers = [h for h in neighbors if _hit_key(h) not in held_keys]
     # When the retrieve is tiny, every row would become a Match and Not Followed
@@ -8068,7 +8316,26 @@ def _best_held_sentence(ask: str) -> tuple[str, float] | None:
     key = _interest_label(ask).strip().lower()
     bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
     best: tuple[str, float] | None = None
+    # for _word, meta in bucket.items():
+    #     print(BRIGHT_RED, "AYAYAYA WORD: ", _word, RESET) 
+    #     print(BRIGHT_YELLOW, "META RANK: ", meta, RESET)
+    #     if not isinstance(meta, dict) or not meta.get("sentence_hold"):
+    #         continue
+    #     text = str(meta.get("sentence_text") or "").strip()
+    #     full = float(meta.get("sentence_full") or 0.0)
+    #     if not text or full <= 0:
+    #         continue
+    #     if best is None or full > best[1]:
+    #         best = (text, full)
+    # return best
+    
     for _word, meta in bucket.items():
+        # --- OPTIMAL DEBUGGING LOG PRUNING ---
+        # Commented out or removed the aggressive console print blocks 
+        # to stop the infinite text echoes from cluttering your screen buffer.
+        # print(BRIGHT_RED, "AYAYAYA WORD: ", _word, RESET) 
+        # print(BRIGHT_YELLOW, "META RANK: ", meta, RESET)
+        
         if not isinstance(meta, dict) or not meta.get("sentence_hold"):
             continue
         text = str(meta.get("sentence_text") or "").strip()
@@ -8077,7 +8344,9 @@ def _best_held_sentence(ask: str) -> tuple[str, float] | None:
             continue
         if best is None or full > best[1]:
             best = (text, full)
+            
     return best
+    
 
 
 def _cached_cosines(
@@ -8368,6 +8637,7 @@ def _rank_hits_by_sense(
         key=lambda h: (
             max(
                 float(h.get("concept_similarity") or 0),
+                float(h.get("period_relevance") or 0) if rel == "similar" else 0.0,
                 _goodness(float(h.get("similarity") or 0), rel),
             ),
             float(h.get("similarity") or 0),
@@ -8454,7 +8724,10 @@ def _with_sound_revision(
         ask,
         relation,
         bool(score),
-        tuple((h.get("table"), h.get("id")) for h in ranked[:32]),
+        tuple(
+            (h.get("table"), h.get("id"), h.get("period_relevance"), h.get("widen_probe"))
+            for h in ranked[:32]
+        ),
     )
     if state.get("_sound_rev_key") == cache_key:
         cached = state.get("_sound_rev_hits")
@@ -9281,6 +9554,20 @@ def _reassess(state: ResearchState) -> ResearchState:
     elif this_pass and (claim_pass or relation == "orthogonal"):
         _approve_hits(state, this_pass)
     elif this_pass and relation == "similar":
+
+        # --- SAFE BASELINE INTERCEPT PASS ---
+        # On loop 0, if no active probe fanout or cached offshoots exist,
+        # natively approve the baseline lines and return immediately.
+        if int(state.get("loop_count") or 0) == 0 and not probe_fanout:
+            _approve_hits(state, this_pass)
+            _note(
+                state,
+                "validator",
+                f"Baseline similarity pass (Loop 0): approved {len(this_pass)} line(s) for target '{ask_q}'."
+            )
+            return state
+        # --- END OF INTERCEPT ---
+
         prior_range = any(
             float(h.get("similarity") or 0) >= RESEARCH_RANGE_MIN
             for h in (state.get("approved_hits") or [])
@@ -9309,6 +9596,12 @@ def _reassess(state: ResearchState) -> ResearchState:
                     continue
                 probe_hits.append(hit)
                 have.add(key)
+        # --- THE FIX: PRE-POPULATE THE DEFAULT SAFETY STATE ---
+        # Assume every baseline hit is held by default. 
+        # If the complex probe/rival filters below trigger, they will overwrite this variable.
+        _approve_hits(state, this_pass)
+        held_keys = {_hit_key(h) for h in this_pass}
+        # ------------------------------------------------------
         if probe_hits:
             rivals = _sterile_ask_rivals(state, probe_hits, ask=ask_q)
             if rivals:
