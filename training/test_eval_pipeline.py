@@ -1,5 +1,7 @@
 import math
 
+import pytest
+
 from training import eval_pipeline as ep
 
 
@@ -36,6 +38,60 @@ def test_matching_by_containment_and_overlap():
     assert ep.passage_matches(g, "He said: " + g + " and left.")
     assert ep.passage_matches(g, "the quick brown fox jumps over the lazy cat", overlap=0.8)
     assert not ep.passage_matches(g, "an unrelated sentence about poets and dunces")
+
+
+def test_punctuation_differences_do_not_hide_contiguous_passages():
+    gold = "First the speaker weighs the question; then she chooses, and finally rests."
+    assert ep.passage_matches(gold, "Then she chooses; and finally rests.")
+    assert not ep.passage_matches(
+        gold, "She chooses, stars dance over distant seas; tomorrow poets gather near a bridge."
+    )
+
+
+@pytest.mark.parametrize("relation", ["similar", "opposite"])
+@pytest.mark.parametrize(
+    ("gold", "returned"),
+    [
+        ("Before the storm the sailors paused; their lanterns shone across the harbour.",
+         "Their lanterns shone, across the harbour!"),
+        ("The river carries fallen leaves; beneath the bridge the water flows.",
+         "Beneath the bridge, the water flows."),
+        ("The bells are ringing over the town.",
+         "At dusk: the bells are ringing, over the town; then silence follows."),
+    ],
+)
+def test_normalized_passages_credit_their_actual_rank_for_both_relations(
+    relation, gold, returned
+):
+    group = {"ask": "example", "relation": relation, "gold": [gold]}
+    results = [
+        H("Many distant travellers crossed an empty field while a cold wind blew."),
+        {"display_unit": {"text": returned}},
+    ]
+    row = ep.score_group(group, results)
+    assert row["gold_ranks"] == [2]
+    assert row["metrics"]["MRR"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("relation", "expected_rank"),
+    [("similar", 1), ("opposite", 2)],
+)
+def test_full_evaluation_uses_displayed_ranking(monkeypatch, relation, expected_rank):
+    import research_graph
+
+    gold = "The shepherd watches over all the flock."
+    hits = [
+        {"full_text": "The distant mountains rise beyond the river.",
+         "similarity": 0.6, "concept_similarity": 0.6},
+        {"full_text": gold, "similarity": 0.1, "period_relevance": 0.8},
+    ]
+    monkeypatch.setattr(research_graph, "step_research", lambda *args: {"citations": hits})
+    group = {"ask": "example", "relation": relation, "gold": [gold]}
+
+    row = ep.score_group(group, ep.run_full(group, limit=80))
+    assert row["gold_ranks"] == [expected_rank]
+    assert row["metrics"]["MRR"] == 1 / expected_rank
 
 
 def test_pole_leak_and_best_overlap_are_recorded():

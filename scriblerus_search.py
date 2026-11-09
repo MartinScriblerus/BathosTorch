@@ -614,6 +614,22 @@ def _end_rhyme_key(line: str) -> Optional[str]:
     return w[-3:] if len(w) >= 3 else w
 
 
+def _end_rhyme_keys(line: str) -> set[str]:
+    words = re.findall(r"[A-Za-z']+", line or "")
+    if not words:
+        return set()
+    import pronouncing
+
+    keys = {
+        pronouncing.rhyming_part(phones)
+        for phones in pronouncing.phones_for_word(words[-1].lower())
+    }
+    key = _end_rhyme_key(line)
+    if key:
+        keys.add(key)
+    return keys
+
+
 def _scheme_letters(keys: list[Optional[str]]) -> list[str]:
     """Map rhyme keys → a, b, c… in order of first appearance."""
     out: list[str] = []
@@ -889,14 +905,14 @@ def _align_period_start(neighborhood: list[str], seed_i: int, period: int) -> in
         return seed_i
     # Couplet: prefer the line that actually shares an end-rhyme with the seed.
     if period == 2:
-        sk = _end_rhyme_key(neighborhood[seed_i])
+        sk = _end_rhyme_keys(neighborhood[seed_i])
         if sk and seed_i + 1 < n:
-            nk = _end_rhyme_key(neighborhood[seed_i + 1])
-            if nk and nk == sk:
+            nk = _end_rhyme_keys(neighborhood[seed_i + 1])
+            if sk & nk:
                 return seed_i
         if sk and seed_i > 0:
-            pk = _end_rhyme_key(neighborhood[seed_i - 1])
-            if pk and pk == sk:
+            pk = _end_rhyme_keys(neighborhood[seed_i - 1])
+            if sk & pk:
                 return seed_i - 1
     start = seed_i - (seed_i % period)
     return max(0, start)

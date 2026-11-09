@@ -234,6 +234,8 @@ export type SearchHit = {
     widen_probe?: string;
     /** Held sentence score. The line names that path, so this ranks it. */
     concept_similarity?: number;
+    /** Semantic similarity to a model-checked period search term. */
+    period_relevance?: number;
     /** Sentence check against the Ask, including when it stayed below the line. */
     sentence_similarity?: number;
     concept_hold?: boolean;

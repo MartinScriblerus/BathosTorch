@@ -190,6 +190,8 @@ Club retrieve stays one Postgres MiniLM call. These change **which Sense query**
 
 Fetch period freqs once (gitignored JSON): `python -m training.period_vocab`. Ask-time code does **not** download (`ensure_cached(download=False)`). Without the cache, widen skips `period_vocab` and falls through to semantic cousins / asides / forks.
 
+Similar search also checks suggested period expressions and searches accepted terms alongside the Ask. It retains separate Ask and period-term similarity scores; period retrieval includes exact-text candidates, but its period score is recomputed semantically. Suggested words absent from ECCO are corrected only when there is one unambiguous attested single-edit or adjacent-transposition candidate. Attested and ambiguous forms are left unchanged; an unavailable ECCO cache is logged.
+
 Gutenberg word freqs ship inside the vintage-words HF release; we **do not** load them. Passages from ECCO/EEBO/PULPO must not be dumped into the Club MiniLM index.
 
 ### Offline — build / train / eval

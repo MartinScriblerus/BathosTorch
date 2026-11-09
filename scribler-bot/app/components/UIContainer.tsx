@@ -19,6 +19,17 @@ type CreateDataTab = "sound" | "sense";
 
 const HERO_IMAGE = "/research/st-james-palace.jpg";
 
+// The backend stamps rank_score (research_graph.similar_rank_score); the
+// fallback mirrors it for hits that arrive without one.
+const rankScore = (h: any): number =>
+    typeof h?.rank_score === "number"
+        ? h.rank_score
+        : Math.max(
+              Number(h?.concept_similarity) || 0,
+              Number(h?.period_relevance) || 0,
+              Number(h?.similarity) || 0,
+          );
+
 export default function UIContainer() {
 
     const [currentUser, setCurrentUser] = useState<User | undefined>(undefined);
@@ -178,12 +189,7 @@ export default function UIContainer() {
         ) {
             if (askGenRef.current !== gen) return;
             const ranked = [...(ev.citations as any[])].sort((a, b) => {
-                const score = (h: any) =>
-                    Math.max(
-                        Number(h?.concept_similarity) || 0,
-                        Number(h?.similarity) || 0,
-                    );
-                return score(b) - score(a);
+                return rankScore(b) - rankScore(a);
             });
             setSearchHits((prev) => {
                 if (askGenRef.current !== gen) return prev;
@@ -195,11 +201,7 @@ export default function UIContainer() {
                     h?.table != null && h?.id != null
                         ? `${h.table}-${h.id}`
                         : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
-                const scoreOf = (h: any) =>
-                    Math.max(
-                        Number(h?.concept_similarity) || 0,
-                        Number(h?.similarity) || 0,
-                    );
+                const scoreOf = rankScore;
                 for (const h of prevResults) byKey.set(keyOf(h), h);
                 for (const h of ranked) {
                     const k = keyOf(h);
@@ -685,12 +687,7 @@ export default function UIContainer() {
                 (data.relation || "similar") === "opposite"
                     ? [...(result?.citations || [])]
                     : [...(result?.citations || [])].sort((a: any, b: any) => {
-                          const score = (h: any) =>
-                              Math.max(
-                                  Number(h?.concept_similarity) || 0,
-                                  Number(h?.similarity) || 0,
-                              );
-                          return score(b) - score(a);
+                          return rankScore(b) - rankScore(a);
                       });
             const askText =
                 result?.research_interest ||

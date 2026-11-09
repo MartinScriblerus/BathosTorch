@@ -335,6 +335,25 @@ def test_verse_display_keeps_a_couplet_when_seed_closes():
     assert meta["line_count"] == 2
 
 
+def test_verse_couplet_uses_alternative_rhyme_pronunciation():
+    from unittest.mock import patch
+
+    from scriblerus_search import expand_verse_rhyme_unit
+
+    before = ["Most strength the moving principle requires;"]
+    seed = "Active its task, it prompts, impels, inspires."
+    after = ["Sedate and quiet the comparing lies,"]
+    with (
+        patch("scriblerus_search.rhyme_unit_for_work", return_value=(2, "couplet")),
+        patch("scriblerus_search._fetch_line_run", return_value=(before, after, seed)),
+    ):
+        shown, meta = expand_verse_rhyme_unit(
+            object(), "poem_nodes", 1, "test_work", "test_category", seed
+        )
+    assert shown.splitlines() == before + [seed]
+    assert meta["line_count"] == 2
+
+
 def test_motif_embedding_reuses_the_query_vector():
     from unittest.mock import patch
 

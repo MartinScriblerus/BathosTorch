@@ -275,12 +275,16 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
                 ? hit.sentence_similarity
                 : null;
     const conceptLabel = concept == null ? "" : ` · sentence ${concept.toFixed(2)}`;
+    const periodLabel =
+        "period_relevance" in hit && typeof hit.period_relevance === "number"
+            ? ` · period${hit.widen_probe ? ` “${hit.widen_probe}”` : ""} ${hit.period_relevance.toFixed(2)}`
+            : "";
     const fitness =
         sim == null
             ? ""
             : isSound
                 ? ` · Sound ${sim.toFixed(2)}`
-                : ` · Ask ${sim.toFixed(2)}${conceptLabel}`;
+                : ` · Ask ${sim.toFixed(2)}${conceptLabel}${periodLabel}`;
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {

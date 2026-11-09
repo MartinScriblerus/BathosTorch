@@ -56,6 +56,22 @@ BRIGHT_BLUE = '\033[94m'
 BRIGHT_MAGENTA = '\033[95m'
 BRIGHT_CYAN = '\033[96m'
 BRIGHT_WHITE = '\033[97m'
+
+# Backgrounds (add 10 to a foreground code)
+BG_RED = '\033[41m'
+BG_GREEN = '\033[42m'
+BG_YELLOW = '\033[43m'
+BG_BLUE = '\033[44m'
+BG_WHITE = '\033[47m'
+
+# 256-color palette: \033[38;5;<n>m
+ORANGE = '\033[38;5;208m'
+PINK = '\033[38;5;213m'
+PURPLE = '\033[38;5;93m'
+TEAL = '\033[38;5;30m'
+GOLD = '\033[38;5;220m'
+LIME = '\033[38;5;118m'
+
 RESET = '\033[0m'  # Resets terminal back to default
 
 
@@ -1282,42 +1298,38 @@ _PERIOD_FORK_PROMPT = (
     "Ask: "
 )
 _SIMILAR_PERIOD_FORK_PROMPT = (
-    "You name 18th-century English for one Ask. "
-    "Return 2–4 words an essayist of that century would write for the SAME meaning. "
-    "Use the period word, not a later scientific or technical term. "
-    "Reject broad, high-frequency 18th-century moral catch-alls (e.g., 'unjust', 'vicious', 'sinful') "
-    "if their ordinary opposite is a different concept (like 'just'). The contrary must specifically "
-    "invert the target's core mechanism—for 'accountable', the mechanism is being answerable or bound "
-    "to a reckoning; its contrary must name absolute irresponsibility, lawless autonomy, or 'unaccountable' status."
-    "If you cannot name a true synonym, return {\"forks\":[]}. "
+    "You help search 18th-century English texts (Pope, Swift, Gay, Defoe, Addison). "
+    "Given one Ask, name 2-4 single words an essayist or poet of that century would use "
+    "for the SAME idea or state. If the Ask is a modern word that did not exist then, "
+    "name the older words people used for that idea. "
+    "Prefer plain, common period words over rare, technical, or Latinate ones. "
+    "Each word must mean the idea itself, not an opposite, a cause, a result, or a "
+    "neighbouring topic. Most common word first. "
+    "If the Ask has no period equivalent, return {\"forks\":[]}. "
     "JSON only.\n\n"
     "Ask: anger\n"
     "{\"forks\":[\"wrath\",\"choler\",\"rage\"]}\n\n"
     "Ask: accountable\n"
     "{\"forks\":[\"answerable\",\"liable\"]}\n\n"
-    "Ask: poverty\n"
-    "{\"forks\":[\"indigence\",\"want\",\"penury\"]}\n\n"
+    "Ask: empathy\n"
+    "{\"forks\":[\"compassion\",\"sympathy\",\"fellow-feeling\"]}\n\n"
     "Ask: smartphone\n"
     "{\"forks\":[]}\n\n"
     "Ask: "
 )
 _SIMILAR_PERIOD_VERIFY_PROMPT = (
-    "Act as a deterministic data validation gate. Check proposed 18th-century "
-    "period expressions against the target search meaning. For each term, evaluate "
-    "same_meaning = true ONLY if the expression acts as a true direct synonym or a functional "
-    "proxy for the target's exact structural mechanism, allowing a change in part of speech. "
-    "CRITICAL ELIMINATION RULES (Set same_meaning = false if any condition is met): "
-    "1. THE COUSIN TRAP: Reject words that are adjacent parts of the same system, domain, or hierarchy "
-    "   but do not mean the target itself (e.g., if target is 'order', the terms 'rank', 'degree', "
-    "   'tier', or 'hierarchy' are FALSE. If target is 'accountability', the terms 'scrutiny', "
-    "   'audit', or 'oversight' are FALSE). "
-    "2. THE CONSEQUENCE TRAP: Reject words that describe a downstream outcome, moral trait, "
-    "   or thematic result of the target rather than its operational mechanism (e.g., if target "
-    "   is 'accountability', 'punishment' or 'virtue' is FALSE). "
-    "3. THE OPPOSITE TRAP: Reject contraries, antonyms, or ironies. "
-    "4. THE UNRELATED SENSE TRAP: Reject words that only match in a different semantic context. "
-    "Do not allow loose thematic proximity or contextual co-location to pass as synonymous alignment. "
-    'JSON only: {"verdicts":[{"term":"...","same_meaning":bool}]}'
+    "You check 18th-century word choices for a search. The target may be a modern word "
+    "that did not exist then, so judge by the idea it names, not by whether the old word "
+    "is an exact dictionary synonym. For each term set same_meaning = true when an "
+    "18th-century writer would use that term for the same idea or state as the target "
+    "(a close synonym or the period way of saying it; part of speech may differ). "
+    "Set same_meaning = false when the term is an opposite, or only a related topic, "
+    "cause, result, or member of the same field (target 'order': 'rank' is false; "
+    "target 'accountability': 'punishment' is false). "
+    "Return one verdict per term, in the same order, copying each term exactly. "
+    "Examples: target 'anger': wrath true, calm false. "
+    "target 'ambivalence': doubt true, irresolution true, banquet false. "
+    'JSON only: {"verdicts":[{"term":"...","same_meaning":true}]}'
 )
 
 # Discover opposing concepts when no hand map — not MiniLM cousins (moth/bird).
@@ -1635,7 +1647,12 @@ def _llm_period_forks(
         out.append(t)
         if len(out) >= 4:
             break
-    return out
+    corrected = _correct_period_forks(out)
+    deduped: list[str] = []
+    for t in corrected:
+        if t.lower() != ask_l and t.lower() not in {d.lower() for d in deduped}:
+            deduped.append(t)
+    return deduped
 
 
 # Process cache — Ollama poles are non-deterministic; reuse within a session.
@@ -2066,20 +2083,22 @@ def _llm_contrary_concepts(
         try:
             # Rapid, cheap pre-flight pass to extract verified 18th-century proxies
             fork_raw = _chat(
-                _PERIOD_FORK_PROMPT,
+                _SIMILAR_PERIOD_FORK_PROMPT,
                 f"Ask: {q}\n",
                 json_mode=True,
                 timeout=10,  # Fast timeout for simple lookup
                 temperature=0.1,
-                num_predict=32,
+                num_predict=max(_OLLAMA_INVENT_NUM_PREDICT, 96),
                 num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
                 repeat_penalty=1.0,
             )
             # Safely parse the lightweight {"forks": [...]} payload
             import json
             fork_data = json.loads(fork_raw) if isinstance(fork_raw, str) else {}
-            forks = fork_data.get("forks", [])
-            
+            forks = _correct_period_forks(
+                [str(f) for f in fork_data.get("forks", []) if f]
+            )
+
             if forks:
                 print(BRIGHT_GREEN, "SOME NEW PERIOD FORKS! ", forks, RESET)
                 # Construct the boundary condition to force alignment on the retry pass
@@ -3939,6 +3958,49 @@ def _levenshtein(a: str, b: str) -> int:
 _period_spelling_cache: dict[str, list[str]] = {}
 
 
+def _correct_period_forks(forks: list[str]) -> list[str]:
+    """Fix model misspellings of single period words against ECCO frequencies.
+
+    A word is replaced only when it is rare/unattested, and exactly one
+    clearly more frequent ECCO word sits within a small edit distance.
+    """
+    try:
+        from training import period_vocab
+
+        period_vocab.ensure_cached(download=False)
+        ecco = period_vocab._get_ecco()
+    except Exception:
+        return list(forks)
+    if not ecco:
+        return list(forks)
+
+    def freq(word: str) -> int:
+        try:
+            return int(ecco.get(word, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    out: list[str] = []
+    for fork in forks:
+        word = (fork or "").strip()
+        low = word.lower()
+        if not low.isalpha() or len(low) < 5 or freq(low) >= 5:
+            out.append(fork)
+            continue
+        found = [
+            (_levenshtein(low, w), w)
+            for w, c in ecco.items()
+            if isinstance(w, str) and w.isalpha() and abs(len(w) - len(low)) <= 1
+            and w[0] == low[0] and w != low and freq(w) >= 20
+        ]
+        near = sorted((d, w) for d, w in found if d <= 2)
+        if len(near) == 1 or (len(near) > 1 and near[0][0] < near[1][0]):
+            out.append(near[0][1])
+        else:
+            out.append(fork)
+    return out
+
+
 def _period_spelling_queries(ask: str, *, limit: int = 3) -> list[str]:
     """ECCO spellings of the Ask that MiniLM still treats as the same idea.
 
@@ -4141,6 +4203,7 @@ def _probe_sentence_rank(
         return None
     word = float(word_sim or 0.0)
     if _residue_holds(float(full), float(residue)):
+        print(BRIGHT_GREEN, "CAUGHTYA FUCKER! ", word, full, residue, RESET)
         return max(word, float(residue))
     return float(residue)
 
@@ -4354,7 +4417,8 @@ def _keep_concept_sentence_hits(
                     tagged["concept_similarity"] = round(float(sent), 4)
                     tagged["sentence_similarity"] = tagged["concept_similarity"]
                 tagged["concept_hold"] = True
-        _concept_retrieval_cache[key] = kept
+        if kept:
+            _concept_retrieval_cache[key] = kept
         cached = kept
     hits = [dict(h) for h in cached]
     if not hits:
@@ -4472,7 +4536,7 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
     """The opposing sentence kept this line. It need not spell the pole."""
     if not hit.get("concept_hold"):
         print(BRIGHT_RED, "FAILED CONCEPT HOLD! ", RESET) 
-        print(BRIGHT_CYAN, "IN CONTRARY SENTENCE HOLD!!!! ", hit.get("match_text",""), RESET)
+        print(BRIGHT_CYAN, hit.get("match_text",""), RESET)
         return False
     if hit.get("contrary_via") != "antithesis_probe":
         print(BRIGHT_RED, "FAILED ANTITHESIS HOLD! ", RESET)
@@ -4481,7 +4545,11 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
         print(BRIGHT_RED, "FAILED CONCEPT SENTENCE! ", RESET)
         return False
     concept_similarity = float(hit.get("concept_similarity") or 0)
-    print(BRIGHT_BLUE, "passed TESTS ... contrary sentence requires >= 0.30", RESET)
+
+    if float(hit.get("concept_similarity") or 0) >= 0.30:
+        print(BRIGHT_GREEN, "passed TESTS! returning TRUE from contrary hold to contrary claimworthy!", RESET)
+    else:
+        print(BRIGHT_RED, "failed concept similarity bar! returning FALSE from contrary hold to contrary claimworthy!", RESET)
     print(
         YELLOW,
         "(concept similarity) score: ",
@@ -4512,7 +4580,7 @@ def _keep_contrary_sentence_hits(
     sentence that names the pole is the query. A cue sentence counts only
     when it still matches the pole. Lines have to carry that sentence.
     """
-    print(BRIGHT_YELLOW, "CHECK STATE: ", state, RESET)
+    print(BRIGHT_YELLOW, "RELATION: ", (state.get("relation") or "similar").lower(), RESET)
     relation = (state.get("relation") or "similar").lower()
     if relation not in {"opposite", "contrary"}:
         return 0
@@ -4538,14 +4606,14 @@ def _keep_contrary_sentence_hits(
             sentences_for=sentences_for,
             score_against=score_against,
         )
-        print(BRIGHT_BLUE, "ACK!!! pole:  ", pole, "record: ", record, "held: ", held, RESET)
+        print(BRIGHT_BLUE, "ACK!!! pole:  ", pole, RESET) 
+        print(BRIGHT_CYAN, "ACK!!! record: ", record, RESET) 
+        print(BRIGHT_YELLOW, "ACK!!! held: ", held, RESET)
         if not held:
             print(BRIGHT_MAGENTA, "NO QUERY SENTENCE for pole:", pole, RESET)   # new
             continue
         sentence, full = held
         keep_floor = _summary_keep_floor(full)
-        print(BRIGHT_YELLOW, "KEEP FLOOR!!! ", keep_floor, RESET)
-        print(BRIGHT_CYAN, "QUERY SENTENCE:", pole, "->", sentence[:100], "| floor", round(keep_floor, 3), RESET)
         claim = _claim_stems(pole, sentence, score_against=score_against)
         cache_key = f"contrary\n{pole.lower()}\n{sentence.lower()}"
         cached = _concept_retrieval_cache.get(cache_key)
@@ -4616,7 +4684,8 @@ def _keep_contrary_sentence_hits(
                     probe_sim=float(tagged.get("concept_similarity") or 0),
                     ask=ask,
                 )
-            _concept_retrieval_cache[cache_key] = batch
+            if batch:
+                _concept_retrieval_cache[cache_key] = batch
             cached = batch
         for tagged in cached or []:
             body_key = " ".join(
@@ -4761,15 +4830,14 @@ def _rank_probes_by_sentence(
 
         # for sentence in by_word.get(word) or by_word.get(word.lower()) or []:
         for sentence in word_sentences:
+            # print(BRIGHT_GREEN, "HOLY MOLY HELL! ", sentence, RESET)
             if sentence not in unique_sentences:
-                print(BRIGHT_GREEN, "RANK PROBE BY SENTENCE! ", sentence, "_SIM ", _sim, RESET)
+                print(TEAL, "sentence / line:  ", sentence, RESET)
+                print(ORANGE, "similarity score: ", _sim, RESET)
                 unique_sentences.add(sentence)
             residue = _strip_path_word(sentence, word)
-            print("@@ residue: ", residue)
             slots.append((word, "full", sentence))
-            print("@@ slots: ", slots)
             bundle.append(sentence)
-            print("@@ bundle: ", bundle)
 
             if len(residue.split()) < 3:
                 # The sentence was the path word. Nothing is left to score.
@@ -4780,16 +4848,18 @@ def _rank_probes_by_sentence(
 
     # 2. PERFORMANCE ACCELERATION: Cache unique text embeddings to prevent embedding duplication
     unique_bundle = list(dict.fromkeys(bundle)) # Preserves original ordering
-    print("@@ UNIQUE BUNDLE: ", unique_bundle)
+    
     # Batch calculate embeddings safely across unique strings only
     unique_scores = score_texts(ask, unique_bundle) if unique_bundle else []
+    
     if len(unique_scores) != len(unique_bundle):
-        print(BRIGHT_RED, "# of unique scores !== # unique bundle ", RESET)
+        print("MOTHER FUCKING SHIT!!!!!!!!!!!!!!!!!!!!!!!!! SCORES: ", unique_scores, "BUNDLE!! ", unique_bundle)
         scores = [None] * len(bundle)
     else:
         # Re-map the unique scores back to your flat bundle array structure
         score_map = dict(zip(unique_bundle, unique_scores))
         scores = [score_map.get(text) for text in bundle]
+        print(ORANGE, "GOD DAMNIT REMAPPED SCORE MAP ", score_map, RESET)
 
     per: dict[str, list[tuple[float, float, str]]] = {}
     pending_word = ""
@@ -4825,6 +4895,7 @@ def _rank_probes_by_sentence(
     for word, word_sim in probes:
         pairs = per.get(word) or []
         if not pairs:
+            print("WHY FUCKING APPENDING TO UNJUDGED ", word)
             unjudged.append(word)
             continue
         full, residue, sentence = max(pairs, key=lambda pair: pair[1])
@@ -4842,8 +4913,6 @@ def _rank_probes_by_sentence(
             "sentence_text": sentence,
         }
         ranked.append((float(rank), float(word_sim), word))
-        print("@@ RANKED: ", ranked)
-        print("@@ HELD: ", held)
     if not ranked:
         return [w for w, _ in probes], {}
     ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
@@ -4853,10 +4922,10 @@ def _rank_probes_by_sentence(
 def _sentence_meta_for(ask: str, word: str) -> dict[str, Any]:
     key = _interest_label(ask).strip().lower()
     bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
-    # dataObj = dict(bucket.get((word or "").strip().lower()) or {})
+    dataObj = dict(bucket.get((word or "").strip().lower()) or {})
     # if dataObj != {} and dataObj.get("sentence_rank") > 0.0:
-        # print(BRIGHT_MAGENTA,  "word from bucket : ", RESET)
-        # print(BRIGHT_CYAN, "SENTENCE META FOR ", dict(bucket.get((word or "").strip().lower()) or {}), RESET)
+    #     print(BRIGHT_MAGENTA,  "word from bucket : ", RESET)
+    #     print(BRIGHT_CYAN, dict(bucket.get((word or "").strip().lower()) or {}), RESET)
     return dict(bucket.get((word or "").strip().lower()) or {})
 
 
@@ -4931,6 +5000,7 @@ def _concept_score_for(ask: str, probe: str) -> float | None:
     meta = _sentence_meta_for(ask, probe)
     if not meta.get("sentence_hold"):
         return None
+    # The sentence's own cosine; ``sentence_rank`` only orders the paths.
     full = float(meta.get("sentence_full") or 0.0)
     if full >= claim_sim():
         return full
@@ -4973,14 +5043,15 @@ def _judged_neighbor_words(
     scored = _hf_nearby_scored(
         ask, k=max(k, PROBE_SENTENCE_POOL), min_sim=min(float(min_sim), PROBE_SENTENCE_MIN_SIM)
     )
-    print("SCORED?!?!", scored)
+    print(PINK, "nearby woord scores: ", scored, RESET)
     if not scored:
         return []
     try:
         order, meta = _rank_probes_by_sentence(ask, scored)
     except Exception:
         return [w for w, _ in scored]
-    _probe_sentence_cache[key] = {"order": order, "meta": meta}
+    if meta:
+        _probe_sentence_cache[key] = {"order": order, "meta": meta}
     if meta:
         brief = ",".join(
             f"{word}:{info['sentence_rank']:.2f}"
@@ -4993,6 +5064,7 @@ def _judged_neighbor_words(
 def _sentence_judge_clause(ask: str, probe: str) -> str:
     """Validator line: which score ranked this path, and why."""
     meta = _sentence_meta_for(ask, probe)
+    print(BRIGHT_YELLOW, "GOT FUCKING META: ", meta, RESET)
     if meta.get("sentence_rank") is None:
         return ""
     rank = float(meta["sentence_rank"])
@@ -5281,6 +5353,8 @@ def _hit_claim_worthy(
     if _exact_claim_hit(probe, hit) or _exact_sense_hit(probe, hit):
         return True
     ps = hit.get("probe_similarity")
+    if ps is not None:
+        print(TEAL, "is hit claim worthy? ", hit.get("match_text", ""), float(ps), " >> ?? ", float(ps) >= floor, RESET)
     return ps is not None and float(ps) >= floor
 
 
@@ -5375,7 +5449,7 @@ def _hit_contrary_claim_worthy(
     *,
     ceiling: float | None = None,
 ) -> bool:
-    print("DEBUG NEEDS TWO MESSAGES 2: ", _keep_needs_two_evidence(hit))
+    # print("DEBUG NEEDS TWO MESSAGES 2: ", _keep_needs_two_evidence(hit))
     """Contrary Matches: Ask-cosine ≤ ceiling, or optional Motif-pole probe.
 
     Does **not** require `_MOTIF_ANTONYMS` — pad Motif pairs / unmapped Asks still
@@ -5384,7 +5458,7 @@ def _hit_contrary_claim_worthy(
     """
     # print(RED, "HIT!! category: ", hit.get("category", ""), RESET)
     # print(YELLOW, "hit match text: ", hit.get("match_text", "") or hit.get("text", ""), RESET)
-    print(GREEN, "hit similarity score: ", hit.get("similarity", ""), RESET)
+    # print(GREEN, "hit similarity score: ", hit.get("similarity", ""), RESET)
  
     if ceiling is None:
         ceiling = contrary_ceiling()
@@ -5758,7 +5832,6 @@ def _has_sense_claim(
 ) -> bool:
     rel = (relation or "similar").lower()
     if rel in {"opposite", "contrary"}:
-        print("BLAM HITS: ", hits)
         return any(_hit_contrary_claim_worthy(h) for h in hits)
     return any(_hit_claim_worthy(h, ask=ask) for h in hits)
 
@@ -5960,8 +6033,8 @@ def _park_as_unfollowed(
             seen_fp.add(fp)
     n = 0
     for h in hits:
-        print(BRIGHT_GREEN, "WHY UNFOLLOWED? ", RESET)
-        print("match text: ", h.get("match_text"), "contrary rationale: ", h.get("contrary_rationale"))
+        print(BRIGHT_YELLOW, "WHY UNFOLLOWED? ", reason, RESET)
+        print(BRIGHT_MAGENTA, "match text: ", h, RESET)
         key = _hit_key(h)
         fp = _text_fingerprint(h)
         if key in seen or (fp and fp in seen_fp):
@@ -6016,7 +6089,7 @@ def _relinquish_unclaimed_holds(state: ResearchState) -> int:
         reason = (
             "below_claim"
             if relation in {"opposite", "contrary"}
-            else "below_floor"
+            else "below_floor 1"
         )
         n += _park_as_unfollowed(state, drop_weak, reason=reason)
     return n
@@ -7176,7 +7249,7 @@ def _verified_similar_period_forks(ask: str, forks: list[str]) -> list[str]:
         json.dumps({"target": ask, "terms": forks}),
         json_mode=True,
         timeout=_OLLAMA_INVENT_TIMEOUT,
-        num_predict=_OLLAMA_INVENT_NUM_PREDICT,
+        num_predict=max(_OLLAMA_INVENT_NUM_PREDICT, 256),
         num_ctx=_OLLAMA_INVENT_NUM_CTX,
     )
     data = _parse_json(raw)
@@ -7206,11 +7279,21 @@ def _verified_similar_period_forks(ask: str, forks: list[str]) -> list[str]:
     # checked = [fork for fork in forks if fork.casefold() in accepted]
     # _search_trace("similar.period.verify", ask=ask, suggested=forks, accepted=checked)
     # return checked
-    accepted = {
-        str(row.get("term") or "").strip().casefold()
-        for row in verdicts
-        if isinstance(row, dict) and row.get("same_meaning") is True
-    }
+    accepted: set[str] = set()
+    for idx, row in enumerate(verdicts):
+        if not isinstance(row, dict):
+            continue
+        flag = row.get("same_meaning")
+        if isinstance(flag, str):
+            flag = flag.strip().casefold() == "true"
+        if flag is not True:
+            continue
+        term = str(row.get("term") or "").strip().casefold()
+        if term:
+            accepted.add(term)
+        elif idx < len(forks):
+            # Small models sometimes drop the term; the verdicts keep input order.
+            accepted.add(forks[idx].casefold())
     checked = [fork for fork in forks if fork.casefold() in accepted]
     _search_trace("similar.period.verify", ask=ask, suggested=forks, accepted=checked)
     return checked
@@ -7221,13 +7304,13 @@ def _similar_period_hits(
 ) -> list[dict[str, Any]]:
     """Search model-checked period synonyms alongside initial Similar results."""
     forks = _llm_period_forks(ask, state=state, prompt=_SIMILAR_PERIOD_FORK_PROMPT)
-    print(BRIGHT_GREEN, "forks 111: ", forks, RESET)
+    print(BRIGHT_GREEN, "motherfucking forks 111: ", forks, RESET)
     forks = _verified_similar_period_forks(
         ask, [fork for fork in forks if _widen_query_ok(ask, fork, semantic=True)]
     )[:STERILE_FANOUT_MAX]
-    print(BRIGHT_GREEN, "forks 222: ", forks, RESET)
+    print(BRIGHT_GREEN, "motherfucking forks 222: ", forks, RESET)
     if not forks:
-        print(BRIGHT_RED, "NO FORKS!?!?!", RESET)
+        print(BRIGHT_RED, "NO FUCKING FORKS!?!?!", RESET)
         return []
     _note_widen_meta(state, forks, "period_fork")
     known_keys = _known_hit_keys(state)
@@ -7242,7 +7325,7 @@ def _similar_period_hits(
             db, query=fork, sources=state.get("sources") or None,
             works=state.get("works") or None, limit=limit, relation="similar",
             min_similarity=NEIGHBOR_PROBE_MIN, name_lock=False,
-            lexical_strict=False, inject_lexical=False,
+            lexical_strict=False, inject_lexical=True,
         )
         tried = list(state.get("tried_queries") or [])
         if fork.lower() not in {word.lower() for word in tried}:
@@ -8280,6 +8363,18 @@ def _park_bare_under_concept(state: ResearchState) -> int:
 _sentence_clip_cache: dict[tuple[str, str], float] = {}
 
 
+def reset_search_caches() -> None:
+    """Drop per-process memo tables so one Ask cannot inherit another's model output."""
+    for cache in (
+        _contrary_pole_cache, _period_fork_cache, _pole_archive_cache,
+        _claim_stem_cache, _period_spelling_cache, _probe_sentence_cache,
+        _probe_line_rows, _concept_retrieval_cache, _ask_cousin_stem_cache,
+        _sentence_clip_cache,
+    ):
+        cache.clear()
+    _last_contrary_tried.clear()
+
+
 def _line_sentence(hit: dict[str, Any]) -> str:
     """The line as one sentence. A long passage keeps its first full sentence."""
     raw = str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
@@ -8316,26 +8411,7 @@ def _best_held_sentence(ask: str) -> tuple[str, float] | None:
     key = _interest_label(ask).strip().lower()
     bucket = (_probe_sentence_cache.get(key) or {}).get("meta") or {}
     best: tuple[str, float] | None = None
-    # for _word, meta in bucket.items():
-    #     print(BRIGHT_RED, "AYAYAYA WORD: ", _word, RESET) 
-    #     print(BRIGHT_YELLOW, "META RANK: ", meta, RESET)
-    #     if not isinstance(meta, dict) or not meta.get("sentence_hold"):
-    #         continue
-    #     text = str(meta.get("sentence_text") or "").strip()
-    #     full = float(meta.get("sentence_full") or 0.0)
-    #     if not text or full <= 0:
-    #         continue
-    #     if best is None or full > best[1]:
-    #         best = (text, full)
-    # return best
-    
     for _word, meta in bucket.items():
-        # --- OPTIMAL DEBUGGING LOG PRUNING ---
-        # Commented out or removed the aggressive console print blocks 
-        # to stop the infinite text echoes from cluttering your screen buffer.
-        # print(BRIGHT_RED, "AYAYAYA WORD: ", _word, RESET) 
-        # print(BRIGHT_YELLOW, "META RANK: ", meta, RESET)
-        
         if not isinstance(meta, dict) or not meta.get("sentence_hold"):
             continue
         text = str(meta.get("sentence_text") or "").strip()
@@ -8344,9 +8420,7 @@ def _best_held_sentence(ask: str) -> tuple[str, float] | None:
             continue
         if best is None or full > best[1]:
             best = (text, full)
-            
     return best
-    
 
 
 def _cached_cosines(
@@ -8608,6 +8682,38 @@ def _admit_exact_matches(state: ResearchState, query: str) -> int:
         )
     return added
 
+def similar_rank_signal(hit: dict[str, Any]) -> tuple[float, str]:
+    """The one Similar ordering score and which signal supplied it.
+
+    ``similarity`` is the Ask cosine of the line, ``concept_similarity`` the
+    held-sentence score (a path's sentence rank when a probe path held), and
+    ``period_relevance`` the cosine of the line to a verified period cue.
+    The three are different measurements; the best one orders the line and the
+    winner is named so a rank can be traced. Ties go to the Ask cosine, then
+    the sentence, so a period cue only leads when it is strictly higher.
+    """
+    signals = (
+        ("ask", float(hit.get("similarity") or 0)),
+        ("sentence", float(hit.get("concept_similarity") or 0)),
+        ("period", float(hit.get("period_relevance") or 0)),
+    )
+    source, score = max(signals, key=lambda pair: pair[1])
+    return score, source
+
+
+def stamp_similar_rank(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Write ``rank_score`` / ``rank_source`` so the UI sorts exactly as the backend does."""
+    for h in hits:
+        score, source = similar_rank_signal(h)
+        h["rank_score"], h["rank_source"] = round(score, 4), source
+    return hits
+
+
+def similar_rank_score(hit: dict[str, Any]) -> float:
+    """Ordering score for Similar. Backend, evaluator and UI sort must agree."""
+    return similar_rank_signal(hit)[0]
+
+
 ## this method is called by normal search functions... it is essential & in the main execution path
 def _rank_hits_by_sense(
     hits: list[dict[str, Any]], *, relation: str = "similar"
@@ -8632,12 +8738,13 @@ def _rank_hits_by_sense(
             ),
             reverse=True,
         )
+    if rel == "similar":
+        stamp_similar_rank(hits)
     return sorted(
         hits,
         key=lambda h: (
-            max(
+            similar_rank_score(h) if rel == "similar" else max(
                 float(h.get("concept_similarity") or 0),
-                float(h.get("period_relevance") or 0) if rel == "similar" else 0.0,
                 _goodness(float(h.get("similarity") or 0), rel),
             ),
             float(h.get("similarity") or 0),
@@ -8887,6 +8994,8 @@ def _emit_custom_progress(
         "step": step if step is not None else state.get("_progress_step"),
     }
     if want_partial and held:
+        if relation not in {"opposite", "contrary"}:
+            stamp_similar_rank(held)
         payload["citations"] = held
         # Only stamp approved_n when Agent 4 has claimed — else the desk treats
         # the provisional shortlist as authoritative Matches.
@@ -9588,6 +9697,9 @@ def _reassess(state: ResearchState) -> ResearchState:
             else []
         )
         archive_hits = _concept_archive_hits(ask_q, probe_q) if probe_q else []
+
+        print(PURPLE, "ARCHIVE HITS!>!>! ", archive_hits, RESET)
+        
         if archive_hits:
             have = {_hit_key(h) for h in probe_hits}
             for hit in archive_hits:
@@ -9602,10 +9714,15 @@ def _reassess(state: ResearchState) -> ResearchState:
         _approve_hits(state, this_pass)
         held_keys = {_hit_key(h) for h in this_pass}
         # ------------------------------------------------------
+        
+        print(BRIGHT_BLUE, "GODDAM PROBE HITS! ", probe_hits, RESET)
+        
         if probe_hits:
             rivals = _sterile_ask_rivals(state, probe_hits, ask=ask_q)
+            print(ORANGE, "FUCKING RIVALS! ", rivals, RESET)
             if rivals:
                 best_rival = max(float(h.get("similarity") or 0) for h in rivals)
+                print(TEAL, "BEST RIVAL!!! ", best_rival, RESET)
                 # Keep probes only when they stay competitive with better Ask hits.
                 # A held sentence keeps its lines even when the bare word scores lower.
                 probe_hits = [
@@ -9646,7 +9763,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                 )
             rest = [h for h in this_pass if _hit_key(h) not in held_keys]
             if rest:
-                _park_as_unfollowed(state, rest, reason="below_floor")
+                _park_as_unfollowed(state, rest, reason="below_floor 2")
             tried = list(state.get("_sterile_probes_tried") or [])
             if probe_q and probe_q.lower() not in {t.lower() for t in tried}:
                 tried.append(probe_q)
@@ -9661,7 +9778,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                 held_keys = {_hit_key(h) for h in holdable}
                 rest = [h for h in this_pass if _hit_key(h) not in held_keys]
                 if rest:
-                    _park_as_unfollowed(state, rest, reason="below_floor")
+                    _park_as_unfollowed(state, rest, reason="below_floor 3")
                 best = max(float(h.get("similarity") or 0) for h in holdable)
                 _note(
                     state,
@@ -9673,7 +9790,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                     ),
                 )
             else:
-                parked = _park_as_unfollowed(state, this_pass, reason="below_floor")
+                parked = _park_as_unfollowed(state, this_pass, reason="below_floor 4")
                 if parked:
                     best = max(float(h.get("similarity") or 0) for h in this_pass)
                     _note(
@@ -9808,7 +9925,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             approved = [
                 h for h in (state.get("approved_hits") or []) if h.get("approved")
             ]
-            print(BRIGHT_GREEN, "APPROVED OPPOSITE CONTRARY: ", approved, RESET)
+            print(BRIGHT_GREEN, "APPROVED OPPOSITE CONTRARY: ", [h.get("match_text", "") for h in approved], RESET)
     # Push asides to the live desk as soon as this pass decides.
     state["preview"] = (
         f"{len(approved)} matches · {len(state['_unfollowed'])} not followed"
@@ -10069,6 +10186,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         ).strip()
         if rel:
             why = f"[{rel}] {why}"
+        print(BRIGHT_MAGENTA, "WTF IS WHY? ", why, RESET)
         _record_decision(
             state,
             decision="widen",
@@ -11630,6 +11748,8 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         ),
         state,
     )
+    if relation not in {"opposite", "contrary"}:
+        stamp_similar_rank(hits)
     asides = _aside_pool(state)
     # Strongest Ask near-misses first so widen floods do not hide them.
     if relation in {"opposite", "contrary"}:
@@ -11794,6 +11914,8 @@ def _iter_research(thread_id: Optional[str], payload: dict[str, Any]):
             seen_approved = len(approved)
             status = _status_event(last)  # type: ignore[arg-type]
             shown = _cap_display(approved, last)  # type: ignore[arg-type]
+            if str(last.get("relation") or "similar").lower() not in {"opposite", "contrary"}:
+                stamp_similar_rank(shown)
             yield {
                 **status,
                 "type": "partial",

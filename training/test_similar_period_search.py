@@ -1,4 +1,9 @@
+import json
+
+import pytest
+
 import research_graph as rg
+from training import eval_pipeline
 
 
 def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
@@ -35,6 +40,7 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
 
     def search(db, **kwargs):
+        assert kwargs["inject_lexical"] is True
         searches.append(kwargs["query"])
         return rows
 
@@ -57,6 +63,59 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
     assert added[0]["period_relevance"] == 0.55
     assert rg._hit_hold_worthy(added[0], ask="accountability")
     assert rg._rank_hits_by_sense([direct, added[0]])[0]["id"] == 2
+
+
+@pytest.mark.parametrize(
+    ("ask", "period", "passage"),
+    [
+        ("sorrow", "grief", "She bears her grief through every passing year."),
+        ("freedom", "liberty", "They sought their liberty beyond the sea."),
+        ("courage", "valour", "Their valour held the line against the foe."),
+    ],
+)
+def test_period_search_and_mrr_generalize_across_concepts(
+    monkeypatch, ask, period, passage
+):
+    searches = []
+
+    def chat(system, user, **kwargs):
+        if system.startswith(rg._SIMILAR_PERIOD_VERIFY_PROMPT):
+            return json.dumps({"verdicts": [{"term": period, "same_meaning": True}]})
+        return json.dumps({"forks": [period]})
+
+    def search(db, **kwargs):
+        searches.append((kwargs["query"], kwargs["inject_lexical"]))
+        return [{"table": "poem_nodes", "id": 1, "source": "poem",
+                 "text": passage, "similarity": 0.6}]
+
+    def anchor(batch, query, *, probe_query):
+        for item in batch:
+            item["probe_query"] = probe_query
+            item["probe_similarity"] = item["similarity"]
+            item["similarity"] = 0.1
+
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "offline")
+    monkeypatch.setattr(rg, "_chat", chat)
+    monkeypatch.setattr(rg, "_correct_period_forks", lambda forks: forks)
+    monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
+    monkeypatch.setattr(rg, "_cosines_against", lambda query, texts: [0.6])
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
+    monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
+    monkeypatch.setattr(rg, "_anchor_hits_to_ask", anchor)
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", search)
+
+    hits = rg._similar_period_hits(
+        object(), ask, {"relation": "similar", "research_interest": ask}, [], 10
+    )
+    assert searches == [(period, True)]
+    assert len(hits) == 1
+    assert hits[0]["period_relevance"] == 0.6
+    result = eval_pipeline.score_group(
+        {"ask": ask, "relation": "similar", "gold": [passage]}, hits
+    )
+    assert result["gold_ranks"] == [1]
+    assert result["metrics"]["MRR"] == 1.0
 
 
 def test_period_hit_does_not_duplicate_existing_result(monkeypatch):
@@ -154,16 +213,22 @@ def test_initial_similar_search_adds_period_hits_even_with_direct_match(monkeypa
 
 
 def test_period_verifier_requires_explicit_same_meaning(monkeypatch):
-    monkeypatch.setattr(
-        rg, "_chat",
-        lambda *args, **kwargs: (
+    calls = []
+
+    def chat(*args, **kwargs):
+        calls.append(kwargs)
+        return (
             '{"verdicts":[{"term":"answerable","same_meaning":true},'
             '{"term":"dishonest","same_meaning":false}]}'
-        ),
+        )
+
+    monkeypatch.setattr(
+        rg, "_chat", chat,
     )
     assert rg._verified_similar_period_forks(
         "accountability", ["answerable", "dishonest", "unmentioned"]
     ) == ["answerable"]
+    assert calls[0]["num_predict"] >= 256
 
 
 def test_period_semantic_hit_need_not_name_synonym(monkeypatch):
@@ -207,3 +272,75 @@ def test_period_semantic_hit_need_not_name_synonym(monkeypatch):
     rg._approve_hits(state, hits)
     rg._prune_below_floor_holds(state)
     assert [hit["id"] for hit in state["approved_hits"]] == [1]
+
+
+def test_period_fork_spelling_corrects_only_unambiguous_unattested_words(monkeypatch):
+    from training import period_vocab
+
+    monkeypatch.setattr(
+        period_vocab, "_get_ecco",
+        lambda: {"responsible": 30, "liable": 25, "olde": 1,
+                 "oldes": 20, "light": 20, "night": 20},
+    )
+    assert rg._correct_period_forks(
+        ["responisble", "liable", "olde", "xight", "xyzzzz"]
+    ) == ["responsible", "liable", "olde", "xight", "xyzzzz"]
+
+
+def test_period_fork_correction_precedes_model_verification(monkeypatch):
+    from training import period_vocab
+
+    monkeypatch.setattr(period_vocab, "_get_ecco", lambda: {"responsible": 30})
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(rg, "_chat", lambda *args, **kwargs: '{"forks":["responisble"]}')
+    assert rg._llm_period_forks("responsibility") == ["responsible"]
+
+
+def test_contrary_retry_anchors_on_same_meaning_period_prompt(monkeypatch):
+    calls = []
+
+    def chat(system, user, **kwargs):
+        calls.append((system, user))
+        return '{"forks":["vigorous"]}' if len(calls) == 1 else "{}"
+
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "offline")
+    monkeypatch.setattr(rg, "_chat", chat)
+    monkeypatch.setattr(rg, "_correct_period_forks", lambda forks: forks)
+    monkeypatch.setattr(rg, "_parse_contrary_concepts", lambda raw, ask: [])
+    monkeypatch.setattr(rg, "_remember_contrary_tried", lambda concepts: None)
+    monkeypatch.setattr(rg, "_remember_contrary_concepts", lambda ask, concepts: None)
+
+    rg._llm_contrary_concepts("active", retry=True)
+
+    assert calls[0][0] == rg._SIMILAR_PERIOD_FORK_PROMPT
+    assert "vigorous" in calls[1][0]
+
+
+def test_similar_rank_names_the_signal_that_ordered_each_hit():
+    hits = [
+        {"id": 1, "similarity": 0.30},
+        {"id": 2, "similarity": 0.20, "concept_similarity": 0.55},
+        {"id": 3, "similarity": 0.25, "concept_similarity": 0.25, "period_relevance": 0.62},
+    ]
+    ranked = rg._rank_hits_by_sense(hits, relation="similar")
+    assert [(h["id"], h["rank_source"]) for h in ranked] == [
+        (3, "period"), (2, "sentence"), (1, "ask"),
+    ]
+    assert [h["rank_score"] for h in ranked] == [0.62, 0.55, 0.3]
+    assert rg.similar_rank_score(hits[0]) == 0.30
+
+
+def test_reset_search_caches_clears_ask_state():
+    rg._period_fork_cache["x"] = ["a"]
+    rg._concept_retrieval_cache["x"] = [{"id": 1}]
+    rg._probe_sentence_cache["x"] = {"order": [], "meta": {}}
+    rg._last_contrary_tried.append("x")
+    rg.reset_search_caches()
+    assert not (rg._period_fork_cache or rg._concept_retrieval_cache
+                or rg._probe_sentence_cache or rg._last_contrary_tried)
+
+
+def test_stamp_similar_rank_matches_score():
+    hits = [{"similarity": 0.2, "period_relevance": 0.7}]
+    rg.stamp_similar_rank(hits)
+    assert hits[0]["rank_score"] == 0.7 and hits[0]["rank_source"] == "period"

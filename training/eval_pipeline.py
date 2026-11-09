@@ -27,7 +27,9 @@ Modes:
              Matches that the reader sees.
 
 A marked passage counts as found when a returned hit contains it, is contained
-by it, or shares at least --overlap of its words. For each miss the eval also
+by it (including punctuation-only differences in contiguous spans of at least
+four words), or shares at least --overlap of its words. Short hits also match
+when they share at least two non-structural words. For each miss the eval also
 stores the best word overlap among the returned hits. That separates "a different
 passage came back" from "the right passage came back with a different span".
 
@@ -87,6 +89,13 @@ def passage_matches(gold: str, hit: str, *, overlap: float = 0.85) -> bool:
         return False
     if g in h or h in g:
         return True
+    gold_words = _TOKEN.findall(g)
+    hit_words = _TOKEN.findall(h)
+    if min(len(gold_words), len(hit_words)) >= 4:
+        gold_seq = " " + " ".join(gold_words) + " "
+        hit_seq = " " + " ".join(hit_words) + " "
+        if gold_seq in hit_seq or hit_seq in gold_seq:
+            return True
     # return len(_tokens(g)) >= 4 and word_overlap(g, h) >= overlap
     
     # First, evaluate via your original strict token overlap metric
@@ -477,8 +486,9 @@ small{{color:#777}}svg{{margin:1rem 0}}</style>
 <p>{html.escape(note)}</p>
 <p>Run <code>{html.escape(str(meta.get('run', '')))}</code> on pad
 <code>{html.escape(str(meta.get('pad', '')))}</code>, with {meta.get('queries_run', '?')} queries.
-A returned passage counts as a match when it contains a marked passage, or shares
-{float(meta.get('overlap', 0.85)):.0%} of its words.</p>
+A returned passage counts as a match for a contained passage (including punctuation-only
+differences in spans of at least four words), {float(meta.get('overlap', 0.85)):.0%} word
+overlap, or a short hit sharing at least two non-structural words.</p>
 <table><tr><th>Mode</th><th>Asks</th><th>Marked</th><th>MRR</th><th>MAP</th>
 <th>Recall@10</th><th>Precision@10</th><th>Found anywhere</th></tr>{rows}</table>
 <p><small>Ranges are 95% bootstrap ranges across Asks. Precision@k is a floor, because only a few
@@ -505,10 +515,14 @@ def run_retrieval(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any
 def run_full(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
     import research_graph
 
+    research_graph.reset_search_caches()
     snap = research_graph.step_research(
         None, {"question": group["ask"], "relation": group["relation"]}
     )
-    return list(snap.get("citations") or [])
+    citations = list(snap.get("citations") or [])
+    if group["relation"] == "similar":
+        citations.sort(key=research_graph.similar_rank_score, reverse=True)
+    return citations
 
 
 def load_results(path: Path) -> list[dict[str, Any]]:
