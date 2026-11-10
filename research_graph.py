@@ -107,6 +107,9 @@ PERIOD_FORK_WORD_MIN = 0.32
 PROBE_SENTENCE_MIN_SIM = 0.42
 PROBE_SENTENCE_POOL = 12
 PROBE_SENTENCE_LINES = 4
+# Candidate lines read per path word. The sentence judge scores them all and
+# keeps the best, so database order does not decide which line represents a word.
+PROBE_SENTENCE_POOL = 24
 RESIDUE_HOLD_SHARE = 0.85
 RESIDUE_HOLD_MIN_FULL = 0.20
 # Mid-line Ask cosine for a period-exact hit whose probe word is not that near.
@@ -1298,15 +1301,15 @@ _PERIOD_FORK_PROMPT = (
     "Ask: "
 )
 _SIMILAR_PERIOD_FORK_PROMPT = (
-    "You help search 18th-century English texts (Pope, Swift, Gay, Defoe, Addison). "
-    "Given one Ask, name 2-4 single words an essayist or poet of that century would use "
-    "for the SAME idea or state. If the Ask is a modern word that did not exist then, "
-    "name the older words people used for that idea. "
-    "Prefer plain, common period words over rare, technical, or Latinate ones. "
-    "Each word must mean the idea itself, not an opposite, a cause, a result, or a "
-    "neighbouring topic. Most common word first. "
-    "If the Ask has no period equivalent, return {\"forks\":[]}. "
-    "JSON only.\n\n"
+    "You help search 18th-century English texts (Pope, Swift, Gay, Defoe, Addison).\n"
+    "Given one Ask, name 2-4 single words or short frozen phrases an essayist or poet of that century would use for the SAME idea or state.\n"
+    "If the Ask contains multiple words, treat it as a single, unbreakable conceptual unit. Do not split the words or create forks based on an isolated single word from the phrase.\n"
+    "If the Ask is a modern word that did not exist then, name the older words people used for that idea.\n"
+    "Prefer plain, common period words over rare, technical, or Latinate ones.\n"
+    "Each word must mean the idea itself, not an opposite, a cause, a result, or a neighbouring topic.\n"
+    "Most common word first.\n"
+    "If the Ask has no period equivalent, return {\"forks\":[]}.\n"
+    "Output JSON only. Do not include any commentary, prose, quotes, or conversational text.\n\n"
     "Ask: anger\n"
     "{\"forks\":[\"wrath\",\"choler\",\"rage\"]}\n\n"
     "Ask: accountable\n"
@@ -1315,6 +1318,10 @@ _SIMILAR_PERIOD_FORK_PROMPT = (
     "{\"forks\":[\"compassion\",\"sympathy\",\"fellow-feeling\"]}\n\n"
     "Ask: smartphone\n"
     "{\"forks\":[]}\n\n"
+    "Ask: grand tour\n"
+    "{\"forks\":[\"travel\",\"peregrination\",\"expedition\",\"errantry\"]}\n\n"
+    "Ask: false praise\n"
+    "{\"forks\":[\"flattery\",\"flummery\",\"puffery\",\"blandishment\"]}\n\n"
     "Ask: "
 )
 _SIMILAR_PERIOD_VERIFY_PROMPT = (
@@ -1375,6 +1382,14 @@ _CONTRARY_STRUCTURE_RULE = (
     "member, rank or position inside it is wrong. The contrary is what "
     "negates the order itself: its absence, break, levelling or confusion. "
 )
+# Models invert a low-value target into more low-value words (trifle -> junk).
+_CONTRARY_AXIS_RULE = (
+    "First name, silently, the axis the target is judged on (worth, weight, "
+    "size, truth, strength, virtue, order). The pole sits at the OPPOSITE END of "
+    "that axis. Another word from the same end as the target is a synonym, not "
+    "a pole, even when it sounds like a contrast. Reverse what the target "
+    "is valued or judged for; do not restate its low or high standing. "
+)
 _CONTRARY_POLE_FORK_PROMPT = (
     "You invent Contrary Motif poles for an 18th-century English archive. "
     "Decide from the target term. "
@@ -1405,6 +1420,7 @@ _CONTRARY_POLE_FORK_PROMPT = (
     "MUST yield 'irresponsible', target 'accountable' MUST yield 'unaccountable'). "
     "Do not drop the negative prefix to return the positive base word."
     
+    + _CONTRARY_AXIS_RULE
     + _CONTRARY_STRUCTURE_RULE
     + _CONTRARY_CONCEPT_FIELDS
 )
@@ -1415,6 +1431,7 @@ _CONTRARY_POLE_RETRY_PROMPT = (
     "is not the opposite of the target. If a compelling synonym or "
     "direct antonym exists, use that. Otherwise name antonyms of several "
     "primary characteristics — the inversion is their combination. "
+    + _CONTRARY_AXIS_RULE
     + _CONTRARY_STRUCTURE_RULE
     + _CONTRARY_CONCEPT_FIELDS
 )
@@ -1429,6 +1446,7 @@ _CONTRARY_POLE_PERIOD_PROMPT = (
     "A pole is wrong if it is the same kind as the target, a near-synonym, "
     "a part, or a habitat, or if it does not reverse the target. "
     "For example, target chain (hierarchy) → <good: confusion, levelling;> vs. <bad: rung, link> "
+    + _CONTRARY_AXIS_RULE
     + _CONTRARY_STRUCTURE_RULE
     + _CONTRARY_CONCEPT_FIELDS
 )
@@ -2047,6 +2065,30 @@ def _contrary_invent_user(ask: str, state: "ResearchState | None") -> str:
     return "\n".join(parts)
 
 
+def _drop_synonym_poles(
+    concepts: list[dict[str, Any]], synonyms: list[str]
+) -> list[dict[str, Any]]:
+    """Drop invented poles that are period synonyms of the Ask (trinkets for baubles).
+
+    A synonym is the Ask's own sense, not its contrary. When that would remove
+    every pole the list is returned unchanged, so a guard never empties a search.
+    """
+    stems = {_stem_bucket(w) for s in synonyms for w in _evidence_tokens(s)}
+    if not stems or not concepts:
+        return concepts
+    kept = [
+        c for c in concepts
+        if not ({_stem_bucket(w) for w in _evidence_tokens(c["concept"])} & stems)
+    ]
+    for c in concepts:
+        if c not in kept:
+            print(BRIGHT_RED, "[POLE DROP] period synonym of the Ask:", c["concept"], RESET)
+    if not kept:
+        print(BRIGHT_YELLOW, "[POLE GUARD] every pole is a synonym; keeping them", RESET)
+        return concepts
+    return kept
+
+
 def _llm_contrary_concepts(
     ask: str,
     state: "ResearchState | None" = None,
@@ -2078,6 +2120,7 @@ def _llm_contrary_concepts(
         print(BRIGHT_MAGENTA, "^^^^^^^^ HEY WE DO RUN PERIOD CONTRARY PROMPTS!!!! ^^^^^^^^^^^^ ", RESET)
         system = _CONTRARY_POLE_PERIOD_PROMPT
     
+    anchor_forks: list[str] = []
     # --- INJECTED DE-DRIFT RETRY LOOP START ---
     if retry:
         try:
@@ -2100,6 +2143,7 @@ def _llm_contrary_concepts(
             )
 
             if forks:
+                anchor_forks = list(forks)
                 print(BRIGHT_GREEN, "SOME NEW PERIOD FORKS! ", forks, RESET)
                 # Construct the boundary condition to force alignment on the retry pass
                 proxy_context = (
@@ -2128,6 +2172,9 @@ def _llm_contrary_concepts(
         repeat_penalty=1.0,
     )
     concepts = _parse_contrary_concepts(raw, q)
+    concepts = _drop_synonym_poles(
+        concepts, anchor_forks + list(_period_fork_cache.get(q.lower(), []))
+    )
     print("DOH SANITY CHECK CONCEPTS: ", concepts)
     _remember_contrary_tried([c["concept"] for c in concepts])
     if concepts and state is not None:
@@ -3198,7 +3245,7 @@ def _contrary_pole_queries(
     def done(poles: list[str], cousins: list[str] | None = None) -> list[str]:
         before = list(poles)
         kept = _drop_exhausted_poles(_drop_ignored_poles(ask, poles, state), state)
-        print("DONE DROPPED:", [p for p in before if p not in kept], "| exhausted:", state.get("_contrary_exhausted"), "| ignore:", state.get("_contrary_ignore"))
+        print("DONE DROPPED:", [p for p in before if p not in kept], "| exhausted:", (state or {}).get("_contrary_exhausted"), "| ignore:", (state or {}).get("_contrary_ignore"))
         print(BRIGHT_CYAN, "WHAT IS KEPT? ", kept, RESET)
         if state is not None:
             # A later round that only repeats exhausted poles must not wipe
@@ -3808,7 +3855,7 @@ def _lines_naming_stems(stems: set[str], *, limit: int = 12) -> list[dict[str, A
                             f"FROM {table_name} "
                             f"WHERE {text_field} IS NOT NULL "
                             f"AND CAST({text_field} AS TEXT) ~* :pat "
-                            f"LIMIT 24"
+                            f"LIMIT {int(limit)}"
                         ),
                         {"pat": pat},
                     ).fetchall()
@@ -4162,13 +4209,34 @@ def _sentence_names_path(text: str, word: str) -> bool:
 def _clip_path_sentence(text: str, word: str, *, max_words: int = 40) -> str:
     flat = " ".join((text or "").split())
     chosen = ""
-    for part in re.split(r"(?<=[.!?])\s+", flat):
+    parts = _split_sentences(flat)
+    for i, part in enumerate(parts):
         if _sentence_names_path(part, word):
             chosen = part.strip()
+            # An exclamation of a few words ("Awake, my St. John!") carries the
+            # next clause with it, so the line is long enough to be judged.
+            if len(chosen.split()) < 5:
+                chosen = " ".join(parts[i:])
             break
     if not chosen:
         chosen = flat
     return " ".join(chosen.split()[:max_words])
+
+
+def _split_sentences(flat: str) -> list[str]:
+    """Split after . ! ? but not after a short capitalised abbreviation (St. John)."""
+    parts: list[str] = []
+    start = 0
+    for m in re.finditer(r"[.!?]\s+", flat):
+        before = flat[start:m.start()].split()
+        last = before[-1] if before else ""
+        if m.group().startswith(".") and re.fullmatch(r"[A-Z][a-z]{0,2}", last):
+            continue
+        parts.append(flat[start:m.end()].strip())
+        start = m.end()
+    if start < len(flat):
+        parts.append(flat[start:].strip())
+    return parts
 
 
 def _path_match_prefix(word: str) -> str:
@@ -4203,15 +4271,14 @@ def _probe_sentence_rank(
         return None
     word = float(word_sim or 0.0)
     if _residue_holds(float(full), float(residue)):
-        print(BRIGHT_GREEN, "CAUGHTYA FUCKER! ", word, full, residue, RESET)
         return max(word, float(residue))
     return float(residue)
 
 
 def _archive_sentences_many(
-    words: list[str], *, limit: int = PROBE_SENTENCE_LINES
+    words: list[str], *, limit: int = PROBE_SENTENCE_POOL
 ) -> dict[str, list[str]]:
-    """A few archive lines that name each path word. One session."""
+    """Archive lines that name each path word, up to ``limit``. One session."""
     wanted = []
     for word in words:
         prefix = _path_match_prefix(word)
@@ -4550,16 +4617,16 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
         print(BRIGHT_GREEN, "passed TESTS! returning TRUE from contrary hold to contrary claimworthy!", RESET)
     else:
         print(BRIGHT_RED, "failed concept similarity bar! returning FALSE from contrary hold to contrary claimworthy!", RESET)
-    print(
-        YELLOW,
-        "(concept similarity) score: ",
-        concept_similarity,
-        "(similarity) score: ",
-        hit.get("similarity",""),
-        "match text: ",
-        hit.get("match_text",""),
-        RESET,
-    )
+    # print(
+    #     YELLOW,
+    #     "(concept similarity) score: ",
+    #     concept_similarity,
+    #     "(similarity) score: ",
+    #     hit.get("similarity",""),
+    #     "match text: ",
+    #     hit.get("match_text",""),
+    #     RESET,
+    # )
     # Bottom of the summary keep floor. A weaker cosine is not this hold.
     # return float(hit.get("concept_similarity") or 0) >= 0.30
     return float(hit.get("concept_similarity") or 0) >= 0.30
@@ -4804,14 +4871,41 @@ def _cosines_against(ask: str, texts: list[str]) -> list[float | None]:
         return [None] * len(texts)
 
 
+_CUE_DRIFT_MIN = 0.30
+_CUE_DRIFT_RATIO = 0.5
+
+
+def _similar_cues_for(ask: str) -> list[str]:
+    """Verified period words for the Ask; empty when none survive or Ollama is down."""
+    key = _interest_label(ask).strip().lower()
+    if key in _similar_cue_cache:
+        return list(_similar_cue_cache[key])
+    try:
+        forks = _llm_period_forks(ask, prompt=_SIMILAR_PERIOD_FORK_PROMPT)
+        cues = _verified_similar_period_forks(ask, forks) if forks else []
+    except Exception:
+        cues = []
+    if cues:
+        _similar_cue_cache[key] = list(cues)
+    return cues
+
+
+_similar_cue_cache: dict[str, list[str]] = {}
+
+
 def _rank_probes_by_sentence(
     ask: str,
     probes: list[tuple[str, float]],
     *,
     sentences_for=None,
     score_texts=None,
+    cues: list[str] | None = None,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Order path words by the sentence test.
+
+    ``cues`` are verified period words for the Ask. A probe whose sentence sits far
+    from every cue (melancholy for ambivalence) is affect drift: it is ordered after
+    the cue-backed probes and loses its hold. The best-backed probe always stays.
 
     A probe with no archive sentence stays in word-cosine order, behind every
     probe the sentence could judge. Period spellings never come through here.
@@ -4853,13 +4947,11 @@ def _rank_probes_by_sentence(
     unique_scores = score_texts(ask, unique_bundle) if unique_bundle else []
     
     if len(unique_scores) != len(unique_bundle):
-        print("MOTHER FUCKING SHIT!!!!!!!!!!!!!!!!!!!!!!!!! SCORES: ", unique_scores, "BUNDLE!! ", unique_bundle)
         scores = [None] * len(bundle)
     else:
         # Re-map the unique scores back to your flat bundle array structure
         score_map = dict(zip(unique_bundle, unique_scores))
         scores = [score_map.get(text) for text in bundle]
-        print(ORANGE, "GOD DAMNIT REMAPPED SCORE MAP ", score_map, RESET)
 
     per: dict[str, list[tuple[float, float, str]]] = {}
     pending_word = ""
@@ -4895,7 +4987,6 @@ def _rank_probes_by_sentence(
     for word, word_sim in probes:
         pairs = per.get(word) or []
         if not pairs:
-            print("WHY FUCKING APPENDING TO UNJUDGED ", word)
             unjudged.append(word)
             continue
         full, residue, sentence = max(pairs, key=lambda pair: pair[1])
@@ -4915,6 +5006,24 @@ def _rank_probes_by_sentence(
         ranked.append((float(rank), float(word_sim), word))
     if not ranked:
         return [w for w, _ in probes], {}
+    if cues:
+        cue_sim: dict[str, float] = {}
+        for _r, _w, word in ranked:
+            sent = meta[word.lower()]["sentence_text"]
+            vals = [score_texts(c, [sent]) for c in cues]
+            cue_sim[word] = max((float(v[0]) for v in vals if v and v[0] is not None), default=0.0)
+        top = max(cue_sim.values(), default=0.0)
+        for word, sim in cue_sim.items():
+            m = meta[word.lower()]
+            m["cue_sim"] = round(sim, 4)
+            if top >= _CUE_DRIFT_MIN and sim < _CUE_DRIFT_RATIO * top:
+                m["cue_drift"] = True
+                m["sentence_hold"] = False
+                print(BRIGHT_RED, "[PROBE DRIFT]", word, "cue", round(sim, 2), "best", round(top, 2), RESET)
+        ranked = [
+            (r + (-10.0 if meta[w.lower()].get("cue_drift") else 0.0), ws, w)
+            for r, ws, w in ranked
+        ]
     ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
     return [w for _rank, _sim, w in ranked] + unjudged, meta
 
@@ -5047,7 +5156,7 @@ def _judged_neighbor_words(
     if not scored:
         return []
     try:
-        order, meta = _rank_probes_by_sentence(ask, scored)
+        order, meta = _rank_probes_by_sentence(ask, scored, cues=_similar_cues_for(ask))
     except Exception:
         return [w for w, _ in scored]
     if meta:
@@ -5064,7 +5173,6 @@ def _judged_neighbor_words(
 def _sentence_judge_clause(ask: str, probe: str) -> str:
     """Validator line: which score ranked this path, and why."""
     meta = _sentence_meta_for(ask, probe)
-    print(BRIGHT_YELLOW, "GOT FUCKING META: ", meta, RESET)
     if meta.get("sentence_rank") is None:
         return ""
     rank = float(meta["sentence_rank"])
@@ -6034,7 +6142,7 @@ def _park_as_unfollowed(
     n = 0
     for h in hits:
         print(BRIGHT_YELLOW, "WHY UNFOLLOWED? ", reason, RESET)
-        print(BRIGHT_MAGENTA, "match text: ", h, RESET)
+        print(BRIGHT_MAGENTA, "match text: ", h.get("match_text", ""), RESET)
         key = _hit_key(h)
         fp = _text_fingerprint(h)
         if key in seen or (fp and fp in seen_fp):
@@ -7304,13 +7412,13 @@ def _similar_period_hits(
 ) -> list[dict[str, Any]]:
     """Search model-checked period synonyms alongside initial Similar results."""
     forks = _llm_period_forks(ask, state=state, prompt=_SIMILAR_PERIOD_FORK_PROMPT)
-    print(BRIGHT_GREEN, "motherfucking forks 111: ", forks, RESET)
+    print(BRIGHT_GREEN, "forks 111: ", forks, RESET)
     forks = _verified_similar_period_forks(
         ask, [fork for fork in forks if _widen_query_ok(ask, fork, semantic=True)]
     )[:STERILE_FANOUT_MAX]
-    print(BRIGHT_GREEN, "motherfucking forks 222: ", forks, RESET)
+    print(BRIGHT_GREEN, "forks 222: ", forks, RESET)
     if not forks:
-        print(BRIGHT_RED, "NO FUCKING FORKS!?!?!", RESET)
+        print(BRIGHT_RED, "NO FORKS!?!?!", RESET)
         return []
     _note_widen_meta(state, forks, "period_fork")
     known_keys = _known_hit_keys(state)
@@ -8369,7 +8477,7 @@ def reset_search_caches() -> None:
         _contrary_pole_cache, _period_fork_cache, _pole_archive_cache,
         _claim_stem_cache, _period_spelling_cache, _probe_sentence_cache,
         _probe_line_rows, _concept_retrieval_cache, _ask_cousin_stem_cache,
-        _sentence_clip_cache,
+        _sentence_clip_cache, _similar_cue_cache,
     ):
         cache.clear()
     _last_contrary_tried.clear()
@@ -8380,7 +8488,7 @@ def _line_sentence(hit: dict[str, Any]) -> str:
     raw = str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
     flat = " ".join(raw.split())
     chosen = ""
-    for part in re.split(r"(?<=[.!?])\s+", flat):
+    for part in _split_sentences(flat):
         if len(part.split()) >= 5:
             chosen = part.strip()
             break
@@ -9698,8 +9806,6 @@ def _reassess(state: ResearchState) -> ResearchState:
         )
         archive_hits = _concept_archive_hits(ask_q, probe_q) if probe_q else []
 
-        print(PURPLE, "ARCHIVE HITS!>!>! ", archive_hits, RESET)
-        
         if archive_hits:
             have = {_hit_key(h) for h in probe_hits}
             for hit in archive_hits:
@@ -9715,11 +9821,10 @@ def _reassess(state: ResearchState) -> ResearchState:
         held_keys = {_hit_key(h) for h in this_pass}
         # ------------------------------------------------------
         
-        print(BRIGHT_BLUE, "GODDAM PROBE HITS! ", probe_hits, RESET)
+        # print(BRIGHT_BLUE, "PROBE HITS! ", probe_hits, RESET)
         
         if probe_hits:
             rivals = _sterile_ask_rivals(state, probe_hits, ask=ask_q)
-            print(ORANGE, "FUCKING RIVALS! ", rivals, RESET)
             if rivals:
                 best_rival = max(float(h.get("similarity") or 0) for h in rivals)
                 print(TEAL, "BEST RIVAL!!! ", best_rival, RESET)

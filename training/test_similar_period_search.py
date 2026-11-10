@@ -344,3 +344,56 @@ def test_stamp_similar_rank_matches_score():
     hits = [{"similarity": 0.2, "period_relevance": 0.7}]
     rg.stamp_similar_rank(hits)
     assert hits[0]["rank_score"] == 0.7 and hits[0]["rank_source"] == "period"
+
+
+def test_probe_ranking_demotes_cue_drift_but_never_empties():
+    sents = {
+        "doubt": ["we doubt of God"],
+        "melancholy": ["the melancholy train"],
+    }
+    table = {
+        ("ambivalence", "we doubt of God"): 0.25,
+        ("ambivalence", "the melancholy train"): 0.30,
+        ("doubt", "we doubt of God"): 0.55,
+        ("doubt", "the melancholy train"): 0.15,
+    }
+
+    def score(ask, texts):
+        return [table.get((ask, t), 0.0) for t in texts]
+
+    order, meta = rg._rank_probes_by_sentence(
+        "ambivalence", [("melancholy", 0.5), ("doubt", 0.4)],
+        sentences_for=lambda ws: sents, score_texts=score, cues=["doubt"],
+    )
+    assert order[0] == "doubt"
+    assert meta["melancholy"]["cue_drift"] and not meta["melancholy"]["sentence_hold"]
+    assert "cue_drift" not in meta["doubt"]
+
+    order, meta = rg._rank_probes_by_sentence(
+        "ambivalence", [("melancholy", 0.5)],
+        sentences_for=lambda ws: sents, score_texts=score, cues=["doubt"],
+    )
+    assert order == ["melancholy"]
+
+
+def test_probe_pool_is_larger_than_kept_lines_and_best_line_represents_word():
+    assert rg.PROBE_SENTENCE_POOL > rg.PROBE_SENTENCE_LINES
+    lines = [f"filler line number {i} with awake" for i in range(10)]
+    lines.append("sleepless lovers just at twelve awake")
+    table = {("restless", t): 0.1 for t in lines}
+    table[("restless", "sleepless lovers just at twelve")] = 0.6
+    table[("restless", "sleepless lovers just at twelve awake")] = 0.62
+
+    def score(ask, texts):
+        return [table.get((ask, t), 0.1) for t in texts]
+
+    _, meta = rg._rank_probes_by_sentence(
+        "restless", [("awake", 0.7)],
+        sentences_for=lambda ws: {"awake": lines}, score_texts=score,
+    )
+    assert meta["awake"]["sentence_text"] == "sleepless lovers just at twelve awake"
+
+
+def test_clip_path_sentence_does_not_split_at_abbreviation():
+    text = "Awake, my St. John! leave all meaner things\nTo low ambition."
+    assert rg._clip_path_sentence(text, "awake").startswith("Awake, my St. John!")
