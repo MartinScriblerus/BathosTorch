@@ -14,6 +14,7 @@ LiteraryWork = dict[str, Any]
 
 SOURCE_TITLES: dict[str, str] = {
     "elwin_popeworks": "Pope Early Poems",
+    "rape_of_the_lock": "The Rape of the Lock",
     "volume_one": "Pope Volume One",
     "essay_on_man_1751": "Essay on Man",
     "moral_essays": "Moral Satires and Epistles",
@@ -41,6 +42,7 @@ CATEGORY_TITLES: dict[str, str] = {
     "elwin_preface_essay_on_criticism": "An Essay on Criticism",
     "warburton_essay_on_eoc": "Warburton's Notes on An Essay on Criticism",
     "warburton_essay_on_eoc_elwin_intro": "An Essay on Criticism",
+    "rol_1712_poem": "The Rape of the Lock (1712 first edition)",
     "epistle_1": "Essay on Man, Epistle I",
     "epistle_2": "Essay on Man, Epistle II",
     "epistle_3": "Essay on Man, Epistle III",
@@ -155,7 +157,7 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
     "rape_of_the_lock": {
         "id": "rape_of_the_lock",
         "title": "The Rape of the Lock",
-        "source": "elwin_popeworks",
+        "source": "rape_of_the_lock",
         "category_prefixes": ["rol_"],
     },
     "eloisa": {

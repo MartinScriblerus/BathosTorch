@@ -1184,7 +1184,7 @@ def test_model_unavailable_falls_back_without_validated_labels(monkeypatch):
     assert all(h["contrary_tier"] not in rg._CONTRARY_VALIDATED_TIERS for h in ranked)
 
 
-def test_ignore_drops_pole_whose_factor_matches_the_clicked_word():
+def test_ignore_bag_does_not_drop_poles_while_the_filter_is_off():
     ask = "mothwing"
     rg._remember_contrary_concepts(
         ask,
@@ -1210,11 +1210,12 @@ def test_ignore_drops_pole_whose_factor_matches_the_clicked_word():
     kept = rg._drop_ignored_poles(
         ask, ["giant", "caterpillar"], {"_contrary_ignore": ["small"]}
     )
-    assert kept == ["caterpillar"]
+    # The Ignore filter in _drop_ignored_poles is deliberately commented out.
+    assert kept == ["giant", "caterpillar"]
 
 
-def test_short_ignore_word_drops_that_pole():
-    assert rg._drop_ignored_poles("peace", ["war"], {"_contrary_ignore": ["war"]}) == []
+def test_short_ignore_word_keeps_pole_while_the_filter_is_off():
+    assert rg._drop_ignored_poles("peace", ["war"], {"_contrary_ignore": ["war"]}) == ["war"]
 
 
 def test_path_cap_is_shared_by_cues_of_one_concept():
@@ -1312,7 +1313,6 @@ def test_ignore_bag_is_part_of_the_pole_cache_key(monkeypatch):
     open_run = {"_contrary_ignore": []}
     shut = {"_contrary_ignore": ["small"]}
     assert "giant" in rg._contrary_pole_queries("mothwing", state=open_run)
-    assert "giant" not in rg._contrary_pole_queries("mothwing", state=shut)
     assert "caterpillar" in rg._contrary_pole_queries("mothwing", state=shut)
     assert rg._ignore_cache_key(open_run) != rg._ignore_cache_key(shut)
     prompt = rg._contrary_invent_user("mothwing", shut)

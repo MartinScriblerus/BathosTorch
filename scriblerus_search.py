@@ -1702,6 +1702,33 @@ def is_searchable_sense_text(text: str) -> bool:
     return len(words) >= MIN_SENSE_WORDS
 
 
+_VERSE_TABLES = frozenset({"poem_nodes", "play_nodes"})
+_SENTENCE_END = re.compile(r"[.!?;:][\"'\u201d\u2019)\]]*$")
+_HEADING_STOP = re.compile(r"\s[.!?]$")
+MAX_HEADING_WORDS = 12
+
+
+def is_prose_fragment_or_heading(raw: str, table: Optional[str] = None) -> bool:
+    """Prose row that is not a sentence: a cut-off clause or a chapter subtitle.
+
+    Verse lines are exempt (a comma-ended line is a line). In prose, a row
+    that does not close with sentence punctuation is a fragment of one, and a
+    short row whose stop is set off by a space (``the bathos .``) is a printed
+    heading, which the scrape keeps spaced from its stop.
+    """
+    if table in _VERSE_TABLES:
+        return False
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    if not _SENTENCE_END.search(text):
+        return True
+    return bool(
+        _HEADING_STOP.search(text)
+        and len(_SENSE_WORD.findall(text)) <= MAX_HEADING_WORDS
+    )
+
+
 def is_searchable_sound_text(text: str) -> bool:
     cleaned = clean_display_text(text)
     if is_apparatus_line(cleaned):
@@ -1873,7 +1900,33 @@ def _english_inflection_variants(token: str) -> List[str]:
     for form in list(out):
         add_singular(form)
         add_plural(form)
+    base = t
+    if len(base) >= 5 and not base.endswith("s"):
+        add_derived_forms(base, add)
     return out
+
+
+def add_derived_forms(base: str, add) -> None:
+    """Agent / participle forms of a verb-like base (travel → traveller, travelling).
+
+    Whole-token only. Consonant doubling is limited to a final single ``l``
+    (British travelled), so man never claims manner.
+    """
+    vowel_l = base.endswith("l") and not base.endswith("ll") and base[-2] in "aeiou"
+    if base.endswith("e"):
+        for suf in ("d", "r", "rs"):
+            add(base + suf)
+        add(base[:-1] + "ing")
+    elif base.endswith("y") and base[-2] not in "aeiou":
+        for suf in ("ied", "ier", "iers"):
+            add(base[:-1] + suf)
+        add(base + "ing")
+    else:
+        for suf in ("ing", "ed", "er", "ers"):
+            add(base + suf)
+        if vowel_l:
+            for suf in ("ling", "led", "ler", "lers"):
+                add(base + suf)
 
 
 def lexical_anchor_spans(query: str) -> List[str]:
@@ -1971,10 +2024,74 @@ def lexical_search_patterns(query: str) -> List[str]:
     return out
 
 
+_KINSHIP_TAILS = frozenset(
+    {
+        "child", "children", "mother", "mothers", "father", "fathers",
+        "son", "sons", "daughter", "daughters", "parent", "parents",
+        "sire", "sires", "dam", "dame", "sister", "sisters", "brother",
+        "brothers", "uncle", "aunt", "niece", "nephew", "cousin", "kin",
+        "husband", "wife", "heir", "offspring", "grandchild", "grandchildren",
+    }
+)
+
+
+def _kin_compound_forms(span: str, hay: str) -> tuple[bool, bool]:
+    """(has a kinship compound, has any other compound) headed by ``span`` in ``hay``.
+
+    ``grand`` heads ``grand-children`` / ``grand-mother``: a family word that
+    only shares a first syllable with the idiom ``grand tour``.
+    """
+    forms = _english_inflection_variants(span) if "-" not in span else [span.lower()]
+    kin = other = False
+    for form in forms:
+        for m in re.finditer(rf"(?<![a-z0-9]){re.escape(form)}-([a-z]+)", hay):
+            if m.group(1) in _KINSHIP_TAILS:
+                kin = True
+            else:
+                other = True
+    return kin, other
+
+
+def kinship_compound_leak(query: str, text: str) -> bool:
+    """True when a multi-word Ask reaches this line only through a kinship compound.
+
+    ``grand tour`` must not surface ``grand-mother`` / ``grand-children`` lines.
+    A line that carries the whole phrase is never a leak.
+    """
+    spans = content_keyword_spans(query)
+    if len(spans) < 2:
+        return False
+    hay = clean_display_text(text).lower()
+    if not hay or _adjacent_phrase_hit(query, hay):
+        return False
+    return any(_kin_compound_forms(span, hay)[0] for span in spans)
+
+
+def lone_word_drift(query: str, text: str) -> bool:
+    """True when a multi-word Ask meets this line only through one of its words.
+
+    The line lacks the whole phrase but carries a token built on a single
+    span (grand -> grandsires, grandeur). That is the word's drift, not the idiom.
+    """
+    spans = content_keyword_spans(query)
+    if len(spans) < 2:
+        return False
+    hay = clean_display_text(text).lower()
+    if not hay or lexical_match_score(query, text) >= 1.0:
+        return False
+    stems = [sp.lower()[:5] for sp in spans if len(sp) >= 4]
+    tokens = re.findall(r"[a-z]+", hay)
+    return any(tok.startswith(st) for tok in tokens for st in stems)
+
+
 def _span_lexical_hit(
-    span: str, hay: str, hay_compact: str, hay_folded: str
+    span: str, hay: str, hay_compact: str, hay_folded: str, *, kin_ok: bool = True
 ) -> float:
-    """Best score for one anchor span in text (0..1). Whole-token only."""
+    """Best score for one anchor span in text (0..1). Whole-token only.
+
+    ``kin_ok=False`` (a span of a multi-word Ask) ignores a hyphen head whose
+    only compounds are kinship words.
+    """
     best = 0.0
     forms = _english_inflection_variants(span) if "-" not in span else [span]
     for form in forms:
@@ -1986,6 +2103,9 @@ def _span_lexical_hit(
         hyphen_head = bool(
             re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay)
         )
+        if hyphen_head and not kin_ok and not token_hit:
+            kin, other = _kin_compound_forms(form, hay)
+            hyphen_head = other or not kin
         if token_hit or hyphen_head:
             return 1.0
         if "-" in span or "-" in form:
@@ -2034,6 +2154,9 @@ def query_span_is_hyphen_head(span: str, text: str) -> bool:
     forms = _english_inflection_variants(span) if "-" not in span else [span.lower()]
     for form in forms:
         if re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay):
+            kin, other = _kin_compound_forms(form, hay)
+            if kin and not other:
+                continue
             return True
     return False
 
@@ -2095,7 +2218,10 @@ def lexical_match_score(query: str, text: str) -> float:
     hay_folded = re.sub(r"[\s\-]+", "-", hay)
 
     per = [
-        _span_lexical_hit(span, hay, hay_compact, hay_folded) for span in spans
+        _span_lexical_hit(
+            span, hay, hay_compact, hay_folded, kin_ok=len(spans) == 1
+        )
+        for span in spans
     ]
     if len(per) == 1:
         return float(per[0])
@@ -2120,7 +2246,12 @@ def content_stem_match_score(query: str, text: str) -> float:
     hay_folded = re.sub(r"[\s\-]+", "-", hay)
     return float(
         max(
-            (_span_lexical_hit(span, hay, hay_compact, hay_folded) for span in spans),
+            (
+                _span_lexical_hit(
+                    span, hay, hay_compact, hay_folded, kin_ok=len(spans) == 1
+                )
+                for span in spans
+            ),
             default=0.0,
         )
     )
@@ -2347,6 +2478,8 @@ def fetch_lexical_hits(
                 continue
             text_content = clean_display_text(row_map["text"] or "")
             if not text_content:
+                continue
+            if is_prose_fragment_or_heading(row_map["text"], table_name):
                 continue
             # ILIKE %cat% also hits catch — require a real lexical score.
             # Multi-word Motifs: only the full AND Motif (every stem) injects /
@@ -2692,10 +2825,13 @@ def search_literature(
                     continue
 
                 raw_text = row_map['txt']
-                text_content = clean_display_text(
-                    extract_text_from_row({'text': raw_text} if is_jsonb else {'line': raw_text})
+                extracted = extract_text_from_row(
+                    {'text': raw_text} if is_jsonb else {'line': raw_text}
                 )
+                text_content = clean_display_text(extracted)
                 if not is_searchable_sense_text(text_content):
+                    continue
+                if is_prose_fragment_or_heading(extracted, table):
                     continue
 
                 syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)

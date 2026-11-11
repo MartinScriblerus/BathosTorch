@@ -397,3 +397,76 @@ def test_probe_pool_is_larger_than_kept_lines_and_best_line_represents_word():
 def test_clip_path_sentence_does_not_split_at_abbreviation():
     text = "Awake, my St. John! leave all meaner things\nTo low ambition."
     assert rg._clip_path_sentence(text, "awake").startswith("Awake, my St. John!")
+
+
+def test_kinship_compound_does_not_name_a_phrase_ask():
+    import scriblerus_search as ss
+
+    assert ss.kinship_compound_leak("grand tour", "Her grand-children came to see the tour.")
+    assert ss.kinship_compound_leak("grand tour", "My grand-mother took a tour.")
+    assert ss.lexical_match_score("grand tour", "My grand-mother took a tour.") < 1.0
+    assert not ss.kinship_compound_leak("grand tour", "He made the grand tour of France.")
+    assert ss.lexical_match_score("grand tour", "He made the grand tour of France.") == 1.0
+    assert ss.lexical_match_score("paper money", "paper-credit sinks") >= 1.0
+    assert not ss.kinship_compound_leak("grandmother", "My grand-mother sat.")
+
+
+def test_phrase_ask_ranks_by_period_fork_over_ask_cosine():
+    hits = [
+        {"id": 1, "similarity": 0.60, "period_relevance": 0.40, "period_primary": True},
+        {"id": 2, "similarity": 0.30, "period_relevance": 0.55, "period_primary": True},
+        {"id": 3, "similarity": 0.50},
+    ]
+    ranked = rg._rank_hits_by_sense(hits, relation="similar")
+    assert [h["id"] for h in ranked] == [2, 3, 1]
+    assert ranked[0]["rank_source"] == "period"
+
+
+def test_prose_fragments_and_headings_are_not_sentences():
+    import scriblerus_search as ss
+
+    f = ss.is_prose_fragment_or_heading
+    assert f("Of the first sort, nothing so much conduces to the bathos, as the", "short_general_nodes")
+    assert f("Another source of the bathos is,", "short_general_nodes")
+    assert f("That there is an art of the bathos, or profund .", "short_general_nodes")
+    assert not f("These are the chief characteristics of the bathos, and in each we are blessed.", "short_general_nodes")
+    assert not f("Repairs her smiles, awakens ev'ry grace,", "poem_nodes")
+
+
+def test_phrase_ask_neighbours_drop_single_word_drift(monkeypatch):
+    import torch
+    import ml
+
+    words = ["grandeur", "grandsires", "peregrination", "voyage"]
+    vecs = torch.tensor([[1.0, 0.0], [0.9, 0.1], [0.8, 0.2], [0.7, 0.3]])
+    monkeypatch.setattr(rg, "_hf_word_bank", lambda: (words, vecs))
+    monkeypatch.setattr(ml, "embed", lambda texts: torch.tensor([[1.0, 0.0]] * len(texts)))
+    monkeypatch.setattr(rg, "_widen_query_ok", lambda *a, **k: True)
+    phrase = [w for w, _ in rg._hf_nearby_scored("grand tour", k=8, min_sim=0.1)]
+    assert phrase == ["peregrination", "voyage"] or set(phrase) == {"peregrination", "voyage"}
+    single = [w for w, _ in rg._hf_nearby_scored("grand", k=8, min_sim=0.1)]
+    assert "grandeur" in single
+
+
+def test_lone_word_drift_is_not_a_phrase_hit():
+    import scriblerus_search as ss
+
+    assert ss.lone_word_drift("grand tour", "As apes our grandsires, in their doublets drest.")
+    assert ss.lone_word_drift("grand tour", "The grandeur of the court.")
+    assert not ss.lone_word_drift("grand tour", "He made the grand tour of France.")
+    assert not ss.lone_word_drift("grand tour", "Yet travel made them what they were.")
+    assert not ss.lone_word_drift("grandeur", "The grandeur of the court.")
+    hit = {"text": "Her great grandsire wore a ring.", "period_relevance": 0.0}
+    assert rg._lone_word_drift("grand tour", hit)
+    assert not rg._lone_word_drift("grand tour", {**hit, "period_relevance": 0.4})
+
+
+def test_derived_forms_match_whole_tokens_only():
+    import scriblerus_search as ss
+
+    assert ss.lexical_match_score("travel", "wonderful is the knowledge of a Traveller.") == 1.0
+    assert ss.lexical_match_score("travel", "He travelled far.") == 1.0
+    assert ss.lexical_match_score("carry", "A carrier came.") == 1.0
+    assert ss.lexical_match_score("man", "the manner of it") == 0.0
+    forms = ss._english_inflection_variants("travel")
+    assert {"traveller", "travelling", "traveled"} <= set(forms)

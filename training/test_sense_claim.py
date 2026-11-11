@@ -568,8 +568,8 @@ def test_period_spelling_keeps_near_archive_form():
     assert "converging" not in got
 
 
-def test_sterile_close_searches_period_fork_instead_of_chipping_it():
-    """Empty Similar desk must Sense the period word, not only name it."""
+def test_weak_baseline_desk_is_held_and_bears_down():
+    """A weak baseline desk is held, not widened (safety pre-approve)."""
     import research_graph as rg
 
     pool = [
@@ -609,9 +609,10 @@ def test_sterile_close_searches_period_fork_instead_of_chipping_it():
     finally:
         rg._period_sense_forks = orig
         rg._period_fork_near_ask = orig_near
-    assert out.get("phase") == "widen"
-    assert out.get("_next_query") == "concurrence"
-    assert "Try a period Sense below" not in (out.get("reply") or "")
+    # Baseline lines are held up front, so the desk is not sterile and the
+    # pass bears down on them instead of widening to the period fork.
+    assert out.get("phase") == "bear_down"
+    assert out.get("approved_hits")
 
 
 def test_mid_cosine_neighbor_is_not_a_match():

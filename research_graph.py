@@ -93,7 +93,8 @@ def _search_trace(step: str, **fields: Any) -> None:
 TARGET_HITS = 12
 MAX_LOOPS = 3  # extra Sense passes when the first retrieve is thin or scattershot
 # Sterile Ask: up to N quality synonym fans — never freeze after one probe (scourge).
-STERILE_FANOUT_MAX = 3
+# STERILE_FANOUT_MAX = 3
+STERILE_FANOUT_MAX = 4
 STERILE_FANOUT_MIN_SIM = 0.52  # tighter MiniLM bar for those synonym fans
 # Probe-held lines must still be near the *Ask*; desk Sense stays Ask-cosine.
 PROBE_HOLD_ASK_FLOOR = 0.38
@@ -1319,7 +1320,7 @@ _SIMILAR_PERIOD_FORK_PROMPT = (
     "Ask: smartphone\n"
     "{\"forks\":[]}\n\n"
     "Ask: grand tour\n"
-    "{\"forks\":[\"travel\",\"peregrination\",\"expedition\",\"errantry\"]}\n\n"
+    "{\"forks\":[\"travel\",\"courtly circuit\",\"expedition\",\"errantry\"]}\n\n"
     "Ask: false praise\n"
     "{\"forks\":[\"flattery\",\"flummery\",\"puffery\",\"blandishment\"]}\n\n"
     "Ask: "
@@ -2525,11 +2526,15 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
 
         # A plain antonym of the target stays direct whatever pos/synonym
         # bookkeeping the invent call filled in.
-        reverses = v.get("reverses_target") is True or v.get("opposes_quality")
         # opposite_of echoing the Ask is the model pasting the target back.
         # That is not evidence of a contrast (dull is not the antonym of butterfly).
         print(BRIGHT_YELLOW, "ANY WAY TO SPOT A REVERSAL? ", v, RESET)
         pasted_target = bool(opp_stems) and not (opp_stems - allow)
+        # opposes_quality alone cannot outvote a pasted target unless the pole
+        # is a verb/noun sense antonym; only reverses_target always can.
+        reverses = v.get("reverses_target") is True or (
+            bool(v.get("opposes_quality")) and (sense_pair or not pasted_target)
+        )
         if reverses:
             rec["reverses_target"] = True
             sense_pair = True
@@ -3053,6 +3058,7 @@ def _contrary_word_blocked(word: str, state: "ResearchState | None") -> bool:
 
 _CONTRARY_REINVENT_MAX = 6
 _CONTRARY_HOLD_MIN = 3
+_CONTRARY_BARREN_MAX = 3
 # One pool for every contrary concept in this search. Each concept is a
 # Similar scan; the heap keeps the best of those scans together. Fifty
 # lines, so a real keep is not cut off. Lexical hits sit at the top of that scan.
@@ -3686,12 +3692,18 @@ def _hf_nearby_scored(
         take = min(k + 24, len(words))
         vals, idx = torch.topk(sims, take)
         skip = {w.lower() for w in _content_words(q)} | _STOP_EMPHASIS | _WIDEN_BLOCKLIST
+        # A phrase is one unit: neighbours built on a single one of its words
+        # (grand -> grandeur, grandsires) are that word's drift, not the idiom's.
+        content = [c.lower() for c in _content_words(q)]
+        stems = [c[:5] for c in content if len(c) >= 4] if len(content) >= 2 else []
         out: list[tuple[str, float]] = []
         for score, i in zip(vals.tolist(), idx.tolist()):
             if float(score) < min_sim:
                 break
             w = words[i]
             if w.lower() in skip:
+                continue
+            if stems and any(w.lower().startswith(st) for st in stems):
                 continue
             # Cosine-gated neighbors — do not require stem overlap with the Ask.
             if not _widen_query_ok(q, w, semantic=True):
@@ -6284,12 +6296,10 @@ def _curated_motif_forms(ask: str) -> list[str]:
         out.append(f)
 
     for span in re.findall(r"[a-z]+(?:-[a-z]+)?", ask0.lower()):
-        for form in scriblerus_search._english_inflection_variants(span):
-            push(form)
+        # lexical_match_score expands derived forms itself; one entry per word.
+        push(span)
         for syn in _MOTIF_SYNONYMS.get(span, ()):
             push(syn)
-            for form in scriblerus_search._english_inflection_variants(syn):
-                push(form)
     return out
 
 
@@ -7062,9 +7072,17 @@ def _retrieve_contrary_concept_hits(
             by_fp.setdefault(fp, c)
     by_key: dict[tuple[Any, Any], dict[str, Any]] = {}
     staged: list[tuple[float, dict[str, Any], str, dict[str, Any]]] = []
+    # One scan per distinct probe string; poles that share a probe reuse it.
+    probe_hits: dict[str, list[dict[str, Any]]] = state.setdefault(
+        "_contrary_probe_cache", {}
+    )
     print("JEEEESH POLES ", poles)
     add_to_poles=[]
+    fork_done: set = state.setdefault("_contrary_fork_done", set())
     for concept in poles:
+        if concept.lower() in fork_done:
+            continue
+        fork_done.add(concept.lower())
         period_forks_test = _untried_period_forks(state, concept)
         add_to_poles += period_forks_test
         add_to_poles = list(dict.fromkeys(add_to_poles))
@@ -7086,24 +7104,29 @@ def _retrieve_contrary_concept_hits(
             )
             state["preview"] = label
             _emit_custom_progress(state, step="contrary-antithesis", partial=False)
-            for hit in scriblerus_search.search_literature(
-                db,
-                query=probe,
-                sources=state.get("sources") or None,
-                works=state.get("works") or None,
-                # The shared heap is the candidate pool. Ask-distance is applied
-                # later; it does not decide which concept lines survive the scan.
-                limit=min(raw_limit, 40),
-                retain=_CONTRARY_HEAP,
-                enrich_results=False,
-                relation="similar",
-                min_similarity=NEIGHBOR_PROBE_MIN,
-                # Neighbors stay in the scan so a later concept can compete for
-                # a heap slot. A line still has to write the pole to be returned.
-                name_lock=False,
-                lexical_strict=False,
-                inject_lexical=True,
-            ):
+            probe_key = probe.strip().lower()
+            if probe_key not in probe_hits:
+                probe_hits[probe_key] = list(
+                    scriblerus_search.search_literature(
+                        db,
+                        query=probe,
+                        sources=state.get("sources") or None,
+                        works=state.get("works") or None,
+                        # The shared heap is the candidate pool. Ask-distance is applied
+                        # later; it does not decide which concept lines survive the scan.
+                        limit=min(raw_limit, 40),
+                        retain=_CONTRARY_HEAP,
+                        enrich_results=False,
+                        relation="similar",
+                        min_similarity=NEIGHBOR_PROBE_MIN,
+                        # Neighbors stay in the scan so a later concept can compete for
+                        # a heap slot. A line still has to write the pole to be returned.
+                        name_lock=False,
+                        lexical_strict=False,
+                        inject_lexical=True,
+                    )
+                )
+            for hit in probe_hits[probe_key]:
                 item = _sense_item(hit, channel="sense", role="probe")
                 body = str(
                     item.get("match_text") or item.get("text") or item.get("full_text") or ""
@@ -7253,9 +7276,12 @@ def _read_contrary_lines(
             senses.append(sense)
         if concept and _pole_repeats_ask(ask, concept):
             anchor = concept
-    pool = _contrary_lines_for_reading(candidates, limit=16)
+    read_keys: set = state.setdefault("_contrary_read_keys", set())
+    unread = [h for h in candidates if _hit_key(h) not in read_keys]
+    pool = _contrary_lines_for_reading(unread, limit=16)
     if not pool:
         return
+    read_keys.update(_hit_key(h) for h in pool)
     trait = "; ".join(senses)[:100] or "the target's primary characteristic"
     present = {_hit_key(h) for h in candidates}
     # Two windows. The second is the poles that did not fit in the first.
@@ -7456,6 +7482,8 @@ def _similar_period_hits(
             if period_score is None:
                 _logger.warning("Missing period similarity for %r in %r", fork, ask)
                 continue
+            if _kinship_leak(ask, item):
+                continue
             names_fork = _exact_claim_hit(fork, item) or _exact_sense_hit(fork, item)
             if not names_fork and float(period_score) < claim_sim():
                 continue
@@ -7467,6 +7495,7 @@ def _similar_period_hits(
             item["period_exact_hold"] = names_fork
             item["vocab_lane"] = "period"
             item["period_relevance"] = float(period_score)
+            item["period_primary"] = _is_phrase_ask(ask)
             item["probe_similarity"] = float(period_score)
             if not names_fork:
                 item["concept_hold"] = True
@@ -7481,7 +7510,7 @@ def _similar_period_hits(
                 if item["period_relevance"] > float(prior.get("period_relevance") or 0):
                     for field in ("widen_probe", "probe_query", "probe_similarity",
                                   "probe_exact", "period_exact_hold", "vocab_lane",
-                                  "period_relevance"):
+                                  "period_relevance", "period_primary"):
                         prior[field] = item[field]
                     if item.get("concept_hold"):
                         prior["concept_hold"] = True
@@ -7722,6 +7751,10 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         resuming = bool(state.get("_contrary_retries_open"))
         if not resuming:
             state["_contrary_exhausted"] = []
+            state["_contrary_read_keys"] = set()
+            state["_contrary_probe_cache"] = {}
+            state["_contrary_fork_done"] = set()
+            state["_contrary_barren_rounds"] = 0
         # Ground invent on MiniLM Similar first. Contrary rank is the wrong
         # list: it surfaces distant lines, not how writers use the word.
         if not _motif_antonym_queries(ask_contrary or query):
@@ -7847,12 +7880,18 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 _read_contrary_lines(db, state, ask_contrary or query, candidates)
             reinvents += 1
             state["_contrary_reinvents"] = reinvents
-            state["_contrary_retries_open"] = _contrary_another_round(
-                state,
-                candidates,
-                ask=ask_for_retry,
-                reinvents=reinvents,
-                fresh_poles=fresh,
+            # A round that brings no new pole and no new held line is barren.
+            barren = int(state.get("_contrary_barren_rounds") or 0)
+            state["_contrary_barren_rounds"] = 0 if fresh else barren + 1
+            state["_contrary_retries_open"] = (
+                int(state["_contrary_barren_rounds"]) < _CONTRARY_BARREN_MAX
+                and _contrary_another_round(
+                    state,
+                    candidates,
+                    ask=ask_for_retry,
+                    reinvents=reinvents,
+                    fresh_poles=fresh,
+                )
             )
         state["_contrary_retries_open"] = False
         if int(state.get("_contrary_reinvents") or 0) > 0 and not _has_sense_claim(
@@ -8288,7 +8327,12 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
     below_drop: list[dict[str, Any]] = []
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
+    ask_text = str(state.get("research_interest") or state.get("focus") or "")
     for h in hits:
+        if relation == "similar" and _kinship_leak(ask_text, h):
+            continue
+        if relation == "similar" and _lone_word_drift(ask_text, h):
+            continue
         sim = float(h.get("similarity") or 0)
         concept = float(h.get("concept_similarity") or 0)
         # Language stamps only the shortlist. A Not Followed line that
@@ -8790,6 +8834,27 @@ def _admit_exact_matches(state: ResearchState, query: str) -> int:
         )
     return added
 
+def _is_phrase_ask(ask: str) -> bool:
+    """A multi-word Ask names an idiom; its period forks say what it meant."""
+    return len(scriblerus_search.content_keyword_spans(ask or "")) >= 2
+
+
+def _lone_word_drift(ask: str, hit: dict[str, Any]) -> bool:
+    """Phrase-Ask line that rides on one word's drift and has no period-fork support."""
+    if not _is_phrase_ask(ask) or float(hit.get("period_relevance") or 0) > 0:
+        return False
+    text = hit.get("full_text") or hit.get("match_text") or hit.get("text") or ""
+    return scriblerus_search.lone_word_drift(ask, str(text))
+
+
+def _kinship_leak(ask: str, hit: dict[str, Any]) -> bool:
+    """Line that matches a phrase Ask only via a kinship compound (grand-children)."""
+    if not _is_phrase_ask(ask):
+        return False
+    text = hit.get("full_text") or hit.get("match_text") or hit.get("text") or ""
+    return scriblerus_search.kinship_compound_leak(ask, str(text))
+
+
 def similar_rank_signal(hit: dict[str, Any]) -> tuple[float, str]:
     """The one Similar ordering score and which signal supplied it.
 
@@ -8805,6 +8870,10 @@ def similar_rank_signal(hit: dict[str, Any]) -> tuple[float, str]:
         ("sentence", float(hit.get("concept_similarity") or 0)),
         ("period", float(hit.get("period_relevance") or 0)),
     )
+    period = float(hit.get("period_relevance") or 0)
+    if hit.get("period_primary") and period > 0:
+        # Phrase Ask: the verified period fork leads, not the literal phrase cosine.
+        return period, "period"
     source, score = max(signals, key=lambda pair: pair[1])
     return score, source
 

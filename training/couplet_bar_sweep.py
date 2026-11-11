@@ -29,6 +29,7 @@ BARS = (0.20, 0.30, 0.40, 0.50, 0.56, 0.70, 0.80)
 POPE_POEMS = frozenset(
     {
         "elwin_popeworks",
+        "rape_of_the_lock",
         "volume_one",
         "essay_on_man_1751",
         "moral_essays",

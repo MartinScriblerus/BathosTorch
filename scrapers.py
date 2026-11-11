@@ -2033,6 +2033,14 @@ def _rom_num_converter_small(rom_num: str) -> int:
     return {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5}.get(rom_num, 0)
 
 
+# Title-page furniture, canto headings and the Martial epigraph are not verse.
+_ROL_FRONT_MATTER = re.compile(
+    r"^(THE|RAPE OF THE LOCK\.?|CANTO\s+[IVX]+\.?|Mart\.?|First Edition\.?|"
+    r"Nolueram,.*|Sed juvat,?.*|ELEGY|TO THE MEMORY OF|AN UNFORTUNATE LADY\.?)$",
+    re.IGNORECASE,
+)
+
+
 async def scraper_elwin_popeworks(divs, sent_tokenize):
     start = time.time()
     print("in pope works -> scrape")
@@ -2218,7 +2226,7 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                     current_line_num += 1
 
                 line = re.sub(r"\d+", '', line)
-                if len(line) < 1:
+                if len(line) < 1 or _ROL_FRONT_MATTER.match(line.strip()):
                     continue
                 scriblerus_data['rol_poem'].append(nodes.PoemNode(
                     book_number=current_canto, line_number=current_line_num, line=line
@@ -2243,6 +2251,9 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                 if re.findall(r'See the Duke of', line, re.IGNORECASE):
                     last_line_num = []
                     current_state = "unfortunate_lady_elwin_intro"
+                    break
+                if _ROL_FRONT_MATTER.match(line.strip()):
+                    continue
 
                 possible_line_numbers = re.findall(r'(?<!\[)\b\d+\b(?!\])', line)
                 if len(possible_line_numbers) > 0:

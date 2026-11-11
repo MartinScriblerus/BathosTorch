@@ -123,8 +123,8 @@ def leave_off(left: dict, right: dict) -> bool:
     if three and four and left_cat != right_cat:
         return True
     if (
-        left.get("source") == "elwin_popeworks"
-        and right.get("source") == "elwin_popeworks"
+        left.get("source") == "rape_of_the_lock"
+        and right.get("source") == "rape_of_the_lock"
         and "rol_poem" in left_cat
         and "rol_poem" in right_cat
     ):

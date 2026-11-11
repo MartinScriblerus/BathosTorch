@@ -16,15 +16,15 @@ def test_text_family_keeps_a_work_together():
     iliads_eight = {"source": "pope_iliad", "category": "book_08", "book": 8}
     assert text_family_key(iliads_one) == text_family_key(iliads_eight) == "pope_iliad|iliad"
     assert is_confirmation_row(iliads_one) == is_confirmation_row(iliads_eight)
-    lock_one = {"source": "elwin_popeworks", "category": "rol_poem", "book": 1}
-    lock_three = {"source": "elwin_popeworks", "category": "rol_poem", "book": 3}
+    lock_one = {"source": "rape_of_the_lock", "category": "rol_poem", "book": 1}
+    lock_three = {"source": "rape_of_the_lock", "category": "rol_poem", "book": 3}
     assert text_family_key(lock_one) == text_family_key(lock_three)
     other_edition = {"source": "volume_one", "category": "rol_poem", "book": 1}
     assert text_family_key(lock_one) != text_family_key(other_edition)
 
 
 def test_leak_kind_names_the_split():
-    reserved = {"source": "elwin_popeworks", "category": "rol_poem", "book": 1}
+    reserved = {"source": "rape_of_the_lock", "category": "rol_poem", "book": 1}
     assert _leak_kind(reserved, {"source": "volume_one", "category": "rol_poem", "book": 1}) == "different edition"
-    assert _leak_kind(reserved, {"source": "elwin_popeworks", "category": "rol_1712_poem", "book": 1}) == "same edition, different text"
-    assert _leak_kind(reserved, {"source": "elwin_popeworks", "category": "rol_poem", "book": 3}) == "same text, different book"
+    assert _leak_kind(reserved, {"source": "rape_of_the_lock", "category": "rol_1712_poem", "book": 1}) == "same edition, different text"
+    assert _leak_kind(reserved, {"source": "rape_of_the_lock", "category": "rol_poem", "book": 3}) == "same text, different book"
