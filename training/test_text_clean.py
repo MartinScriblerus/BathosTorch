@@ -315,7 +315,7 @@ def test_long_unterminated_prose_is_not_clipped_mid_sentence():
     assert clip_to_sentence_end(text, soft_max=100, hard_max=200) == text.strip()
 
 
-def test_verse_display_keeps_a_couplet_when_seed_closes():
+def test_verse_display_does_not_attach_next_line_to_closed_seed():
     from unittest.mock import patch
 
     from scriblerus_search import expand_verse_rhyme_unit
@@ -331,8 +331,77 @@ def test_verse_display_keeps_a_couplet_when_seed_closes():
             object(), "poem_nodes", 1, "test_work", "test_category", "A closed seed line."
         )
 
-    assert shown.splitlines() == ["A closed seed line.", "Another line follows,"]
-    assert meta["line_count"] == 2
+    assert shown.splitlines() == ["A closed seed line."]
+    assert meta["line_count"] == 1
+
+
+def test_verse_expansion_keeps_short_rows_and_pairs_closed_line(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    import scriblerus_search as ss
+
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(ss, "rhyme_unit_for_work", lambda *args: (2, "couplet"))
+    rows = [
+        (1, "As things seem large which we through mists descry,"),
+        (2, "Dulness is ever apt to magnify."),
+        (3, "Some foreign writers,"),
+        (4, "some our own despise;"),
+        (5, "The ancients only, or the moderns prize."),
+    ]
+    try:
+        with Session(engine) as db:
+            db.execute(text(
+                "CREATE TABLE poem_nodes "
+                "(id INTEGER, source TEXT, category TEXT, line TEXT, "
+                "book_number INTEGER, line_number INTEGER)"
+            ))
+            for row_id, line in rows:
+                db.execute(
+                    text("INSERT INTO poem_nodes (id, source, category, line) "
+                         "VALUES (:id, 'work', 'verse', :line)"),
+                    {"id": row_id, "line": line},
+                )
+            result, _ = ss.expand_display_unit(
+                db, "poem_nodes", 2, "work", "verse", rows[1][1]
+            )
+            adjacent, _ = ss.expand_display_unit(
+                db, "poem_nodes", 3, "work", "verse", rows[2][1]
+            )
+        assert result.splitlines() == [rows[0][1], rows[1][1]]
+        assert "Some foreign writers, some our own despise;" in adjacent
+    finally:
+        engine.dispose()
+
+
+def test_unpaired_closed_verse_survives_final_display_expansion(monkeypatch):
+    import database
+    import research_graph as rg
+    import scriblerus_search as ss
+
+    class FakeResult:
+        def fetchone(self):
+            return ("verse",)
+
+    class FakeDb:
+        def execute(self, *_args, **_kwargs):
+            return FakeResult()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(database, "SessionLocal", FakeDb)
+    monkeypatch.setattr(
+        ss, "expand_display_unit",
+        lambda *_args, **_kwargs: ("A complete line stands alone.", {"display_kind": "verse"}),
+    )
+    hit = {
+        "id": 1, "table": "poem_nodes", "source": "work",
+        "text": "A complete line stands alone.",
+    }
+
+    assert rg._expand_display_poems([hit])[0]["text"] == hit["text"]
 
 
 def test_verse_couplet_uses_alternative_rhyme_pronunciation():

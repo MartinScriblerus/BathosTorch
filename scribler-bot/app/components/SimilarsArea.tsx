@@ -2062,13 +2062,7 @@ export function ResearchLiveDesk({
                                         ? " · lowest Ask cosine first (contrary)"
                                         : relation === "orthogonal"
                                             ? " · Ask cosine nearest zero first"
-                                            : results.some(
-                                                (h) =>
-                                                    typeof h.concept_similarity ===
-                                                    "number",
-                                            )
-                                                ? " · sentence score first"
-                                                : " · highest Ask cosine first"}
+                                            : " · highest Ask score first"}
                                 </span>
                                 {workFilter ? (
                                     <button

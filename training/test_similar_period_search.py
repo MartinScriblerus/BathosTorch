@@ -62,7 +62,99 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
     assert added[0]["probe_similarity"] == 0.55
     assert added[0]["period_relevance"] == 0.55
     assert rg._hit_hold_worthy(added[0], ask="accountability")
-    assert rg._rank_hits_by_sense([direct, added[0]])[0]["id"] == 2
+    assert rg._rank_hits_by_sense([direct, added[0]])[0]["id"] == 1
+
+
+@pytest.mark.parametrize(
+    ("ask_score", "sentence_score", "kept"),
+    [(0.19, 0.19, False), (0.20, 0.299, False),
+     (0.299, 0.299, False), (0.30, 0.19, True),
+     (0.19, 0.30, True)],
+)
+def test_period_fork_floor_is_inclusive_at_either_boundary(
+    ask_score, sentence_score, kept
+):
+    hit = {
+        "id": 81, "table": "poem_nodes",
+        "text": "The reader considers this substantial passage.",
+        "similarity": ask_score, "sentence_similarity": sentence_score,
+        "period_relevance": 0.69, "period_exact_hold": True,
+        "legible": True, "valid": True,
+    }
+    state = {"relation": "similar", "research_interest": "a literary theme"}
+    assert bool(rg._approve_hits(state, [hit])) is kept
+    assert rg._hit_hold_worthy(hit) is kept
+
+
+def test_period_search_scores_weak_sentences_before_admission(monkeypatch):
+    rows = [
+        {"table": "poem_nodes", "id": 1, "text": "Folly clouds the mind of everyone.", "similarity": 0.69},
+        {"table": "poem_nodes", "id": 2, "text": "Folly tempts the mind to wander.", "similarity": 0.69},
+    ]
+    monkeypatch.setattr(rg, "_llm_period_forks", lambda *args, **kwargs: ["folly"])
+    monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: forks)
+    monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
+    monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", lambda *args, **kwargs: rows)
+    calls = []
+
+    def score(query, texts):
+        calls.append((query, len(texts)))
+        return [0.69, 0.69] if query == "folly" else [0.19, 0.30]
+
+    def anchor(batch, ask, *, probe_query):
+        for item in batch:
+            item.update(similarity=0.25, probe_query=probe_query, probe_similarity=0.69)
+
+    monkeypatch.setattr(rg, "_cosines_against", score)
+    monkeypatch.setattr(rg, "_anchor_hits_to_ask", anchor)
+    hits = rg._similar_period_hits(
+        object(), "madness and dulness", {"relation": "similar"}, [], 10
+    )
+    assert [h["id"] for h in hits] == [2]
+    assert hits[0]["sentence_similarity"] == 0.30
+    assert calls == [("folly", 2), ("madness and dulness", 2)]
+
+
+def test_period_floor_applies_in_approval_pruning_and_ranking():
+    weak = {
+        "id": 1, "table": "poem_nodes", "text": "A complete passage about folly.",
+        "similarity": 0.19, "sentence_similarity": 0.19,
+        "period_relevance": 0.69, "period_exact_hold": True,
+        "legible": True, "valid": True,
+    }
+    strong = {
+        "id": 2, "table": "poem_nodes", "text": "A complete passage about dulness.",
+        "similarity": 0.55, "concept_similarity": 0.41,
+        "legible": True, "valid": True,
+    }
+    state = {
+        "relation": "similar", "research_interest": "madness and dulness",
+        "approved_hits": [], "_unfollowed": [],
+    }
+    rg._approve_hits(state, [weak, strong])
+    assert [h["id"] for h in state["approved_hits"]] == [2]
+    state["approved_hits"].append(dict(weak, approved=True))
+    assert rg._prune_below_floor_holds(state) == 1
+    assert [h["id"] for h in state["approved_hits"]] == [2]
+    assert [h["id"] for h in state["_unfollowed"]] == [1]
+    assert [h["id"] for h in rg._rank_hits_by_sense([weak, strong])] == [2, 1]
+
+
+def test_missing_period_sentence_score_is_reported_and_cannot_hold(monkeypatch, caplog):
+    hit = {
+        "id": 103, "table": "poem_nodes",
+        "text": "A complete passage about an old word.",
+        "similarity": 0.19, "period_relevance": 0.69,
+        "period_exact_hold": True, "legible": True, "valid": True,
+    }
+    monkeypatch.setattr(rg, "_cosines_against", lambda _ask, texts: [None] * len(texts))
+    state = {"relation": "similar", "research_interest": "a literary theme"}
+    assert rg._approve_hits(state, [hit]) == []
+    assert "Missing sentence score for period-fork hit 103" in caplog.text
+    assert rg._approve_hits(state, [dict(hit, exact_match=True)])
 
 
 @pytest.mark.parametrize(
@@ -324,9 +416,9 @@ def test_similar_rank_names_the_signal_that_ordered_each_hit():
     ]
     ranked = rg._rank_hits_by_sense(hits, relation="similar")
     assert [(h["id"], h["rank_source"]) for h in ranked] == [
-        (3, "period"), (2, "sentence"), (1, "ask"),
+        (1, "ask"), (3, "ask"), (2, "ask"),
     ]
-    assert [h["rank_score"] for h in ranked] == [0.62, 0.55, 0.3]
+    assert [h["rank_score"] for h in ranked] == [0.30, 0.25, 0.20]
     assert rg.similar_rank_score(hits[0]) == 0.30
 
 
@@ -343,7 +435,7 @@ def test_reset_search_caches_clears_ask_state():
 def test_stamp_similar_rank_matches_score():
     hits = [{"similarity": 0.2, "period_relevance": 0.7}]
     rg.stamp_similar_rank(hits)
-    assert hits[0]["rank_score"] == 0.7 and hits[0]["rank_source"] == "period"
+    assert hits[0]["rank_score"] == 0.2 and hits[0]["rank_source"] == "ask"
 
 
 def test_probe_ranking_demotes_cue_drift_but_never_empties():
@@ -411,15 +503,15 @@ def test_kinship_compound_does_not_name_a_phrase_ask():
     assert not ss.kinship_compound_leak("grandmother", "My grand-mother sat.")
 
 
-def test_phrase_ask_ranks_by_period_fork_over_ask_cosine():
+def test_phrase_ask_ranks_by_ask_not_period_fork():
     hits = [
         {"id": 1, "similarity": 0.60, "period_relevance": 0.40, "period_primary": True},
         {"id": 2, "similarity": 0.30, "period_relevance": 0.55, "period_primary": True},
         {"id": 3, "similarity": 0.50},
     ]
     ranked = rg._rank_hits_by_sense(hits, relation="similar")
-    assert [h["id"] for h in ranked] == [2, 3, 1]
-    assert ranked[0]["rank_source"] == "period"
+    assert [h["id"] for h in ranked] == [1, 3, 2]
+    assert all(h["rank_source"] == "ask" for h in ranked)
 
 
 def test_prose_fragments_and_headings_are_not_sentences():

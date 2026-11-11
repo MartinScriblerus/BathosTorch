@@ -24,11 +24,7 @@ const HERO_IMAGE = "/research/st-james-palace.jpg";
 const rankScore = (h: any): number =>
     typeof h?.rank_score === "number"
         ? h.rank_score
-        : Math.max(
-              Number(h?.concept_similarity) || 0,
-              Number(h?.period_relevance) || 0,
-              Number(h?.similarity) || 0,
-          );
+        : Number(h?.similarity) || 0;
 
 export default function UIContainer() {
 

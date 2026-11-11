@@ -884,6 +884,7 @@ def _fetch_line_run(
         before=before,
         after=after,
         max_chars_each=4000,
+        include_short_lines=True,
     )
     seed = clean_display_text((packed.get("seed") or {}).get("text") or "")
     before_rows = list(reversed(packed.get("before") or []))
@@ -892,6 +893,15 @@ def _fetch_line_run(
         [r["text"] for r in before_rows],
         [r["text"] for r in after_rows],
         seed,
+    )
+
+
+def _verse_end_rhymes(left: str, right: str) -> bool:
+    left_keys = _end_rhyme_keys(left)
+    right_keys = _end_rhyme_keys(right)
+    return bool(
+        {re.sub(r"[012]", "", key) for key in left_keys}
+        & {re.sub(r"[012]", "", key) for key in right_keys}
     )
 
 
@@ -914,6 +924,18 @@ def _align_period_start(neighborhood: list[str], seed_i: int, period: int) -> in
             pk = _end_rhyme_keys(neighborhood[seed_i - 1])
             if sk & pk:
                 return seed_i - 1
+        if seed_i > 0 and _verse_end_rhymes(neighborhood[seed_i], neighborhood[seed_i - 1]):
+            return seed_i - 1
+        if seed_i + 1 < n and _verse_end_rhymes(neighborhood[seed_i], neighborhood[seed_i + 1]):
+            return seed_i
+        if (
+            seed_i > 0
+            and _verse_period_stop(neighborhood[seed_i])
+            and not _strong_verse_stop(neighborhood[seed_i - 1])
+        ):
+            return seed_i - 1
+        if _verse_period_stop(neighborhood[seed_i]):
+            return seed_i
     start = seed_i - (seed_i % period)
     return max(0, start)
 
@@ -1006,8 +1028,14 @@ def expand_verse_rhyme_unit(
 
     start = _align_period_start(neighborhood, seed_i, period)
     end = min(len(neighborhood), start + period)
+    starts_rhyming_pair = (
+        period == 2
+        and start == seed_i
+        and seed_i + 1 < len(neighborhood)
+        and _verse_end_rhymes(neighborhood[seed_i], neighborhood[seed_i + 1])
+    )
     # Seed already closes Sense → keep period lines through the seed only.
-    if _strong_verse_stop(neighborhood[seed_i]):
+    if _strong_verse_stop(neighborhood[seed_i]) and not starts_rhyming_pair:
         end = seed_i + 1
 
     unit_lines = [L for L in neighborhood[start:end] if (L or "").strip()]
@@ -1045,7 +1073,7 @@ def expand_verse_rhyme_unit(
     if seed_idx is None:
         seed_idx = 0
     cut_at = None
-    for i in range(seed_idx, len(unit_lines)):
+    for i in range(seed_idx + int(starts_rhyming_pair), len(unit_lines)):
         if _strong_verse_stop(unit_lines[i]):
             cut_at = i
             break
@@ -1071,7 +1099,11 @@ def expand_verse_rhyme_unit(
         if wider and any(seed == L or (seed and seed in L) for L in wider):
             unit_lines = wider
 
-    if len(unit_lines) < 2 and len(neighborhood) > 1:
+    if (
+        len(unit_lines) < 2
+        and len(neighborhood) > 1
+        and not _verse_period_stop(neighborhood[seed_i])
+    ):
         partner_i = seed_i + 1 if seed_i + 1 < len(neighborhood) else seed_i - 1
         lo, hi = sorted((seed_i, partner_i))
         unit_lines = [L for L in neighborhood[lo : hi + 1] if (L or "").strip()]
@@ -1421,6 +1453,7 @@ def passage_neighbors_for_hit(
     before: int = 10,
     after: int = 10,
     max_chars_each: int = 2400,
+    include_short_lines: bool = False,
 ) -> Dict[str, Any]:
     """Seed plus nearby rows (closest-first pools), with book/speaker when present."""
     table = str(hit.get("table") or "")
@@ -1488,7 +1521,7 @@ def passage_neighbors_for_hit(
         for row in rows:
             rm = row._mapping
             nxt = clean_display_text(rm.get("text") or "")
-            if not nxt or not _looks_like_display_line(nxt):
+            if not nxt or (not include_short_lines and not _looks_like_display_line(nxt)):
                 continue
             if is_apparatus_line(nxt) or is_title_or_contents_line(nxt):
                 continue
@@ -2799,7 +2832,7 @@ def search_literature(
         _ping(
             table,
             0,
-            message=f"Exploring {_TABLE_LABEL.get(table, table.replace('_', ' '))}",
+            message=f"Exploring {_TABLE_LABEL.get(table, table.replace('_', ' '))} for exact hits",
         )
 
         # Stream rows in batches so we never hold ~34k Python float arrays at once.

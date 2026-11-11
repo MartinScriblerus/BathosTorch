@@ -98,6 +98,8 @@ STERILE_FANOUT_MAX = 4
 STERILE_FANOUT_MIN_SIM = 0.52  # tighter MiniLM bar for those synonym fans
 # Probe-held lines must still be near the *Ask*; desk Sense stays Ask-cosine.
 PROBE_HOLD_ASK_FLOOR = 0.38
+PERIOD_FORK_MIN_ASK = 0.30
+PERIOD_FORK_MIN_SENTENCE = 0.30
 # A line that names the period probe often re-anchors near zero: the word is
 # one token in a long sentence. Keep that line when the probe *word* is this
 # close to the Ask. Far probes (scourge for Fascism, ~0.22) stay out.
@@ -4628,7 +4630,7 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
     if float(hit.get("concept_similarity") or 0) >= 0.30:
         print(BRIGHT_GREEN, "passed TESTS! returning TRUE from contrary hold to contrary claimworthy!", RESET)
     else:
-        print(BRIGHT_RED, "failed concept similarity bar! returning FALSE from contrary hold to contrary claimworthy!", RESET)
+        print(BRIGHT_RED, "failed concept similarity bar! returning FALSE from contrary hold to contrary claimworthy! >> ", hit.get("match_text", ""), RESET)
     # print(
     #     YELLOW,
     #     "(concept similarity) score: ",
@@ -5453,6 +5455,8 @@ def _hit_claim_worthy(
     """
     if floor is None:
         floor = claim_sim()
+    if not _period_fork_floor_met(hit):
+        return False
     if hit.get("soft_fill"):
         return False
     if hit.get("exact_match") or hit.get("concept_hold"):
@@ -5478,6 +5482,44 @@ def _hit_claim_worthy(
     return ps is not None and float(ps) >= floor
 
 
+def _period_fork_floor_met(hit: dict[str, Any]) -> bool:
+    """A period fork alone cannot hold a line weak on both Ask and sentence."""
+    if not (hit.get("period_fork") or hit.get("period_relevance") is not None):
+        return True
+    if hit.get("exact_match") or float(hit.get("similarity") or 0) >= PERIOD_FORK_MIN_ASK:
+        return True
+    sentence = hit.get("concept_similarity")
+    if sentence is None:
+        sentence = hit.get("sentence_similarity")
+    return sentence is not None and float(sentence) >= PERIOD_FORK_MIN_SENTENCE
+
+
+def _score_period_fork_sentences(hits: list[dict[str, Any]], ask: str) -> None:
+    """Score only low-Ask fork candidates lacking displayed sentence evidence."""
+    pending = [
+        hit for hit in hits
+        if (hit.get("period_fork") or hit.get("period_relevance") is not None)
+        and not hit.get("exact_match")
+        and float(hit.get("similarity") or 0) < PERIOD_FORK_MIN_ASK
+        and hit.get("concept_similarity") is None
+        and hit.get("sentence_similarity") is None
+    ]
+    if not pending:
+        return
+    if not ask:
+        _logger.warning("Cannot score %d period-fork sentences without an Ask", len(pending))
+        return
+    scores = _cosines_against(ask, [_line_sentence(hit) for hit in pending])
+    if len(scores) != len(pending):
+        _logger.warning("Could not score %d period-fork sentences for %r", len(pending), ask)
+        return
+    for hit, score in zip(pending, scores):
+        if score is None:
+            _logger.warning("Missing sentence score for period-fork hit %s", hit.get("id"))
+        else:
+            hit["sentence_similarity"] = float(score)
+
+
 def _hit_hold_worthy(
     hit: dict[str, Any],
     *,
@@ -5491,6 +5533,8 @@ def _hit_hold_worthy(
     """
     if floor is None:
         floor = claim_sim()
+    if not _period_fork_floor_met(hit):
+        return False
     ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
     # The period word is in the line. A cousin such as "limit" is not.
     if _vocab_lane_hold(hit) or hit.get("concept_hold"):
@@ -6445,11 +6489,13 @@ def _shortlist_with_exacts(
     relation: str,
 ) -> list[dict[str, Any]]:
     """
-    Desk shortlist by Sense fitness, with source fairness.
+    Desk shortlist by Sense fitness.
 
     On Similar, exact Ask/motif hits may expand past ``limit``. Contrary and
     Orthogonal keep fitness order only — lexical presence of the Ask is not a
-    claim there (it often marks the pole you are turning away from).
+    claim there (it often marks the pole you are turning away from). Similar
+    keeps the strongest Ask scores rather than replacing them with weaker
+    hits for source diversity.
     """
     if not candidates:
         return []
@@ -6488,11 +6534,12 @@ def _shortlist_with_exacts(
                 seen.add(k)
                 desk.append(h)
             return _rank_hits_by_sense(desk[:desk_n], relation=rel)
-    desk = scriblerus_search.diversify_by_source(
-        ranked,
-        desk_n,
-        max_share=0.30,
-        min_cap=2,
+    desk = (
+        ranked[:desk_n]
+        if rel == "similar"
+        else scriblerus_search.diversify_by_source(
+            ranked, desk_n, max_share=0.30, min_cap=2
+        )
     )
     if rel != "similar":
         return _rank_hits_by_sense(desk, relation=rel)
@@ -7477,6 +7524,10 @@ def _similar_period_hits(
             continue
         _anchor_hits_to_ask(batch, ask, probe_query=fork)
         for item, period_score in zip(batch, scores):
+            if period_score is not None:
+                item["period_relevance"] = float(period_score)
+        _score_period_fork_sentences(batch, ask)
+        for item, period_score in zip(batch, scores):
             if item.get("probe_query") != fork or item.get("probe_similarity") is None:
                 continue
             if period_score is None:
@@ -7497,6 +7548,8 @@ def _similar_period_hits(
             item["period_relevance"] = float(period_score)
             item["period_primary"] = _is_phrase_ask(ask)
             item["probe_similarity"] = float(period_score)
+            if not _period_fork_floor_met(item):
+                continue
             if not names_fork:
                 item["concept_hold"] = True
             _search_trace(
@@ -8328,10 +8381,18 @@ def _approve_hits(state: ResearchState, hits: list[dict[str, Any]]) -> list[dict
     relation = (state.get("relation") or "similar").lower()
     floor = _sense_floor(state) if relation == "similar" else None
     ask_text = str(state.get("research_interest") or state.get("focus") or "")
+    if relation == "similar":
+        _score_period_fork_sentences(hits, ask_text)
     for h in hits:
+        if relation == "similar" and not _period_fork_floor_met(h):
+            continue
         if relation == "similar" and _kinship_leak(ask_text, h):
             continue
-        if relation == "similar" and _lone_word_drift(ask_text, h):
+        if (
+            relation == "similar"
+            and float(h.get("similarity") or 0) < claim_sim()
+            and _lone_word_drift(ask_text, h)
+        ):
             continue
         sim = float(h.get("similarity") or 0)
         concept = float(h.get("concept_similarity") or 0)
@@ -8856,26 +8917,8 @@ def _kinship_leak(ask: str, hit: dict[str, Any]) -> bool:
 
 
 def similar_rank_signal(hit: dict[str, Any]) -> tuple[float, str]:
-    """The one Similar ordering score and which signal supplied it.
-
-    ``similarity`` is the Ask cosine of the line, ``concept_similarity`` the
-    held-sentence score (a path's sentence rank when a probe path held), and
-    ``period_relevance`` the cosine of the line to a verified period cue.
-    The three are different measurements; the best one orders the line and the
-    winner is named so a rank can be traced. Ties go to the Ask cosine, then
-    the sentence, so a period cue only leads when it is strictly higher.
-    """
-    signals = (
-        ("ask", float(hit.get("similarity") or 0)),
-        ("sentence", float(hit.get("concept_similarity") or 0)),
-        ("period", float(hit.get("period_relevance") or 0)),
-    )
-    period = float(hit.get("period_relevance") or 0)
-    if hit.get("period_primary") and period > 0:
-        # Phrase Ask: the verified period fork leads, not the literal phrase cosine.
-        return period, "period"
-    source, score = max(signals, key=lambda pair: pair[1])
-    return score, source
+    """Rank Similar matches by Ask; sentence and period remain evidence."""
+    return float(hit.get("similarity") or 0), "ask"
 
 
 def stamp_similar_rank(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -8977,8 +9020,8 @@ def _expand_display_poems(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 db, "poem_nodes", int(row_id), source, category,
                 str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""),
             )
-            if len([line for line in passage.splitlines() if line.strip()]) < 2:
-                _logger.warning("Cannot find a second line for poem result %s in %s", row_id, source)
+            if not passage.strip():
+                _logger.warning("Cannot expand poem result %s in %s", row_id, source)
                 expanded[id(hit)] = None
                 continue
             expanded[id(hit)] = {
@@ -9004,16 +9047,12 @@ def _with_sound_revision(
     relation = (state.get("relation") or "similar").lower()
     ranked = _rank_hits_by_sense(hits, relation=relation)
     ask = (state.get("sense_query") or state.get("research_interest") or "").strip()
-    cache_key = (
-        ask,
-        relation,
-        bool(score),
-        tuple(
-            (h.get("table"), h.get("id"), h.get("period_relevance"), h.get("widen_probe"))
-            for h in ranked[:32]
-        ),
-    )
-    if state.get("_sound_rev_key") == cache_key:
+    try:
+        cache_key = (ask, relation, bool(score), json.dumps(ranked, sort_keys=True))
+    except (TypeError, ValueError) as exc:
+        _logger.warning("Cannot cache sound revision for non-JSON hit data: %s", exc)
+        cache_key = None
+    if cache_key is not None and state.get("_sound_rev_key") == cache_key:
         cached = state.get("_sound_rev_hits")
         if isinstance(cached, list):
             return cached
@@ -9027,8 +9066,9 @@ def _with_sound_revision(
         print(f"sound revision skipped: {exc}")
         revised = ranked
     revised = _expand_display_poems(revised)
-    state["_sound_rev_key"] = cache_key
-    state["_sound_rev_hits"] = revised
+    if cache_key is not None:
+        state["_sound_rev_key"] = cache_key
+        state["_sound_rev_hits"] = revised
     return revised
 
 
@@ -9753,6 +9793,10 @@ def _reassess(state: ResearchState) -> ResearchState:
     target = int(state.get("target_n") or TARGET_HITS)
     ask_q = str(state.get("research_interest") or state.get("sense_query") or "")
     probe_q = str(state.get("sense_query") or "").strip()
+    if relation == "similar" and _widen_meta_for(state, probe_q).get("relation") == "period_fork":
+        for hit in hits + list(state.get("_sense_pool") or []):
+            hit["period_fork"] = True
+        _score_period_fork_sentences(hits + list(state.get("_sense_pool") or []), ask_q)
     # Similar Matches are the claim bar. Contrary still needs the ceiling.
     # Widen probes: if the Ask is sterile but the probe itself claimed archive
     # lines, keep those — do not re-score-wipe the offshoot.
@@ -11686,6 +11730,7 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
             scoring, key=lambda h: float(h.get("similarity") or 0), reverse=True
         )[:24]
     held_src = approved or pass_hits
+    print(BRIGHT_RED, "@@ WHAT THE FUCK!!! ", _glance_lines(glance_src, limit=64, followed=False, stage="aside"), RESET)
     return {
         "type": "status",
         "preview": preview,
