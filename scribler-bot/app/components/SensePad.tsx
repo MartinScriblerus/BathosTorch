@@ -48,6 +48,8 @@ export type SenseRelation = "similar" | "opposite" | "orthogonal";
 export type SenseUnit = "line" | "sentence" | "paragraph";
 export type SenseSplit = "train" | "dev" | "test";
 export type SenseOrigin = "shared" | "local";
+/** Graded Motif fit for IR enrichment (NDCG / precision). 5 = strongest. */
+export type SenseRank = 1 | 2 | 3 | 4 | 5;
 
 export type SenseGoldRow = {
     record_type: "sense_gold";
@@ -70,6 +72,12 @@ export type SenseGoldRow = {
     table?: string;
     source_id?: number | string;
     note?: string;
+    /**
+     * Optional 1–5 Motif-fit grade (enrichment). Higher = stronger relevant
+     * passage for this Ask+relation. Used later for precision / NDCG@5.
+     * `null` in the local overlay means “cleared” (do not inherit shared).
+     */
+    rank?: SenseRank | null;
     created_at: string;
     /** shared = from repo pad; local = marked here / imported as growth */
     origin?: SenseOrigin;
@@ -148,6 +156,70 @@ function newId(): string {
 
 function normalizeAsk(ask: string): string {
     return ask.trim().toLowerCase();
+}
+
+const RANK_VALUES: SenseRank[] = [1, 2, 3, 4, 5];
+
+function parseRank(value: unknown): SenseRank | undefined {
+    const n =
+        typeof value === "number"
+            ? value
+            : typeof value === "string"
+              ? Number(value.trim())
+              : NaN;
+    if (n === 1 || n === 2 || n === 3 || n === 4 || n === 5) return n;
+    return undefined;
+}
+
+/**
+ * List order for usability: Ask alphabetically, then (All) similars before
+ * contraries within that Ask, then graded rank descending (unranked last).
+ */
+function comparePadRows(
+    a: SenseGoldRow,
+    b: SenseGoldRow,
+    opts: { similarsFirst: boolean }
+): number {
+    const askCmp = normalizeAsk(a.ask).localeCompare(normalizeAsk(b.ask));
+    if (askCmp !== 0) return askCmp;
+    if (opts.similarsFirst) {
+        const ra = a.relation === "similar" ? 0 : 1;
+        const rb = b.relation === "similar" ? 0 : 1;
+        if (ra !== rb) return ra - rb;
+    }
+    const ar = a.rank ?? 0;
+    const br = b.rank ?? 0;
+    if (ar !== br) return br - ar;
+    return (b.created_at || "").localeCompare(a.created_at || "");
+}
+
+type SensePadListBlock =
+    | { kind: "ask"; ask: string; askNorm: string; count: number }
+    | { kind: "row"; row: SenseGoldRow };
+
+/** Ask headers + indented passage rows — boundaries stay readable. */
+function buildVisibleBlocks(rows: SenseGoldRow[]): SensePadListBlock[] {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+        const askNorm = normalizeAsk(row.ask);
+        counts.set(askNorm, (counts.get(askNorm) || 0) + 1);
+    }
+    const blocks: SensePadListBlock[] = [];
+    let prevAskNorm = "";
+    for (const row of rows) {
+        const askNorm = normalizeAsk(row.ask);
+        if (askNorm !== prevAskNorm) {
+            blocks.push({
+                kind: "ask",
+                ask: row.ask,
+                askNorm,
+                count: counts.get(askNorm) || 0,
+            });
+            prevAskNorm = askNorm;
+        }
+        blocks.push({ kind: "row", row });
+    }
+    return blocks;
 }
 
 /** Asks that have only one Motif pole — candidates for a second mark. */
@@ -240,6 +312,7 @@ function parseJsonl(text: string, defaultOrigin: SenseOrigin): SenseGoldRow[] {
             table: obj.table ? String(obj.table) : undefined,
             source_id: obj.source_id as number | string | undefined,
             note: obj.note ? String(obj.note) : undefined,
+            rank: parseRank(obj.rank),
             created_at: String(obj.created_at || new Date().toISOString()),
             origin: (obj.origin as SenseOrigin) || defaultOrigin,
         });
@@ -299,10 +372,15 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
         const prev = out.get(r.id);
         const localNote = (r.fanout_notes || "").trim();
         const sharedNote = (prev?.fanout_notes || "").trim();
+        const localHasRank = Object.prototype.hasOwnProperty.call(r, "rank");
         out.set(r.id, {
             ...r,
             origin: "local",
             fanout_notes: localNote || sharedNote || "",
+            // Explicit local rank (incl. null clear) wins; omitted key inherits shared.
+            rank: localHasRank
+                ? parseRank(r.rank)
+                : prev?.rank,
         });
     }
     return [...out.values()].sort((a, b) =>
@@ -312,8 +390,15 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
 
 function jsonlBody(rows: SenseGoldRow[]): string {
     return (
-        rows.map((r) => JSON.stringify({ ...r, origin: undefined })).join("\n") +
-        (rows.length ? "\n" : "")
+        rows
+            .map((r) => {
+                const { origin: _origin, rank, ...rest } = r;
+                const grade = parseRank(rank);
+                const row =
+                    grade === undefined ? rest : { ...rest, rank: grade };
+                return JSON.stringify(row);
+            })
+            .join("\n") + (rows.length ? "\n" : "")
     );
 }
 
@@ -506,13 +591,44 @@ export default function SensePad({ onGoSenseCheck }: Props) {
     );
 
     const visible = useMemo(() => {
-        if (axisFilter === "all") return padBag;
-        return padBag.filter((r) => r.relation === axisFilter);
+        const filtered =
+            axisFilter === "all"
+                ? padBag
+                : padBag.filter((r) => r.relation === axisFilter);
+        return [...filtered].sort((a, b) =>
+            comparePadRows(a, b, { similarsFirst: axisFilter === "all" })
+        );
     }, [padBag, axisFilter]);
+
+    const visibleBlocks = useMemo(
+        () => buildVisibleBlocks(visible),
+        [visible]
+    );
 
     const persistLocal = (next: SenseGoldRow[]) => {
         setBag(next);
         saveLocalBag(next);
+    };
+
+    /** Enrich any row (shared or local) with a 1–5 grade; persists via local overlay. */
+    const setRank = (id: string, rank: SenseRank | undefined) => {
+        const next = bag.map((r) =>
+            r.id === id
+                ? {
+                      ...r,
+                      // null = cleared in overlay (survives JSON round-trip).
+                      rank: rank === undefined ? null : rank,
+                      origin: "local" as const,
+                  }
+                : r
+        );
+        persistLocal(next);
+        const askLabel = bag.find((r) => r.id === id)?.ask;
+        setStatus(
+            rank === undefined
+                ? `Rank cleared${askLabel ? ` · “${askLabel}”` : ""} — Save as project baseline to write the pad file.`
+                : `Rank ${rank}${askLabel ? ` · “${askLabel}”` : ""} — enrichment in this browser; Save as project baseline to write the pad file.`
+        );
     };
 
     const beginOtherPole = (
@@ -695,8 +811,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
             <p className="sense-pad-lede">
                 Mark Motif pairs: an <strong>Ask</strong> and a <strong>passage</strong>{" "}
                 as <strong>Similar</strong> or <strong>Contrary</strong>. Prefer Club
-                passages and pick the Club work from the list. Outside-Club text is fine
-                for practice, but it will not join Club retrieve science.
+                passages and pick the Club work from the list. Rank each card{" "}
+                <strong>1–5</strong> (5 = strongest Motif fit) to enrich the pad for
+                later precision / NDCG. Cards group by Ask (A–Z); within an Ask,
+                Similars come first, then rank. Outside-Club text is fine for
+                practice, but it will not join Club retrieve science.
             </p>
 
             <section className="sense-pad-howto" aria-label="How to save and share">
@@ -1063,45 +1182,115 @@ export default function SensePad({ onGoSenseCheck }: Props) {
 
             {visible.length > 0 ? (
                 <ul className="sense-pad-list">
-                    {visible.map((r) => (
-                        <li key={r.id}>
-                            <div className="sense-pad-list-meta">
-                                <span
-                                    className={`sense-pad-chip sense-pad-chip--${r.relation}`}
+                    {visibleBlocks.map((block) => {
+                        if (block.kind === "ask") {
+                            return (
+                                <li
+                                    key={`ask:${block.askNorm}`}
+                                    className="sense-pad-ask-group"
                                 >
-                                    {AXIS_LABEL[r.relation]}
-                                </span>
-                                <button
-                                    type="button"
-                                    className="sense-pad-x"
-                                    onClick={() => removeRow(r.id)}
-                                    title={
-                                        r.origin === "shared"
-                                            ? "Hide shared row here (Download to promote)"
-                                            : "Remove local row"
-                                    }
-                                >
-                                    ×
-                                </button>
-                            </div>
-                            <p className="sense-pad-ask">Ask · {r.ask}</p>
-                            <p className="sense-pad-passage">{r.line_text}</p>
-                            {r.fanout_notes ? (
-                                <p className="sense-pad-note">{r.fanout_notes}</p>
-                            ) : null}
-                            {r.work_title || r.source ? (
-                                <p className="sense-pad-work">
-                                    {r.work_title || r.source}
-                                    {r.source && r.source !== ILIAD_SOURCE ? (
-                                        <span className="sense-pad-fanout">
-                                            {" "}
-                                            · {r.source}
+                                    <p className="sense-pad-ask-heading">
+                                        <span className="sense-pad-ask-kicker">
+                                            Ask
                                         </span>
+                                        <span className="sense-pad-ask-word">
+                                            {block.ask}
+                                        </span>
+                                        <span className="sense-pad-ask-count">
+                                            {block.count}{" "}
+                                            {block.count === 1
+                                                ? "passage"
+                                                : "passages"}
+                                        </span>
+                                    </p>
+                                </li>
+                            );
+                        }
+                        const r = block.row;
+                        return (
+                            <li key={r.id} className="sense-pad-passage-card">
+                                <div className="sense-pad-list-meta">
+                                    <span
+                                        className={`sense-pad-chip sense-pad-chip--${r.relation}`}
+                                    >
+                                        {AXIS_LABEL[r.relation]}
+                                    </span>
+                                    <div
+                                        className="sense-pad-rank"
+                                        role="group"
+                                        aria-label={`Relevance rank for Ask ${r.ask}`}
+                                    >
+                                        <span className="sense-pad-rank-label">
+                                            Rank
+                                        </span>
+                                        {RANK_VALUES.map((n) => (
+                                            <button
+                                                key={n}
+                                                type="button"
+                                                className={
+                                                    r.rank === n
+                                                        ? "sense-pad-rank-btn is-active"
+                                                        : "sense-pad-rank-btn"
+                                                }
+                                                aria-pressed={r.rank === n}
+                                                title={
+                                                    n === 5
+                                                        ? "Rank 5 — strongest Motif fit for this Ask"
+                                                        : n === 1
+                                                          ? "Rank 1 — weakest kept Motif fit"
+                                                          : `Rank ${n}`
+                                                }
+                                                onClick={() =>
+                                                    setRank(
+                                                        r.id,
+                                                        r.rank === n
+                                                            ? undefined
+                                                            : n
+                                                    )
+                                                }
+                                            >
+                                                {n}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="sense-pad-x"
+                                        onClick={() => removeRow(r.id)}
+                                        title={
+                                            r.origin === "shared"
+                                                ? "Hide shared row here (Download to promote)"
+                                                : "Remove local row"
+                                        }
+                                    >
+                                        ×
+                                    </button>
+                                </div>
+                                <div className="sense-pad-passage-body">
+                                    <p className="sense-pad-passage">
+                                        {r.line_text}
+                                    </p>
+                                    {r.fanout_notes ? (
+                                        <p className="sense-pad-note">
+                                            {r.fanout_notes}
+                                        </p>
                                     ) : null}
-                                </p>
-                            ) : null}
-                        </li>
-                    ))}
+                                    {r.work_title || r.source ? (
+                                        <p className="sense-pad-work">
+                                            {r.work_title || r.source}
+                                            {r.source &&
+                                            r.source !== ILIAD_SOURCE ? (
+                                                <span className="sense-pad-fanout">
+                                                    {" "}
+                                                    · {r.source}
+                                                </span>
+                                            ) : null}
+                                        </p>
+                                    ) : null}
+                                </div>
+                            </li>
+                        );
+                    })}
                 </ul>
             ) : (
                 <p className="sense-pad-empty">

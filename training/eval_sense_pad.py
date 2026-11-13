@@ -59,6 +59,14 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
         return None
     if not ask or not text:
         return None
+    rank_raw = obj.get("rank")
+    rank: int | None = None
+    try:
+        n = int(rank_raw) if rank_raw is not None and rank_raw != "" else None
+        if n in {1, 2, 3, 4, 5}:
+            rank = n
+    except (TypeError, ValueError):
+        rank = None
     return {
         "id": str(obj.get("id") or fallback_id),
         "ask": ask,
@@ -69,6 +77,8 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
         "source": obj.get("source"),
         "work_title": obj.get("work_title"),
         "split": str(obj.get("split") or "train"),
+        # Optional 1–5 Motif-fit enrichment (UI Sense pad); unused by metrics yet.
+        "rank": rank,
     }
 
 
