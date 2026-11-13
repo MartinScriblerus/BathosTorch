@@ -11730,7 +11730,7 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
             scoring, key=lambda h: float(h.get("similarity") or 0), reverse=True
         )[:24]
     held_src = approved or pass_hits
-    print(BRIGHT_RED, "@@ WHAT THE FUCK!!! ", _glance_lines(glance_src, limit=64, followed=False, stage="aside"), RESET)
+    ## EXAMINE HERE ... ARE THERE SERIOUS / INEFFICIENCIES and REDUNDANCIES HERE?
     return {
         "type": "status",
         "preview": preview,
