@@ -604,6 +604,45 @@ def looks_like_footnote_hit(category: Optional[str] = None) -> bool:
     )
 
 
+def _heal_mid_sentence_start(full: str, snippet: str) -> str:
+    """If ``snippet`` opens lowercase, back up to the prior sentence in ``full``.
+
+    Safety net when an older split or Motif pick still starts mid-clause.
+    """
+    s = (snippet or "").strip()
+    f = clean_display_text(full or "")
+    if not s or not f or not s[:1].islower():
+        return s
+    idx = f.find(s)
+    if idx <= 0:
+        # Fuzzy: find by a stable prefix of the snippet.
+        key = s[:48]
+        idx = f.find(key)
+        if idx <= 0:
+            return s
+        s = f[idx:].strip()
+    prefix = f[:idx].rstrip()
+    if not prefix:
+        return s
+    # Walk back to the last strong stop that begins a capitalized sentence.
+    parts = split_sentences(prefix + " " + s)
+    if not parts:
+        return s
+    # Prefer the first part that contains the snippet head and does not
+    # itself open lowercase.
+    head = s[:32]
+    for i, part in enumerate(parts):
+        p = part.strip()
+        if head in p or p.endswith(s) or s.startswith(p[:20]):
+            # Include prior part when this one still opens mid-clause.
+            if p[:1].islower() and i > 0:
+                return " ".join(parts[i - 1 : i + 1]).strip()
+            return p if not p[:1].islower() else (parts[i - 1] + " " + p).strip() if i else p
+    if parts[0][:1].islower() and len(parts) > 1:
+        return " ".join(parts[:2]).strip()
+    return parts[0].strip() if not parts[0][:1].islower() else s
+
+
 def focus_prose_unit(
     text: str,
     *,
@@ -617,7 +656,8 @@ def focus_prose_unit(
 
     When ``contain_query`` is set (e.g. Ask ``cats``), prefer the sentence that
     actually holds the token — not the opening Yahoo debate sentence in a
-    paragraph that mentions cats later.
+    paragraph that mentions cats later. Never open mid-sentence on a lowercase
+    continuation after ``!`` / ``?``.
     """
     t = clean_display_text(text)
     if not t:
@@ -626,12 +666,14 @@ def focus_prose_unit(
     if contain_query and lexical_anchor_spans(contain_query):
         picked = _sentence_containing_lexical(t, contain_query)
         if picked:
+            picked = _heal_mid_sentence_start(t, picked)
             if len(picked) > soft_max:
                 return clip_to_sentence_end(picked, soft_max=soft_max, hard_max=hard_max)
             return picked
 
     if len(t) > soft_max:
-        return clip_to_sentence_end(t, soft_max=soft_max, hard_max=hard_max)
+        out = clip_to_sentence_end(t, soft_max=soft_max, hard_max=hard_max)
+        return _heal_mid_sentence_start(t, out)
     if ends_with_sentence_punct(t):
         return t
     return ensure_sentence_unit(t)
@@ -667,6 +709,7 @@ def focus_footnote_unit(
     lo = max(0, hit_idx - max(0, int(neighbor_sentences)))
     hi = min(len(parts), hit_idx + max(0, int(neighbor_sentences)) + 1)
     window = " ".join(parts[lo:hi]).strip()
+    window = _heal_mid_sentence_start(t, window)
     if len(window) > soft_max:
         return clip_to_sentence_end(window, soft_max=soft_max, hard_max=hard_max)
     return window
@@ -693,13 +736,25 @@ def score_window_for_ask(
     q = (query or "").strip()
     if not t or not q:
         return t
-    # Footnotes / Variorum notes only. Chapter prose (Gulliver &c.) must keep
-    # its own Ask cosine — Motif-windowing there leaked and buried real hits.
     footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(category)
     if footnoteish:
         # Score the Motif sentence only (neighbor_sentences=0). Display focus
         # elsewhere may still show ±1 neighbor.
         return focus_footnote_unit(t, contain_query=q, neighbor_sentences=0)
+    # Chapter / short prose Motif exact: score the Motif sentence, not the
+    # swamp head (Gulliver ``innocence`` lived in a later clause while Ask
+    # cosine stayed on ``There are some laws…``). Non-exact neighbors keep
+    # the blob so Motif-windowing cannot invent a false peak.
+    if lexical_match_score(q, t) >= 0.5 and (
+        table in {"chapter_prose_nodes", "short_general_nodes", "general_nodes"}
+        or not table
+    ):
+        picked = _sentence_containing_lexical(t, q)
+        if picked and picked.strip():
+            return picked.strip()
+        return focus_prose_unit(
+            t, soft_max=420, hard_max=720, contain_query=q
+        )
     return t
 
 
@@ -715,7 +770,8 @@ def unswamp_ask_cosine(
 ) -> float:
     """Ask cosine against the Motif window, never below the blob score.
 
-    Variorum / annotation notes only. Never rewrite chapter-prose cosines.
+    Variorum notes, and Motif-exact chapter prose. Short verse / non-exact
+    prose keep the blob cosine (max only — never lower a neighbor).
     """
     base = float(blob_sim or 0.0)
     q = (query or "").strip()
@@ -723,10 +779,22 @@ def unswamp_ask_cosine(
     if not q or not raw:
         return base
     footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(category)
-    if not footnoteish:
+    motif_exact = lexical_match_score(q, raw) >= 0.5
+    prose_table = table in {
+        "chapter_prose_nodes",
+        "short_general_nodes",
+        "general_nodes",
+    } or not table
+    if not footnoteish and not (motif_exact and prose_table):
         return base
     window = score_window_for_ask(raw, q, table=table, category=category)
-    if not window or len(window) >= max(int(len(raw) * 0.85), 1):
+    if not window:
+        return base
+    tighter = len(window) < max(int(len(raw) * 0.85), 1)
+    # Notes only re-embed a shorter Motif window. Motif-exact prose always
+    # re-embeds the Motif sentence — stored chapter vectors stay swampy even
+    # when display focus already trimmed the blob.
+    if footnoteish and not tighter:
         return base
     try:
         import ml
@@ -750,6 +818,8 @@ def _sentence_containing_lexical(text: str, query: str) -> Optional[str]:
     Only strong stops (.!?…) end a sentence. Augustan ``:`` / ``;`` often
     continue the same period (Memoirs Nuremberg hydraulick Engine … muscles:
     And we are perswaded…) — splitting there amputates the citation.
+    A pick that would open on a lowercase letter is healed back to the prior
+    stop so the desk never starts mid-clause.
     """
     t = clean_display_text(text)
     if not t or lexical_match_score(query, t) < 0.5:
@@ -758,7 +828,7 @@ def _sentence_containing_lexical(text: str, query: str) -> Optional[str]:
     for part in parts:
         p = part.strip()
         if p and lexical_match_score(query, p) >= 0.5:
-            return p
+            return _heal_mid_sentence_start(t, p)
     return t
 
 
@@ -1802,7 +1872,7 @@ def enrich_results_with_sentence_context(
                 item["speaker"] = meta["speaker"]
             elif table == "play_nodes" and "speaker" not in item:
                 item["speaker"] = ""
-            # Footnote Motif-window Ask % only (chapter prose left alone).
+            # Motif-window Ask % for notes and Motif-exact chapter prose.
             if ask and item.get("similarity") is not None:
                 item["similarity"] = unswamp_ask_cosine(
                     ask,

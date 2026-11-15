@@ -384,7 +384,12 @@ def strip_note_markers(text: str) -> str:
 
 
 def split_sentences(text: str) -> list[str]:
-    """Split on . ! ? …, leaving abbreviation periods inside the sentence."""
+    """Split on . ! ? …, leaving abbreviation periods inside the sentence.
+
+    Do not start a new sentence on a lowercase letter. Augustan prose often
+    continues after ``!`` / ``?`` (Gulliver ``views! that a prince…``); treating
+    that bang as a hard stop made Motif focus open mid-clause.
+    """
     t = " ".join((text or "").split())
     if not t:
         return []
@@ -402,6 +407,13 @@ def split_sentences(text: str) -> list[str]:
                 i += 1
                 continue
             if end == len(t) or t[end].isspace():
+                j = end
+                while j < len(t) and t[j].isspace():
+                    j += 1
+                # Lowercase continuation = same rhetorical period, not a new sentence.
+                if j < len(t) and t[j].islower():
+                    i += 1
+                    continue
                 piece = chunk.strip()
                 if piece:
                     parts.append(piece)

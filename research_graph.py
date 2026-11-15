@@ -9270,8 +9270,30 @@ def reset_search_caches() -> None:
 
 
 def _line_sentence(hit: dict[str, Any]) -> str:
-    """The line as one sentence. A long passage keeps its first full sentence."""
-    raw = str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
+    """The line as one sentence for Ask↔sentence cosine.
+
+    Prefer focused display text over the seed ``match_text``. Chapter blobs
+    keep the swamp head in ``match_text`` (``There are some laws…``) while
+    ``text`` holds the Motif window (``…makes his innocence plainly…``);
+    scoring the seed head made exact Gulliver Motifs look like Ask 0.33 /
+    sentence 0.16.
+    """
+    display = str(hit.get("text") or hit.get("full_text") or "").strip()
+    seed = str(hit.get("match_text") or "").strip()
+    # Motif form on the line: prefer the span that actually names it.
+    form = str(hit.get("sense_claim_form") or "").strip()
+    raw = display or seed
+    if form and seed and scriblerus_search.lexical_match_score(form, seed) >= 0.5:
+        try:
+            picked = scriblerus_search._sentence_containing_lexical(seed, form)
+        except Exception:
+            picked = None
+        if picked and picked.strip():
+            raw = picked.strip()
+        elif display:
+            raw = display
+    elif display:
+        raw = display
     flat = " ".join(raw.split())
     chosen = ""
     for part in _split_sentences(flat):
@@ -9280,7 +9302,15 @@ def _line_sentence(hit: dict[str, Any]) -> str:
             break
     if not chosen:
         chosen = flat
-    return " ".join(chosen.split()[:40])
+    # Prefer a Motif-bearing clip when the first 40 words miss the Ask token.
+    words = chosen.split()
+    clip = " ".join(words[:40])
+    if form and words and scriblerus_search.lexical_match_score(form, clip) < 0.5:
+        for i in range(0, max(0, len(words) - 39)):
+            window = " ".join(words[i : i + 40])
+            if scriblerus_search.lexical_match_score(form, window) >= 0.5:
+                return window
+    return clip
 
 
 def _is_cut_sentence(hit: dict[str, Any]) -> bool:

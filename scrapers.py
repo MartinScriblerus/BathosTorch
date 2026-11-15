@@ -1127,13 +1127,21 @@ def _wikisource_note_text(li) -> str:
 
 
 def _parse_dunciad_footnote(note_text: str) -> tuple[int | None, str, bool]:
-    """Return (line_number, body, is_remark)."""
+    """Return (line_number, body, is_remark).
+
+    Cue line is the *lemma at the head* of the note (``Ver. 517. …`` /
+    ``Ver . 517, his Cup``). Wikisource often puts a space before the period
+    (``Ver . 517``). Never take a later body citation such as
+    ``Invocation ver. 5`` — that mis-filed the Mysteries/Initiation note as
+    line 5 and left only the short Cup note searchable.
+    """
+    t = (note_text or "").strip()
     is_remark = bool(re.match(
-        r'^(The Dunciad, Book IV\.|Ver\.\s*1,\s*&?c\.|Ver\.\s*1\.)',
-        note_text,
+        r"^(The Dunciad,\s*Book IV\.|Ver\s*\.\s*1,\s*&?c\.|Ver\s*\.\s*1\.)",
+        t,
         re.I,
     ))
-    match = re.search(r'Ver\.?\s*(\d+)', note_text, re.I)
+    match = re.match(r"^Ver\s*\.?\s*(\d+)", t, re.I)
     line_number = int(match.group(1)) if match else None
     return line_number, note_text, is_remark
 
@@ -1151,8 +1159,16 @@ async def scraper_dunciad_book4(divs, sent_tokenize):
     start = time.time()
     print("in dunciad book 4 -> scrape")
 
-    url = 'https://en.wikisource.org/wiki/The_Dunciad/Book_4'
-    html = _fetch_wikisource_html(url)
+    url = "https://en.wikisource.org/wiki/The_Dunciad/Book_4"
+    # Prefer the named cache used by run_scrapers.py so a verified local dump
+    # is what we ingest (same bytes as the remote Book_4 mirror when present).
+    import html_cache
+
+    prefer = html_cache.cache_path("dunciad_book4.html")
+    if prefer.exists() and prefer.stat().st_size > 1000:
+        html = prefer.read_text(encoding="utf-8", errors="ignore")
+    else:
+        html = _fetch_wikisource_html(url)
     soup = BeautifulSoup(html, 'html.parser')
     content = soup.select_one('div.mw-parser-output')
     if content is None:

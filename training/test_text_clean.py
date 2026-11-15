@@ -358,6 +358,45 @@ def test_long_unterminated_prose_is_not_clipped_mid_sentence():
     assert clip_to_sentence_end(text, soft_max=100, hard_max=200) == text.strip()
 
 
+def test_split_sentences_does_not_break_on_bang_before_lowercase():
+    """Gulliver ``views! that a prince…`` is one period, not two."""
+    from text_clean import split_sentences
+
+    blob = (
+        "A strange effect of narrow principles and views! that a prince possessed "
+        "of every quality which procures veneration, love, and esteem; of strong "
+        "parts, great wisdom, and profound learning, endowed with admirable talents, "
+        "and almost adored by his subjects, should, from a nice, unnecessary scruple, "
+        "whereof in Europe we can have no conception, let slip an opportunity put "
+        "into his hands that would have made him absolute master of the lives, the "
+        "liberties, and the fortunes of his people!"
+    )
+    parts = split_sentences(blob)
+    assert len(parts) == 1
+    assert parts[0].startswith("A strange effect")
+    assert "that a prince" in parts[0]
+    # Capitalized continuation after ! is still a new sentence.
+    assert split_sentences("Hello! That was odd.") == ["Hello!", "That was odd."]
+
+
+def test_focus_prose_does_not_open_mid_sentence_after_exclamation():
+    from scriblerus_search import focus_prose_unit
+
+    blob = (
+        "A strange effect of narrow principles and views! that a prince possessed "
+        "of every quality which procures veneration, love, and esteem; of strong "
+        "parts, great wisdom, and profound learning, endowed with admirable talents, "
+        "and almost adored by his subjects, should, from a nice, unnecessary scruple, "
+        "whereof in Europe we can have no conception, let slip an opportunity put "
+        "into his hands that would have made him absolute master of the lives, the "
+        "liberties, and the fortunes of his people!"
+    )
+    focused = focus_prose_unit(blob, soft_max=420, hard_max=720, contain_query="liberties")
+    assert focused[:1].isupper()
+    assert focused.startswith("A strange effect")
+    assert not focused.startswith("that a prince")
+
+
 def test_verse_display_does_not_attach_next_line_to_closed_seed():
     from unittest.mock import patch
 

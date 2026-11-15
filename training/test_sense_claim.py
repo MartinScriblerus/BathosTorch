@@ -461,6 +461,67 @@ def test_unswamp_ask_cosine_lifts_motif_note_not_short_verse():
     assert same == 0.30
 
 
+def test_unswamp_lifts_gulliver_innocence_chapter_blob():
+    """Exact Motif in a later clause must not keep the swamp-head Ask %."""
+    from scriblerus_search import score_window_for_ask, unswamp_ask_cosine
+
+    blob = (
+        "There are some laws and customs in this empire very peculiar; and if they "
+        "were not so directly contrary to those of my own dear country, I should be "
+        "tempted to say a little in their justification. It is only to be wished "
+        "they were as well executed. All crimes against the state, are punished "
+        "here with the utmost severity; but, if the person accused makes his "
+        "innocence plainly to appear upon his trial, the accuser is immediately "
+        "put to an ignominious death; and out of his goods or lands the innocent "
+        "person is quadruply recompensed for the loss of his time, for the danger "
+        "he underwent, for the hardship of his imprisonment, and for all the "
+        "charges he has been at in making his defence;"
+    )
+    window = score_window_for_ask(
+        blob, "innocence", table="chapter_prose_nodes"
+    )
+    assert "innocence" in window.lower()
+    assert not window.lower().startswith("there are some laws")
+    lifted = unswamp_ask_cosine(
+        "innocence",
+        blob,
+        0.33,
+        table="chapter_prose_nodes",
+    )
+    assert lifted >= 0.33
+    assert lifted > 0.35
+
+
+def test_line_sentence_prefers_motif_window_over_swamp_seed():
+    """Sentence cosine must score the Motif clause, not the chapter head."""
+    from research_graph import _line_sentence
+
+    seed = (
+        "There are some laws and customs in this empire very peculiar; and if they "
+        "were not so directly contrary to those of my own dear country, I should be "
+        "tempted to say a little in their justification. It is only to be wished "
+        "they were as well executed. All crimes against the state, are punished "
+        "here with the utmost severity; but, if the person accused makes his "
+        "innocence plainly to appear upon his trial, the accuser is immediately "
+        "put to an ignominious death;"
+    )
+    focused = (
+        "All crimes against the state, are punished here with the utmost severity; "
+        "but, if the person accused makes his innocence plainly to appear upon his "
+        "trial, the accuser is immediately put to an ignominious death;"
+    )
+    hit = {
+        "match_text": seed,
+        "text": focused,
+        "full_text": focused,
+        "sense_claim_form": "innocence",
+        "exact_match": True,
+    }
+    clip = _line_sentence(hit)
+    assert "innocence" in clip.lower()
+    assert "there are some laws" not in clip.lower()
+
+
 def test_footnote_focus_keeps_hit_neighborhood_not_whole_remark():
     """Notes show the Ask sentence ± one neighbor — not a 50k remarks dump."""
     from scriblerus_search import focus_footnote_unit, reserve_verse_hits
