@@ -43,6 +43,20 @@ def test_ensure_sentence_skips_cent_abbrev():
     assert out.startswith("'Till all the demon")
 
 
+def test_ensure_sentence_does_not_cut_at_essay_colon():
+    """Prose intro + quote: colon is not the sentence end."""
+    t = (
+        "thus wrote to the unknown author, on the first publication of the "
+        'said Essay: "I must own, after the reception which the vilest and '
+        "most immoral ribaldry hath lately met with, I was surprised to see "
+        'what I had long despaired, a performance deserving the name of a poet.'
+    )
+    out = ensure_sentence_unit(t)
+    assert "I must own" in out
+    assert out.rstrip().endswith("poet.")
+    assert not out.rstrip().endswith("Essay:")
+
+
 if __name__ == "__main__":
     test_cent_not_strong_verse_stop()
     test_semicolon_line_keeps_the_picture_through_the_period()

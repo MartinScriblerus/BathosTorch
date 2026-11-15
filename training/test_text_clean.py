@@ -13,6 +13,28 @@ from text_clean import (
 )
 
 
+def test_strip_inline_html_leak_from_dunciad_verse():
+    """CSS class ``inline`` must not ride the couplet (Balance / Virg. cite)."""
+    assert (
+        clean_display_text(
+            "Where, in nice balance, truth with gold she weighs, inline Virg."
+        )
+        == "Where, in nice balance, truth with gold she weighs,"
+    )
+    assert (
+        clean_display_text(
+            "By his broad shoulders known, and length of ears, inline Virg."
+        )
+        == "By his broad shoulders known, and length of ears,"
+    )
+    assert "inline" not in clean_display_text('inline"Charles Johnson, famous')
+    assert "inline" not in clean_display_text(
+        "where the Angel inline To nobler sights"
+    )
+    # Real word stays.
+    assert "inline" in clean_display_text("an inline gloss is rare here")
+
+
 def test_peri_bathous_split_n_rejoins():
     """A soft-wrap that ate the letter n comes back as the word."""
     from training import period_vocab
@@ -145,6 +167,27 @@ def test_coalesce_dunciad_fleet_ditch_crumbs():
     assert should_join_verse_crumb(
         "Rolls the large tribute of dead dogs to", "Thames,"
     )
+
+
+def test_coalesce_gildon_rest_howard_over_word_cap():
+    """Mashed couplet + lowercase wrap must join even past the crumb word cap."""
+    left = (
+        "Safe, where no Critics damn, no duns molest, "
+        "Where wretched Withers, Banks, and Gildon"
+    )
+    right = "rest, And high-born Howard, more majestic sire,"
+    assert should_join_verse_crumb(left, right)
+    joined = coalesce_verse_crumbs(
+        [
+            left,
+            right,
+            "Impatient waits, till ** grace the quire.",
+        ]
+    )
+    assert joined[0].startswith("Safe,")
+    assert "Gildon rest," in joined[0]
+    assert "Howard" in joined[0]
+    assert joined[1].startswith("Impatient waits")
 
 
 def test_index_blob_detector():

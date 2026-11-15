@@ -12,6 +12,7 @@ import SensePad from "./SensePad";
 import SenseCheck from "./SenseCheck";
 import TrainFineTune from "./TrainFineTune";
 import ResearchFigures, { type FigureId } from "./ResearchFigures";
+import { saveLastSearchLatency } from "./SearchLatencyFigure";
 import "../../app/globals.css";
 
 type AppMode = "research" | "dataset" | "finetune" | "sensecheck";
@@ -25,6 +26,22 @@ const rankScore = (h: any): number =>
     typeof h?.rank_score === "number"
         ? h.rank_score
         : Number(h?.similarity) || 0;
+
+const sentenceEvidence = (h: any): number => {
+    if (typeof h?.concept_similarity === "number") return h.concept_similarity;
+    if (typeof h?.sentence_similarity === "number") return h.sentence_similarity;
+    return 0;
+};
+
+/** Similar Matches: Motif exact first, then rank_score, then sentence evidence. */
+const compareSimilarHits = (a: any, b: any): number => {
+    const ea = a?.exact_match === true ? 1 : 0;
+    const eb = b?.exact_match === true ? 1 : 0;
+    if (eb !== ea) return eb - ea;
+    const ask = rankScore(b) - rankScore(a);
+    if (ask !== 0) return ask;
+    return sentenceEvidence(b) - sentenceEvidence(a);
+};
 
 export default function UIContainer() {
 
@@ -184,9 +201,7 @@ export default function UIContainer() {
             ev.citations.length
         ) {
             if (askGenRef.current !== gen) return;
-            const ranked = [...(ev.citations as any[])].sort((a, b) => {
-                return rankScore(b) - rankScore(a);
-            });
+            const ranked = [...(ev.citations as any[])].sort(compareSimilarHits);
             setSearchHits((prev) => {
                 if (askGenRef.current !== gen) return prev;
                 const prevResults = (prev.results || []) as any[];
@@ -197,26 +212,26 @@ export default function UIContainer() {
                     h?.table != null && h?.id != null
                         ? `${h.table}-${h.id}`
                         : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
-                const scoreOf = rankScore;
                 for (const h of prevResults) byKey.set(keyOf(h), h);
                 for (const h of ranked) {
                     const k = keyOf(h);
                     const old = byKey.get(k);
-                    if (!old || scoreOf(h) >= scoreOf(old)) {
+                    if (
+                        !old ||
+                        rankScore(h) > rankScore(old) ||
+                        (rankScore(h) === rankScore(old) &&
+                            sentenceEvidence(h) >= sentenceEvidence(old))
+                    ) {
                         byKey.set(k, { ...old, ...h });
                     }
                 }
-                const merged = [...byKey.values()].sort(
-                    (a, b) => scoreOf(b) - scoreOf(a)
-                );
-                const nextKey = merged
-                    .slice(0, 12)
-                    .map((h) => `${keyOf(h)}:${scoreOf(h)}`)
-                    .join("|");
-                const prevKey = prevResults
-                    .slice(0, 12)
-                    .map((h) => `${keyOf(h)}:${scoreOf(h)}`)
-                    .join("|");
+                // Backend already clusters overlaps — do not O(n²) re-cluster
+                // long prose on every SSE tick (that froze Similar).
+                const merged = [...byKey.values()].sort(compareSimilarHits);
+                const hitKey = (h: any) =>
+                    `${keyOf(h)}:${rankScore(h)}:${sentenceEvidence(h)}`;
+                const nextKey = merged.slice(0, 12).map(hitKey).join("|");
+                const prevKey = prevResults.slice(0, 12).map(hitKey).join("|");
                 if (nextKey === prevKey) return prev;
                 return {
                     query: ev.research_interest || ev.sense_query || prev.query,
@@ -682,9 +697,7 @@ export default function UIContainer() {
             const rankedCitations =
                 (data.relation || "similar") === "opposite"
                     ? [...(result?.citations || [])]
-                    : [...(result?.citations || [])].sort((a: any, b: any) => {
-                          return rankScore(b) - rankScore(a);
-                      });
+                    : [...(result?.citations || [])].sort(compareSimilarHits);
             const askText =
                 result?.research_interest ||
                 result?.sense_query ||
@@ -723,7 +736,25 @@ export default function UIContainer() {
                     : undefined,
                 sense_query: result?.sense_query,
                 contrary_fan: result?.contrary_fan ?? null,
+                latency: result?.latency ?? undefined,
             });
+            if (result?.latency && (result.latency.marks?.length || result.latency.total_ms)) {
+                saveLastSearchLatency({
+                    ask: String(
+                        result.latency.ask ||
+                            result?.research_interest ||
+                            askText ||
+                            ""
+                    ),
+                    relation: String(
+                        result.latency.relation || data.relation || "similar"
+                    ),
+                    total_ms: Number(result.latency.total_ms) || 0,
+                    marks: Array.isArray(result.latency.marks)
+                        ? result.latency.marks
+                        : [],
+                });
+            }
             setSearchHits({
                 query: askText,
                 results: rankedCitations,
@@ -889,6 +920,7 @@ export default function UIContainer() {
                             currentAskText ||
                             ""
                         }
+                        latency={askResult?.latency || null}
                     />
                 </div>
                 ) : appMode === "dataset" ? (

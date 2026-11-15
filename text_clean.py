@@ -262,6 +262,31 @@ def repair_split_drop_cap(text: str) -> str:
     return match.group(1) + match.group(2) + match.group(3).lower() + text[match.end():]
 
 
+# Dunciad HTML left the CSS class name in the text: ``…weighs, inline Virg.``
+# Also glued forms: ``inlineVirg.`` / ``inlineAREDE.]`` / ``inline"Charles``.
+# Keep a real lowercase use (``an inline gloss``). ``(?-i:[A-Z…])`` so
+# IGNORECASE does not treat ``gloss`` as a capital follow.
+_INLINE_HTML_LEAK = re.compile(
+    r"""
+    (?:
+        # class + short marginal cite (keep the comma before it)
+        \s* \binline\b \s*
+        (?:Virg|Hor(?:at)?|Milton|Pers|Ov(?:id)?|Juv(?:enal)?) \.?
+      | (?<![A-Za-z]) inline (?=(?-i:[A-Z"“‘']))         # inlineVirg / inline"
+      | (?<![A-Za-z]) \binline\b (?=\s+(?-i:[A-Z"“‘']))  # Angel inline To
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def strip_inline_html_leak(text: str) -> str:
+    """Remove scraped ``inline`` class crumbs (and ``inline Virg.`` cite tails)."""
+    if not text:
+        return ""
+    return _INLINE_HTML_LEAK.sub("", text)
+
+
 def clean_display_text(text: str) -> str:
     """Normalize scraper junk but keep poetic line breaks."""
     if not text:
@@ -280,6 +305,7 @@ def clean_display_text(text: str) -> str:
     # ECCO/TCP soft hyphen is often a plain ASCII pipe: Foun|dation → Foundation.
     cleaned = re.sub(r"(?<=[A-Za-z])\|(?=[A-Za-z])", "", cleaned)
 
+    cleaned = strip_inline_html_leak(cleaned)
     cleaned = repair_newline_as_n(cleaned)
     # ``me\ntion`` has already become ``me tion``. Put the letter back
     # when the two halves are one word.
@@ -406,7 +432,12 @@ def short_exclamation_head(line: str) -> bool:
 
 
 def should_join_verse_crumb(left: str, right: str) -> bool:
-    """True when ``left`` + ``right`` look like one broken scrape line, not two verses."""
+    """True when ``left`` + ``right`` look like one broken scrape line, not two verses.
+
+    Word-count is a cutoff for *further* joining of ordinary lines. It does not
+    block filling out a broken edge (lowercase wrap, dangling preposition,
+    short shard) at the front or back of the hit.
+    """
     a = (left or "").strip()
     b = (right or "").strip()
     if not a or not b:
@@ -426,17 +457,14 @@ def should_join_verse_crumb(left: str, right: str) -> bool:
         ):
             return True
         return False
-    if _verse_word_count(a) + _verse_word_count(b) > _VERSE_CRUMB_MAX_WORDS:
-        return False
-    if _DANGLING_LINE_END.search(a):
-        return True
-    if _verse_word_count(a) <= 3:
-        return True
-    if _verse_word_count(b) <= 2:
-        return True
-    # Continuation of an open line (enjambed lowercase start).
+    # Fill-out: complete the broken edge — never word-gated.
     if b[:1].islower():
         return True
+    if _DANGLING_LINE_END.search(a):
+        return True
+    if _verse_word_count(a) <= 3 or _verse_word_count(b) <= 2:
+        return True
+    # Further text: two ordinary lines stay apart past the crumb budget.
     return False
 
 

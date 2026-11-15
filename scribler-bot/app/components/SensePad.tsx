@@ -17,6 +17,8 @@ import {
 const STORAGE_KEY = "scribler:sense_pad:bag";
 /** Shared-row ids hidden in this browser until Download replaces the repo file. */
 const TOMBSTONE_KEY = "scribler:sense_pad:tombstones";
+/** Ask-norms whose passage lists are unfolded (default: all folded). */
+const EXPANDED_ASKS_KEY = "scribler:sense_pad:expanded_asks";
 const SHARED_URL = "/sense_pad.jsonl";
 /** Repo-root filename when authors commit the shared pad back. */
 const SHARED_FILENAME = "sense_pad.jsonl";
@@ -48,8 +50,8 @@ export type SenseRelation = "similar" | "opposite" | "orthogonal";
 export type SenseUnit = "line" | "sentence" | "paragraph";
 export type SenseSplit = "train" | "dev" | "test";
 export type SenseOrigin = "shared" | "local";
-/** Graded Motif fit for IR enrichment (NDCG / precision). 5 = strongest. */
-export type SenseRank = 1 | 2 | 3 | 4 | 5;
+/** Graded Motif fit for IR enrichment (NDCG / precision). Higher = stronger. */
+export type SenseRank = number;
 
 export type SenseGoldRow = {
     record_type: "sense_gold";
@@ -73,9 +75,11 @@ export type SenseGoldRow = {
     source_id?: number | string;
     note?: string;
     /**
-     * Optional 1–5 Motif-fit grade (enrichment). Higher = stronger relevant
-     * passage for this Ask+relation. Used later for precision / NDCG@5.
-     * `null` in the local overlay means “cleared” (do not inherit shared).
+     * Optional Motif-fit grade (enrichment). Higher = stronger relevant
+     * passage for this Ask+relation. Scale is 1…N where N is how many
+     * Similar (or Contrary) passages exist for that Ask. Used later for
+     * precision / NDCG@k. `null` in the local overlay means “cleared”
+     * (do not inherit shared).
      */
     rank?: SenseRank | null;
     created_at: string;
@@ -158,7 +162,45 @@ function normalizeAsk(ask: string): string {
     return ask.trim().toLowerCase();
 }
 
-const RANK_VALUES: SenseRank[] = [1, 2, 3, 4, 5];
+function loadExpandedAsks(): Set<string> {
+    if (typeof window === "undefined") return new Set();
+    try {
+        const raw = sessionStorage.getItem(EXPANDED_ASKS_KEY);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return new Set();
+        return new Set(
+            parsed.filter((x): x is string => typeof x === "string" && !!x)
+        );
+    } catch {
+        return new Set();
+    }
+}
+
+function saveExpandedAsks(expanded: Set<string>) {
+    if (typeof window === "undefined") return;
+    try {
+        sessionStorage.setItem(
+            EXPANDED_ASKS_KEY,
+            JSON.stringify([...expanded])
+        );
+    } catch {
+        /* ignore quota */
+    }
+}
+
+/** Rank buttons 1…N for a Similar/Contrary group (keep current if oversize). */
+function rankOptionsForGroup(
+    groupSize: number,
+    current?: SenseRank | null
+): SenseRank[] {
+    const kept =
+        typeof current === "number" && Number.isFinite(current)
+            ? Math.floor(current)
+            : 0;
+    const n = Math.max(1, Math.floor(groupSize) || 0, kept);
+    return Array.from({ length: n }, (_, i) => i + 1);
+}
 
 function parseRank(value: unknown): SenseRank | undefined {
     const n =
@@ -167,8 +209,14 @@ function parseRank(value: unknown): SenseRank | undefined {
             : typeof value === "string"
               ? Number(value.trim())
               : NaN;
-    if (n === 1 || n === 2 || n === 3 || n === 4 || n === 5) return n;
+    if (!Number.isFinite(n)) return undefined;
+    const i = Math.floor(n);
+    if (i >= 1 && i <= 99) return i;
     return undefined;
+}
+
+function poleGroupKey(ask: string, relation: SenseRelation): string {
+    return `${normalizeAsk(ask)}::${relation}`;
 }
 
 /**
@@ -539,6 +587,10 @@ export default function SensePad({ onGoSenseCheck }: Props) {
     const [unit, setUnit] = useState<SenseUnit>("line");
     const [clubSource, setClubSource] = useState("");
     const [fanoutNotes, setFanoutNotes] = useState("");
+    /** Ask-norms with passages shown; all others stay folded for a scannable list. */
+    const [expandedAsks, setExpandedAsks] = useState<Set<string>>(
+        () => loadExpandedAsks()
+    );
     /** After saving one pole, offer the other for the same Ask. */
     const [pairNudge, setPairNudge] = useState<{
         ask: string;
@@ -605,12 +657,52 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         [visible]
     );
 
+    /** Per Ask × Similar/Contrary: how many passages — drives Rank 1…N. */
+    const poleGroupSizes = useMemo(() => {
+        const sizes = new Map<string, number>();
+        for (const r of padBag) {
+            if (r.relation !== "similar" && r.relation !== "opposite") continue;
+            const key = poleGroupKey(r.ask, r.relation);
+            sizes.set(key, (sizes.get(key) || 0) + 1);
+        }
+        return sizes;
+    }, [padBag]);
+
+    const visibleAskNorms = useMemo(() => {
+        const norms: string[] = [];
+        const seen = new Set<string>();
+        for (const block of visibleBlocks) {
+            if (block.kind !== "ask") continue;
+            if (seen.has(block.askNorm)) continue;
+            seen.add(block.askNorm);
+            norms.push(block.askNorm);
+        }
+        return norms;
+    }, [visibleBlocks]);
+
+    const persistExpandedAsks = (next: Set<string>) => {
+        setExpandedAsks(next);
+        saveExpandedAsks(next);
+    };
+
+    const toggleAskFold = (askNorm: string) => {
+        const next = new Set(expandedAsks);
+        if (next.has(askNorm)) next.delete(askNorm);
+        else next.add(askNorm);
+        persistExpandedAsks(next);
+    };
+
+    const foldAllAsks = () => persistExpandedAsks(new Set());
+
+    const unfoldAllAsks = () =>
+        persistExpandedAsks(new Set(visibleAskNorms));
+
     const persistLocal = (next: SenseGoldRow[]) => {
         setBag(next);
         saveLocalBag(next);
     };
 
-    /** Enrich any row (shared or local) with a 1–5 grade; persists via local overlay. */
+    /** Enrich any row with a 1…N Motif grade; persists via local overlay. */
     const setRank = (id: string, rank: SenseRank | undefined) => {
         const next = bag.map((r) =>
             r.id === id
@@ -683,6 +775,12 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         setFanoutNotes("");
 
         const norm = normalizeAsk(a);
+        // Keep the Ask you just marked open so the new card is visible.
+        if (!expandedAsks.has(norm)) {
+            const nextExpanded = new Set(expandedAsks);
+            nextExpanded.add(norm);
+            persistExpandedAsks(nextExpanded);
+        }
         const poles = nextBag.filter(
             (r) =>
                 normalizeAsk(r.ask) === norm &&
@@ -812,10 +910,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 Mark Motif pairs: an <strong>Ask</strong> and a <strong>passage</strong>{" "}
                 as <strong>Similar</strong> or <strong>Contrary</strong>. Prefer Club
                 passages and pick the Club work from the list. Rank each card{" "}
-                <strong>1–5</strong> (5 = strongest Motif fit) to enrich the pad for
-                later precision / NDCG. Cards group by Ask (A–Z); within an Ask,
-                Similars come first, then rank. Outside-Club text is fine for
-                practice, but it will not join Club retrieve science.
+                <strong>1…N</strong> among that Ask’s Similars or Contraries
+                (highest = strongest Motif fit) for later precision / NDCG. Cards
+                group by Ask (A–Z); within an Ask, Similars come first, then rank.
+                Outside-Club text is fine for practice, but it will not join Club
+                retrieve science.
             </p>
 
             <section className="sense-pad-howto" aria-label="How to save and share">
@@ -1181,15 +1280,62 @@ export default function SensePad({ onGoSenseCheck }: Props) {
             </section>
 
             {visible.length > 0 ? (
+                <>
+                    <div className="sense-pad-fold-bar" role="toolbar" aria-label="Fold Asks">
+                        <span className="sense-pad-fold-hint">
+                            Asks fold by word — expand one to rank; keep adding above.
+                        </span>
+                        <div className="sense-pad-fold-actions">
+                            <button
+                                type="button"
+                                className="sense-pad-fold-all"
+                                onClick={foldAllAsks}
+                                disabled={expandedAsks.size === 0}
+                            >
+                                Fold all
+                            </button>
+                            <button
+                                type="button"
+                                className="sense-pad-fold-all"
+                                onClick={unfoldAllAsks}
+                                disabled={
+                                    visibleAskNorms.length > 0 &&
+                                    visibleAskNorms.every((n) =>
+                                        expandedAsks.has(n)
+                                    )
+                                }
+                            >
+                                Unfold all
+                            </button>
+                        </div>
+                    </div>
                 <ul className="sense-pad-list">
                     {visibleBlocks.map((block) => {
                         if (block.kind === "ask") {
+                            const open = expandedAsks.has(block.askNorm);
                             return (
                                 <li
                                     key={`ask:${block.askNorm}`}
-                                    className="sense-pad-ask-group"
+                                    className={
+                                        open
+                                            ? "sense-pad-ask-group is-open"
+                                            : "sense-pad-ask-group is-folded"
+                                    }
                                 >
-                                    <p className="sense-pad-ask-heading">
+                                    <button
+                                        type="button"
+                                        className="sense-pad-ask-heading"
+                                        aria-expanded={open}
+                                        onClick={() =>
+                                            toggleAskFold(block.askNorm)
+                                        }
+                                    >
+                                        <span
+                                            className="sense-pad-ask-chevron"
+                                            aria-hidden
+                                        >
+                                            {open ? "▾" : "▸"}
+                                        </span>
                                         <span className="sense-pad-ask-kicker">
                                             Ask
                                         </span>
@@ -1201,12 +1347,28 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                             {block.count === 1
                                                 ? "passage"
                                                 : "passages"}
+                                            {open ? "" : " · folded"}
                                         </span>
-                                    </p>
+                                    </button>
                                 </li>
                             );
                         }
+                        if (!expandedAsks.has(normalizeAsk(block.row.ask))) {
+                            return null;
+                        }
                         const r = block.row;
+                        const groupSize =
+                            r.relation === "similar" ||
+                            r.relation === "opposite"
+                                ? poleGroupSizes.get(
+                                      poleGroupKey(r.ask, r.relation)
+                                  ) || 1
+                                : 1;
+                        const rankOpts = rankOptionsForGroup(
+                            groupSize,
+                            r.rank
+                        );
+                        const topRank = rankOpts[rankOpts.length - 1] ?? 1;
                         return (
                             <li key={r.id} className="sense-pad-passage-card">
                                 <div className="sense-pad-list-meta">
@@ -1218,12 +1380,12 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                     <div
                                         className="sense-pad-rank"
                                         role="group"
-                                        aria-label={`Relevance rank for Ask ${r.ask}`}
+                                        aria-label={`Relevance rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} for Ask ${r.ask}`}
                                     >
                                         <span className="sense-pad-rank-label">
                                             Rank
                                         </span>
-                                        {RANK_VALUES.map((n) => (
+                                        {rankOpts.map((n) => (
                                             <button
                                                 key={n}
                                                 type="button"
@@ -1234,11 +1396,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                                 }
                                                 aria-pressed={r.rank === n}
                                                 title={
-                                                    n === 5
-                                                        ? "Rank 5 — strongest Motif fit for this Ask"
+                                                    n === topRank
+                                                        ? `Rank ${n} — strongest Motif fit among ${groupSize} ${AXIS_LABEL[r.relation]} for this Ask`
                                                         : n === 1
-                                                          ? "Rank 1 — weakest kept Motif fit"
-                                                          : `Rank ${n}`
+                                                          ? `Rank 1 — weakest kept Motif fit among ${groupSize}`
+                                                          : `Rank ${n} of ${groupSize}`
                                                 }
                                                 onClick={() =>
                                                     setRank(
@@ -1292,6 +1454,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                         );
                     })}
                 </ul>
+                </>
             ) : (
                 <p className="sense-pad-empty">
                     {axisFilter === "all"

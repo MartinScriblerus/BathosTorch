@@ -4,10 +4,13 @@ import { useEffect, useState } from "react";
 import type { SearchGlance, SearchHit } from "../constants";
 import SoundAtKFigure from "./SoundAtKFigure";
 import SoundSenseFigure from "./SoundSenseFigure";
+import SearchLatencyFigure, {
+    type SearchLatencySnapshot,
+} from "./SearchLatencyFigure";
 import { loadLastSenseCheck } from "./SenseCheck";
 import { loadTrainPrefs } from "./trainPrefs";
 
-export type FigureId = "sound-sense" | "sound-k";
+export type FigureId = "sound-sense" | "sound-k" | "search-latency";
 
 function FiguresChannelNote() {
     const [note, setNote] = useState("");
@@ -70,6 +73,16 @@ const FIGURES: FigureDef[] = [
             "This reads the saved Calibrate Sound mix and does not change how Research orders results.",
         ],
     },
+    {
+        id: "search-latency",
+        kicker: "Measure",
+        title: "Search latency",
+        blurb: "Wall-clock marks for the last Research Ask — search, next-query, concept, forks, reassess.",
+        detail: [
+            "Each Ask stamps major return points. The same numbers print in the API terminal as a paste block you can drop into chat.",
+            "This does not change how Research ranks or holds lines.",
+        ],
+    },
 ];
 
 /**
@@ -84,6 +97,7 @@ export default function ResearchFiguresDialog({
     relation = "similar",
     initialFigure = null,
     onOpenSenseCheck,
+    latency = null,
 }: {
     open: boolean;
     onClose: () => void;
@@ -93,6 +107,7 @@ export default function ResearchFiguresDialog({
     relation?: "similar" | "opposite" | "orthogonal";
     initialFigure?: FigureId | null;
     onOpenSenseCheck?: () => void;
+    latency?: SearchLatencySnapshot | null;
 }) {
     const [active, setActive] = useState<FigureId | null>(null);
 
@@ -205,7 +220,9 @@ export default function ResearchFiguresDialog({
             ) : (
                 <div
                     className={
-                        fig.id === "sound-sense" || fig.id === "sound-k"
+                        fig.id === "sound-sense" ||
+                        fig.id === "sound-k" ||
+                        fig.id === "search-latency"
                             ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
                             : "research-figures-popup research-figures-popup--figure"
                     }
@@ -257,6 +274,8 @@ export default function ResearchFiguresDialog({
                             <div className="research-figure-detail-chart">
                                 {fig.id === "sound-sense" ? (
                                     <SoundSenseFigure />
+                                ) : fig.id === "search-latency" ? (
+                                    <SearchLatencyFigure live={latency} />
                                 ) : (
                                     <SoundAtKFigure />
                                 )}

@@ -109,6 +109,47 @@ def test_no_sentences_keeps_word_order():
     assert meta == {}
 
 
+def test_motif_named_sentence_holds_when_residue_collapses():
+    """disproportioned wings: Motif is the score — still a conceptual hold."""
+    rg.reset_search_caches()
+    wings = (
+        "It had a large body, two little disproportioned wings, "
+        "a prodigious tail, but no head."
+    )
+    sents = {"disproportions": [wings]}
+
+    def score(ask, texts):
+        out = []
+        for t in texts:
+            low = t.lower()
+            if "disproportioned" in low:
+                out.append(0.55)
+            elif "wings" in low and "disproportioned" not in low:
+                out.append(0.12)  # residue without the Motif word
+            else:
+                out.append(0.0)
+        return out
+
+    _order, meta = rg._rank_probes_by_sentence(
+        "disproportion",
+        [("disproportions", 0.90)],
+        sentences_for=lambda _ws: sents,
+        score_texts=score,
+        cues=["incongruity"],
+    )
+    assert meta["disproportions"]["sentence_hold"] is True
+    assert meta["disproportions"].get("motif_named") is True
+    # Period-cue distance must not strip a Motif-named archive line.
+    assert "cue_drift" not in meta["disproportions"]
+    key = rg._interest_label("disproportion").strip().lower()
+    rg._probe_sentence_cache[key] = {
+        "order": ["disproportions"],
+        "meta": meta,
+    }
+    held = rg._best_held_sentence("disproportion")
+    assert held is not None and "disproportioned" in held[0]
+
+
 def test_next_query_follows_the_sentence_order(monkeypatch):
     monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])

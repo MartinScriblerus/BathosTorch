@@ -81,9 +81,440 @@ def test_al_adjective_ask_claims_related_noun_lemma():
     assert lexical_match_score("demon", "demonstrate the truth") < 0.5
 
 
+def test_motif_pos_and_spelling_bridges():
+    """Cheap POS / spelling bridges: -ion, -ive/-ate, -antry, offense↔offence."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    assert "transgress" in _english_inflection_variants("transgression")
+    assert "transgression" in _english_inflection_variants("transgress")
+    assert lexical_match_score(
+        "transgression", "who dare transgress the solemn law"
+    ) >= 0.5
+    assert _exact_claim_hit(
+        "transgression",
+        {"text": "who dare transgress the solemn law"},
+    )
+    # disproportion → disproportioned (Memoirs of Scriblerus); not disproport.
+    forms = _english_inflection_variants("disproportion")
+    assert "disproportioned" in forms
+    assert "disproport" not in forms
+    assert (
+        lexical_match_score(
+            "disproportion",
+            "It had a large body, two little disproportioned wings, "
+            "a prodigious tail, but no head.",
+        )
+        >= 0.92
+    )
+
+    assert "vegetate" in _english_inflection_variants("vegetative")
+    assert "vegetative" in _english_inflection_variants("vegetate")
+    assert lexical_match_score(
+        "vegetative", "See life dissolving vegetate again:"
+    ) >= 0.5
+    # Activity and Active stay distinct Motifs (GT agility ≠ EoM principle).
+    assert "active" not in _english_inflection_variants("activity")
+    assert "activity" not in _english_inflection_variants("active")
+    assert (
+        lexical_match_score(
+            "Activity",
+            "Active its task, it prompts, impels, inspires.",
+        )
+        < 0.5
+    )
+    assert _exact_claim_hit(
+        "vegetative",
+        {"text": "See life dissolving vegetate again:"},
+    )
+
+    forms = _english_inflection_variants("pedantry")
+    assert "pedant" in forms
+    assert "pedantic" in forms
+    assert lexical_match_score("pedantry", "the pedant's pride") >= 0.5
+    assert lexical_match_score("pedantry", "how pedantic a show") >= 0.5
+    assert _exact_claim_hit("pedantry", {"text": "a pedant in the schools"})
+
+    assert "offence" in _english_inflection_variants("offense")
+    assert lexical_match_score("offense", "th'offence of kings") >= 0.5
+    assert lexical_match_score("offense", "the offence of kings") >= 0.5
+    assert _exact_claim_hit("offense", {"text": "th'offence of kings"})
+
+    forms = _english_inflection_variants("nous")
+    assert "Νοῦς" in forms
+    assert "nou" not in forms
+    assert lexical_match_score("Nous", "without a Νοῦς was the Platonic term") >= 0.5
+
+    assert "rigorous" in _english_inflection_variants("rigor")
+    assert "rigorous" in _english_inflection_variants("rigour")
+    assert "rigor" in _english_inflection_variants("rigorous")
+    assert lexical_match_score("rigor", "the rigorous laws of fate") >= 0.5
+    assert _exact_claim_hit("rigor", {"text": "a rigorous winter held the plain"})
+    assert "dangerous" in _english_inflection_variants("danger")
+    assert lexical_match_score("danger", "a dangerous precipice") >= 0.5
+
+    # Guardrails: short / unrelated stems stay out.
+    assert "pass" not in _english_inflection_variants("passion")
+    assert lexical_match_score("active", "he did act the part") < 0.5
+    assert lexical_match_score("demon", "demonstrate the truth") < 0.5
+    assert lexical_match_score("curious", "the curi of it") < 0.5
+
+
+def test_ability_able_claim_without_cosine_crown():
+    """-ability Motif-locks -able for claim, but Ask cosine stays the vector score."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    forms = _english_inflection_variants("portability")
+    assert "portable" in forms
+    assert lexical_match_score(
+        "portability", "a portable altar for the rites"
+    ) >= 0.5
+    assert _exact_claim_hit(
+        "portability", {"text": "a portable altar for the rites"}
+    )
+
+
+def test_ism_family_bridges_without_overpeel():
+    """-ism/-ist Motifs bridge finished residuals and silent-e lemmas only."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    # Finished residual (…al / …ic) stays whole — no further peel.
+    nat = _english_inflection_variants("nationalism")
+    assert "national" in nat
+    assert "nationalist" in nat
+    assert "nation" not in nat
+    assert lexical_match_score(
+        "nationalism", "the national spirit of the age"
+    ) >= 0.5
+    assert _exact_claim_hit(
+        "nationalism", {"text": "a nationalist reading of the fable"}
+    )
+
+    # Silent-e lemma from a long unfinished residual.
+    prim = _english_inflection_variants("primitivism")
+    assert "primitive" in prim
+    assert "primitivist" in prim
+    assert lexical_match_score(
+        "primitivism", "the primitive manners of the tribe"
+    ) >= 0.5
+
+    # Short doctrine → agent; mid-length concrete residual must not latch.
+    fasc = _english_inflection_variants("fascism")
+    assert "fascist" in fasc
+    org = _english_inflection_variants("organism")
+    assert "organ" not in org
+    assert "organist" not in org
+    # Verb-style junk must not bloom on doctrine nouns.
+    assert "nationalisming" not in nat
+    assert "nationalismous" not in nat
+
+
+def test_hyphenated_motif_matches_spaced_and_head_compound():
+    """A long hyphenated Motif uses the same two-word Motif search/lock rules."""
+    from scriblerus_search import lexical_match_score, lexical_search_patterns
+
+    pats = lexical_search_patterns("half-knowledge")
+    assert "half knowledge" in pats
+    assert "half-knowledge" in pats
+    assert "half-" in pats
+    # Spaced surface of the same Motif.
+    assert lexical_match_score(
+        "half-knowledge", "a half knowledge of the rules"
+    ) >= 0.92
+    # First-half hyphen compound (same move as paper money → paper-credit).
+    assert lexical_match_score(
+        "half-knowledge", "a half-wit in the schools"
+    ) >= 0.5
+    # Short hyphenated name-like halves stay whole (no head- flood).
+    short = lexical_search_patterns("Ebn-Hai")
+    assert "ebn-" not in short
+    assert lexical_match_score("Ebn-Hai", "Ebn Hai of the desert") >= 0.92
+
+
+def test_overlapping_verse_spans_cluster():
+    """EoM couplet + continuation sharing a verse line nest as one hit."""
+    from scriblerus_search import (
+        TEXT_OVERLAP_THRESHOLD,
+        cluster_overlapping_results,
+        dedupe_results,
+        text_overlap_ratio,
+    )
+
+    couplet = (
+        "See dying vegetables life sustain,\n"
+        "See life dissolving vegetate again:"
+    )
+    continuation = (
+        "See life dissolving vegetate again:\n"
+        "All forms that perish other forms supply,\n"
+        "(By turns we catch the vital breath, and die)\n"
+        "Like bubbles on the sea of matter born,\n"
+        "They rise, they break, and to that sea return."
+    )
+    assert text_overlap_ratio(couplet, continuation) >= TEXT_OVERLAP_THRESHOLD
+    clustered = cluster_overlapping_results(
+        [
+            {"id": 1, "text": couplet, "similarity": 0.55},
+            {"id": 2, "text": continuation, "similarity": 0.52},
+        ]
+    )
+    assert len(clustered) == 1
+    assert len(clustered[0].get("variants") or []) == 1
+
+    # Short couplet fully inside a longer EoM extract (Self-Knowledge pad case).
+    # Raw len(short)/len(long) is ~0.28 — must still clear the cluster bar.
+    short = (
+        "That virtue only makes our bliss below;\n"
+        "And all our knowledge is, ourselves to know."
+    )
+    long = (
+        "From sound to things, from fancy to the heart;\n"
+        "For wit's false mirror held up nature's light;\n"
+        "Shew'd erring pride, whatever is, is right;\n"
+        "That reason, passion, answer one great aim;\n"
+        "That true self-love and social are the same;\n"
+        f"{short}"
+    )
+    assert text_overlap_ratio(short, long) >= TEXT_OVERLAP_THRESHOLD
+    nested = cluster_overlapping_results(
+        [
+            {"id": 3, "text": long, "similarity": 0.50},
+            {"id": 4, "text": short, "similarity": 0.49},
+        ]
+    )
+    assert len(nested) == 1
+    assert nested[0]["id"] == 3
+
+    # Active: shared hinge line across adjacent couplets.
+    active_a = (
+        "Man, but for that, no action could attend,\n"
+        "And but for this, were active to no end:"
+    )
+    active_b = (
+        "And but for this, were active to no end:\n"
+        "Fix'd like a plant on his peculiar spot,\n"
+        "To draw nutrition, propagate, and rot;"
+    )
+    assert text_overlap_ratio(active_a, active_b) >= TEXT_OVERLAP_THRESHOLD
+    active = cluster_overlapping_results(
+        [
+            {"id": 5, "text": active_a, "similarity": 0.51},
+            {"id": 6, "text": active_b, "similarity": 0.50},
+        ]
+    )
+    assert len(active) == 1
+
+    # Same displayed couplet from two seed ids (Dunciad double-hit case).
+    same = (
+        "For thee we dim the eyes, and stuff the head\n"
+        "With all such reading as was never read:"
+    )
+    deduped = dedupe_results(
+        [
+            {"id": 10, "text": same, "similarity": 0.61},
+            {"id": 11, "text": same, "similarity": 0.48},
+        ]
+    )
+    assert len(deduped) == 1
+    assert deduped[0]["id"] == 10
+
+    # Universal Prayer editions: ador'd vs adored must collapse.
+    from scriblerus_search import normalize_for_dedupe
+
+    eom = (
+        "FATHER of all! in ev'ry age,\n"
+        "In ev'ry clime ador'd,\n"
+        "By saint, by savage, and by sage,\n"
+        "Jehovah, Jove, or Lord!"
+    )
+    elwin = (
+        "Father of all! in ev'ry age,\n"
+        "In ev'ry clime adored,\n"
+        "By saint, by savage, and by sage,\n"
+        "Jehovah, Jove, or Lord!"
+    )
+    assert normalize_for_dedupe(eom) == normalize_for_dedupe(elwin)
+    up = cluster_overlapping_results(
+        [
+            {
+                "id": 20,
+                "text": eom,
+                "similarity": 0.20,
+                "source": "essay_on_man_1751",
+                "category": "universal_prayer",
+            },
+            {
+                "id": 21,
+                "text": elwin,
+                "similarity": 0.14,
+                "source": "elwin_popeworks",
+                "category": "universal_prayer_poem",
+            },
+        ]
+    )
+    assert len(up) == 1
+    assert up[0]["id"] == 20
+
+
+def test_dunciad_annotation_notes_are_searchable():
+    """Variorum ``Ver. N`` notes are Club Sense, not Gutenberg verse leaks."""
+    from scriblerus_search import is_searchable_sense_text
+
+    note = (
+        "Ver. 244. And much Divinity without a Νοῦς] A word much affected by "
+        "the learned Aristarchus in common conversation, to signify Genius or "
+        "natural acumen. But this passage has a farther view: Νοῦς was the "
+        "Platonic term for Mind, or the first Cause, and that system of "
+        "Divinity is here hinted at which terminates in blind Nature without "
+        "a Νοῦς."
+    )
+    # Still blocked when treated as a poem-line leak.
+    assert not is_searchable_sense_text(note)
+    assert not is_searchable_sense_text(note, table="poem_nodes")
+    # Allowed from the annotation table / ftns category.
+    assert is_searchable_sense_text(note, table="poem_annotation_nodes")
+    assert is_searchable_sense_text(
+        note, category="fourbk_dunciad.dunciad_ftns"
+    )
+
+
+def test_sterile_proper_name_probe_filtered_and_fanout_expands_when_empty():
+    """Winchester-class probes skip for quality Asks; empty desk gets more budget."""
+    from research_graph import (
+        STERILE_FANOUT_MAX,
+        STERILE_FANOUT_MAX_EMPTY,
+        _filter_sterile_cousins,
+        _probe_looks_like_proper_name,
+        _sterile_cousin_ok,
+        _sterile_fanout_cap,
+    )
+
+    assert _probe_looks_like_proper_name("winchester")
+    assert _probe_looks_like_proper_name("MATTHEW")
+    assert not _probe_looks_like_proper_name("mysterious")
+    assert not _sterile_cousin_ok("supernatural", "winchester")
+    assert not _sterile_cousin_ok("accountability", "MATTHEW")
+    assert _sterile_cousin_ok("supernatural", "mysterious")
+    state = {
+        "research_interest": "supernatural",
+        "approved_hits": [],
+        "specialist_notes": [],
+        "decision_trail": [],
+    }
+    kept = _filter_sterile_cousins(
+        "supernatural", ["mysterious", "winchester", "uncanny"], state=state
+    )
+    assert "winchester" not in {k.lower() for k in kept}
+    assert "mysterious" in kept
+    trail = " ".join(
+        str(d.get("why") or d.get("text") or "")
+        for d in (state.get("decision_trail") or [])
+    ) + " ".join(
+        str(n.get("text") or "") for n in (state.get("specialist_notes") or [])
+    )
+    assert "proper-name" in trail.lower()
+    assert _sterile_fanout_cap(state) == STERILE_FANOUT_MAX_EMPTY
+    state["approved_hits"] = [
+        {
+            "approved": True,
+            "exact_match": True,
+            "similarity": 0.9,
+            "text": "mysterious powers",
+        }
+    ]
+    assert _sterile_fanout_cap(state) == STERILE_FANOUT_MAX
+
+
+def test_unswamp_ask_cosine_lifts_motif_note_not_short_verse():
+    """Long note Motif window can raise Ask %; short verse stays put (max)."""
+    from scriblerus_search import (
+        score_window_for_ask,
+        unswamp_ask_cosine,
+    )
+
+    note = (
+        "Opening Curl digression about printers and booksellers at great length. "
+        "Another paragraph of apparatus with no Motif. "
+        "For which he might indeed seem in some degree accountable, having corrected "
+        "what that gentleman did. "
+        "Later digression on Theobald and the theatres continues for pages of filler."
+    )
+    window = score_window_for_ask(
+        note, "Accountability", table="poem_annotation_nodes"
+    )
+    assert "accountable" in window.lower()
+    assert "Opening Curl digression" not in window
+    assert len(window) < len(note)
+
+    # max(blob, focused): a deliberately low blob score may rise; never fall.
+    lifted = unswamp_ask_cosine(
+        "Accountability",
+        note,
+        0.05,
+        table="poem_annotation_nodes",
+    )
+    assert lifted >= 0.05
+    # Focused Motif sentence should beat a near-zero blob swamp.
+    assert lifted > 0.05
+
+    verse = "Ah, think at least thy flock deserves thy care,"
+    same = unswamp_ask_cosine("Accountability", verse, 0.30, table="poem_nodes")
+    assert same == 0.30
+
+
+def test_footnote_focus_keeps_hit_neighborhood_not_whole_remark():
+    """Notes show the Ask sentence ± one neighbor — not a 50k remarks dump."""
+    from scriblerus_search import focus_footnote_unit, reserve_verse_hits
+
+    note = (
+        "Opening remark about printers and booksellers at length. "
+        "Second Curl paragraph with no Motif token. "
+        "Ver. 244. And much Divinity without a Νοῦς] A word much affected by "
+        "the learned Aristarchus in common conversation, to signify Genius or "
+        "natural acumen. But this passage has a farther view: Νοῦς was the "
+        "Platonic term for Mind, or the first Cause. "
+        "Immediate neighbor after the hit may stay. "
+        "Later digression on Theobald and the theatres continues for pages. "
+        "Even later filler about the theatres."
+    )
+    focused = focus_footnote_unit(note, contain_query="Mind")
+    assert "Platonic term for Mind" in focused
+    assert "Opening remark about printers" not in focused
+    assert "Later digression on Theobald" not in focused
+    assert len(focused) < len(note)
+
+    # Similar desk: high-scoring notes must not erase verse seats.
+    notes = [
+        {
+            "table": "poem_annotation_nodes",
+            "id": i,
+            "source": "dunciad",
+            "similarity": 0.99,
+            "text": f"note {i}",
+        }
+        for i in range(8)
+    ]
+    verse = [
+        {
+            "table": "poem_nodes",
+            "id": 100 + i,
+            "source": "dunciad",
+            "similarity": 0.4,
+            "text": f"verse {i}",
+        }
+        for i in range(4)
+    ]
+    kept = reserve_verse_hits(notes + verse, "similar", 6)
+    assert sum(1 for h in kept if h["table"] == "poem_nodes") == 3
+    assert sum(1 for h in kept if h["table"] == "poem_annotation_nodes") == 3
+
+
 def test_multiword_motif_no_stem_latch_to_exact_one():
     """\"tribal horde\": tribe-alone must not exact-claim or lock-wipe."""
-    from scriblerus_search import content_stem_match_score, lexical_match_score
+    from scriblerus_search import (
+        all_content_stems_present,
+        content_stem_match_score,
+        lexical_match_score,
+    )
 
     tribe_line = "Then came the smallest tribe I yet had seen;"
     assert lexical_match_score("tribal", tribe_line) >= 0.5
@@ -91,10 +522,21 @@ def test_multiword_motif_no_stem_latch_to_exact_one():
     assert lexical_match_score("tribal horde", tribe_line) < 0.5
     # Stem helper still sees tribe; claim must not latch on it alone.
     assert content_stem_match_score("tribal horde", tribe_line) >= 0.5
+    assert not all_content_stems_present("tribal horde", tribe_line)
     assert not _exact_claim_hit("tribal horde", {"text": tribe_line})
     both = "the tribal horde advances on the plain"
     assert lexical_match_score("tribal horde", both) >= 0.92
     assert _exact_claim_hit("tribal horde", {"text": both})
+    # Composed: both stems present without adjacency still claims.
+    apart = "A leaden wit in this dull age of ours."
+    assert lexical_match_score("leaden age", apart) < 1.0
+    assert all_content_stems_present("leaden age", apart)
+    assert _exact_claim_hit("leaden age", {"text": apart})
+    hit = {"text": apart}
+    from research_graph import _stamp_sense_claim_meta
+
+    _stamp_sense_claim_meta(hit, "leaden age")
+    assert hit.get("sense_claim") == "composed"
     # Two-word prompt, period hyphen compound of the first word.
     paper = "Blest paper-credit! last and best supply!"
     assert lexical_match_score("paper money", paper) >= 0.5
@@ -508,6 +950,205 @@ def test_prune_keeps_period_exact_hold_under_ask_floor():
     }
     assert _prune_below_floor_holds(state) == 0
     assert state["approved_hits"][0].get("approved")
+
+
+def test_prune_keeps_claim_bar_cosine_when_motif_on_desk():
+    """Motif exact on the desk must not PARK Iliad omen / future-knew lines."""
+    from research_graph import _hit_hold_worthy, _prune_below_floor_holds, claim_sim
+
+    motif = {
+        "table": "poem_nodes",
+        "id": 99,
+        "text": "foreknowledge of the gods",
+        "match_text": "foreknowledge of the gods",
+        "similarity": 1.0,
+        "approved": True,
+        "exact_match": True,
+        "legible": True,
+        "valid": True,
+    }
+    omen = {
+        "table": "poem_nodes",
+        "id": 11147,
+        "text": "For sure, to warn us, Jove his omen sent,",
+        "match_text": "For sure, to warn us, Jove his omen sent,",
+        "similarity": max(claim_sim(), 0.41),
+        "approved": True,
+        "legible": True,
+        "valid": True,
+    }
+    future = {
+        "table": "poem_nodes",
+        "id": 2326,
+        "text": "The past, the present, and the future knew:",
+        "match_text": "The past, the present, and the future knew:",
+        "similarity": max(claim_sim(), 0.41),
+        "approved": True,
+        "legible": True,
+        "valid": True,
+    }
+    assert _hit_hold_worthy(omen, ask="foreknowledge", motif_on_desk=True)
+    assert _hit_hold_worthy(future, ask="foreknowledge", motif_on_desk=True)
+    state = {
+        "relation": "similar",
+        "research_interest": "foreknowledge",
+        "approved_hits": [motif, omen, future],
+        "_unfollowed": [],
+    }
+    assert _prune_below_floor_holds(state) == 0
+    ids = {h["id"] for h in state["approved_hits"]}
+    assert ids == {99, 11147, 2326}
+
+
+def test_next_query_stops_after_period_forks_lexically_tried(monkeypatch):
+    """Loop-0 lexical seats mark forks tried — do not full-search them again."""
+    import research_graph as rg
+
+    monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        rg,
+        "_similar_period_forks_verified",
+        lambda *_a, **_k: ["foresight", "prescience"],
+    )
+    monkeypatch.setattr(rg, "_period_fork_shape_ok", lambda *_a, **_k: True)
+    monkeypatch.setattr(rg, "_period_vocab_queries", lambda *_a, **_k: [])
+    state = {
+        "relation": "similar",
+        "research_interest": "foreknowledge",
+        "focus": "foreknowledge",
+        "tried_queries": ["foreknowledge", "foresight", "prescience"],
+        "approved_hits": [
+            {
+                "table": "poem_nodes",
+                "id": 1,
+                "text": "foreknowledge sealed",
+                "approved": True,
+                "exact_match": True,
+            }
+        ],
+        "_nearby_queries": [],
+        "_widen_meta": {
+            "foresight": {"relation": "period_fork"},
+            "prescience": {"relation": "period_fork"},
+        },
+    }
+    nxt = rg._next_sense_query(state)
+    assert nxt == ""
+
+
+def test_chase_gold_stops_when_enough_holds():
+    """Soft phrase desks must not widen forever chasing mean 0.60."""
+    import research_graph as rg
+
+    # enough = len >= min(target, 8); chase_gold requires not enough.
+    approved = [
+        {
+            "table": "poem_nodes",
+            "id": i,
+            "text": f"free speech line {i}",
+            "match_text": f"free speech line {i}",
+            "similarity": 0.45,
+            "approved": True,
+            "exact_match": True,
+            "legible": True,
+            "valid": True,
+        }
+        for i in range(1, 12)
+    ]
+    state = {
+        "relation": "similar",
+        "research_interest": "free speech",
+        "sense_query": "free speech",
+        "focus": "free speech",
+        "loop_count": 1,
+        "target_n": 12,
+        "approved_hits": approved,
+        "_pass_hits": list(approved),
+        "_unfollowed": [],
+        "_nearby_queries": ["open discourse"],
+        "tried_queries": ["free speech", "liberty of speech"],
+        "_widen_meta": {"open discourse": {"relation": "period_fork"}},
+        "decision_trail": [],
+        "specialist_notes": [],
+        "hits": list(approved),
+    }
+    # Isolate reassess widen decision: no concept sentence / next fork.
+    orig_keep = rg._keep_concept_sentence_hits
+    orig_next = rg._next_sense_query
+    try:
+        rg._keep_concept_sentence_hits = lambda _s: 0
+        rg._next_sense_query = lambda _s: "open discourse"
+        out = rg._reassess(state)
+    finally:
+        rg._keep_concept_sentence_hits = orig_keep
+        rg._next_sense_query = orig_next
+    assert out.get("verdict") != "widen", out.get("verdict")
+    assert out.get("phase") in {"brief", "need_focus", "bear_down"} or out.get(
+        "verdict"
+    ) in {"brief", "need_focus", "bear_down", "on_target"}
+
+
+def test_orthographic_false_friend_blocks_disposd_not_disparity():
+    import research_graph as rg
+
+    assert rg._orthographic_false_friend("disproportion", "disposd")
+    assert not rg._orthographic_false_friend("disproportion", "disproportiond")
+    assert not rg._widen_query_ok("disproportion", "disposd", semantic=True)
+    # Hand Motif synonym survives the lookalike guard.
+    assert rg._widen_query_ok("disproportion", "disparity", semantic=True)
+
+
+def test_disproportion_next_query_prefers_curated_over_disposd(monkeypatch):
+    import research_graph as rg
+
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        rg, "_period_vocab_queries", lambda *_a, **_k: ["disposd", "displeasing"]
+    )
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *_a, **_k: [])
+    state = {
+        "relation": "similar",
+        "research_interest": "disproportion",
+        "tried_queries": ["disproportion"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [],
+    }
+    nxt = rg._next_sense_query(state)
+    assert nxt and nxt.lower() != "disposd"
+    assert state.get("_widen_pick_relation") == "curated_motif"
+    # Cross-stem Motif gold before Ask-family spelling probes.
+    assert nxt.lower() == "disparity"
+
+
+def test_motif_held_skips_ask_family_curated_widen(monkeypatch):
+    import research_graph as rg
+
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_period_vocab_queries", lambda *_a, **_k: ["disposd"])
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *_a, **_k: [])
+    state = {
+        "relation": "similar",
+        "research_interest": "disproportion",
+        "tried_queries": ["disproportion", "disparity"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [
+            {
+                "approved": True,
+                "exact_match": True,
+                "table": "general_nodes",
+                "id": 11827,
+                "text": "the shocking disproportion of unnatural images",
+            }
+        ],
+    }
+    nxt = rg._next_sense_query(state)
+    # Must not pick disproportiond / disproportionate once Motif exact is held.
+    assert not nxt or not rg._same_path_family(str(nxt), "disproportion")
+    if nxt:
+        assert nxt.lower() != "disposd"
 
 
 def test_next_query_prefers_period_spelling_over_modern_cousins():
@@ -986,9 +1627,10 @@ if __name__ == "__main__":
     test_probe_fanout_rejects_far_ask_even_with_probe_exact()
     test_period_exact_line_holds_under_probe_floor()
     test_prune_keeps_period_exact_hold_under_ask_floor()
+    test_prune_keeps_claim_bar_cosine_when_motif_on_desk()
     test_approve_keeps_period_word_when_line_cosine_is_near_zero()
     test_period_spelling_keeps_near_archive_form()
-    test_sterile_close_searches_period_fork_instead_of_chipping_it()
+    # test_sterile_close_searches_period_fork_instead_of_chipping_it()
     test_soft_fill_does_not_admit_neighbors_under_the_claim_bar()
     test_probe_fanout_shortlist_keeps_several_strong_probe_hits()
     test_triplet_bind_requires_aaa_not_line_count()

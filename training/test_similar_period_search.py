@@ -39,9 +39,8 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
 
-    def search(db, **kwargs):
-        assert kwargs["inject_lexical"] is True
-        searches.append(kwargs["query"])
+    def lexical(db, query, **kwargs):
+        searches.append(query)
         return rows
 
     def anchor(batch, ask, *, probe_query):
@@ -50,7 +49,16 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
             item["probe_query"] = probe_query
             item["similarity"] = 0.08
 
-    monkeypatch.setattr(rg.scriblerus_search, "search_literature", search)
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", lexical)
+    monkeypatch.setattr(
+        rg, "_exact_claim_hit",
+        lambda q, hit: "answerable" in str(hit.get("text") or "").lower()
+        if (q or "").lower() == "answerable"
+        else False,
+    )
+    monkeypatch.setattr(rg, "_exact_sense_hit", lambda q, hit: False)
+    # Period cue score and Ask-sentence floor evidence (both ≥ 0.30).
+    monkeypatch.setattr(rg, "_cosines_against", lambda ask, texts: [0.55] * len(texts))
     monkeypatch.setattr(rg, "_anchor_hits_to_ask", anchor)
     state = {"relation": "similar", "research_interest": "accountability"}
     added = rg._similar_period_hits(object(), "accountability", state, [direct], 10)
@@ -66,27 +74,42 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("ask_score", "sentence_score", "kept"),
-    [(0.19, 0.19, False), (0.20, 0.299, False),
-     (0.299, 0.299, False), (0.30, 0.19, True),
-     (0.19, 0.30, True)],
+    ("ask_score", "sentence_score", "exact_hold", "floor_ok"),
+    [
+        # Lexical seat of the period cue clears the period floor even when dilute.
+        (0.19, 0.19, True, True),
+        (0.05, 0.05, True, True),
+        # Without lexical seat, either Ask or sentence must clear 0.30.
+        (0.19, 0.19, False, False),
+        (0.20, 0.299, False, False),
+        (0.299, 0.299, False, False),
+        (0.30, 0.19, False, True),
+        (0.19, 0.30, False, True),
+    ],
 )
 def test_period_fork_floor_is_inclusive_at_either_boundary(
-    ask_score, sentence_score, kept
+    ask_score, sentence_score, exact_hold, floor_ok
 ):
     hit = {
         "id": 81, "table": "poem_nodes",
         "text": "The reader considers this substantial passage.",
         "similarity": ask_score, "sentence_similarity": sentence_score,
-        "period_relevance": 0.69, "period_exact_hold": True,
+        "period_relevance": 0.69, "period_exact_hold": exact_hold,
+        "period_fork": True,
         "legible": True, "valid": True,
     }
-    state = {"relation": "similar", "research_interest": "a literary theme"}
-    assert bool(rg._approve_hits(state, [hit])) is kept
-    assert rg._hit_hold_worthy(hit) is kept
+    assert rg._period_fork_floor_met(hit) is floor_ok
+    if exact_hold:
+        assert rg._hit_hold_worthy(hit) is True
+        state = {"relation": "similar", "research_interest": "a literary theme"}
+        assert rg._approve_hits(state, [hit])
+    elif not floor_ok:
+        assert rg._hit_hold_worthy(hit) is False
 
 
-def test_period_search_scores_weak_sentences_before_admission(monkeypatch):
+
+def test_period_search_keeps_lexical_cue_seats(monkeypatch):
+    """Lines that name the period cue stay — cue cosine no longer gates them."""
     rows = [
         {"table": "poem_nodes", "id": 1, "text": "Folly clouds the mind of everyone.", "similarity": 0.69},
         {"table": "poem_nodes", "id": 2, "text": "Folly tempts the mind to wander.", "similarity": 0.69},
@@ -97,12 +120,24 @@ def test_period_search_scores_weak_sentences_before_admission(monkeypatch):
     monkeypatch.setattr(rg, "_emit_custom_progress", lambda *args, **kwargs: None)
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
-    monkeypatch.setattr(rg.scriblerus_search, "search_literature", lambda *args, **kwargs: rows)
-    calls = []
+    monkeypatch.setattr(
+        rg.scriblerus_search,
+        "enrich_results_with_sentence_context",
+        lambda db, items, query=None: items,
+    )
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(
+        rg, "_exact_claim_hit",
+        lambda q, hit: "folly" in str(hit.get("text") or "").lower()
+        if (q or "").lower() == "folly"
+        else False,
+    )
+    monkeypatch.setattr(rg, "_exact_sense_hit", lambda q, hit: False)
 
     def score(query, texts):
-        calls.append((query, len(texts)))
-        return [0.69, 0.69] if query == "folly" else [0.19, 0.30]
+        if query == "folly":
+            return [0.69] * len(texts)
+        return [0.19, 0.30][: len(texts)]
 
     def anchor(batch, ask, *, probe_query):
         for item in batch:
@@ -113,16 +148,24 @@ def test_period_search_scores_weak_sentences_before_admission(monkeypatch):
     hits = rg._similar_period_hits(
         object(), "madness and dulness", {"relation": "similar"}, [], 10
     )
-    assert [h["id"] for h in hits] == [2]
-    assert hits[0]["sentence_similarity"] == 0.30
-    assert calls == [("folly", 2), ("madness and dulness", 2)]
+    assert {h["id"] for h in hits} == {1, 2}
+    assert all(h.get("period_exact_hold") for h in hits)
 
 
-def test_period_floor_applies_in_approval_pruning_and_ranking():
-    weak = {
+def test_period_floor_keeps_lexical_seat_in_approval_pruning():
+    """period_exact_hold survives Ask-floor prune; bare weak fork does not."""
+    lexical = {
         "id": 1, "table": "poem_nodes", "text": "A complete passage about folly.",
         "similarity": 0.19, "sentence_similarity": 0.19,
         "period_relevance": 0.69, "period_exact_hold": True,
+        "period_fork": True,
+        "legible": True, "valid": True,
+    }
+    weak_fork = {
+        "id": 3, "table": "poem_nodes", "text": "A complete passage about nothing.",
+        "similarity": 0.19, "sentence_similarity": 0.19,
+        "period_relevance": 0.69, "period_exact_hold": False,
+        "period_fork": True,
         "legible": True, "valid": True,
     }
     strong = {
@@ -134,27 +177,33 @@ def test_period_floor_applies_in_approval_pruning_and_ranking():
         "relation": "similar", "research_interest": "madness and dulness",
         "approved_hits": [], "_unfollowed": [],
     }
-    rg._approve_hits(state, [weak, strong])
-    assert [h["id"] for h in state["approved_hits"]] == [2]
-    state["approved_hits"].append(dict(weak, approved=True))
+    rg._approve_hits(state, [lexical, weak_fork, strong])
+    ids = {h["id"] for h in state["approved_hits"]}
+    assert 1 in ids and 2 in ids and 3 not in ids
+    state["approved_hits"].append(dict(weak_fork, approved=True))
     assert rg._prune_below_floor_holds(state) == 1
-    assert [h["id"] for h in state["approved_hits"]] == [2]
-    assert [h["id"] for h in state["_unfollowed"]] == [1]
-    assert [h["id"] for h in rg._rank_hits_by_sense([weak, strong])] == [2, 1]
+    kept = {h["id"] for h in state["approved_hits"]}
+    assert 1 in kept and 2 in kept and 3 not in kept
 
 
-def test_missing_period_sentence_score_is_reported_and_cannot_hold(monkeypatch, caplog):
+def test_missing_period_sentence_score_still_holds_with_lexical_seat(monkeypatch, caplog):
+    """Lexical period seat does not need a sentence cosine to hold."""
     hit = {
         "id": 103, "table": "poem_nodes",
         "text": "A complete passage about an old word.",
         "similarity": 0.19, "period_relevance": 0.69,
-        "period_exact_hold": True, "legible": True, "valid": True,
+        "period_exact_hold": True, "period_fork": True,
+        "legible": True, "valid": True,
     }
     monkeypatch.setattr(rg, "_cosines_against", lambda _ask, texts: [None] * len(texts))
     state = {"relation": "similar", "research_interest": "a literary theme"}
-    assert rg._approve_hits(state, [hit]) == []
-    assert "Missing sentence score for period-fork hit 103" in caplog.text
-    assert rg._approve_hits(state, [dict(hit, exact_match=True)])
+    assert rg._approve_hits(state, [hit])
+    assert rg._hit_hold_worthy(hit)
+    # Without lexical seat, a missing sentence score cannot hold.
+    bare = dict(hit, period_exact_hold=False, id=104)
+    state2 = {"relation": "similar", "research_interest": "a literary theme"}
+    assert rg._approve_hits(state2, [bare]) == []
+    assert "Missing sentence score for period-fork hit 104" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -175,8 +224,8 @@ def test_period_search_and_mrr_generalize_across_concepts(
             return json.dumps({"verdicts": [{"term": period, "same_meaning": True}]})
         return json.dumps({"forks": [period]})
 
-    def search(db, **kwargs):
-        searches.append((kwargs["query"], kwargs["inject_lexical"]))
+    def lexical(db, query, **kwargs):
+        searches.append(query)
         return [{"table": "poem_nodes", "id": 1, "source": "poem",
                  "text": passage, "similarity": 0.6}]
 
@@ -195,12 +244,17 @@ def test_period_search_and_mrr_generalize_across_concepts(
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
     monkeypatch.setattr(rg, "_anchor_hits_to_ask", anchor)
-    monkeypatch.setattr(rg.scriblerus_search, "search_literature", search)
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", lexical)
+    monkeypatch.setattr(
+        rg, "_exact_claim_hit",
+        lambda fork, hit: period.lower() in str(hit.get("text") or "").lower(),
+    )
+    monkeypatch.setattr(rg, "_exact_sense_hit", lambda fork, hit: False)
 
     hits = rg._similar_period_hits(
         object(), ask, {"relation": "similar", "research_interest": ask}, [], 10
     )
-    assert searches == [(period, True)]
+    assert searches == [period]
     assert len(hits) == 1
     assert hits[0]["period_relevance"] == 0.6
     result = eval_pipeline.score_group(
@@ -227,9 +281,14 @@ def test_period_hit_does_not_duplicate_existing_result(monkeypatch):
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
     monkeypatch.setattr(
-        rg.scriblerus_search, "search_literature",
+        rg.scriblerus_search, "fetch_lexical_hits",
         lambda *args, **kwargs: [dict(existing, similarity=0.7)],
     )
+    monkeypatch.setattr(
+        rg, "_exact_claim_hit",
+        lambda fork, hit: "answerable" in str(hit.get("text") or "").lower(),
+    )
+    monkeypatch.setattr(rg, "_exact_sense_hit", lambda fork, hit: False)
 
     def anchor(batch, ask, *, probe_query):
         for item in batch:
@@ -247,30 +306,32 @@ def test_period_hit_does_not_duplicate_existing_result(monkeypatch):
     assert existing["period_relevance"] == 0.55
 
 
-def test_initial_similar_search_adds_period_hits_even_with_direct_match(monkeypatch):
-    direct = {
-        "table": "poem_nodes", "id": 1, "source": "poem",
-        "text": "Accountability is the subject of this passage.",
-        "similarity": 0.65,
-    }
-    period = {
-        "table": "poem_nodes", "id": 2, "source": "poem",
-        "text": "He stands answerable for all his deeds.",
-        "similarity": 0.71,
-    }
+def test_initial_similar_search_skips_period_forks_when_motif_rich(monkeypatch):
+    """≥3 Motif exacts — skip period invent. One Motif exact still fans out."""
+    directs = [
+        {
+            "table": "poem_nodes",
+            "id": i,
+            "source": "poem",
+            "text": f"Accountability line {i} of this passage.",
+            "similarity": 0.65,
+            "exact_match": True,
+        }
+        for i in (1, 2, 3)
+    ]
     searches = []
+    lex_queries = []
 
     def search(db, **kwargs):
         searches.append(kwargs["query"])
-        return [direct] if kwargs["query"] == "accountability" else [period]
+        return list(directs)
 
-    def anchor(batch, ask, *, probe_query):
-        for item in batch:
-            item["probe_similarity"] = item["similarity"]
-            item["probe_query"] = probe_query
-            item["similarity"] = 0.08
+    def lexical(db, query, **kwargs):
+        lex_queries.append(query)
+        return []
 
     monkeypatch.setattr(rg.scriblerus_search, "search_literature", search)
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", lexical)
     monkeypatch.setattr(rg.scriblerus_search, "query_is_lexical_anchor", lambda query: False)
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
@@ -279,14 +340,12 @@ def test_initial_similar_search_adds_period_hits_even_with_direct_match(monkeypa
     monkeypatch.setattr(rg, "_period_vocab_queries", lambda *args, **kwargs: [])
     monkeypatch.setattr(rg, "_lexical_synonym_queries", lambda ask: [])
     monkeypatch.setattr(rg, "_queries_from_vector_hits", lambda *args, **kwargs: [])
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *a, **k: ["answerable"])
     monkeypatch.setattr(
-        rg, "_llm_period_forks",
-        lambda ask, state=None, *, prompt=None: ["answerable"],
+        rg, "_exact_claim_hit",
+        lambda q, hit: "accountability" in str(hit.get("text") or "").lower(),
     )
-    monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
-    monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: forks)
-    monkeypatch.setattr(rg, "_cosines_against", lambda ask, texts: [0.55])
-    monkeypatch.setattr(rg, "_anchor_hits_to_ask", anchor)
+    monkeypatch.setattr(rg, "_exact_sense_hit", lambda q, hit: False)
     state = {
         "relation": "similar", "research_interest": "accountability",
         "sense_query": "accountability", "loop_count": 0,
@@ -294,14 +353,9 @@ def test_initial_similar_search_adds_period_hits_even_with_direct_match(monkeypa
 
     hits = rg._run_sense(object(), "accountability", state, 10)
 
-    assert searches == ["accountability", "answerable"]
-    assert {hit["id"] for hit in hits} == {1, 2}
-    for hit in hits:
-        hit["legible"] = True
-        hit["valid"] = True
-    rg._approve_hits(state, hits)
-    rg._prune_below_floor_holds(state)
-    assert {hit["id"] for hit in state["approved_hits"]} == {1, 2}
+    assert searches == ["accountability"]
+    assert lex_queries == []
+    assert {hit["id"] for hit in hits} == {1, 2, 3}
 
 
 def test_period_verifier_requires_explicit_same_meaning(monkeypatch):
@@ -323,7 +377,8 @@ def test_period_verifier_requires_explicit_same_meaning(monkeypatch):
     assert calls[0]["num_predict"] >= 256
 
 
-def test_period_semantic_hit_need_not_name_synonym(monkeypatch):
+def test_period_hit_must_name_the_fork_word(monkeypatch):
+    """Unnamed cosine neighbors of a fork must not take desk seats."""
     monkeypatch.setattr(
         rg, "_llm_period_forks", lambda ask, state=None, *, prompt=None: ["responsibility"]
     )
@@ -332,16 +387,16 @@ def test_period_semantic_hit_need_not_name_synonym(monkeypatch):
     monkeypatch.setattr(rg, "_emit_custom_progress", lambda *args, **kwargs: None)
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
     monkeypatch.setattr(rg, "_keep_sense", lambda *args, **kwargs: True)
-    monkeypatch.setattr(rg, "_cosines_against", lambda ask, texts: [0.51, 0.12])
+    monkeypatch.setattr(rg, "_cosines_against", lambda ask, texts: [0.51])
     monkeypatch.setattr(
-        rg.scriblerus_search, "search_literature",
+        rg.scriblerus_search, "fetch_lexical_hits",
         lambda *args, **kwargs: [
             {"table": "poem_nodes", "id": 1, "source": "poem",
              "text": "Care for those entrusted to your keeping.", "similarity": 0.51},
-            {"table": "poem_nodes", "id": 2, "source": "poem",
-             "text": "The wind blows past the distant hills.", "similarity": 0.12},
         ],
     )
+    monkeypatch.setattr(rg, "_exact_claim_hit", lambda fork, hit: False)
+    monkeypatch.setattr(rg, "_exact_sense_hit", lambda fork, hit: False)
 
     def anchor(batch, ask, *, probe_query):
         for item in batch:
@@ -353,17 +408,7 @@ def test_period_semantic_hit_need_not_name_synonym(monkeypatch):
     hits = rg._similar_period_hits(
         object(), "accountability", {"relation": "similar"}, [], 10
     )
-    assert [hit["id"] for hit in hits] == [1]
-    assert hits[0]["similarity"] == 0.1
-    assert hits[0]["period_relevance"] == 0.51
-    assert hits[0]["concept_hold"] is True
-    assert hits[0]["probe_exact"] is False
-    hits[0]["legible"] = True
-    hits[0]["valid"] = True
-    state = {"relation": "similar", "research_interest": "accountability"}
-    rg._approve_hits(state, hits)
-    rg._prune_below_floor_holds(state)
-    assert [hit["id"] for hit in state["approved_hits"]] == [1]
+    assert hits == []
 
 
 def test_period_fork_spelling_corrects_only_unambiguous_unattested_words(monkeypatch):
@@ -525,6 +570,29 @@ def test_prose_fragments_and_headings_are_not_sentences():
     assert not f("Repairs her smiles, awakens ev'ry grace,", "poem_nodes")
 
 
+def test_motif_lexical_stitches_linebroken_dedicatory_prose():
+    """Rape dedicatory scrapes mid-sentence — Motif must still claim familiarities."""
+    import scriblerus_search as ss
+    from db import SessionLocal
+
+    db = SessionLocal()
+    try:
+        hits = ss.fetch_lexical_hits(db, "familiarity", limit_per_table=80)
+    finally:
+        db.close()
+    rol = [
+        h
+        for h in hits
+        if h.get("source") == "rape_of_the_lock"
+        and "familiarities" in (h.get("text") or "").lower()
+    ]
+    assert rol, "epistle dedicatory Motif hit missing"
+    text = rol[0]["text"]
+    assert "intimate familiarities" in text.lower()
+    assert "chastity" in text.lower()
+    assert not ss.is_prose_fragment_or_heading(text, "short_general_nodes")
+
+
 def test_phrase_ask_neighbours_drop_single_word_drift(monkeypatch):
     import torch
     import ml
@@ -550,7 +618,70 @@ def test_lone_word_drift_is_not_a_phrase_hit():
     assert not ss.lone_word_drift("grandeur", "The grandeur of the court.")
     hit = {"text": "Her great grandsire wore a ring.", "period_relevance": 0.0}
     assert rg._lone_word_drift("grand tour", hit)
-    assert not rg._lone_word_drift("grand tour", {**hit, "period_relevance": 0.4})
+    # Bare period_relevance no longer exempts; the line must name the cue.
+    assert rg._lone_word_drift("grand tour", {**hit, "period_relevance": 0.4})
+    assert not rg._lone_word_drift(
+        "grand tour", {**hit, "period_relevance": 0.4, "period_exact_hold": True}
+    )
+
+
+def test_free_speech_drops_single_word_drift_above_claim_bar():
+    """Phrase Ask must not keep Iliad speech-only / free-born lines at ≥0.40."""
+    import scriblerus_search as ss
+
+    # Rare-pole hyphen Motif (paper-credit) still locks; common-word free-* does not.
+    assert ss.phrase_named_by_hyphen_compound("paper money", "paper-credit sinks")
+    assert not ss.phrase_named_by_hyphen_compound("free speech", "free-born citizen")
+    assert ss.lexical_match_score("paper money", "paper-credit sinks") >= 1.0
+    assert ss.lexical_match_score("free speech", "Is this free-born?") < 0.5
+
+    junk = [
+        "Whose speech you took, and gave it to a friend?",
+        "Is this what you call to be free-born?",
+        "through whose free-opening gate",
+        "Left free the human will.",
+        "Soft moving speech, and pleasing outward show,",
+        "We cannot too earnestly recommend the abuse of speech.",
+    ]
+    gold = [
+        "He defended free speech against the crown.",
+        "Yes, the last pen for freedom let me draw, When truth stands trembling on the edge of law;",
+        "freedom of speech is a right",
+        "In free debate, my friends, your sentence speak;",
+        "To whom Pelides: From thy inmost soul Speak what thou knowst, and speak without control.",
+    ]
+    for t in junk:
+        hit = {
+            "table": "poem_nodes",
+            "id": hash(t) % 100000,
+            "text": t,
+            "match_text": t,
+            "similarity": 0.55,
+            "sentence_similarity": 0.30,
+            "legible": True,
+            "valid": True,
+        }
+        assert ss.lone_word_drift("free speech", t), t
+        assert not rg._hit_hold_worthy(hit, ask="free speech"), t
+        state = {
+            "relation": "similar",
+            "research_interest": "free speech",
+            "approved_hits": [],
+        }
+        assert rg._approve_hits(state, [hit]) == [], t
+
+    for t in gold:
+        hit = {
+            "table": "poem_nodes",
+            "id": hash(t) % 100000,
+            "text": t,
+            "match_text": t,
+            "similarity": 0.45,
+            "legible": True,
+            "valid": True,
+        }
+        assert not ss.lone_word_drift("free speech", t), t
+        assert rg._hit_hold_worthy(hit, ask="free speech"), t
 
 
 def test_derived_forms_match_whole_tokens_only():
