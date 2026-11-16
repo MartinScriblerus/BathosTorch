@@ -1,7 +1,7 @@
 """Compiled LangGraph for Ask: sequential Sense improvement, not topic tables.
 
 Live path: dispatch → intent → search → language → topic → echo → reassess ⇄ widen/narrow → brief.
-The next Sense query is mined from the last retrieve (then MiniLM neighbors of the motif).
+The next Sense query is mined from the last retrieve (then Sense SLM (gte-small) neighbors of the motif).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ if not _logger.handlers:
     handler.setFormatter(formatter)
     _logger.addHandler(handler)
 
-# ~1.9 GB Q4 — fits beside MiniLM + Next on an 8 GB Apple Silicon Mac.
+# ~1.9 GB Q4 — fits beside Sense SLM (gte-small) + Next on an 8 GB Apple Silicon Mac.
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 
@@ -214,7 +214,7 @@ MAX_LOOPS = 3  # extra Sense passes when the first retrieve is thin or scattersh
 STERILE_FANOUT_MAX = 4
 # Extra probes only when the desk still has no hard claim (empty / bare cosine).
 STERILE_FANOUT_MAX_EMPTY = 6
-STERILE_FANOUT_MIN_SIM = 0.52  # tighter MiniLM bar for those synonym fans
+STERILE_FANOUT_MIN_SIM = 0.52  # tighter Sense SLM (gte-small) bar for those synonym fans
 # Place/person-shaped tails — not a franchise blocklist. Blocks Winchester-class
 # pop-culture hijacks when the Ask is a quality Motif, not a name Ask.
 _PROPER_PROBE_TAILS = (
@@ -237,6 +237,14 @@ _PROPER_PROBE_TAILS = (
 PROBE_HOLD_ASK_FLOOR = 0.38
 PERIOD_FORK_MIN_ASK = 0.30
 PERIOD_FORK_MIN_SENTENCE = 0.30
+# Period-only Matches with Ask under the claim bar: keep the best N.
+# Exact / claim-bar cosine are uncapped.
+PERIOD_ONLY_MATCH_CAP = 5
+# Light cue-strip check: after removing the period cue word, the sentence must
+# still keep this share of its Ask cosine. Only judged when the full sentence
+# Ask score clears PERIOD_SANS_CUE_MIN_FULL — otherwise leave other gates alone.
+PERIOD_SANS_CUE_KEEP_SHARE = 0.50
+PERIOD_SANS_CUE_MIN_FULL = 0.12
 # A line that names the period probe often re-anchors near zero: the word is
 # one token in a long sentence. Keep that line when the probe *word* is this
 # close to the Ask. Far probes (scourge for Fascism, ~0.22) stay out.
@@ -625,7 +633,7 @@ def _contrary_invent_fail_note(ask: str, status: str) -> str:
     if status == "down":
         return (
             f"No contrary hold for “{a}” — Ollama is not ready "
-            f"(need serve + {OLLAMA_MODEL}). MiniLM still ranked near-zeros "
+            f"(need serve + {OLLAMA_MODEL}). Sense SLM (gte-small) still ranked near-zeros "
             f"into Not followed; invent was skipped."
         )
     if status == "metal":
@@ -647,7 +655,7 @@ def _contrary_invent_fail_note(ask: str, status: str) -> str:
         tried = ", ".join(_last_contrary_tried[:6])
         return (
             f"No contrary hold for “{a}” — Ollama invent returned only "
-            f"MiniLM same-category cousins (filtered out)."
+            f"Sense SLM (gte-small) same-category cousins (filtered out)."
             + (f" Tried: {tried}." if tried else "")
             + " Cross out a tried word in the rendering and run Contrary again."
         )
@@ -1030,7 +1038,7 @@ DIRECT_FALLBACK = ASK_GUIDANCE
 # Neighbors under it stay in Not Followed.
 RESEARCH_MIN_SIM = 0.40
 # Contrary Matches: Ask-cosine must be at or below this (more negative = stronger antithesis).
-# Geometric contrary is weak (MiniLM ≠ antonymy) — −0.10 kept bubble→plantations noise;
+# Geometric contrary is weak (Sense SLM (gte-small) ≠ antonymy) — −0.10 kept bubble→plantations noise;
 # −0.14 parks that without requiring a hand antonym map. Optional `_MOTIF_ANTONYMS`
 # probes can also claim (see `_hit_contrary_claim_worthy`); pad Motif pairs are gold.
 RESEARCH_MAX_SIM_OPPOSITE = -0.14
@@ -1098,7 +1106,7 @@ def release_ask_bars(previous: tuple[float | None, float | None]) -> None:
     _bar_override["similar"], _bar_override["contrary"] = previous
 
 
-# Motif-pole claim (MiniLM-only probes — no lexical land@1.0 flood):
+# Motif-pole claim (Sense-SLM-only probes — no lexical land@1.0 flood):
 # · probe ≥ 0.56 → strong enough without verse shape
 # · probe ≥ SOFT_FILL_FLOOR (0.40) + couplet/poem shape → Club Motif lines
 #   (e.g. bubble→substance “proves the substance true” ~0.45)
@@ -1108,7 +1116,7 @@ RESEARCH_ANTITHESIS_ASK_MAX = SOFT_FILL_FLOOR
 RESEARCH_ANTITHESIS_HOLD_MAX = 8
 RESEARCH_RANGE_MIN = 0.35
 RESEARCH_ON_TARGET_MEAN = 0.60
-NEIGHBOR_PROBE_MIN = 0.12  # still MiniLM/torch; too weak to keep, used to seed synonym passes
+NEIGHBOR_PROBE_MIN = 0.12  # still Sense-SLM/torch; too weak to keep, used to seed synonym passes
 FAN_NODE = 12
 FAN_EDGE = 4
 
@@ -1221,7 +1229,7 @@ _MOTIF_ANTONYMS: dict[str, tuple[str, ...]] = {
 }
 
 # Period / Scriblerian motif expansions when exact token is scarce in the archive.
-# MiniLM WordPiece nearby-words often fail on rare lemmas like "automaton".
+# Sense SLM (gte-small) WordPiece nearby-words often fail on rare lemmas like "automaton".
 _MOTIF_SYNONYMS: dict[str, tuple[str, ...]] = {
     "automaton": (
         "automata",
@@ -1291,7 +1299,7 @@ _MOTIF_SYNONYMS: dict[str, tuple[str, ...]] = {
         "puppet",
         "mechanism",
     ),
-    # Sterile modern Ask: archive Motif is thin; MiniLM fans "disposd" lookalikes.
+    # Sterile modern Ask: archive Motif is thin; Sense SLM (gte-small) fans "disposd" lookalikes.
     "disproportion": (
         # Cross-stem first — Ask-family spellings are Motif already, not widen gold.
         "disparity",
@@ -1421,7 +1429,7 @@ def _motif_synonym_queries(query: str) -> list[str]:
 
 
 def _motif_antonym_queries(query: str) -> list[str]:
-    """Hand period antitheses for Contrary Asks (not WordNet, not MiniLM negation)."""
+    """Hand period antitheses for Contrary Asks (not WordNet, not Sense SLM (gte-small) negation)."""
     q = _interest_label(query).strip().lower()
     if not q:
         return []
@@ -1508,7 +1516,7 @@ _SIMILAR_PERIOD_VERIFY_PROMPT = (
     'JSON only: {"verdicts":[{"term":"...","same_meaning":true}]}'
 )
 
-# Discover opposing concepts when no hand map — not MiniLM cousins (moth/bird).
+# Discover opposing concepts when no hand map — not Sense SLM (gte-small) cousins (moth/bird).
 _CONTRARY_CONCEPT_FIELDS = (
     "Steps, in order. JSON only. "
     "1. synonym: a period word that MEANS the target (a true synonym). "
@@ -1765,10 +1773,10 @@ _CONTRARY_CUE_MAX = 5
 _OLLAMA_CONCEPT_NUM_PREDICT = int(os.environ.get("OLLAMA_CONCEPT_NUM_PREDICT", "900"))
 _OLLAMA_CONCEPT_TIMEOUT = float(os.environ.get("OLLAMA_CONCEPT_TIMEOUT", "40"))
 
-# MiniLM neighbor of the Ask ⇒ same-category cousin, not an antonym.
+# Sense SLM (gte-small) neighbor of the Ask ⇒ same-category cousin, not an antonym.
 _CONTRARY_COUSIN_MIN_SIM = 0.42
 # Invent names (dragonfly) are not always in the HF word bank; unverified
-# poles above this Ask↔pole cosine sit in the same MiniLM band as cousins.
+# poles above this Ask↔pole cosine sit in the same Sense SLM (gte-small) band as cousins.
 _CONTRARY_UNVERIFIED_POLE_MAX = 0.44
 
 
@@ -2143,7 +2151,7 @@ def _contrary_concept_record(ask: str, concept: str) -> dict[str, Any]:
 
 
 def _collect_contrary_uses(db, state: ResearchState, ask: str) -> list[str]:
-    """Top MiniLM Similar lines for the Ask — the only passages invent may use.
+    """Top Sense SLM (gte-small) Similar lines for the Ask — the only passages invent may use.
 
     Five, not a long list. Rank is not quality: often only a couple of the
     five actually use the target. The model is told to ignore the others.
@@ -2169,7 +2177,7 @@ def _collect_contrary_uses(db, state: ResearchState, ask: str) -> list[str]:
         line = " ".join(_first_line(_sense_item(hit, channel="sense", role="node")).split())
         if not line:
             continue
-        # Invent copies category words from a MiniLM neighbor that never
+        # Invent copies category words from a Sense SLM (gte-small) neighbor that never
         # names the Ask (moth lines under Butterfly). Only a line that
         # uses the target is a weak check.
         if ask_stems and not (
@@ -2393,7 +2401,7 @@ def _pole_repeats_ask(ask: str, pole: str) -> bool:
 
 
 def _text_cosine(a: str, b: str) -> float | None:
-    """MiniLM cosine, or None when the model is unavailable."""
+    """Sense SLM (gte-small) cosine, or None when the model is unavailable."""
     left = " ".join((a or "").split())
     right = " ".join((b or "").split())
     if not left or not right:
@@ -2478,7 +2486,7 @@ def _filter_contrary_poles(
     *,
     cousin_block: set[str] | None = None,
 ) -> list[str]:
-    """Drop MiniLM same-category cousins (butterfly→moth); keep real antitheses."""
+    """Drop Sense SLM (gte-small) same-category cousins (butterfly→moth); keep real antitheses."""
     q = _interest_label(ask).strip()
     if not q or not poles:
         return []
@@ -2525,7 +2533,7 @@ def _filter_contrary_poles(
 
 
 def _scrub_concept_cues(ask: str, poles: list[str]) -> None:
-    """Drop evidence cues that are MiniLM cousins of the target (wings for butterfly)."""
+    """Drop evidence cues that are Sense SLM (gte-small) cousins of the target (wings for butterfly)."""
     key = _interest_label(ask).strip().lower()
     bucket = _contrary_concept_meta.get(key)
     if not bucket or not poles:
@@ -2562,7 +2570,7 @@ def _verdict_is_blank(v: dict[str, Any]) -> bool:
 def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
     """One batched Ollama check: drop cousins and non-opposites; prune cues.
 
-    MiniLM cannot separate cousins from antonyms (dragonfly↔butterfly and
+    Sense SLM (gte-small) cannot separate cousins from antonyms (dragonfly↔butterfly and
     war↔peace both sit near 0.6), so kind *and* opposition are classification
     questions to the model. A candidate is kept only when ``same_kind`` is
     false and ``opposes`` is true — a stock Motif that does not reverse the
@@ -2899,7 +2907,7 @@ def _pole_stems_already_seen(stems: set[str], seen: set[str]) -> bool:
 
 
 def _prune_unverified_ask_cousin_poles(ask: str, poles: list[str]) -> list[str]:
-    """Drop poles MiniLM places with the Ask, verified or not.
+    """Drop poles Sense SLM (gte-small) places with the Ask, verified or not.
 
     A kind-check label of antonym does not make moth, dragonfly, spider, or
     bird a contrary. A phrase that contains one of those words is the same
@@ -2972,9 +2980,9 @@ def _drop_poles_absent_from_archive(poles: list[str]) -> list[str]:
 
 
 def _vet_invented_poles(ask: str, forks: list[str]) -> list[str]:
-    """MiniLM cousins out first (butterfly→moth), then the kind check.
+    """Sense SLM (gte-small) cousins out first (butterfly→moth), then the kind check.
 
-    TOOL_METHODS probe order: invent, minus MiniLM cousins, then verify.
+    TOOL_METHODS probe order: invent, minus Sense SLM (gte-small) cousins, then verify.
     A kind-check 'antonym' must not put moth back on the desk.
     """
     kept = _filter_contrary_poles(ask, forks)
@@ -2994,7 +3002,7 @@ def _note_unsearched_neighbors(
     named: list[str],
     kept: list[str],
 ) -> None:
-    """Record MiniLM cousins so invent can avoid them. They are not search poles.
+    """Record Sense SLM (gte-small) cousins so invent can avoid them. They are not search poles.
 
     TOOL_METHODS: neighbor words are not offered as follow paths.
     """
@@ -3016,7 +3024,7 @@ def _note_unsearched_neighbors(
 
 
 def _contrary_search_poles(ant_q: list[str], neighbor_poles: list[str]) -> list[str]:
-    """Vetted antitheses only. MiniLM cousins are not follow paths.
+    """Vetted antitheses only. Sense SLM (gte-small) cousins are not follow paths.
 
     butterfly→moth is blocked at invent. Searching moth beside a surviving
     pole (bustle) still fills the desk with moth lines tagged as antonyms.
@@ -3117,7 +3125,7 @@ def _discover_period_contrary_poles(
 def _discover_generic_contrary_poles(
     ask: str, state: "ResearchState | None" = None
 ) -> list[str]:
-    """Find antithesis poles without a Motif hardcode (LLM − MiniLM cousins).
+    """Find antithesis poles without a Motif hardcode (LLM − Sense SLM (gte-small) cousins).
 
     One sharper retry when the first invent is empty after the cousin filter —
     small models often emit moth/bird first for insect Asks.
@@ -3404,10 +3412,10 @@ def _contrary_pole_queries(
     """Research Contrary poles — small path first, Ollama only when that fails.
 
     1. Curated Club poles (`_MOTIF_ANTONYMS`) when present — deterministic.
-    2. Else Ollama invents antitheses (− MiniLM cousins) — non-deterministic,
+    2. Else Ollama invents antitheses (− Sense SLM (gte-small) cousins) — non-deterministic,
        probe invention only (never Matches / gold).
 
-    Keeps the rhetorical + real smallness claim: MiniLM spine; llama only when
+    Keeps the rhetorical + real smallness claim: Sense SLM (gte-small) spine; llama only when
     there is no clear deterministic antonym. Session-cached (non-empty only).
     """
     q = _interest_label(ask).strip().lower()
@@ -3561,7 +3569,7 @@ _INTEREST_LEAD = re.compile(
     r"can you (?:find|search|show)|looking for)\s+"
 )
 
-# Long pastes (headlines, sentences) dilute MiniLM against line embeddings.
+# Long pastes (headlines, sentences) dilute Sense SLM (gte-small) against line embeddings.
 _LONG_ASK_CHARS = 72
 _LONG_ASK_CONTENT_WORDS = 8
 _MOTIF_MAX_WORDS = 4
@@ -3663,7 +3671,7 @@ def _compress_to_sense_motif(
 ) -> tuple[str, str]:
     """
     Return (motif, how) where how is 'as-is' | 'ollama' | 'heuristic'.
-    Short Asks pass through; long pastes compress before MiniLM embed.
+    Short Asks pass through; long pastes compress before Sense SLM (gte-small) embed.
     """
     label = _interest_label(text)
     if not label:
@@ -4139,7 +4147,7 @@ def _widen_query_ok(
     """True when a widen query is still about the Ask — not a keyword dump to another topic.
 
     Stem overlap is the default guard (stops skepticism → faith from a weak line).
-    ``semantic=True`` is for MiniLM-vetted vocab neighbors when the Ask has no
+    ``semantic=True`` is for Sense SLM (gte-small)-vetted vocab neighbors when the Ask has no
     claim yet — modern motifs often share no stem with period near-synonyms,
     and those must still be allowed to fan out.
     """
@@ -4169,10 +4177,10 @@ def _widen_query_ok(
     for span in re.findall(r"[a-z]+(?:-[a-z]+)?", orig.lower()):
         if cand.lower() in {s.lower() for s in _MOTIF_SYNONYMS.get(span, ())}:
             return True
-    # MiniLM ``disposd`` lookalikes — after curated, before semantic fan.
+    # Sense SLM (gte-small) ``disposd`` lookalikes — after curated, before semantic fan.
     if _orthographic_false_friend(orig, cand):
         return False
-    # MiniLM-near single motifs only — never mine this from a verse dump.
+    # Sense-SLM-near single motifs only — never mine this from a verse dump.
     if semantic and len(tokens) <= 3:
         return True
     return False
@@ -4185,7 +4193,7 @@ def _lexical_synonym_queries(
     min_sim: float = 0.45,
     limit: int = 8,
 ) -> list[str]:
-    """Sense queries from MiniLM nearby words — not WordNet/NLTK.
+    """Sense queries from Sense SLM (gte-small) nearby words — not WordNet/NLTK.
 
     Typed widen label: ``semantic_cousin`` (no period attestation gate).
     """
@@ -4288,7 +4296,7 @@ def _correct_period_forks(forks: list[str]) -> list[str]:
 
 
 def _period_spelling_queries(ask: str, *, limit: int = 3) -> list[str]:
-    """ECCO spellings of the Ask that MiniLM still treats as the same idea.
+    """ECCO spellings of the Ask that Sense SLM (gte-small) still treats as the same idea.
 
     The word bank often lacks the period form (it is not a modern neighbor at
     0.52). A short edit distance plus a word-to-word cosine keeps the period
@@ -4365,7 +4373,7 @@ def _period_vocab_queries(
     min_sim: float = STERILE_FANOUT_MIN_SIM,
     limit: int = 8,
 ) -> list[str]:
-    """MiniLM neighbors ∩ ECCO attestation — typed ``period_vocab`` widen bait.
+    """Sense SLM (gte-small) neighbors ∩ ECCO attestation — typed ``period_vocab`` widen bait.
 
     Does not change Club Postgres retrieve; only which probe we try next.
     """
@@ -5698,8 +5706,17 @@ def _parse_json(raw: str) -> dict[str, Any]:
 
 
 def _first_line(hit: dict[str, Any]) -> str:
-    """Full first line — identity for Matches vs Not Followed."""
-    t = (hit.get("match_text") or hit.get("text") or hit.get("full_text") or "").strip()
+    """Full first line — identity for Matches vs Not Followed.
+
+    Prefer Motif-focused ``text``/``full_text`` when ``match_text`` is still a
+    longer swamp seed (legacy enrich / inject).
+    """
+    display = str(hit.get("full_text") or hit.get("text") or "").strip()
+    seed = str(hit.get("match_text") or "").strip()
+    if display and seed and len(seed) > len(display) * 1.15:
+        t = display
+    else:
+        t = seed or display
     return t.split("\n")[0].strip()
 
 
@@ -5709,10 +5726,15 @@ def _seed_line(hit: dict[str, Any]) -> str:
 
 
 def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, Any]:
-    seed = hit.get("match_text") or ""
-    display = hit.get("full_text") or hit.get("text") or seed
+    display = str(hit.get("full_text") or hit.get("text") or "").strip()
+    seed = str(hit.get("match_text") or "").strip()
+    # Prefer Motif-focused display over a longer swamp seed in match_text.
+    if display and seed and len(seed) > len(display) * 1.15:
+        seed = display
     if not seed:
-        seed = (hit.get("text") or "").split("\n")[0]
+        seed = (display or str(hit.get("text") or "")).split("\n")[0]
+    if not display:
+        display = seed
     item = {
         "table": hit.get("table") or "",
         "id": hit.get("id"),
@@ -5739,6 +5761,7 @@ def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, An
         "sound_boxes",
         "poetic",
         "exact_match",
+        "exact_surface",
         "lexical_hit",
         "widen_probe",
         "probe_similarity",
@@ -5767,7 +5790,7 @@ def _queries_from_vector_hits(
     *,
     semantic: bool = False,
 ) -> list[str]:
-    """Next widen queries from strong MiniLM neighbors only — not 0.12 probe ghosts.
+    """Next widen queries from strong Sense SLM (gte-small) neighbors only — not 0.12 probe ghosts.
 
     ``semantic=True`` (sterile Ask, no claim yet): allow short motifs that do not
     share a stem with the Ask, still blocklisted against faith/power dumps.
@@ -5956,6 +5979,64 @@ def _score_period_fork_sentences(hits: list[dict[str, Any]], ask: str) -> None:
             hit["sentence_similarity"] = float(score)
 
 
+def _score_period_ask_sans_cue(hits: list[dict[str, Any]], ask: str) -> None:
+    """Ask cosine on the displayed sentence with the period cue word removed.
+
+    If the line only matched because it named the cue (e.g. social-type
+    “Wits”), this score collapses. Faculty Motif that still talks about the
+    Ask idea without the cue word keeps more of the Ask signal.
+    """
+    ask0 = (ask or "").strip()
+    if not ask0 or not hits:
+        return
+    texts: list[str] = []
+    owners: list[dict[str, Any]] = []
+    for hit in hits:
+        if hit.get("ask_sans_cue") is not None:
+            continue
+        cue = str(hit.get("widen_probe") or hit.get("probe_query") or "").strip()
+        if not cue:
+            continue
+        sent = _line_sentence(hit)
+        stripped = _strip_path_word(sent, cue)
+        if len(stripped.split()) < 3:
+            hit["ask_sans_cue"] = 0.0
+            continue
+        texts.append(stripped)
+        owners.append(hit)
+    if not texts:
+        return
+    scores = _cosines_against(ask0, texts)
+    if len(scores) != len(owners):
+        _logger.warning("Could not score cue-stripped Ask for %r", ask0)
+        return
+    for hit, score in zip(owners, scores):
+        if score is None:
+            _logger.warning("Missing cue-stripped Ask score for hit %s", hit.get("id"))
+        else:
+            hit["ask_sans_cue"] = float(score)
+
+
+def _period_ask_sans_cue_ok(hit: dict[str, Any]) -> bool:
+    """False when removing the period cue collapses Ask match on the sentence.
+
+    Unscored hits pass (light touch — do not invent a park). Weak full-sentence
+    Ask scores are left to other gates.
+    """
+    sans = hit.get("ask_sans_cue")
+    if sans is None:
+        return True
+    full = hit.get("concept_similarity")
+    if full is None:
+        full = hit.get("sentence_similarity")
+    if full is None:
+        return True
+    full_f = float(full)
+    if full_f < PERIOD_SANS_CUE_MIN_FULL:
+        return True
+    return float(sans) >= full_f * PERIOD_SANS_CUE_KEEP_SHARE
+
+
 def _hit_hold_worthy(
     hit: dict[str, Any],
     *,
@@ -5981,7 +6062,16 @@ def _hit_hold_worthy(
     if ask0 and _kinship_leak(ask0, hit):
         return False
     # The period word is in the line. A cousin such as "limit" is not.
+    # Negative sentence cosine = anti-Motif (Settle/Wits @ −0.06) — park it.
+    # Cue-only social-type lines fail the cue-stripped Ask check when scored.
     if _vocab_lane_hold(hit) or hit.get("concept_hold"):
+        sent = hit.get("concept_similarity")
+        if sent is None:
+            sent = hit.get("sentence_similarity")
+        if sent is not None and float(sent) < 0.0:
+            return False
+        if not _period_ask_sans_cue_ok(hit):
+            return False
         return True
     if hit.get("exact_match"):
         return True
@@ -6062,7 +6152,7 @@ def _hit_contrary_claim_worthy(
 
     Does **not** require `_MOTIF_ANTONYMS` — pad Motif pairs / unmapped Asks still
     claim on deep Ask negation. Curated poles are an additive retrieve/claim path
-    when present. MiniLM cousins (butterfly→moth) are never antonyms.
+    when present. Sense SLM (gte-small) cousins (butterfly→moth) are never antonyms.
     """
     # print(RED, "HIT!! category: ", hit.get("category", ""), RESET)
     # print(YELLOW, "hit match text: ", hit.get("match_text", "") or hit.get("text", ""), RESET)
@@ -6143,7 +6233,7 @@ def _hit_contrary_claim_worthy(
     if hit.get("contrary_via") == "antithesis_probe":
         probe_sim = float(hit.get("probe_similarity") or 0)
         # A phrase such as "diminished stature" sits near a line about a tall
-        # figure. MiniLM scores that neighborhood above the ask ceiling, so
+        # figure. Sense SLM (gte-small) scores that neighborhood above the ask ceiling, so
         # the ceiling must not erase a verse line that writes the pole.
         # A one-word Ask still stops here (idle, open, plastic).
         phrase_ask = (
@@ -6311,7 +6401,7 @@ def _keep_latched_other_word(hit: dict[str, Any]) -> bool:
 # strong: the opposing concept's own word(s) appear in the line.
 # plausible: ≥2 distinct model-suggested cue words (or part of a multi-word
 #   concept) appear — interpretive. Cues alone are weaker evidence because
-#   neither the model nor MiniLM reliably keeps them on the right pole
+#   neither the model nor Sense SLM (gte-small) reliably keeps them on the right pole
 #   (warm↔coldness cosine 0.69).
 # geometric: Ask-cosine ≤ ceiling with no concept evidence (claimable, unvalidated).
 # association: retrieved near a concept, at most one cue word, or none.
@@ -6462,7 +6552,7 @@ def _probe_claim_worthy(hit: dict[str, Any], probe: str) -> bool:
 def _vocab_lane_hold(hit: dict[str, Any]) -> bool:
     """The line names a period spelling of the Ask. Ask cosine may be low.
 
-    A MiniLM cousin (limit beside convergence) is not this. Those lines
+    A Sense SLM (gte-small) cousin (limit beside convergence) is not this. Those lines
     are not another sense of the Ask, and they are not its contrary.
     """
     return bool(hit.get("period_exact_hold"))
@@ -6693,6 +6783,41 @@ def _park_as_unfollowed(
     return n
 
 
+def _period_only_below_claim(hit: dict[str, Any]) -> bool:
+    """Period Motif seat that did not clear the Ask claim bar on its own."""
+    if hit.get("exact_match"):
+        return False
+    if float(hit.get("similarity") or 0) >= claim_sim():
+        return False
+    return bool(hit.get("period_exact_hold") or _vocab_lane_hold(hit))
+
+
+def _cap_period_only_matches(
+    hits: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep the best ``PERIOD_ONLY_MATCH_CAP`` dilute period seats; park the rest.
+
+    Prefer Ask↔sentence Motif fit, then Ask cosine, then period-cue cosine.
+    Cue-dense social-type lines (“neighbouring Wits”) must not outrank
+    faculty Motif on cue cosine alone.
+    """
+    period_only = [h for h in hits if _period_only_below_claim(h)]
+    others = [h for h in hits if not _period_only_below_claim(h)]
+    if len(period_only) <= PERIOD_ONLY_MATCH_CAP:
+        return hits, []
+    period_only.sort(
+        key=lambda h: (
+            _sentence_evidence(h),
+            float(h.get("similarity") or 0),
+            float(h.get("period_relevance") or 0),
+        ),
+        reverse=True,
+    )
+    kept = period_only[:PERIOD_ONLY_MATCH_CAP]
+    dropped = period_only[PERIOD_ONLY_MATCH_CAP:]
+    return others + kept, dropped
+
+
 def _relinquish_unclaimed_holds(state: ResearchState) -> int:
     """Drop Similar holds under the claim bar, and non-contrary holds.
 
@@ -6726,7 +6851,13 @@ def _relinquish_unclaimed_holds(state: ResearchState) -> int:
             keep.append(h)
         else:
             drop_weak.append(h)
+    if relation == "similar":
+        keep, capped = _cap_period_only_matches(keep)
+        drop_weak.extend(capped)
     if not drop_weak:
+        state["approved_hits"] = (
+            _rank_hits_by_sense(keep, relation=relation) if keep else []
+        )
         return 0
     state["approved_hits"] = _rank_hits_by_sense(keep, relation=relation) if keep else []
     n = 0
@@ -6998,6 +7129,8 @@ def _shortlist_with_exacts(
         # Always recompute against the Ask (or Ask+motifs). Never keep a sticky
         # exact_match from a widen probe like \"another\".
         h["exact_match"] = _exact_claim_hit(query, h) if rel == "similar" else False
+        if rel == "similar":
+            _stamp_exact_surface(query, h)
     ranked = _rank_hits_by_sense(candidates, relation=rel)
     desk_n = max(int(limit), 1)
     if rel in {"opposite", "contrary"}:
@@ -7072,7 +7205,7 @@ def _shortlist_with_exacts(
 
 
 def _sense_floor(state: ResearchState) -> float:
-    """Later synonym passes accept slightly weaker MiniLM neighbors."""
+    """Later synonym passes accept slightly weaker Sense SLM (gte-small) neighbors."""
     loops = int(state.get("loop_count") or 0)
     return max(0.22, RESEARCH_RANGE_MIN - 0.03 * loops)
 
@@ -7401,7 +7534,7 @@ def _keep_is_only_ask_cousins(hit: dict[str, Any]) -> bool:
 
 
 def _measure_ask_cousin_stems(ask: str, words: list[str]) -> set[str]:
-    """Content stems MiniLM places with the Ask (same kind, not an opposite)."""
+    """Content stems Sense SLM (gte-small) places with the Ask (same kind, not an opposite)."""
     key = _interest_label(ask).strip().lower()
     if not key:
         return set()
@@ -7585,7 +7718,7 @@ def _retrieve_contrary_concept_hits(
     known_texts: set[str],
     existing: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """MiniLM + lexical retrieve per opposing concept.
+    """Sense SLM (gte-small) + lexical retrieve per opposing concept.
 
     Searches the concept word only. Cue words stay on the record so a line
     can be scored for evidence; they are not issued as queries. Returns new
@@ -7600,7 +7733,7 @@ def _retrieve_contrary_concept_hits(
         for r in (state.get("_contrary_concepts") or [])
     }
     # Neighbor poles (moth) can appear in a line without being the opposition.
-    # Vetted pole words must not be measured as ask-cousins: MiniLM puts
+    # Vetted pole words must not be measured as ask-cousins: Sense SLM (gte-small) puts
     # war near peace, but those words ARE the hold.
     cousin_words = list(state.get("_contrary_neighbor_poles") or [])
     for rec in records.values():
@@ -7987,7 +8120,9 @@ def _similar_period_hits(
     # per fork rescans the whole corpus (~1–2 min each) and kept weak cosine
     # neighbors that never said the fork word (Iliad under “incongruity”).
     fork_limit = min(max(int(limit) if limit else 8, 4), 8)
-    forks = forks[: min(len(forks), 2 if fork_limit <= 4 else STERILE_FANOUT_MAX)]
+    # Keep the full sterile invent budget — shrinking to 2 dropped verified
+    # Motif cues before lexical retrieve could score them.
+    forks = forks[:STERILE_FANOUT_MAX]
     for fork in forks:
         state["preview"] = f"Motif · probing period cue “{fork}”…"
         _emit_custom_progress(state, step="motif-synonym", partial=False)
@@ -8005,11 +8140,13 @@ def _similar_period_hits(
         if fork.lower() not in {word.lower() for word in tried}:
             tried.append(fork)
             state["tried_queries"] = tried
+        # Score the full lexical pool first — truncating to fork_limit by DB
+        # order dropped Motif play seats (Clink judge of wit) behind Baeotia.
         batch = [
             _sense_item(row, channel="sense", role="probe")
             for row in rows
             if _exact_claim_hit(fork, row) or _exact_sense_hit(fork, row)
-        ][:fork_limit]
+        ]
         if not batch:
             continue
         scores = _cosines_against(
@@ -8019,6 +8156,36 @@ def _similar_period_hits(
             _logger.warning("Could not score period search %r for %r", fork, ask)
             continue
         _anchor_hits_to_ask(batch, ask, probe_query=fork)
+        # Unswamp Ask against the period-cue Motif window *before* the floor.
+        # Swamp Miscellanies / Gulliver / Tub blobs otherwise stick ~0.16 and
+        # dual sentence+cue evidence never gets a fair Ask read.
+        for item in batch:
+            raw = str(
+                item.get("full_text")
+                or item.get("match_text")
+                or item.get("text")
+                or ""
+            )
+            table = str(item.get("table") or "") or None
+            cat = str(item.get("category") or "") or None
+            item["sense_claim_form"] = fork
+            window = scriblerus_search.score_window_for_ask(
+                raw, fork, table=table, category=cat
+            )
+            if window and window.strip():
+                # Score/display seat on the cue sentence — not the swamp head.
+                item["text"] = window.strip()
+            blob = float(item.get("similarity") or 0)
+            item["similarity"] = float(
+                scriblerus_search.unswamp_ask_cosine(
+                    ask,
+                    raw,
+                    blob,
+                    table=table,
+                    category=cat,
+                    window_query=fork,
+                )
+            )
         for item, period_score in zip(batch, scores):
             if period_score is not None:
                 item["period_relevance"] = float(period_score)
@@ -8026,6 +8193,10 @@ def _similar_period_hits(
                 # evidence, and _period_fork_floor_met reads it.
                 item["probe_similarity"] = float(period_score)
         _score_period_fork_sentences(batch, ask)
+        # Ask cosine on the sentence with the period cue word removed (light
+        # social-type filter). Unscored hits are not parked by this gate.
+        _score_period_ask_sans_cue(batch, ask)
+        floor_ok: list[dict[str, Any]] = []
         for item, period_score in zip(batch, scores):
             if item.get("probe_query") != fork:
                 continue
@@ -8072,6 +8243,16 @@ def _similar_period_hits(
                     why="below_period_floor",
                 )
                 continue
+            floor_ok.append(item)
+        floor_ok.sort(
+            key=lambda h: (
+                float(h.get("similarity") or 0),
+                float(h.get("period_relevance") or 0),
+            ),
+            reverse=True,
+        )
+        for item in floor_ok[:fork_limit]:
+            period_score = float(item.get("period_relevance") or 0)
             print(
                 BRIGHT_GREEN,
                 "period KEEP lexical ",
@@ -8083,7 +8264,7 @@ def _similar_period_hits(
             _search_trace(
                 "similar.period.evidence", ask=ask, term=fork, id=item.get("id"),
                 ask_score=round(float(item["similarity"]), 4),
-                period_score=round(float(period_score), 4), exact=True,
+                period_score=round(period_score, 4), exact=True,
             )
             # Focus display on the period cue (not the sterile Ask) so Tub
             # foresight prose is not hard-cut mid-clause on the desk.
@@ -8101,6 +8282,9 @@ def _similar_period_hits(
                     )
                     if focused[0].get("display_unit"):
                         item["display_unit"] = focused[0]["display_unit"]
+                    # Enrich may lift Ask again with window_query=cue.
+                    if focused[0].get("similarity") is not None:
+                        item["similarity"] = float(focused[0]["similarity"])
             except Exception as exc:
                 _logger.warning(
                     "period display enrich failed for %s/%s: %s",
@@ -8240,7 +8424,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     seed_q: list[str] = []
     motif_q: list[str] = []
     # Always cache typed widen bait — not only when the first retrieve is empty
-    # (otherwise a mediocre MiniLM hit set never tries period cues).
+    # (otherwise a mediocre Sense SLM (gte-small) hit set never tries period cues).
     # Order: curated_motif → period_vocab → semantic_cousin.
     if (
         relation == "similar"
@@ -8307,7 +8491,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 continue
             neighbors.append(item)
 
-    # Modern sterile Motif (scary): MiniLM under-ranks period fright lines.
+    # Modern sterile Motif (scary): Sense SLM (gte-small) under-ranks period fright lines.
     # Probe curated Motif synonyms on pass 0 before aside-mining drifts to
     # execution / jail from a weak first hit.
     ask_motif = str(state.get("research_interest") or query).strip()
@@ -8386,7 +8570,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             state["_contrary_probe_cache"] = {}
             state["_contrary_fork_done"] = set()
             state["_contrary_barren_rounds"] = 0
-        # Ground invent on MiniLM Similar first. Contrary rank is the wrong
+        # Ground invent on Sense SLM (gte-small) Similar first. Contrary rank is the wrong
         # list: it surfaces distant lines, not how writers use the word.
         if not _motif_antonym_queries(ask_contrary or query):
             state["preview"] = (
@@ -8552,7 +8736,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
 
     ask_for_nearby = str(state.get("research_interest") or state.get("focus") or query).strip()
     # Ask-level synonyms always (Similar). Contrary: keep Motif antonym seeds only —
-    # do not mine MiniLM cousins (moth/bird for butterfly) into widen bait.
+    # do not mine Sense SLM (gte-small) cousins (moth/bird for butterfly) into widen bait.
     if relation in {"opposite", "contrary"}:
         # Paths were measured against this Ask. They are not widen bait.
         nearby = []
@@ -8562,7 +8746,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         for h in candidates
     ):
         # Motif exact claimed — do not mine "business"/"breaks" from Motif
-        # lines or MiniLM cousins. Thin Motif still keeps period forks/vocab
+        # lines or Sense SLM (gte-small) cousins. Thin Motif still keeps period forks/vocab
         # (familiarity → acquaintance); rich Motif keeps curated only.
         mined = []
         if _motif_claim_rich(candidates, ask_for_nearby or query):
@@ -9272,28 +9456,26 @@ def reset_search_caches() -> None:
 def _line_sentence(hit: dict[str, Any]) -> str:
     """The line as one sentence for Ask↔sentence cosine.
 
-    Prefer focused display text over the seed ``match_text``. Chapter blobs
-    keep the swamp head in ``match_text`` (``There are some laws…``) while
-    ``text`` holds the Motif window (``…makes his innocence plainly…``);
-    scoring the seed head made exact Gulliver Motifs look like Ask 0.33 /
-    sentence 0.16.
+    Prefer focused display text over a leftover swamp ``match_text``. Motif
+    inject / enrich should already set ``match_text`` to the Motif window;
+    this path stays cheap when a legacy hit still carries a chapter head.
     """
     display = str(hit.get("text") or hit.get("full_text") or "").strip()
     seed = str(hit.get("match_text") or "").strip()
-    # Motif form on the line: prefer the span that actually names it.
-    form = str(hit.get("sense_claim_form") or "").strip()
+    form = str(hit.get("sense_claim_form") or "").strip().lower()
     raw = display or seed
-    if form and seed and scriblerus_search.lexical_match_score(form, seed) >= 0.5:
+    # Cheap Motif check: prefer display when it already names the form.
+    if form and display and form in display.lower():
+        raw = display
+    elif form and seed and form in seed.lower() and (
+        not display or form not in display.lower()
+    ):
         try:
             picked = scriblerus_search._sentence_containing_lexical(seed, form)
         except Exception:
             picked = None
         if picked and picked.strip():
             raw = picked.strip()
-        elif display:
-            raw = display
-    elif display:
-        raw = display
     flat = " ".join(raw.split())
     chosen = ""
     for part in _split_sentences(flat):
@@ -9302,13 +9484,12 @@ def _line_sentence(hit: dict[str, Any]) -> str:
             break
     if not chosen:
         chosen = flat
-    # Prefer a Motif-bearing clip when the first 40 words miss the Ask token.
     words = chosen.split()
     clip = " ".join(words[:40])
-    if form and words and scriblerus_search.lexical_match_score(form, clip) < 0.5:
+    if form and words and form not in clip.lower():
         for i in range(0, max(0, len(words) - 39)):
             window = " ".join(words[i : i + 40])
-            if scriblerus_search.lexical_match_score(form, window) >= 0.5:
+            if form in window.lower():
                 return window
     return clip
 
@@ -9576,6 +9757,7 @@ def _admit_exact_matches(state: ResearchState, query: str) -> int:
         return 0
     for h in exacts:
         h["exact_match"] = True
+        _stamp_exact_surface(q, h)
         # Exact lines that never ran language/topic still need dual-sign stamps
         # to clear _approve_hits — treat as signed when the token is exact.
         if h.get("legible") is None or h.get("legible") is False:
@@ -9653,15 +9835,34 @@ def _sentence_evidence(hit: dict[str, Any]) -> float:
     return 0.0
 
 
+def _stamp_exact_surface(ask: str, hit: dict[str, Any]) -> None:
+    """Mark whether Motif exact is Ask-surface (Peachum) or inflection (intelligible)."""
+    if not hit.get("exact_match"):
+        hit.pop("exact_surface", None)
+        return
+    text = str(
+        hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+    )
+    hit["exact_surface"] = scriblerus_search.ask_surface_on_line(ask, text)
+
+
 def similar_rank_signal(hit: dict[str, Any]) -> tuple[float, str]:
     """Order score for Similar. Displayed Ask % stays ``similarity``.
 
-    Motif exact must outrank bare cosine (dispel @ 0.26 burying disproportioned
-    wings @ 0.22). UI sorts on ``rank_score``, so exact is a +1.0 tier here.
+    Exact at/above the claim bar gets a +1.0 tier so Motif exact outranks bare
+    cosine (dispel @ 0.26 burying disproportioned wings @ 0.22). Exact *under*
+    the claim bar (Peachum spy-sense @ 0.32) competes on Ask only — no leapfrog.
+    Inflection Motif under claim (intelligibility→intelligible) keeps a mid tier
+    so long Motif prose is not buried by invent period forks.
     """
     ask = float(hit.get("similarity") or 0)
-    if hit.get("exact_match"):
+    if hit.get("exact_match") and ask >= claim_sim():
         return 1.0 + ask, "exact"
+    if hit.get("exact_match") and hit.get("exact_surface") is False:
+        # Morphology Motif (not Ask-surface): sit above bare period Ask seats.
+        return 0.50 + ask, "exact_motif"
+    if hit.get("exact_match"):
+        return ask, "exact_soft"
     return ask, "ask"
 
 
@@ -9679,9 +9880,16 @@ def similar_rank_score(hit: dict[str, Any]) -> float:
 
 
 def similar_sort_key(hit: dict[str, Any]) -> tuple:
-    """Ask Motif exact first, then Ask / sentence scores."""
+    """Claim-bar exact, then inflection Motif exact, then Ask / sentence scores."""
+    ask = float(hit.get("similarity") or 0)
+    if hit.get("exact_match") and ask >= claim_sim():
+        exact_tier = 2
+    elif hit.get("exact_match") and hit.get("exact_surface") is False:
+        exact_tier = 1
+    else:
+        exact_tier = 0
     return (
-        1 if hit.get("exact_match") else 0,
+        exact_tier,
         similar_rank_score(hit),
         _sentence_evidence(hit),
     )
@@ -10023,7 +10231,7 @@ def _search(state: ResearchState) -> ResearchState:
     _note(
         state,
         "archivist",
-        f"Sense MiniLM/torch for {node_q!r}: {len(nodes)} lines at floor {_sense_floor(state):.2f} "
+        f"Sense Sense-SLM/torch for {node_q!r}: {len(nodes)} lines at floor {_sense_floor(state):.2f} "
         f"({len(state.get('_nearby_queries') or [])} vector-neighbor queries cached).",
     )
     scoring_n = len(_under_consideration(state))
@@ -10152,7 +10360,7 @@ def _next_sense_query(state: ResearchState) -> str:
     Similar: curated_motif → period_spelling → sentence-ranked neighbors
     → period_fork / aside (from cache). The sentence test orders word-bank
     neighbors only. A period spelling stays on edit distance.
-    Contrary: optional Motif antonyms only — never MiniLM cousins (butterfly→moth
+    Contrary: optional Motif antonyms only — never Sense SLM (gte-small) cousins (butterfly→moth
     is same-category, not antithesis). No hand map ⇒ no auto-widen; pad / user
     Similar-on-pole stays the path for unmapped Asks.
     """
@@ -10343,7 +10551,7 @@ def _next_sense_query(state: ResearchState) -> str:
     if period_spellings:
         return pick(period_spellings[0], "period_spelling")
 
-    # Period words already chosen for this Ask outrank modern MiniLM cousins.
+    # Period words already chosen for this Ask outrank modern Sense SLM (gte-small) cousins.
     period_forks = _unused_queries(
         state,
         [
@@ -10610,7 +10818,7 @@ def _quality_note(hits: list[dict[str, Any]], *, ask: str = "", relation: str = 
     weak = mean_goodness < on_target
     # weak = mean < RESEARCH_ON_TARGET_MEAN
     split = len(ranked) >= 3 or (len(ranked) >= 2 and share < 0.6)
-    # Qualitative only — raw MiniLM % is ranking glue, not a claim to defend.
+    # Qualitative only — raw Sense SLM (gte-small) % is ranking glue, not a claim to defend.
     if n < 3:
         where = ranked[0] if len(ranked) == 1 else works
         head = f"Thin: {n} hits in {where}."
@@ -11043,7 +11251,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         ]
     else:
         if motif_exact_early:
-            # Thin Motif: keep curated + period forks/vocab; drop MiniLM cousins.
+            # Thin Motif: keep curated + period forks/vocab; drop Sense SLM (gte-small) cousins.
             state["_nearby_queries"] = [
                 q
                 for q in (state.get("_nearby_queries") or [])
@@ -11189,7 +11397,7 @@ def _reassess(state: ResearchState) -> ResearchState:
     # Period spelling does not end the fan-out. A cousin word is still
     # searched. It is not held as another sense of the Ask.
     want_widen = (not enough or chase_gold) and (sterile_budget or not probe_held)
-    # Rich Motif / hard claim: do not pad with MiniLM false friends.
+    # Rich Motif / hard claim: do not pad with Sense SLM (gte-small) false friends.
     # Thin Motif (one Familiarities line) still widens to period synonyms.
     if motif_rich:
         want_widen = False
@@ -11225,7 +11433,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         if want_widen and len(_motif_exact_hits(approved, ask_q)) >= 2 and not nxt:
             want_widen = False
     # Soft Matches already painted + at least one sterile probe tried: stop
-    # fanning MiniLM cousins / aside mines. Period/curated already preferred
+    # fanning Sense SLM (gte-small) cousins / aside mines. Period/curated already preferred
     # above; further loops only recycled Not Followed.
     if (
         want_widen
@@ -11235,7 +11443,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         and len(sterile_tried) >= 1
     ):
         want_widen = False
-    # Sterile Ask with no Matches: period spellings before modern MiniLM cousins.
+    # Sterile Ask with no Matches: period spellings before modern Sense SLM (gte-small) cousins.
     # Cousins of a modern token must not spend the loop budget first.
     rel_now = str(state.get("_widen_pick_relation") or "")
     if (
@@ -11925,7 +12133,7 @@ def _resolve_epithets(text: str, source: str, category: str) -> list[tuple[str, 
 
 
 def _extract_mentions(text: str, source: str = "", category: str = "") -> list[tuple[str, str]]:
-    """People, gods, places, events, things — gazetteer first, then MiniLM kinds."""
+    """People, gods, places, events, things — gazetteer first, then Sense SLM (gte-small) kinds."""
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
 
@@ -12056,7 +12264,7 @@ def _figure_sentence(figures: list[tuple[str, str]], speaker: str) -> str:
 
 
 def _scene_sentence(passage: str, figures: list[tuple[str, str]]) -> str:
-    """One MiniLM-picked hint — not a verse dump and not a motif table."""
+    """One Sense-SLM-picked hint — not a verse dump and not a motif table."""
     shape, shape_s = _story_shape_scored(passage, figures)
     rel, rel_s = _name_relation(passage, figures)
     picks: list[tuple[float, str]] = []
@@ -12126,7 +12334,7 @@ def _evidence_lines(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
 ) -> str:
-    """Neighboring verse from the cut window — checkable, not a MiniLM gloss."""
+    """Neighboring verse from the cut window — checkable, not a Sense SLM (gte-small) gloss."""
     seed_n = re.sub(r"\s+", " ", str(seed.get("text") or "")).strip().lower()
     shown: list[str] = []
     for row in (before[:1] + after[:1]):

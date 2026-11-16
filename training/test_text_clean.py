@@ -13,6 +13,38 @@ from text_clean import (
 )
 
 
+def test_memoirs_ecco_inline_page_break_clean_and_stitch():
+    """ECCO Memoirs page continuations: strip ``inline``, stitch mid-cut seats."""
+    from scrapers import (
+        _clean_memoirs_prose,
+        _memoirs_is_page_continuation,
+    )
+
+    assert (
+        _clean_memoirs_prose("inline and astonishing Views, of worlds")
+        == "and astonishing Views, of worlds"
+    )
+    assert "inline" not in _clean_memoirs_prose(
+        'cries out, inline" Happy, thrice happy day!'
+    )
+    head = (
+        "since to this we owe such immense discoveries, not only of Oceans, "
+        "Continents, Islands, with all their Inhabitants, minute, gigantick, "
+        "mortal, and immortal; but those yet more enlarged"
+    )
+    cont_raw = (
+        'inline and astonishing Views, of worlds philosophical, physical, '
+        'moral, intelligible, and unintelligible!"'
+    )
+    cont = _clean_memoirs_prose(cont_raw)
+    assert _memoirs_is_page_continuation(cont_raw, cont, head)
+    assert not _memoirs_is_page_continuation(
+        "And here therefore we end.",
+        "And here therefore we end.",
+        head + " and astonishing Views.",
+    )
+
+
 def test_strip_inline_html_leak_from_dunciad_verse():
     """CSS class ``inline`` must not ride the couplet (Balance / Virg. cite)."""
     assert (
@@ -520,6 +552,33 @@ def test_motif_embedding_reuses_the_query_vector():
 
     assert embed.call_count == len(content_keyword_spans(query))
     assert torch.equal(vectors[0], query_vector)
+
+
+def test_motif_embedding_includes_morphology_inflection_forms():
+    """Ask-noun Motif exacts often write the adjective — rank must embed that form."""
+    from unittest.mock import patch
+
+    import torch
+
+    from scriblerus_search import motif_query_embeddings
+
+    query_vector = torch.tensor([1.0, 0.0, 0.0])
+    forms = {}
+
+    def fake_embed(text):
+        key = str(text).lower()
+        if key not in forms:
+            forms[key] = torch.tensor([0.0, float(len(forms) + 1), 0.0])
+        return forms[key]
+
+    with patch("scriblerus_search.embed_text", side_effect=fake_embed):
+        vectors = motif_query_embeddings(
+            "accountability", query_embedding=query_vector
+        )
+
+    assert vectors.shape[0] >= 2
+    assert torch.equal(vectors[0], query_vector)
+    assert "accountable" in forms
 
 
 def test_editor_prose_in_verse_rejects_elwin_philips():

@@ -1,7 +1,7 @@
 """Sample live Contrary Motif poles — cousin-rate report (needs Ollama).
 
 Non-deterministic LLM strings are expected. The contract is: discovered poles
-must not be MiniLM same-category cousins of the Ask. Exit 1 if cousin rate
+must not be Sense SLM (gte-small) same-category cousins of the Ask. Exit 1 if cousin rate
 is high or Ollama is down.
 
   python -m training.eval_contrary_poles

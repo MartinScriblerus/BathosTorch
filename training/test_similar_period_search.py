@@ -107,7 +107,6 @@ def test_period_fork_floor_is_inclusive_at_either_boundary(
         assert rg._hit_hold_worthy(hit) is False
 
 
-
 def test_period_search_keeps_lexical_cue_seats(monkeypatch):
     """Lines that name the period cue stay — cue cosine no longer gates them."""
     rows = [
@@ -199,7 +198,6 @@ def test_missing_period_sentence_score_still_holds_with_lexical_seat(monkeypatch
     state = {"relation": "similar", "research_interest": "a literary theme"}
     assert rg._approve_hits(state, [hit])
     assert rg._hit_hold_worthy(hit)
-    # Without lexical seat, a missing sentence score cannot hold.
     bare = dict(hit, period_exact_hold=False, id=104)
     state2 = {"relation": "similar", "research_interest": "a literary theme"}
     assert rg._approve_hits(state2, [bare]) == []
@@ -693,3 +691,155 @@ def test_derived_forms_match_whole_tokens_only():
     assert ss.lexical_match_score("man", "the manner of it") == 0.0
     forms = ss._english_inflection_variants("travel")
     assert {"traveller", "travelling", "traveled"} <= set(forms)
+
+
+def test_exact_under_claim_does_not_leapfrog_ask_cosine():
+    """Peachum-class surface exact @ 0.32 must not outrank a claim-bar cosine neighbor."""
+    soft_exact = {
+        "id": 1, "exact_match": True, "exact_surface": True, "similarity": 0.32,
+        "legible": True, "valid": True,
+    }
+    claim_cosine = {
+        "id": 2, "similarity": 0.43,
+        "legible": True, "valid": True,
+    }
+    hard_exact = {
+        "id": 3, "exact_match": True, "exact_surface": True, "similarity": 0.48,
+        "legible": True, "valid": True,
+    }
+    ranked = rg._rank_hits_by_sense(
+        [soft_exact, claim_cosine, hard_exact], relation="similar"
+    )
+    assert [h["id"] for h in ranked] == [3, 2, 1]
+    assert ranked[0]["rank_source"] == "exact"
+    assert ranked[1]["rank_source"] == "ask"
+    assert ranked[2]["rank_source"] == "exact_soft"
+
+
+def test_inflection_motif_exact_outranks_period_ask_seats():
+    """intelligibility→intelligible Motif must not lose to invent period forks."""
+    motif = {
+        "id": 9766,
+        "exact_match": True,
+        "exact_surface": False,
+        "similarity": 0.23,
+        "text": "astonishing Views … moral, intelligible, and unintelligible!",
+        "legible": True,
+        "valid": True,
+    }
+    period = {
+        "id": 99,
+        "similarity": 0.34,
+        "period_exact_hold": True,
+        "period_fork": True,
+        "text": "strong Comprehension, Quickness of Conception",
+        "legible": True,
+        "valid": True,
+    }
+    ranked = rg._rank_hits_by_sense([period, motif], relation="similar")
+    assert [h["id"] for h in ranked] == [9766, 99]
+    assert ranked[0]["rank_source"] == "exact_motif"
+
+
+def test_period_seat_with_negative_sentence_is_not_hold_worthy():
+    """Settle/Wits-class: period cue named but sentence cosine anti-Motif."""
+    hit = {
+        "id": 9901,
+        "similarity": 0.22,
+        "sentence_similarity": -0.06,
+        "period_relevance": 0.23,
+        "period_exact_hold": True,
+        "period_fork": True,
+        "legible": True,
+        "valid": True,
+    }
+    assert rg._period_fork_floor_met(hit) is True
+    assert rg._hit_hold_worthy(hit, ask="intelligence") is False
+
+
+def test_cap_period_only_matches_prefers_sentence_then_ask():
+    """Dilute period flood: keep top N by sentence, then Ask — not cue cosine."""
+    hits = []
+    for i, (ask, period, sent) in enumerate(
+        [
+            (0.25, 0.50, 0.30),  # keep — best sentence
+            (0.23, 0.43, 0.19),  # keep
+            (0.29, 0.41, 0.16),  # drop — Ask high, sentence weak
+            (0.24, 0.39, 0.24),  # keep
+            (0.26, 0.36, 0.13),  # drop
+            (0.19, 0.28, 0.17),  # keep
+            (0.18, 0.20, 0.09),  # drop
+            (0.25, 0.24, 0.25),  # keep — strong sentence, weak cue
+        ]
+    ):
+        hits.append(
+            {
+                "id": i + 1,
+                "similarity": ask,
+                "sentence_similarity": sent,
+                "period_relevance": period,
+                "period_exact_hold": True,
+                "approved": True,
+                "legible": True,
+                "valid": True,
+            }
+        )
+    # Claim-bar cosine is uncapped.
+    hits.append(
+        {
+            "id": 99,
+            "similarity": 0.43,
+            "approved": True,
+            "legible": True,
+            "valid": True,
+        }
+    )
+    kept, dropped = rg._cap_period_only_matches(hits)
+    assert 99 in {h["id"] for h in kept}
+    assert len([h for h in kept if h["id"] != 99]) == rg.PERIOD_ONLY_MATCH_CAP
+    assert {h["id"] for h in kept if h["id"] != 99} == {1, 2, 4, 6, 8}
+    assert {h["id"] for h in dropped} == {3, 5, 7}
+
+
+def test_cue_stripped_ask_parks_when_cue_carried_the_match():
+    """Social-type cue line: Ask score collapses once the cue word is removed."""
+    hit = {
+        "id": 88,
+        "similarity": 0.21,
+        "sentence_similarity": 0.21,
+        "ask_sans_cue": 0.08,  # < 0.21 * 0.50
+        "period_exact_hold": True,
+        "widen_probe": "wit",
+        "legible": True,
+        "valid": True,
+    }
+    assert rg._period_ask_sans_cue_ok(hit) is False
+    assert rg._hit_hold_worthy(hit, ask="intelligence") is False
+
+
+def test_cue_stripped_ask_keeps_when_sentence_still_matches():
+    """Faculty Motif: enough Ask signal remains without the cue word."""
+    hit = {
+        "id": 89,
+        "similarity": 0.23,
+        "sentence_similarity": 0.20,
+        "ask_sans_cue": 0.12,  # >= 0.20 * 0.50
+        "period_exact_hold": True,
+        "widen_probe": "wit",
+        "legible": True,
+        "valid": True,
+    }
+    assert rg._period_ask_sans_cue_ok(hit) is True
+    assert rg._hit_hold_worthy(hit, ask="intelligence") is True
+
+
+def test_cue_stripped_ask_unscored_does_not_invent_a_park():
+    hit = {
+        "id": 90,
+        "similarity": 0.005,
+        "period_exact_hold": True,
+        "legible": True,
+        "valid": True,
+    }
+    assert rg._period_ask_sans_cue_ok(hit) is True
+    assert rg._hit_hold_worthy(hit, ask="convergence") is True

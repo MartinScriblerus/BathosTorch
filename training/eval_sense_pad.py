@@ -1,18 +1,18 @@
 """
 Hermetic Sense@k on the Sense pad (Ask ↔ passage Motif gold).
 
-Report-only. Does not tune live claim floors or MiniLM.
+Closed-book baseline: stock Sense SLM (gte-small) cosine ranks **pad passages
+only** — no Postgres retrieve, Motif inject, widen, or claim bar. Report-only;
+does not tune live floors.
 
-What this measures
-------------------
-Stock MiniLM cosine ranks pad passages for a held-out Ask. Gold = passages
-marked Similar or Contrary for that Ask. Candidate pool = all pad passages
-(distractors from other Asks). Hard-negative diagnostics use mid-cosine
-non-gold rows — constructed, not pad Neither marks.
+Gold = Similar / Contrary marks. Pool = all pad passages (other Asks are
+distractors). Hold out by Ask so Motif siblings do not leak.
 
-Hold out by **Ask** (casefolded), not by row, so couplet/note siblings of the
-same Motif do not leak into training-style peeking. Train Ask ids are unused
-for ranking (stock embedder); they exist so future ablations can stay hermetic.
+Contrary headline = axis / pair separation (not farthest-cosine). Legacy
+farthest ranking stays a weak diagnostic only.
+
+nDCG@5/@10 run only when Motif-fit ranks 1–5 exist on the pad; otherwise blocked.
+Sound IR (`training/eval_sound.py`) is untouched.
 
 CLI
 ---
@@ -37,6 +37,22 @@ from training.eval_sound import (
     recall_at_k,
     reciprocal_rank,
 )
+from training.sense_ir_figures import write_sense_ir_run
+from training.sense_ir_metrics import (
+    NDCG_KS,
+    graded_ndcg_at_k,
+    grades_from_ranks,
+    motif_fit_grades_ready,
+    ndcg_block_note,
+    parse_motif_fit_rank,
+)
+
+# Hit@k / Precision@k use the same k grid as Sound's DEFAULT_KS plus 20.
+SENSE_KS = tuple(sorted(set(DEFAULT_KS) | {20}))
+EMBEDDER_NOTE = (
+    "Hermetic Sense@k: gte-small (Sense SLM) cosine on the Sense-pad pool only. "
+    "Not corpus retrieve; not Sound IR; MiniLM is legacy rollback only."
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PAD = REPO_ROOT / "sense_pad.jsonl"
@@ -59,14 +75,7 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
         return None
     if not ask or not text:
         return None
-    rank_raw = obj.get("rank")
-    rank: int | None = None
-    try:
-        n = int(rank_raw) if rank_raw is not None and rank_raw != "" else None
-        if n in {1, 2, 3, 4, 5}:
-            rank = n
-    except (TypeError, ValueError):
-        rank = None
+    rank = parse_motif_fit_rank(obj.get("rank"))
     return {
         "id": str(obj.get("id") or fallback_id),
         "ask": ask,
@@ -77,8 +86,16 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
         "source": obj.get("source"),
         "work_title": obj.get("work_title"),
         "split": str(obj.get("split") or "train"),
-        # Optional 1–5 Motif-fit enrichment (UI Sense pad); unused by metrics yet.
+        # Motif-fit 1…N (1 = best); optional match_kind / voice for ablation strata.
         "rank": rank,
+        "match_kind": (
+            str(obj.get("match_kind")).strip().lower().replace("-", "_")
+            if obj.get("match_kind")
+            else None
+        ),
+        # Annotation strata only (not used by live retrieve): satiric / persona.
+        "satiric": bool(obj.get("satiric")) if obj.get("satiric") is not None else False,
+        "persona": bool(obj.get("persona")) if obj.get("persona") is not None else False,
     }
 
 
@@ -175,6 +192,28 @@ def qrels_for_asks(
     return dict(qrels)
 
 
+def graded_qrels_for_asks(
+    rows: Sequence[Mapping[str, Any]],
+    ask_norms: Sequence[str],
+    *,
+    relation: str,
+) -> dict[str, dict[str, float]]:
+    """ask_norm → {passage_id: DCG gain}. Rank 1 = best; unranked omitted."""
+    want = set(ask_norms)
+    ranks_by_ask: dict[str, dict[str, int]] = defaultdict(dict)
+    for r in rows:
+        if r.get("relation") != relation:
+            continue
+        a = str(r.get("ask_norm") or "")
+        if a not in want:
+            continue
+        rank = parse_motif_fit_rank(r.get("rank"))
+        if rank is None:
+            continue
+        ranks_by_ask[a][str(r["id"])] = rank
+    return {a: grades_from_ranks(ranks) for a, ranks in ranks_by_ask.items()}
+
+
 def candidate_pool(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Deduped passages for ranking (id → first row)."""
     out: dict[str, dict[str, Any]] = {}
@@ -235,21 +274,25 @@ def score_qrels(
     pool: Sequence[Mapping[str, Any]],
     rank_fn: RankFn,
     *,
-    ks: Sequence[int] = DEFAULT_KS,
+    ks: Sequence[int] = SENSE_KS,
+    graded_qrels: Optional[Mapping[str, Mapping[str, float]]] = None,
+    ndcg_ready: bool = False,
 ) -> dict[str, Any]:
     if not qrels:
         return {"n_queries": 0, "metrics": {}, "note": "No queries"}
 
     mrrs: list[float] = []
     maps: list[float] = []
-    per_k = {k: [] for k in ks}
+    per_k_recall = {k: [] for k in ks}
+    per_k_hit = {k: [] for k in ks}
+    per_k_prec = {k: [] for k in ks}
+    per_k_ndcg = {k: [] for k in NDCG_KS}
     per_ask_rr: dict[str, float] = {}
     gold_missing = 0
+    graded = graded_qrels or {}
 
     for ask_norm, rel_ids in qrels.items():
         ask_text = ask_display.get(ask_norm) or ask_norm
-        # Do not rank a passage against itself as the only cell — full pool OK;
-        # gold ids remain in pool (standard IR).
         ranked = rank_fn(ask_text, pool)
         ranked_ids = [i for i, _ in ranked]
         present = rel_ids & set(ranked_ids)
@@ -260,8 +303,19 @@ def score_qrels(
         mrrs.append(rr)
         per_ask_rr[ask_norm] = rr
         maps.append(average_precision(ranked_ids, rel_ids))
+        n_gold = len(rel_ids)
         for k in ks:
-            per_k[k].append(recall_at_k(ranked_ids, rel_ids, k))
+            per_k_recall[k].append(recall_at_k(ranked_ids, rel_ids, k))
+            hit = 1.0 if any(i in rel_ids for i in ranked_ids[:k]) else 0.0
+            per_k_hit[k].append(hit)
+            found = sum(1 for i in ranked_ids[:k] if i in rel_ids)
+            per_k_prec[k].append(found / k if k else 0.0)
+        if ndcg_ready:
+            grades = graded.get(ask_norm) or {}
+            # Only judged (ranked) passages contribute gains; unranked ≠ fake 2–5.
+            if grades:
+                for k in NDCG_KS:
+                    per_k_ndcg[k].append(graded_ndcg_at_k(ranked_ids, grades, k))
 
     def mean(xs: list[float]) -> float:
         return sum(xs) / len(xs) if xs else 0.0
@@ -271,7 +325,14 @@ def score_qrels(
         "MAP": round(mean(maps), 4),
     }
     for k in ks:
-        metrics[f"Recall@{k}"] = round(mean(per_k[k]), 4)
+        metrics[f"Recall@{k}"] = round(mean(per_k_recall[k]), 4)
+        metrics[f"Hit@{k}"] = round(mean(per_k_hit[k]), 4)
+        metrics[f"Precision@{k}"] = round(mean(per_k_prec[k]), 4)
+    ndcg_included = False
+    if ndcg_ready and any(per_k_ndcg[k] for k in NDCG_KS):
+        for k in NDCG_KS:
+            metrics[f"nDCG@{k}"] = round(mean(per_k_ndcg[k]), 4)
+        ndcg_included = True
 
     return {
         "n_queries": len(qrels),
@@ -280,6 +341,7 @@ def score_qrels(
         "n_candidates": len(pool),
         "metrics": metrics,
         "per_ask_RR": per_ask_rr,
+        "ndcg_included": ndcg_included,
     }
 
 
@@ -520,7 +582,8 @@ def pair_class_separation(
         "note": (
             "Class check for pads that mark one pole per Ask: average "
             "Ask↔passage closeness for Similar marks vs Contrary marks. "
-            "Higher Similar mean and rate>0.5 means MiniLM separates the axes."
+            "Higher Similar mean and rate>0.5 means the Sense SLM (gte-small) "
+            "separates the axes."
         ),
     }
 
@@ -553,9 +616,13 @@ def run_hermetic_sense_k(
         },
         "note": (
             "Hermetic Sense@k on pad passages as candidate pool. "
-            "Stock MiniLM cosine only — no live floor tuning."
+            "Stock gte-small (Sense SLM) cosine only — no live floor tuning."
         ),
+        "embedder": "gte-small (Sense SLM)",
     }
+    n_graded = sum(1 for r in rows if parse_motif_fit_rank(r.get("rank")) is not None)
+    ndcg_ready = motif_fit_grades_ready(rows)
+    report["ndcg_gate"] = ndcg_block_note(ready=ndcg_ready, n_graded=n_graded)
 
     if skip_embed:
         report["skipped"] = "embed"
@@ -608,13 +675,27 @@ def run_hermetic_sense_k(
 
     similar_q = qrels_for_asks(rows, test_asks, relation="similar")
     contrary_q = qrels_for_asks(rows, test_asks, relation="opposite")
+    similar_grades = graded_qrels_for_asks(rows, test_asks, relation="similar")
+    contrary_grades = graded_qrels_for_asks(rows, test_asks, relation="opposite")
 
     similar_block = score_qrels(
-        similar_q, display, pool, rank_similar, ks=ks
+        similar_q,
+        display,
+        pool,
+        rank_similar,
+        ks=ks,
+        graded_qrels=similar_grades,
+        ndcg_ready=ndcg_ready,
     )
     # Legacy farthest-first MRR — kept as a weak diagnostic only.
     contrary_farthest = score_qrels(
-        contrary_q, display, pool, rank_contrary, ks=ks
+        contrary_q,
+        display,
+        pool,
+        rank_contrary,
+        ks=ks,
+        graded_qrels=contrary_grades,
+        ndcg_ready=False,  # never headline Contrary via farthest + nDCG
     )
     contrary_farthest["role"] = "legacy_farthest_proxy"
     contrary_farthest["note"] = (
@@ -697,10 +778,20 @@ def run_hermetic_sense_k(
     # Nothing is tuned on the pad, so the 20% Ask holdout leaves a small test set.
     # The all-Asks block uses every Ask and carries the interval.
     similar_every = score_qrels(
-        qrels_for_asks(rows, all_asks, relation="similar"), display, pool, rank_similar, ks=ks
+        qrels_for_asks(rows, all_asks, relation="similar"),
+        display,
+        pool,
+        rank_similar,
+        ks=ks,
+        graded_qrels=graded_qrels_for_asks(rows, all_asks, relation="similar"),
+        ndcg_ready=ndcg_ready,
     )
     similar_every["MRR_ci95"] = ask_bootstrap_mean(similar_every.get("per_ask_RR") or {}, seed=seed)
     similar_block["MRR_ci95"] = ask_bootstrap_mean(similar_block.get("per_ask_RR") or {}, seed=seed)
+    similar_block["ci95"] = {
+        "MRR": similar_block.get("MRR_ci95"),
+    }
+    similar_every["ci95"] = {"MRR": similar_every.get("MRR_ci95")}
 
     headline_contrary = (
         "axis_separation"
@@ -715,12 +806,21 @@ def run_hermetic_sense_k(
         "axis_separation": axis_sep,
         "pair_class_separation": pair_sep,
         "legacy_farthest_proxy": contrary_farthest,
+        "note": (
+            "Contrary headline is axis/pair separation — not farthest Sense-SLM "
+            "cosine. Full-pipeline Contrary Hit/MRR/nDCG live in eval_pipeline --mode full."
+        ),
     }
     report["hard_negatives"] = hard_neg
     report["headline"] = {
-        "verdict": "Hermetic Sense@k (pad passages, Ask holdout)",
+        "verdict": "Hermetic Sense@k (pad passages, Ask holdout, gte-small)",
         "similar_MRR": (similar_block.get("metrics") or {}).get("MRR"),
         "similar_MRR_ci95": similar_block.get("MRR_ci95"),
+        "similar_Hit@5": (similar_block.get("metrics") or {}).get("Hit@5"),
+        "similar_Hit@10": (similar_block.get("metrics") or {}).get("Hit@10"),
+        "similar_nDCG@5": (similar_block.get("metrics") or {}).get("nDCG@5"),
+        "similar_nDCG@10": (similar_block.get("metrics") or {}).get("nDCG@10"),
+        "ndcg_status": (report.get("ndcg_gate") or {}).get("ndcg_status"),
         "similar_MRR_all_asks": (similar_every.get("metrics") or {}).get("MRR"),
         "similar_MRR_all_asks_ci95": similar_every.get("MRR_ci95"),
         "similar_n_all_asks": similar_every.get("n_scored"),
@@ -769,8 +869,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         test_ratio=args.test_ratio,
         seed=args.seed,
         skip_embed=args.skip_embed,
+        ks=SENSE_KS,
     )
     report["pad"] = str(path)
+
+    if report.get("ok") and not report.get("skipped"):
+        sim = report.get("similar") or {}
+        sim_all = report.get("similar_all_asks") or {}
+        blocks = {}
+        if sim.get("metrics"):
+            blocks["hermetic"] = {
+                "metrics": sim["metrics"],
+                "ci95": sim.get("ci95") or {},
+            }
+        curves = {}
+        if sim.get("metrics"):
+            curves["hermetic"] = {
+                str(k): float(sim["metrics"].get(f"Recall@{k}") or 0)
+                for k in (1, 3, 5, 10, 20)
+            }
+        sense_dir = write_sense_ir_run(
+            "hermetic_sense_pad",
+            title="Sense IR — hermetic gte-small (Sense SLM)",
+            embedder_note=EMBEDDER_NOTE,
+            meta={
+                "run": "hermetic_sense_pad",
+                "pad": Path(path).name,
+                "embedder": "gte-small (Sense SLM)",
+            },
+            blocks=blocks,
+            ndcg_gate=report.get("ndcg_gate") or ndcg_block_note(ready=False),
+            recall_curves=curves,
+            miss_notes=[
+                f"Contrary headline: {(report.get('contrary') or {}).get('headline_metric')}",
+                (report.get("contrary") or {}).get("note") or "",
+            ],
+            summary_extra={"hermetic_report": report, "similar_all_asks": sim_all},
+        )
+        report["sense_ir_figures"] = str(sense_dir / "figures.html")
 
     if args.json:
         print(json.dumps(report, indent=2))
@@ -787,6 +923,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"Holdout: {split.get('policy')} · "
         f"train {split.get('n_train_asks')} / test {split.get('n_test_asks')}"
     )
+    gate = report.get("ndcg_gate") or {}
+    print(f"nDCG: {gate.get('ndcg_status')} — {gate.get('note')}")
     if report.get("skipped"):
         print("Skipped embed — inventory only.")
         return 0
@@ -799,7 +937,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(
         f"Similar: n={sim.get('n_scored')}/{sim.get('n_queries')} "
         f"MRR={sm.get('MRR')} MAP={sm.get('MAP')} "
-        f"R@1={sm.get('Recall@1')} R@5={sm.get('Recall@5')} R@10={sm.get('Recall@10')}"
+        f"Hit@5={sm.get('Hit@5')} Hit@10={sm.get('Hit@10')} "
+        f"R@5={sm.get('Recall@5')} R@10={sm.get('Recall@10')}"
+        + (
+            f" nDCG@5={sm.get('nDCG@5')} nDCG@10={sm.get('nDCG@10')}"
+            if sm.get("nDCG@5") is not None
+            else " nDCG=blocked"
+        )
     )
     contra = report.get("contrary") or {}
     ax = contra.get("axis_separation") or {}
@@ -829,6 +973,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"· contrary {head.get('contrary_metric')} "
         f"{head.get('contrary_pair_rate') or head.get('contrary_axis_rate')}"
     )
+    if report.get("sense_ir_figures"):
+        print(f"Sense IR figures: {report['sense_ir_figures']}")
     return 0
 
 

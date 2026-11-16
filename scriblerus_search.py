@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     import torch
     from sentence_transformers import SentenceTransformer
 
-# Prefer sharing ml.py's singleton so we don't load MiniLM twice.
+# Prefer sharing ml.py's singleton so we don't load Sense SLM (gte-small) twice.
 _model = None
 _embedding_cache: dict[str, Any] = {}
 # Cap in-memory caches so repeated searches can't grow without bound.
@@ -115,7 +115,7 @@ def load_model():
             _model = ml.load_model()
         except Exception:
             from sentence_transformers import SentenceTransformer
-            _model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
+            _model = SentenceTransformer("thenlper/gte-small (Sense SLM)", device="cpu")
     return _model
 
 
@@ -718,6 +718,10 @@ def focus_footnote_unit(
 # Long note / chapter blobs dilute Ask cosine. Re-score only when the window
 # actually shrinks; take max(blob, focused) so short verse cannot regress.
 SWAMP_CHAR_FLOOR = 320
+# Common Motifs (Island) ILIKE into dozens of chapter rows. Cap Motif inject
+# after score so enrich/display does not expand every hit; diversify keeps
+# cross-work seats. Exact Motif claim still admits from the pool.
+MOTIF_INJECT_CAP = 32
 
 
 def score_window_for_ask(
@@ -758,6 +762,415 @@ def score_window_for_ask(
     return t
 
 
+def motif_lock_span(
+    text: str,
+    query: str,
+    *,
+    table: Optional[str] = None,
+    category: Optional[str] = None,
+) -> str:
+    """Hit span for Motif inject — Motif sentence, never the swamp head.
+
+    Lexical exacts often live in chapter / note blobs. Inject used to embed
+    and ship the whole row; Ask cosine and ``match_text`` then stayed on the
+    opening clause. Always prefer the Motif-bearing window when the lock
+    holds.
+    """
+    raw = clean_display_text(text)
+    q = (query or "").strip()
+    if not raw or not q:
+        return raw
+    if lexical_match_score(q, raw) < 0.5:
+        return raw
+    window = score_window_for_ask(raw, q, table=table, category=category)
+    if window and lexical_match_score(q, window) >= 0.5:
+        return window.strip()
+    return raw
+
+
+def collapse_duplicate_row_hits(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One row per (table, id). Motif-sentence hits win over chapter swamp copies.
+
+    Corpus scan re-appends the same id with the full blob after Motif inject
+    already shipped the Motif sentence. Text-dedupe keeps both; ranking then
+    treats prose as dilute. Prefer the Motif window and its sentence cosine.
+    """
+    by_key: Dict[tuple[Any, Any], Dict[str, Any]] = {}
+    order: List[tuple[Any, Any]] = []
+    passthrough: List[Dict[str, Any]] = []
+    for result in results:
+        table = result.get("table")
+        row_id = result.get("id")
+        if table is None or row_id is None:
+            passthrough.append(result)
+            continue
+        key = (table, int(row_id))
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = result
+            order.append(key)
+            continue
+        by_key[key] = _prefer_motif_sentence_row(prev, result)
+    return [by_key[k] for k in order] + passthrough
+
+
+def _prefer_motif_sentence_row(
+    a: Dict[str, Any], b: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Keep Motif rank score; do not rewrite display text when merging copies."""
+    a_motif = bool(a.get("lexical_hit") or a.get("exact_match"))
+    b_motif = bool(b.get("lexical_hit") or b.get("exact_match"))
+    if a_motif and not b_motif:
+        primary, other = a, b
+    elif b_motif and not a_motif:
+        primary, other = b, a
+    else:
+        primary, other = (
+            (a, b)
+            if float(a.get("similarity") or 0) >= float(b.get("similarity") or 0)
+            else (b, a)
+        )
+    out = dict(primary)
+    if a_motif or b_motif:
+        out["lexical_hit"] = True
+        out["exact_match"] = True
+        # Motif-sentence (+ weak residue) score — never inherit bare swamp cosine.
+        motif_sims = [
+            float(x.get("similarity") or 0)
+            for x in (a, b)
+            if x.get("lexical_hit") or x.get("exact_match")
+        ]
+        out["similarity"] = max(motif_sims) if motif_sims else float(
+            primary.get("similarity") or 0
+        )
+        if primary.get("exact_surface") is not None:
+            out["exact_surface"] = primary.get("exact_surface")
+        elif other.get("exact_surface") is not None:
+            out["exact_surface"] = other.get("exact_surface")
+    else:
+        out["similarity"] = max(
+            float(a.get("similarity") or 0), float(b.get("similarity") or 0)
+        )
+    return out
+
+
+def pin_lexical_motif_hits(
+    pool: List[Dict[str, Any]], trimmed: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Mid-scan score trims must never drop Motif exacts (Tub/Memoirs @ ~0.23)."""
+    keys = {(r.get("table"), r.get("id")) for r in trimmed}
+    out = list(trimmed)
+    for result in pool:
+        if not (result.get("lexical_hit") or result.get("exact_match")):
+            continue
+        key = (result.get("table"), result.get("id"))
+        if key in keys:
+            continue
+        out.append(result)
+        keys.add(key)
+    return out
+
+
+# Non-Motif prose in a Motif-exact blob may add a little context, but must not
+# dilute Motif-sentence centrality the way raw chapter cosine does. Square
+# curve + small weight. No Motif-exact cosine floor — prose must clear (or
+# fail) by Motif-sentence semantics, not by crowning every lexical lock.
+MOTIF_RESIDUE_RANK_WEIGHT = 0.20
+
+
+def surface_motif_forms_on_line(ask: str, text: str) -> List[str]:
+    """Inflection Motif forms that actually appear on the line (not Ask-only).
+
+    Systemic morphology: score prose against the form the line writes
+    (adjective/adverb/plural), not only the Ask noun. No Ask-name hardcoding.
+    """
+    q = (ask or "").strip()
+    raw = clean_display_text(text)
+    if not q or not raw:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for form in [q] + list(_english_inflection_variants(q)):
+        key = (form or "").lower().strip()
+        if len(key) < 3 or key in seen:
+            continue
+        seen.add(key)
+        if ask_surface_on_line(form, raw):
+            out.append(form)
+    return out
+
+
+def _cosine_against_query(
+    text: str,
+    *,
+    query: str,
+    query_embedding=None,
+    motif_vecs=None,
+) -> Optional[float]:
+    t = clean_display_text(text)
+    q = (query or "").strip()
+    if not t or not q:
+        return None
+    try:
+        import ml
+
+        tv = embed_text(t)
+        if motif_vecs is not None and getattr(motif_vecs, "numel", lambda: 0)() > 0:
+            if getattr(motif_vecs, "shape", (0,))[0] > 1:
+                return float(max_motif_cosine(motif_vecs, tv.unsqueeze(0))[0])
+            qv = motif_vecs[0]
+            return float(ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0])
+        qv = query_embedding if query_embedding is not None else embed_text(q)
+        return float(ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0])
+    except Exception:
+        return None
+
+
+def motif_cosine_focus(text: str, query: str, *, max_words: int = 36) -> str:
+    """Tight Motif-bearing span for Sense SLM — not the whole Augustan period.
+
+    Display may keep the full sentence; cosine must not average Motif polarity
+    with a preceding catalogue (oceans / continents / … then intelligible).
+    Prefer a ``;`` / ``:`` clause that locks Motif; else a word window around it.
+    """
+    raw = clean_display_text(text)
+    q = (query or "").strip()
+    if not raw or not q or lexical_match_score(q, raw) < 0.5:
+        return raw
+    clauses = re.split(r"(?<=[;:])\s+", raw)
+    if len(clauses) > 1:
+        for clause in clauses:
+            c = clause.strip()
+            if c and lexical_match_score(q, c) >= 0.5:
+                if len(c.split()) <= max_words:
+                    return c
+                return _motif_word_window(c, q, max_words=max_words)
+    if len(raw.split()) <= max_words:
+        return raw
+    return _motif_word_window(raw, q, max_words=max_words)
+
+
+def _motif_word_window(text: str, query: str, *, max_words: int = 36) -> str:
+    """Word window centered on a Motif surface token."""
+    words = (text or "").split()
+    if not words:
+        return text
+    forms = {
+        f.lower()
+        for f in (
+            surface_motif_forms_on_line(query, text)
+            + list(_english_inflection_variants(query))
+            + [(query or "").strip()]
+        )
+        if f and len(f) >= 3
+    }
+    hit_i = None
+    for i, word in enumerate(words):
+        token = re.sub(r"^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$", "", word).lower()
+        if token in forms:
+            hit_i = i
+            break
+    if hit_i is None:
+        for i, word in enumerate(words):
+            if lexical_match_score(query, word) >= 0.5:
+                hit_i = i
+                break
+    if hit_i is None:
+        return text
+    half = max(max_words // 2, 8)
+    lo = max(0, hit_i - half)
+    hi = min(len(words), lo + max_words)
+    if hi - lo < max_words:
+        lo = max(0, hi - max_words)
+    return " ".join(words[lo:hi])
+
+
+def _motif_sentence_cosine(
+    window: str,
+    query: str,
+    *,
+    query_embedding=None,
+    motif_vecs=None,
+    tight_focus: bool = True,
+) -> Optional[float]:
+    """Semantic score of Motif span: Ask + Motif forms written on the span.
+
+    ``tight_focus`` (chapter prose): Motif-local clause so period catalogues
+    cannot dilute. Footnotes stay on the Motif sentence only — micro-focus
+    would let Variorum scraps outrank the verse they annotate.
+    """
+    q = (query or "").strip()
+    if not window or not q:
+        return None
+    focus = motif_cosine_focus(window, q) if tight_focus else window
+    scores: List[float] = []
+    base = _cosine_against_query(
+        focus,
+        query=q,
+        query_embedding=query_embedding,
+        motif_vecs=motif_vecs,
+    )
+    if base is not None:
+        scores.append(float(base))
+    # Prose Motif often writes the adjective while Ask is the noun — score
+    # the focus against those surface forms too (still pure cosine).
+    for form in surface_motif_forms_on_line(q, focus):
+        if form.lower() == q.lower():
+            continue
+        hit = _cosine_against_query(focus, query=form)
+        if hit is not None:
+            scores.append(float(hit))
+    if not scores:
+        return None
+    return max(scores)
+
+
+def prose_motif_rank_cosine(
+    query: str,
+    text: str,
+    blob_sim: float,
+    *,
+    table: Optional[str] = None,
+    category: Optional[str] = None,
+    query_embedding=None,
+    motif_vecs=None,
+    window_query: Optional[str] = None,
+) -> float:
+    """Semantic rank for Motif-bearing prose — Motif focus, not chapter blob.
+
+    Display unchanged. Chapter / general prose: Motif-local clause + weak
+    residue. Footnotes: Motif sentence only (no clause micro-focus) so notes
+    cannot flood seats ahead of the poetry they annotate. ``reserve_verse_hits``
+    still keeps verse half the desk.
+    """
+    base = float(blob_sim or 0.0)
+    q = (query or "").strip()
+    lock = (window_query or query or "").strip()
+    raw = clean_display_text(text)
+    if not q or not lock or not raw:
+        return base
+    # Semantic prose path: Motif window when the lock is on the blob; otherwise
+    # keep blob cosine (ordinary Sense neighbors — not Motif-exact-only).
+    if lexical_match_score(lock, raw) < 0.5:
+        return base
+    footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(
+        category
+    )
+    window = score_window_for_ask(raw, lock, table=table, category=category)
+    if not window or lexical_match_score(lock, window) < 0.5:
+        return base
+    motif_sim = _motif_sentence_cosine(
+        window,
+        q,
+        query_embedding=query_embedding,
+        motif_vecs=motif_vecs,
+        tight_focus=not footnoteish,
+    )
+    if motif_sim is None:
+        return base
+    ranked = float(motif_sim)
+    # Footnotes: Motif sentence cosine only — do not add note-residue lift
+    # that rewards long Variorum dumps over couplets.
+    if footnoteish:
+        return max(base, ranked)
+    focus = motif_cosine_focus(window, q)
+    residue = raw
+    if focus and focus in raw:
+        residue = " ".join(raw.replace(focus, " ", 1).split())
+    elif window in raw:
+        residue = " ".join(raw.replace(window, " ", 1).split())
+    else:
+        residue = ""
+    if len(residue) >= 40:
+        res_sim = _cosine_against_query(
+            residue,
+            query=q,
+            query_embedding=query_embedding,
+            motif_vecs=motif_vecs,
+        )
+        if res_sim is not None:
+            ranked = ranked + MOTIF_RESIDUE_RANK_WEIGHT * (float(res_sim) ** 2)
+    return max(base, ranked)
+
+
+def motif_inject_focus_cosine(
+    query: str,
+    text: str,
+    *,
+    table: Optional[str] = None,
+    category: Optional[str] = None,
+    query_embedding=None,
+    motif_vecs=None,
+) -> Optional[float]:
+    """One-embed Motif-focus cosine for Motif inject (fast path).
+
+    Common Motifs (Island) hit dozens of chapter rows; full prose_motif_rank
+    re-embed stacks made inject crawl. Score the Motif focus once against
+    Ask + inflection Motif vectors; enrich can deepen the shortlist later.
+    """
+    q = (query or "").strip()
+    raw = clean_display_text(text)
+    if not q or not raw or lexical_match_score(q, raw) < 0.5:
+        return None
+    footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(
+        category
+    )
+    window = score_window_for_ask(raw, q, table=table, category=category)
+    if not window:
+        window = raw
+    focus = window if footnoteish else motif_cosine_focus(window, q)
+    return _cosine_against_query(
+        focus,
+        query=q,
+        query_embedding=query_embedding,
+        motif_vecs=motif_vecs,
+    )
+
+
+def stamp_motif_sentence_rank(
+    hit: Dict[str, Any],
+    query: str,
+    *,
+    query_embedding=None,
+    motif_vecs=None,
+) -> Dict[str, Any]:
+    """Rescore Motif-exact prose for ranking only — do not rewrite display text."""
+    raw = str(hit.get("text") or hit.get("full_text") or hit.get("match_text") or "")
+    q = (query or "").strip()
+    if not raw or not q:
+        return hit
+    if lexical_match_score(q, raw) < 0.5:
+        return hit
+    out = dict(hit)
+    out["lexical_hit"] = True
+    out["exact_match"] = True
+    out["exact_surface"] = ask_surface_on_line(q, raw)
+    blob_sim = float(hit.get("similarity") or 0)
+    # Prefer the cheap Motif-focus embed; deepen only when the seed is a swamp.
+    if len(raw) >= SWAMP_CHAR_FLOOR:
+        out["similarity"] = prose_motif_rank_cosine(
+            q,
+            raw,
+            blob_sim,
+            table=hit.get("table"),
+            category=hit.get("category"),
+            query_embedding=query_embedding,
+            motif_vecs=motif_vecs,
+        )
+    else:
+        focused = motif_inject_focus_cosine(
+            q,
+            raw,
+            table=hit.get("table"),
+            category=hit.get("category"),
+            query_embedding=query_embedding,
+            motif_vecs=motif_vecs,
+        )
+        if focused is not None:
+            out["similarity"] = max(blob_sim, float(focused))
+    return out
+
+
 def unswamp_ask_cosine(
     query: str,
     text: str,
@@ -767,49 +1180,40 @@ def unswamp_ask_cosine(
     category: Optional[str] = None,
     query_embedding=None,
     motif_vecs=None,
+    window_query: Optional[str] = None,
 ) -> float:
-    """Ask cosine against the Motif window, never below the blob score.
+    """Ask cosine for Motif-exact prose: Motif sentence + weak residue curve.
 
-    Variorum notes, and Motif-exact chapter prose. Short verse / non-exact
-    prose keep the blob cosine (max only — never lower a neighbor).
+    Display is unchanged here — ranking only. ``window_query`` locks the Motif
+    span (period cue) while ``query`` is still the Ask.
     """
     base = float(blob_sim or 0.0)
     q = (query or "").strip()
+    lock = (window_query or query or "").strip()
     raw = clean_display_text(text)
-    if not q or not raw:
+    if not q or not lock or not raw:
         return base
     footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(category)
-    motif_exact = lexical_match_score(q, raw) >= 0.5
+    motif_exact = lexical_match_score(lock, raw) >= 0.5
     prose_table = table in {
         "chapter_prose_nodes",
         "short_general_nodes",
         "general_nodes",
     } or not table
-    if not footnoteish and not (motif_exact and prose_table):
+    if not motif_exact:
         return base
-    window = score_window_for_ask(raw, q, table=table, category=category)
-    if not window:
+    if not (footnoteish or prose_table):
         return base
-    tighter = len(window) < max(int(len(raw) * 0.85), 1)
-    # Notes only re-embed a shorter Motif window. Motif-exact prose always
-    # re-embeds the Motif sentence — stored chapter vectors stay swampy even
-    # when display focus already trimmed the blob.
-    if footnoteish and not tighter:
-        return base
-    try:
-        import ml
-
-        tv = embed_text(window)
-        if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
-            focused = float(max_motif_cosine(motif_vecs, tv.unsqueeze(0))[0])
-        else:
-            qv = query_embedding if query_embedding is not None else embed_text(q)
-            focused = float(
-                ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0]
-            )
-    except Exception:
-        return base
-    return max(base, focused)
+    return prose_motif_rank_cosine(
+        q,
+        raw,
+        base,
+        table=table,
+        category=category,
+        query_embedding=query_embedding,
+        motif_vecs=motif_vecs,
+        window_query=lock,
+    )
 
 
 def _sentence_containing_lexical(text: str, query: str) -> Optional[str]:
@@ -1839,6 +2243,13 @@ def enrich_results_with_sentence_context(
     """
     enriched: List[Dict[str, Any]] = []
     ask = (query or "").strip() or None
+    # One Ask embed for the whole enrich pass — unswamp may lift several Motif windows.
+    ask_embedding = None
+    if ask:
+        try:
+            ask_embedding = embed_text(ask)
+        except Exception:
+            ask_embedding = None
     for result in results:
         item = dict(result)
         seed = item.get("text") or ""
@@ -1868,19 +2279,47 @@ def enrich_results_with_sentence_context(
             item["text"] = expanded
             item["full_text"] = expanded
             item["display_unit"] = meta
+            # Systemic: when the focused unit carries the Motif lock, that unit
+            # is match_text — never leave the swamp head as the scored span.
+            if (
+                contain
+                and expanded
+                and lexical_match_score(contain, expanded) >= 0.5
+            ):
+                item["match_text"] = expanded
+            elif not (item.get("match_text") or "").strip():
+                item["match_text"] = expanded
             if meta.get("speaker"):
                 item["speaker"] = meta["speaker"]
             elif table == "play_nodes" and "speaker" not in item:
                 item["speaker"] = ""
-            # Motif-window Ask % for notes and Motif-exact chapter prose.
+            # Motif-window Ask %: Motif inject already scored Motif focus once.
+            # Do not re-run deep prose_motif_rank here — common Motifs
+            # (Island × 80 chapter rows) made enrich crawl. Deep unswamp only
+            # for Sense neighbors that never got a Motif-focus embed.
             if ask and item.get("similarity") is not None:
-                item["similarity"] = unswamp_ask_cosine(
-                    ask,
-                    seed,
-                    float(item.get("similarity") or 0),
-                    table=table,
-                    category=str(item.get("category") or ""),
-                )
+                if item.get("lexical_hit") or item.get("exact_match"):
+                    focused = motif_inject_focus_cosine(
+                        contain or ask,
+                        seed,
+                        table=table,
+                        category=str(item.get("category") or ""),
+                        query_embedding=ask_embedding,
+                    )
+                    if focused is not None:
+                        item["similarity"] = max(
+                            float(item.get("similarity") or 0), float(focused)
+                        )
+                else:
+                    item["similarity"] = unswamp_ask_cosine(
+                        ask,
+                        seed,
+                        float(item.get("similarity") or 0),
+                        table=table,
+                        category=str(item.get("category") or ""),
+                        query_embedding=ask_embedding,
+                        window_query=contain,
+                    )
         variants = []
         for variant in item.get("variants") or []:
             v = dict(variant)
@@ -1894,6 +2333,7 @@ def enrich_results_with_sentence_context(
                 str(v.get("widen_probe") or v.get("probe_query") or probe or "").strip()
                 or None
             )
+            v_contain = v_probe or ask
             if v_table and v_id is not None and v_source:
                 v_expanded, v_meta = expand_display_unit(
                     db,
@@ -1902,11 +2342,19 @@ def enrich_results_with_sentence_context(
                     v_source,
                     v.get("category") or item.get("category"),
                     v_seed,
-                    contain_query=v_probe or ask,
+                    contain_query=v_contain,
                 )
                 v["text"] = v_expanded
                 v["full_text"] = v_expanded
                 v["display_unit"] = v_meta
+                if (
+                    v_contain
+                    and v_expanded
+                    and lexical_match_score(v_contain, v_expanded) >= 0.5
+                ):
+                    v["match_text"] = v_expanded
+                elif not (v.get("match_text") or "").strip():
+                    v["match_text"] = v_expanded
                 if v_meta.get("speaker"):
                     v["speaker"] = v_meta["speaker"]
             variants.append(v)
@@ -1989,7 +2437,7 @@ def is_lacuna_stub(text: str | None) -> bool:
     """True for a manuscript gap: stars, then ``Desunt cœtera``.
 
     That Latin means "the rest is missing." It is not a sentence, and the
-    one word ``Desunt`` sits near other ``des-`` words in MiniLM.
+    one word ``Desunt`` sits near other ``des-`` words in Sense SLM (gte-small).
     """
     raw = text or ""
     if raw.count("*") < 6:
@@ -2158,7 +2606,7 @@ def name_spans_from_query(query: str) -> List[str]:
 
 def content_keyword_spans(query: str) -> List[str]:
     """
-    Short motif / keyword Asks where the exact token matters more than MiniLM
+    Short motif / keyword Asks where the exact token matters more than Sense SLM (gte-small)
     neighborhood (\"dogs\" must not become Iliad feast/prey; \"automaton\" must
     not become \"train\"). Case-insensitive; 1–2 content words, little filler.
     Length floor is 3 so dog / wit / art still lock; stopwords stay out.
@@ -2336,6 +2784,30 @@ def _english_inflection_variants(token: str) -> List[str]:
             add(stem + "ability")
             add(stem + "abilities")
             add(stem + "ably")
+    # Quality noun -ibility ↔ adjective -ible (intelligibility→intelligible).
+    # Parallel to -ability↔-able: peel 7-letter suffix, attach -ible/-ibly.
+    # Keep -ivity/-active distinct (activity↛active).
+    if t.endswith("ibility") and len(t) >= 10:
+        stem = t[:-7]  # intelligibility → intellig
+        if len(stem) >= 4 and re.search(r"[aeiouy]", stem):
+            add(stem + "ible")
+            add(stem + "ibly")
+    elif t.endswith("ibilities") and len(t) >= 12:
+        stem = t[:-9]  # intelligibilities → intellig
+        if len(stem) >= 4 and re.search(r"[aeiouy]", stem):
+            add(stem + "ible")
+            add(stem + "ibly")
+            add(stem + "ibility")
+    if (
+        t.endswith("ible")
+        and not t.endswith("ibleible")
+        and len(t) >= 6
+    ):
+        stem = t[:-4]  # intelligible → intellig
+        if len(stem) >= 4 and re.search(r"[aeiouy]", stem):
+            add(stem + "ibility")
+            add(stem + "ibilities")
+            add(stem + "ibly")
     # Doctrine -ism ↔ agent / finished residual / silent-e lemma.
     # Finished residuals stay whole; bare shorter peels are not generated.
     if t.endswith("ism") and len(t) >= 7:
@@ -2782,7 +3254,7 @@ def lexical_match_score(query: str, text: str) -> float:
     split into halves: 1.0 only if the words sit together (or a hyphen
     compound of the first word, ``paper-credit``). Otherwise a partial
     fraction capped below 0.5 so tribe-alone / head-ache cannot wipe
-    MiniLM neighbors for the full Motif. Claim/inject use
+    Sense SLM (gte-small) neighbors for the full Motif. Claim/inject use
     ``content_stem_match_score`` instead when the Motif is multi-word.
     """
     spans = lexical_anchor_spans(query)
@@ -2942,6 +3414,37 @@ def all_content_stems_present(query: str, text: str) -> bool:
     )
 
 
+def ask_surface_on_line(ask: str, text: str) -> bool:
+    """True when the Ask's own content spans (light plural only) appear on the line.
+
+    Does **not** count morphology bridges (-ibility→-ible, -ability→-able).
+    Used to tell Peachum-class surface exact (soft) from Motif-inflection exact.
+    """
+    spans = content_keyword_spans(ask)
+    if not spans:
+        return False
+    hay = clean_display_text(text or "").lower()
+    if not hay:
+        return False
+    for span in spans:
+        s = (span or "").lower().strip()
+        if len(s) < 3 or "-" in s:
+            if s and re.search(rf"(?<![a-z0-9]){re.escape(s)}(?![a-z0-9])", hay):
+                return True
+            continue
+        forms = [s]
+        if not s.endswith("s"):
+            forms.append(s + "s")
+        elif s.endswith("ies") and len(s) > 4:
+            forms.append(s[:-3] + "y")
+        elif s.endswith("s") and not s.endswith("ss") and len(s) > 4:
+            forms.append(s[:-1])
+        for form in forms:
+            if re.search(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])", hay):
+                return True
+    return False
+
+
 def matched_content_stem(query: str, text: str) -> str:
     """First content span (or inflection) that is whole-token on the line."""
     spans = content_keyword_spans(query)
@@ -2964,10 +3467,12 @@ def matched_content_stem(query: str, text: str) -> str:
 
 
 def motif_query_embeddings(query: str, query_embedding=None):
-    """Ask vector plus per-content-token vectors for multi-word Motifs.
+    """Ask vector plus Motif-form / content-token vectors for ranking.
 
-    Phrase-only MiniLM often underscores collocations (\"tribal horde\" ≈ 0.16
-    on tribe lines). Scoring max(phrase, tokens) keeps Motif neighbors honest.
+    Multi-word: phrase + each content token (\"tribal horde\" → tribe lines).
+    One-word morphology: Ask + inflection Motifs (intelligibility → intelligible)
+    so Motif-exact prose is not scored only against the abstract noun while the
+    line writes the adjective — that left Memoirs/Tub/Gulliver stuck ~0.23.
     """
     import torch
 
@@ -2975,10 +3480,24 @@ def motif_query_embeddings(query: str, query_embedding=None):
     if not q:
         return torch.empty(0)
     vecs = [query_embedding if query_embedding is not None else embed_text(q)]
+    seen = {q.lower()}
     content = content_keyword_spans(q)
     if len(content) >= 2:
         for span in content:
+            key = span.lower()
+            if key in seen:
+                continue
+            seen.add(key)
             vecs.append(embed_text(span))
+    elif len(content) == 1:
+        # Inflection Motifs only — not every ILIKE pattern (avoids junk plurals
+        # dominating embeds). Cap so Ask search stays snappy.
+        for form in _english_inflection_variants(content[0])[:6]:
+            key = form.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            vecs.append(embed_text(form))
     return torch.stack(vecs)
 
 
@@ -3346,7 +3865,7 @@ EMBED_TABLES = (
 
 
 def embedding_coverage(db: Session) -> Dict[str, Any]:
-    """How many rows already have MiniLM FLOAT[] vectors in Postgres."""
+    """How many rows already have gte-small (Sense SLM) FLOAT[] vectors in Postgres."""
     tables = []
     total = 0
     embedded = 0
@@ -3540,36 +4059,55 @@ def search_literature(
                 continue
             if lexical_match_score(query, hit["text"]) < 0.5:
                 continue
-            try:
-                import ml
-
-                tv = embed_text(hit["text"])
-                if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
-                    ask_sim = float(max_motif_cosine(motif_vecs, tv.unsqueeze(0))[0])
-                else:
-                    ask_sim = float(
-                        ml.cosine_similarity(
-                            query_embedding.unsqueeze(0), tv.unsqueeze(0)
-                        )[0]
-                    )
-            except Exception:
+            # One Motif-focus embed per hit. prose_motif_rank_cosine re-embeds
+            # focus + forms + residue and made common Motifs (Island × 80 prose
+            # rows) crawl for tens of seconds. Enrich unswamps the shortlist.
+            raw = hit["text"]
+            ask_sim = motif_inject_focus_cosine(
+                query,
+                raw,
+                table=hit.get("table"),
+                category=hit.get("category"),
+                query_embedding=query_embedding,
+                motif_vecs=motif_vecs,
+            )
+            if ask_sim is None:
                 continue
+            is_exact = True
             results.append({
                 "table": hit["table"],
                 "id": hit["id"],
                 "source": hit["source"],
                 "category": hit["category"],
-                "text": hit["text"],
-                "full_text": hit["text"],
+                "text": raw,
+                "full_text": raw,
+                "match_text": raw,
                 "similarity": ask_sim,
                 "lexical_hit": True,
-                "exact_match": lexical_match_score(query, hit["text"]) >= 0.5,
+                "exact_match": is_exact,
+                "exact_surface": ask_surface_on_line(query, raw),
                 "syllable_count": hit.get("syllable_count"),
             })
         if len(results) > before_n:
             motif_injected_early = True
+            injected = results[before_n:]
+            prior = results[:before_n]
+            raw_inject_n = len(injected)
+            if raw_inject_n > MOTIF_INJECT_CAP:
+                injected = diversify_by_source(
+                    rank_by_relation(injected, relation or "similar", len(injected)),
+                    MOTIF_INJECT_CAP,
+                    max_share=0.35,
+                    min_cap=2,
+                )
+            results = prior + injected
             _search_debug(
-                f"[search_literature] Motif inject: {len(results) - before_n} exact hits"
+                f"[search_literature] Motif inject: {len(injected)} exact hits"
+                + (
+                    f" (capped from {raw_inject_n})"
+                    if raw_inject_n > len(injected)
+                    else ""
+                )
                 + (" · lock skips corpus" if will_lock else " · corpus scan continues")
             )
 
@@ -3705,8 +4243,13 @@ def search_literature(
         # Score-only cuts bury verse under notes/prose and let one source
         # (Iliad) fill every seat before Gulliver is scanned. Reserve verse
         # seats, then diversify inside those pools.
+        # Collapse Motif-sentence + swamp duplicates first so prose Motif
+        # exacts rank on the Motif sentence — not a diluted chapter blob.
+        results = collapse_duplicate_row_hits(results)
         if len(results) > candidate_cap * 3:
-            results = reserve_verse_hits(results, relation, candidate_cap * 2)
+            pool = results
+            trimmed = reserve_verse_hits(pool, relation, candidate_cap * 2)
+            results = pin_lexical_motif_hits(pool, trimmed)
         # print("oy vey 1 : ", [i for i in results])
     
     if on_progress:
@@ -3717,7 +4260,7 @@ def search_literature(
         )
     _search_debug(f"[search_literature] after per-table loop: {len(results)} results, relation={relation!r}")
 
-    # Names and short keywords (automaton, Ebn-Hai) often miss MiniLM.
+    # Names and short keywords (automaton, Ebn-Hai) often miss Sense SLM (gte-small).
     # Early Motif inject already ran when do_inject — do not re-scan ILIKE.
     # name_lock wipe still applies after the corpus pass when will_lock.
     if (
@@ -3748,49 +4291,38 @@ def search_literature(
             key = (hit["table"], hit["id"])
             # Lexical inject must not rewrite Ask cosine to ~1.0. That crowns
             # Motif locks as fake semantic scores and poisons hybrid ranking.
-            # Keep the vector Ask score when present; score fresh injects.
+            # Score the Motif sentence (prose centrality), not the chapter blob.
             if key in seen:
-                for r in results:
+                for i, r in enumerate(results):
                     if (r.get("table"), r.get("id")) == key:
-                        r["lexical_hit"] = True
+                        results[i] = stamp_motif_sentence_rank(
+                            r,
+                            query,
+                            query_embedding=query_embedding,
+                            motif_vecs=motif_vecs,
+                        )
                         break
                 continue
-            try:
-                import ml
-
-                # Embed the seed row as stored — do not Motif-window here
-                # (per-inject re-focus + embed was a Similar-search sink).
-                tv = embed_text(hit["text"])
-                if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
-                    ask_sim = float(max_motif_cosine(motif_vecs, tv.unsqueeze(0))[0])
-                else:
-                    ask_sim = float(
-                        ml.cosine_similarity(
-                            query_embedding.unsqueeze(0), tv.unsqueeze(0)
-                        )[0]
-                    )
-            except Exception:
+            stamped = stamp_motif_sentence_rank(
+                {
+                    "table": hit["table"],
+                    "id": hit["id"],
+                    "source": hit["source"],
+                    "category": hit["category"],
+                    "text": hit["text"],
+                    "full_text": hit["text"],
+                    "syllable_count": hit.get("syllable_count"),
+                },
+                query,
+                query_embedding=query_embedding,
+                motif_vecs=motif_vecs,
+            )
+            if not stamped.get("exact_match"):
                 continue
-            floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
-            if ask_sim < floor:
-                # Still surface exact Motif rows for claim, but park them at
-                # their true Ask cosine (never a lexical 1.00 crown).
-                pass
             seen.add(key)
-            results.append({
-                "table": hit["table"],
-                "id": hit["id"],
-                "source": hit["source"],
-                "category": hit["category"],
-                "text": hit["text"],
-                "full_text": hit["text"],
-                "similarity": ask_sim,
-                "lexical_hit": True,
-                "exact_match": lexical_match_score(query, hit["text"]) >= 0.5,
-                "syllable_count": hit.get("syllable_count"),
-            })
+            results.append(stamped)
 
-    # Multi-word Motifs: never wipe MiniLM for a partial stem latch —
+    # Multi-word Motifs: never wipe Sense SLM (gte-small) for a partial stem latch —
     # only a true full-phrase lexical set may replace embedding neighbors.
     if will_lock and (relation or "similar").lower() == "similar":
         # Wipe embedding-only only when the *full* Motif is on the line.
@@ -3817,6 +4349,9 @@ def search_literature(
                 and int(r.get("id") or 0) == int(exclude_id)
             )
         ]
+    # Motif-sentence rank before text-dedupe / verse reserve so Tub/Memoirs
+    # prose exacts are not diluted or evicted by chapter-blob copies.
+    results = collapse_duplicate_row_hits(results)
     deduped = dedupe_results(results)
     _search_debug(f"[##search_literature] after dedupe_results: {len(deduped)}")
 
@@ -3825,7 +4360,9 @@ def search_literature(
     pool = int(retain) if retain is not None else max(limit * 4, CLUSTER_POOL)
     if drop_near_query:
         pool = max(pool, limit * 6)
-    ranked = reserve_verse_hits(deduped, relation, pool)
+    ranked = pin_lexical_motif_hits(
+        deduped, reserve_verse_hits(deduped, relation, pool)
+    )
     _search_debug(
         f"[##search_literature] after rank+diversify: {len(ranked)}, "
         f"sample sources: {[r.get('source') for r in ranked[:8]]}"

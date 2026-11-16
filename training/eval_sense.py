@@ -1,5 +1,5 @@
 """
-Sense (MiniLM) smoke + self-retrieval checks.
+Sense (Sense SLM / gte-small) smoke + self-retrieval checks.
 
 Why this exists
 ---------------
@@ -52,7 +52,7 @@ LONG_ASK_SAMPLE = (
 )
 
 MIN_PROBE_SIM = 0.22
-# Live embed vs Postgres FLOAT[] should be near-identical if same MiniLM.
+# Live embed vs Postgres FLOAT[] should be near-identical if same Sense SLM (gte-small).
 MIN_SELF_COSINE = 0.92
 
 
@@ -61,7 +61,7 @@ def _log(msg: str) -> None:
 
 
 def _sample_embedded_rows(db, *, n: int = 8) -> list[dict[str, Any]]:
-    """Pick random rows that already have MiniLM vectors (include the vector)."""
+    """Pick random rows that already have Sense SLM (gte-small) vectors (include the vector)."""
     from sqlalchemy import text
 
     tables = [
@@ -151,7 +151,7 @@ def check_self_retrieval(db, *, n: int = 8) -> dict[str, Any]:
             "mean_cosine": 0.0,
         }
 
-    _log(f"Self-consistency: checking {len(samples)} stored vectors vs live MiniLM…")
+    _log(f"Self-consistency: checking {len(samples)} stored vectors vs live gte-small (Sense SLM)…")
     ok_n = 0
     cosines: list[float] = []
     details = []
@@ -310,7 +310,7 @@ def run_sense_smoke(
         "motif_probes": motifs,
         "long_ask": long_ask,
         "notes": [
-            "Self-consistency = live MiniLM vs Postgres FLOAT[] (fast). Fail ⇒ wrong model or stale backfill.",
+            "Self-consistency = live gte-small (Sense SLM) vs Postgres FLOAT[] (fast). Fail ⇒ wrong model or stale backfill.",
             "Motif probes = full corpus Sense searches (slow). Empty ⇒ thin corpus or high floor.",
             "Long Ask: compression should shorten the paste; motif retrieve should beat raw paste.",
             "Tip: python -m training.eval_sense --skip-probes  # fast vector check only",
@@ -319,7 +319,7 @@ def run_sense_smoke(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Sense MiniLM smoke / self-retrieval")
+    parser = argparse.ArgumentParser(description="Sense Sense SLM (gte-small) smoke / self-retrieval")
     parser.add_argument("--probes", nargs="*", default=list(DEFAULT_PROBES))
     parser.add_argument("--self-n", type=int, default=8)
     parser.add_argument(

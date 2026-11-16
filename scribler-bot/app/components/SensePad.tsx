@@ -50,8 +50,32 @@ export type SenseRelation = "similar" | "opposite" | "orthogonal";
 export type SenseUnit = "line" | "sentence" | "paragraph";
 export type SenseSplit = "train" | "dev" | "test";
 export type SenseOrigin = "shared" | "local";
-/** Graded Motif fit for IR enrichment (NDCG / precision). Higher = stronger. */
+/** Graded Motif fit for IR (nDCG). 1 = best among that Ask’s Similar or Contrary marks. */
 export type SenseRank = number;
+
+/**
+ * How this passage relates to the Ask (for IR strata / later ablations).
+ * Leave unset when unsure — do not invent a mismatch label.
+ */
+export type SenseMatchKind =
+    | "exact"
+    | "near_word"
+    | "figurative"
+    | "period";
+
+export const MATCH_KIND_LABEL: Record<SenseMatchKind, string> = {
+    exact: "Exact",
+    near_word: "Near-word",
+    figurative: "Figurative / motif",
+    period: "Period form",
+};
+
+export const MATCH_KIND_HINT: Record<SenseMatchKind, string> = {
+    exact: "The Ask’s own wording (or a clear inflection) is on the line.",
+    near_word: "A synonym or close cousin names the same idea.",
+    figurative: "Same idea without naming it — metaphor, emblem, extended Motif.",
+    period: "An older or period spelling / period word for the Ask is on the line.",
+};
 
 export type SenseGoldRow = {
     record_type: "sense_gold";
@@ -64,6 +88,7 @@ export type SenseGoldRow = {
     stance?: string;
     register?: string;
     space?: string;
+    /** Kept in sync with match_kind === "figurative" when set. */
     figurative: boolean;
     fanout_notes: string;
     split: SenseSplit;
@@ -75,13 +100,27 @@ export type SenseGoldRow = {
     source_id?: number | string;
     note?: string;
     /**
-     * Optional Motif-fit grade (enrichment). Higher = stronger relevant
-     * passage for this Ask+relation. Scale is 1…N where N is how many
-     * Similar (or Contrary) passages exist for that Ask. Used later for
-     * precision / NDCG@k. `null` in the local overlay means “cleared”
-     * (do not inherit shared).
+     * Motif-fit among this Ask’s Similar (or Contrary) marks.
+     * IR practice: **1 = best**. Scale is 1…N for how many marks you have —
+     * leave the rest unranked (null) rather than inventing weak extras.
+     * `null` in the local overlay means “cleared” (do not inherit shared).
      */
     rank?: SenseRank | null;
+    /** How the passage matches the Ask — optional; unlocks ablation strata. */
+    match_kind?: SenseMatchKind | null;
+    /**
+     * Satiric Motif (false wisdom, inverted praise, &c.). Annotation only —
+     * does **not** change live retrieval. Works on Similar *or* Contrary;
+     * cool hits; may Rank 1. Feeds eval strata + fine-tune export.
+     * `null` clears overlay.
+     */
+    satiric?: boolean | null;
+    /**
+     * Persona / title / character-voice hit for the Ask. Annotation only —
+     * does **not** change live retrieval. Either pole; high Rank ok;
+     * eval strata + fine-tune export. `null` clears overlay.
+     */
+    persona?: boolean | null;
     created_at: string;
     /** shared = from repo pad; local = marked here / imported as growth */
     origin?: SenseOrigin;
@@ -126,7 +165,7 @@ export const TIERS: Record<
         distinctAsks: 120,
         similar: 80,
         opposite: 80,
-        blurb: "Minimum serious pad for Sense@k + ablations vs MiniLM; hold out Asks in eval code.",
+        blurb: "Minimum serious pad for Sense@k + ablations vs gte-small (Sense SLM); hold out Asks in eval code.",
     },
 };
 
@@ -143,7 +182,90 @@ const AXIS_HINT: Record<SensePadRelation, string> = {
     opposite: "Antithesis / contrary pole",
 };
 
-type AxisFilter = SensePadRelation | "all";
+type AxisFilter = SensePadRelation | "all" | "satiric" | "persona";
+
+function normalizePassage(text: string): string {
+    return text.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function passageDedupeKey(ask: string, line: string): string {
+    return `${normalizeAsk(ask)}::${normalizePassage(line)}`;
+}
+
+function annotationRichness(r: SenseGoldRow): number {
+    let s = 0;
+    if (r.match_kind) s += 2;
+    if (r.satiric) s += 2;
+    if (r.persona) s += 2;
+    if (typeof r.rank === "number") s += 1;
+    if ((r.fanout_notes || "").trim()) s += 1;
+    if (r.origin === "local") s += 0.5;
+    return s;
+}
+
+function parseTriBool(value: unknown): boolean | null | undefined {
+    if (value === null) return null;
+    if (value === true || value === false) return value;
+    if (typeof value === "string") {
+        const s = value.trim().toLowerCase();
+        if (s === "true" || s === "1" || s === "yes") return true;
+        if (s === "false" || s === "0" || s === "no") return false;
+        if (s === "null") return null;
+    }
+    return undefined;
+}
+
+/**
+ * Collapse same Ask + same passage text (local overlay often doubles shared).
+ * Prefer richer annotations; merge satiric/persona/match onto the keeper.
+ */
+function prunePassageDupes(rows: SenseGoldRow[]): {
+    rows: SenseGoldRow[];
+    removed: number;
+    tombstoneIds: string[];
+} {
+    const groups = new Map<string, SenseGoldRow[]>();
+    for (const r of rows) {
+        if (r.relation !== "similar" && r.relation !== "opposite") continue;
+        const key = passageDedupeKey(r.ask, r.line_text);
+        const list = groups.get(key);
+        if (list) list.push(r);
+        else groups.set(key, [r]);
+    }
+    const drop = new Set<string>();
+    const tombstoneIds: string[] = [];
+    const upgrades = new Map<string, SenseGoldRow>();
+    for (const group of groups.values()) {
+        if (group.length < 2) continue;
+        const ranked = [...group].sort((a, b) => {
+            const d = annotationRichness(b) - annotationRichness(a);
+            if (d !== 0) return d;
+            return (b.created_at || "").localeCompare(a.created_at || "");
+        });
+        const keep = { ...ranked[0] };
+        for (const other of ranked.slice(1)) {
+            if (other.satiric) keep.satiric = true;
+            if (other.persona) keep.persona = true;
+            if (!keep.match_kind && other.match_kind) {
+                keep.match_kind = other.match_kind;
+                keep.figurative = other.match_kind === "figurative";
+            }
+            if (keep.rank == null && typeof other.rank === "number") {
+                keep.rank = other.rank;
+            }
+            if (!(keep.fanout_notes || "").trim() && (other.fanout_notes || "").trim()) {
+                keep.fanout_notes = other.fanout_notes;
+            }
+            drop.add(other.id);
+            if (other.origin === "shared") tombstoneIds.push(other.id);
+        }
+        upgrades.set(keep.id, keep);
+    }
+    const next = rows
+        .filter((r) => !drop.has(r.id))
+        .map((r) => upgrades.get(r.id) || r);
+    return { rows: next, removed: drop.size, tombstoneIds };
+}
 
 type PoleGap = {
     ask: string;
@@ -220,8 +342,8 @@ function poleGroupKey(ask: string, relation: SenseRelation): string {
 }
 
 /**
- * List order for usability: Ask alphabetically, then (All) similars before
- * contraries within that Ask, then graded rank descending (unranked last).
+ * List order: Ask A–Z, then Similars before Contraries, then Motif-fit
+ * **ascending** (1 = best first); unranked last.
  */
 function comparePadRows(
     a: SenseGoldRow,
@@ -237,8 +359,44 @@ function comparePadRows(
     }
     const ar = a.rank ?? 0;
     const br = b.rank ?? 0;
-    if (ar !== br) return br - ar;
+    if (ar === 0 && br === 0) {
+        /* both unranked */
+    } else if (ar === 0) return 1;
+    else if (br === 0) return -1;
+    else if (ar !== br) return ar - br;
     return (b.created_at || "").localeCompare(a.created_at || "");
+}
+
+function parseMatchKind(value: unknown): SenseMatchKind | undefined {
+    const s = String(value || "")
+        .trim()
+        .toLowerCase()
+        .replace(/-/g, "_");
+    if (
+        s === "exact" ||
+        s === "near_word" ||
+        s === "figurative" ||
+        s === "period"
+    ) {
+        return s;
+    }
+    return undefined;
+}
+
+/** High-confidence Exact only (browser). Near-word / period use the Python backfill. */
+function suggestExactMatchKind(ask: string, line: string): SenseMatchKind | undefined {
+    const tokens = ask
+        .toLowerCase()
+        .match(/[a-z][a-z']+/g)
+        ?.filter((w) => w.length >= 3);
+    if (!tokens?.length) return undefined;
+    const hay = ` ${line.toLowerCase()} `;
+    for (const w of tokens) {
+        if (new RegExp(`[^a-z]${w}s?[^a-z]`).test(hay) || hay.includes(` ${w} `)) {
+            return "exact";
+        }
+    }
+    return undefined;
 }
 
 type SensePadListBlock =
@@ -361,11 +519,18 @@ function parseJsonl(text: string, defaultOrigin: SenseOrigin): SenseGoldRow[] {
             source_id: obj.source_id as number | string | undefined,
             note: obj.note ? String(obj.note) : undefined,
             rank: parseRank(obj.rank),
+            match_kind: parseMatchKind(obj.match_kind),
+            satiric: parseTriBool(obj.satiric),
+            persona: parseTriBool(obj.persona),
             created_at: String(obj.created_at || new Date().toISOString()),
             origin: (obj.origin as SenseOrigin) || defaultOrigin,
         });
     }
-    return rows;
+    return rows.map((r) =>
+        r.match_kind
+            ? { ...r, figurative: r.match_kind === "figurative" }
+            : r
+    );
 }
 
 function loadLocalBag(): SenseGoldRow[] {
@@ -421,6 +586,21 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
         const localNote = (r.fanout_notes || "").trim();
         const sharedNote = (prev?.fanout_notes || "").trim();
         const localHasRank = Object.prototype.hasOwnProperty.call(r, "rank");
+        const localHasKind = Object.prototype.hasOwnProperty.call(
+            r,
+            "match_kind"
+        );
+        const localHasSatiric = Object.prototype.hasOwnProperty.call(
+            r,
+            "satiric"
+        );
+        const localHasPersona = Object.prototype.hasOwnProperty.call(
+            r,
+            "persona"
+        );
+        const mergedKind = localHasKind
+            ? parseMatchKind(r.match_kind) ?? null
+            : prev?.match_kind;
         out.set(r.id, {
             ...r,
             origin: "local",
@@ -429,6 +609,14 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
             rank: localHasRank
                 ? parseRank(r.rank)
                 : prev?.rank,
+            match_kind: mergedKind,
+            figurative: mergedKind === "figurative",
+            satiric: localHasSatiric
+                ? parseTriBool(r.satiric) ?? null
+                : prev?.satiric,
+            persona: localHasPersona
+                ? parseTriBool(r.persona) ?? null
+                : prev?.persona,
         });
     }
     return [...out.values()].sort((a, b) =>
@@ -440,10 +628,27 @@ function jsonlBody(rows: SenseGoldRow[]): string {
     return (
         rows
             .map((r) => {
-                const { origin: _origin, rank, ...rest } = r;
+                const {
+                    origin: _origin,
+                    rank,
+                    match_kind,
+                    satiric,
+                    persona,
+                    ...rest
+                } = r;
                 const grade = parseRank(rank);
-                const row =
-                    grade === undefined ? rest : { ...rest, rank: grade };
+                const kind = parseMatchKind(match_kind);
+                let row: Record<string, unknown> = { ...rest };
+                if (grade !== undefined) row = { ...row, rank: grade };
+                if (kind) {
+                    row = {
+                        ...row,
+                        match_kind: kind,
+                        figurative: kind === "figurative",
+                    };
+                }
+                if (satiric === true) row = { ...row, satiric: true };
+                if (persona === true) row = { ...row, persona: true };
                 return JSON.stringify(row);
             })
             .join("\n") + (rows.length ? "\n" : "")
@@ -612,11 +817,25 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         }
         setSharedCount(shared.length);
         const merged = mergeById(shared, local);
-        setBag(merged);
+        const pruned = prunePassageDupes(merged);
+        if (pruned.tombstoneIds.length) {
+            const tombs = loadTombstones();
+            for (const id of pruned.tombstoneIds) tombs.add(id);
+            saveTombstones(tombs);
+        }
+        if (pruned.removed > 0) {
+            // Drop local losers from overlay; keep merged annotations on survivors.
+            saveLocalBag(pruned.rows);
+        }
+        setBag(pruned.rows);
         setLoadingShared(false);
         if (!opts?.quiet) {
+            const pruneNote =
+                pruned.removed > 0
+                    ? ` · pruned ${pruned.removed} text dupe${pruned.removed === 1 ? "" : "s"}`
+                    : "";
             setStatus(
-                `Shared ${shared.length} · local ${local.length} · bag ${merged.length}`
+                `Shared ${shared.length} · local ${local.length} · bag ${pruned.rows.length}${pruneNote}`
             );
         }
     }, []);
@@ -646,9 +865,17 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         const filtered =
             axisFilter === "all"
                 ? padBag
-                : padBag.filter((r) => r.relation === axisFilter);
+                : axisFilter === "satiric"
+                  ? padBag.filter((r) => r.satiric === true)
+                  : axisFilter === "persona"
+                    ? padBag.filter((r) => r.persona === true)
+                    : padBag.filter((r) => r.relation === axisFilter);
+        const crossVoice =
+            axisFilter === "satiric" || axisFilter === "persona";
         return [...filtered].sort((a, b) =>
-            comparePadRows(a, b, { similarsFirst: axisFilter === "all" })
+            comparePadRows(a, b, {
+                similarsFirst: axisFilter === "all" || crossVoice,
+            })
         );
     }, [padBag, axisFilter]);
 
@@ -663,6 +890,20 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         for (const r of padBag) {
             if (r.relation !== "similar" && r.relation !== "opposite") continue;
             const key = poleGroupKey(r.ask, r.relation);
+            sizes.set(key, (sizes.get(key) || 0) + 1);
+        }
+        return sizes;
+    }, [padBag]);
+
+    /**
+     * Ask-wide satiric∪persona count (crosses Similar/Contrary) — Rank ceiling
+     * for tagged cool hits so they can sit at 1…N across both poles.
+     */
+    const voiceCrossSizes = useMemo(() => {
+        const sizes = new Map<string, number>();
+        for (const r of padBag) {
+            if (r.satiric !== true && r.persona !== true) continue;
+            const key = normalizeAsk(r.ask);
             sizes.set(key, (sizes.get(key) || 0) + 1);
         }
         return sizes;
@@ -702,7 +943,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         saveLocalBag(next);
     };
 
-    /** Enrich any row with a 1…N Motif grade; persists via local overlay. */
+    /** Motif-fit 1…N (1 = best) for Similar or Contrary; persists via local overlay. */
     const setRank = (id: string, rank: SenseRank | undefined) => {
         const next = bag.map((r) =>
             r.id === id
@@ -719,7 +960,66 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         setStatus(
             rank === undefined
                 ? `Rank cleared${askLabel ? ` · “${askLabel}”` : ""} — Save as project baseline to write the pad file.`
-                : `Rank ${rank}${askLabel ? ` · “${askLabel}”` : ""} — enrichment in this browser; Save as project baseline to write the pad file.`
+                : `Rank ${rank} (1 = best)${askLabel ? ` · “${askLabel}”` : ""} — in this browser until you save the pad baseline.`
+        );
+    };
+
+    const setMatchKind = (id: string, kind: SenseMatchKind | undefined) => {
+        const next = bag.map((r) =>
+            r.id === id
+                ? {
+                      ...r,
+                      match_kind: kind === undefined ? null : kind,
+                      figurative: kind === "figurative",
+                      origin: "local" as const,
+                  }
+                : r
+        );
+        persistLocal(next);
+        setStatus(
+            kind
+                ? `Match: ${MATCH_KIND_LABEL[kind]} — save pad baseline to keep it.`
+                : "Match kind cleared."
+        );
+    };
+
+    const setVoiceFlag = (
+        id: string,
+        flag: "satiric" | "persona",
+        on: boolean | undefined
+    ) => {
+        const next = bag.map((r) =>
+            r.id === id
+                ? {
+                      ...r,
+                      [flag]: on === undefined ? null : on,
+                      origin: "local" as const,
+                  }
+                : r
+        );
+        persistLocal(next);
+        const label = flag === "satiric" ? "Satiric" : "Persona";
+        setStatus(
+            on
+                ? `${label} on — annotation only (no retrieve change); may Rank 1; keeps for fine-tune. Save baseline to keep.`
+                : `${label} cleared.`
+        );
+    };
+
+    const pruneDupesNow = () => {
+        const pruned = prunePassageDupes(bag);
+        if (pruned.removed === 0) {
+            setStatus("No text dupes (same Ask + same passage).");
+            return;
+        }
+        if (pruned.tombstoneIds.length) {
+            const tombs = loadTombstones();
+            for (const id of pruned.tombstoneIds) tombs.add(id);
+            saveTombstones(tombs);
+        }
+        persistLocal(pruned.rows);
+        setStatus(
+            `Pruned ${pruned.removed} text dupe${pruned.removed === 1 ? "" : "s"} · bag ${pruned.rows.length}. Save baseline to promote.`
         );
     };
 
@@ -910,9 +1210,13 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 Mark Motif pairs: an <strong>Ask</strong> and a <strong>passage</strong>{" "}
                 as <strong>Similar</strong> or <strong>Contrary</strong>. Prefer Club
                 passages and pick the Club work from the list. Rank each card{" "}
-                <strong>1…N</strong> among that Ask’s Similars or Contraries
-                (highest = strongest Motif fit) for later precision / NDCG. Cards
-                group by Ask (A–Z); within an Ask, Similars come first, then rank.
+                <strong>1…N</strong> (1 = best Motif fit; leave the rest unranked).
+                Set Match: Exact / Near-word / Figurative / Period. Optional{" "}
+                <strong>Satiric</strong> / <strong>Persona</strong> are
+                disambiguation marks for annotation (either pole; may Rank high;
+                cross filters for strata). They do <strong>not</strong> change
+                live retrieve — they feed eval ablations and later fine-tune
+                export. Cards group by Ask.
                 Outside-Club text is fine for practice, but it will not join Club
                 retrieve science.
             </p>
@@ -1014,6 +1318,15 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 >
                     Clear my additions
                 </button>
+                <button
+                    type="button"
+                    className="desk-export-strip-btn desk-export-strip-btn--quiet"
+                    onClick={pruneDupesNow}
+                    disabled={!padBag.length}
+                    title="Same Ask + same passage text — keep the richer card (local overlay often doubles shared)"
+                >
+                    Prune text dupes
+                </button>
             </div>
 
             <section
@@ -1080,6 +1393,16 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                         ],
                         ["similar", AXIS_LABEL.similar, quality.byRelation.similar],
                         ["opposite", AXIS_LABEL.opposite, quality.byRelation.opposite],
+                        [
+                            "satiric",
+                            "Satiric",
+                            padBag.filter((r) => r.satiric === true).length,
+                        ],
+                        [
+                            "persona",
+                            "Persona",
+                            padBag.filter((r) => r.persona === true).length,
+                        ],
                     ] as const
                 ).map(([key, label, n]) => {
                     const filter = key as AxisFilter;
@@ -1096,7 +1419,9 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                             }
                             onClick={() => {
                                 setAxisFilter(filter);
-                                if (filter !== "all") setRelation(filter);
+                                if (filter === "similar" || filter === "opposite") {
+                                    setRelation(filter);
+                                }
                             }}
                         >
                             {label}
@@ -1357,18 +1682,30 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                             return null;
                         }
                         const r = block.row;
-                        const groupSize =
+                        const poleSize =
                             r.relation === "similar" ||
                             r.relation === "opposite"
                                 ? poleGroupSizes.get(
                                       poleGroupKey(r.ask, r.relation)
                                   ) || 1
                                 : 1;
+                        const voiceTagged =
+                            r.satiric === true || r.persona === true;
+                        const voiceSize = voiceTagged
+                            ? voiceCrossSizes.get(normalizeAsk(r.ask)) || 1
+                            : 0;
+                        // Satiric/persona may Rank high across both poles.
+                        const groupSize = Math.max(poleSize, voiceSize || 0);
                         const rankOpts = rankOptionsForGroup(
                             groupSize,
                             r.rank
                         );
-                        const topRank = rankOpts[rankOpts.length - 1] ?? 1;
+                        const suggestedExact =
+                            !r.match_kind &&
+                            suggestExactMatchKind(r.ask, r.line_text);
+                        const kinds = Object.keys(
+                            MATCH_KIND_LABEL
+                        ) as SenseMatchKind[];
                         return (
                             <li key={r.id} className="sense-pad-passage-card">
                                 <div className="sense-pad-list-meta">
@@ -1377,13 +1714,33 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                     >
                                         {AXIS_LABEL[r.relation]}
                                     </span>
+                                    {r.satiric === true ? (
+                                        <span
+                                            className="sense-pad-chip sense-pad-chip--satiric"
+                                            title="Satiric Motif — cool hit; may Rank 1"
+                                        >
+                                            Satiric
+                                        </span>
+                                    ) : null}
+                                    {r.persona === true ? (
+                                        <span
+                                            className="sense-pad-chip sense-pad-chip--persona"
+                                            title="Persona / title voice for this Ask"
+                                        >
+                                            Persona
+                                        </span>
+                                    ) : null}
                                     <div
                                         className="sense-pad-rank"
                                         role="group"
-                                        aria-label={`Relevance rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} for Ask ${r.ask}`}
+                                        aria-label={
+                                            voiceTagged
+                                                ? `Best-first rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} and Ask-wide satiric/persona for ${r.ask}`
+                                                : `Best-first rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} for Ask ${r.ask}`
+                                        }
                                     >
                                         <span className="sense-pad-rank-label">
-                                            Rank
+                                            Rank (1 = best)
                                         </span>
                                         {rankOpts.map((n) => (
                                             <button
@@ -1396,11 +1753,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                                 }
                                                 aria-pressed={r.rank === n}
                                                 title={
-                                                    n === topRank
-                                                        ? `Rank ${n} — strongest Motif fit among ${groupSize} ${AXIS_LABEL[r.relation]} for this Ask`
-                                                        : n === 1
-                                                          ? `Rank 1 — weakest kept Motif fit among ${groupSize}`
-                                                          : `Rank ${n} of ${groupSize}`
+                                                    n === 1
+                                                        ? voiceTagged
+                                                            ? `Rank 1 — best Motif fit (satiric/persona may top either pole)`
+                                                            : `Rank 1 — best ${AXIS_LABEL[r.relation]} Motif fit among ${groupSize} for this Ask`
+                                                        : `Rank ${n} of ${groupSize} (1 = best). Leave unmarked if you would be reaching.`
                                                 }
                                                 onClick={() =>
                                                     setRank(
@@ -1414,6 +1771,93 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                                 {n}
                                             </button>
                                         ))}
+                                    </div>
+                                    <div
+                                        className="sense-pad-match-kind"
+                                        role="group"
+                                        aria-label={`How this passage matches Ask ${r.ask}`}
+                                    >
+                                        <span className="sense-pad-rank-label">
+                                            Match
+                                        </span>
+                                        {kinds.map((k) => (
+                                            <button
+                                                key={k}
+                                                type="button"
+                                                className={
+                                                    r.match_kind === k
+                                                        ? "sense-pad-kind-btn is-active"
+                                                        : suggestedExact === k
+                                                          ? "sense-pad-kind-btn is-suggested"
+                                                          : "sense-pad-kind-btn"
+                                                }
+                                                aria-pressed={
+                                                    r.match_kind === k
+                                                }
+                                                title={MATCH_KIND_HINT[k]}
+                                                onClick={() =>
+                                                    setMatchKind(
+                                                        r.id,
+                                                        r.match_kind === k
+                                                            ? undefined
+                                                            : k
+                                                    )
+                                                }
+                                            >
+                                                {MATCH_KIND_LABEL[k]}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <div
+                                        className="sense-pad-voice-flags"
+                                        role="group"
+                                        aria-label={`Satiric or persona voice for Ask ${r.ask}`}
+                                    >
+                                        <span className="sense-pad-rank-label">
+                                            Voice
+                                        </span>
+                                        <button
+                                            type="button"
+                                            className={
+                                                r.satiric === true
+                                                    ? "sense-pad-voice-btn is-active is-satiric"
+                                                    : "sense-pad-voice-btn"
+                                            }
+                                            aria-pressed={r.satiric === true}
+                                            title="Satiric / inverted Motif — annotation only (no retrieve change); may Rank 1; fine-tune stratum"
+                                            onClick={() =>
+                                                setVoiceFlag(
+                                                    r.id,
+                                                    "satiric",
+                                                    r.satiric === true
+                                                        ? undefined
+                                                        : true
+                                                )
+                                            }
+                                        >
+                                            Satiric
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={
+                                                r.persona === true
+                                                    ? "sense-pad-voice-btn is-active is-persona"
+                                                    : "sense-pad-voice-btn"
+                                            }
+                                            aria-pressed={r.persona === true}
+                                            title="Persona / title voice — annotation only (no retrieve change); either pole; fine-tune stratum"
+                                            onClick={() =>
+                                                setVoiceFlag(
+                                                    r.id,
+                                                    "persona",
+                                                    r.persona === true
+                                                        ? undefined
+                                                        : true
+                                                )
+                                            }
+                                        >
+                                            Persona
+                                        </button>
                                     </div>
                                     <button
                                         type="button"
@@ -1459,7 +1903,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 <p className="sense-pad-empty">
                     {axisFilter === "all"
                         ? "No examples yet. Type an Ask, paste a passage, choose Similar or Contrary, Save."
-                        : `No ${AXIS_LABEL[axisFilter]} examples yet.`}
+                        : axisFilter === "satiric"
+                          ? "No Satiric marks yet — toggle Voice → Satiric on a cool inverted Motif hit."
+                          : axisFilter === "persona"
+                            ? "No Persona marks yet — toggle Voice → Persona on title/character hits."
+                            : `No ${AXIS_LABEL[axisFilter]} examples yet.`}
                 </p>
             )}
         </div>

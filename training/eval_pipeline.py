@@ -1,42 +1,23 @@
 """
 Pipeline eval: does Research return the passages you marked?
 
-The ground truth is the Sense pad (sense_pad.jsonl). For each Ask you marked
-passages as Similar or Contrary. Each (Ask, relation) pair is one query, and the
-passages you marked for it are the relevant set. We run every query through the
-real system and score the ranked list it returns.
+Ground truth = Sense pad (sense_pad.jsonl). Each (Ask, relation) is one query;
+marked passages are the relevant set. Scores the ranked list the system returns.
 
-Metrics, computed per query and then averaged, with 95% bootstrap ranges:
-  Hit@k        1 if any marked passage is in the top k results.
-  Recall@k     Marked passages found in the top k, divided by all marked passages.
-  Precision@k  Marked passages found in the top k, divided by k.
-  MRR          1 divided by the rank of the first marked passage.
-  MAP          Average of the precision at each rank where a marked passage appears.
+Sense embedder: gte-small (Sense SLM). Sound IR is a separate instrument
+(`training/eval_sound.py`) — this module never writes Sound figures.
 
-Precision@k is only a floor. You marked a few good passages per Ask, not every
-good one, so a correct result you did not mark counts against it. Recall, MRR
-and MAP are the fairer numbers.
+Metrics (per query, then mean + Ask-bootstrap 95% ranges):
+  Hit@k / Recall@k / Precision@k (floor) / MRR / MAP
+  nDCG@5 / nDCG@10 — only when Motif-fit ranks 1–5 exist on the pad; else blocked
 
 Modes:
-  retrieval  Runs search_literature only: embedding plus keyword retrieval. It is
-             fast and needs no Ollama. It scores Similar only by default, because
-             retrieval alone finds Contrary by taking the farthest vectors, which
-             is not how Research finds Contrary.
-  full       Runs the real LangGraph, including Ollama poles, the verifier and the
-             gates. It is slow, and it is the real Contrary test. It scores the
-             Matches that the reader sees.
+  retrieval  search_literature only (Sense SLM + Motif lexical). Fast; Similar default.
+  full       LangGraph Matches the reader sees — real Contrary test.
 
-A marked passage counts as found when a returned hit contains it, is contained
-by it (including punctuation-only differences in contiguous spans of at least
-four words), or shares at least --overlap of its words. Short hits also match
-when they share at least two non-structural words. For each miss the eval also
-stores the best word overlap among the returned hits. That separates "a different
-passage came back" from "the right passage came back with a different span".
-
-Outputs go to training/out/pipeline_eval/<run>/:
-  per_query.jsonl  One row per query, with ranks, metrics and the top returned hits.
-  summary.json     Aggregate metrics, recall curve and breakdowns.
-  report.html      Self-contained charts. Open it in a browser.
+Outputs:
+  training/out/pipeline_eval/<run>/   per_query.jsonl, summary.json, report.html
+  training/out/sense_ir/<run>/        NEW Sense IR figures.html + summary.json
 
 Commands:
   python -m training.eval_pipeline --mode retrieval
@@ -59,10 +40,24 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from training.eval_sense_pad import DEFAULT_PAD, load_sense_pad
+from training.sense_ir_figures import write_sense_ir_run
+from training.sense_ir_metrics import (
+    NDCG_KS,
+    SENSE_IR_KS,
+    grades_from_ranks,
+    motif_fit_grades_ready,
+    ndcg_block_note,
+    parse_motif_fit_rank,
+    sense_query_metrics,
+)
 
 OUT_ROOT = Path("training/out/pipeline_eval")
-KS = (1, 3, 5, 10, 20)
+KS = SENSE_IR_KS
 CURVE_KS = (1, 2, 3, 5, 10, 20, 40, 80)
+EMBEDDER_NOTE = (
+    "Sense IR against the Sense pad. Embeddings: gte-small (Sense SLM). "
+    "Not Sound metrics; not MiniLM (legacy rollback only)."
+)
 _TOKEN = re.compile(r"[a-z']+")
 
 
@@ -181,22 +176,17 @@ def relevance_flags(
 
 
 def query_metrics(flags: Sequence[int], n_gold: int) -> dict[str, float]:
+    """Binary Sense IR metrics (no graded nDCG). Kept for unit tests."""
+    out = sense_query_metrics(
+        flags=flags, n_gold=n_gold, ndcg_ready=False, ks=KS, ndcg_ks=NDCG_KS
+    )
     found_at = [0]
     for f in flags:
-        found_at.append(found_at[-1] + f)
+        found_at.append(found_at[-1] + int(f))
 
     def found(k: int) -> int:
         return found_at[min(k, len(flags))]
 
-    out: dict[str, float] = {}
-    for k in KS:
-        out[f"Hit@{k}"] = 1.0 if found(k) else 0.0
-        out[f"Recall@{k}"] = found(k) / n_gold if n_gold else 0.0
-        out[f"Precision@{k}"] = found(k) / k
-    first = next((i for i, f in enumerate(flags, 1) if f), None)
-    out["MRR"] = 1.0 / first if first else 0.0
-    precisions = [found_at[i] / i for i, f in enumerate(flags, 1) if f]
-    out["MAP"] = sum(precisions) / n_gold if n_gold else 0.0
     for k in CURVE_KS:
         out[f"curve{k}"] = found(k) / n_gold if n_gold else 0.0
     return out
@@ -229,12 +219,16 @@ def build_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "ask_norm": r["ask_norm"],
                 "relation": r["relation"],
                 "gold": [],
+                "gold_ids": [],
+                "gold_motif_fit": [],
                 "units": [],
                 "sources": [],
                 "other_pole": [],
             },
         )
         g["gold"].append(r["line_text"])
+        g["gold_ids"].append(str(r.get("id") or f"{key[0]}:{len(g['gold'])}"))
+        g["gold_motif_fit"].append(parse_motif_fit_rank(r.get("rank")))
         g["units"].append(r.get("unit") or "line")
         g["sources"].append(r.get("source") or "")
     for (ask, rel), g in by.items():
@@ -248,8 +242,11 @@ def score_group(
     hits: Sequence[Mapping[str, Any]],
     *,
     overlap: float = 0.85,
+    ndcg_ready: bool = False,
 ) -> dict[str, Any]:
     gold = list(group["gold"])
+    gold_ids = list(group.get("gold_ids") or [f"g{i}" for i in range(len(gold))])
+    motif_fits = list(group.get("gold_motif_fit") or [None] * len(gold))
     flags, ranks = relevance_flags(gold, hits, overlap=overlap)
     all_texts = [t for h in hits for t in hit_texts(h)]
     best = [
@@ -261,18 +258,61 @@ def score_group(
         for p in group.get("other_pole") or []
         if any(passage_matches(p, t, overlap=overlap) for t in all_texts)
     )
+    # Ranked id list for nDCG: gold id at the hit that first covers it; fillers for gaps.
+    ranked_ids: list[str] = []
+    used: set[str] = set()
+    for i, flag in enumerate(flags):
+        if not flag:
+            ranked_ids.append(f"__hit_{i}")
+            continue
+        # Which gold(s) landed at this hit rank (1-based i+1)?
+        placed = False
+        for gi, gr in enumerate(ranks):
+            gid = str(gold_ids[gi])
+            if gr == i + 1 and gid not in used:
+                ranked_ids.append(gid)
+                used.add(gid)
+                placed = True
+                break
+        if not placed:
+            ranked_ids.append(f"__hit_{i}")
+    # Motif-fit rank 1 = best → DCG gains via grades_from_ranks.
+    id_ranks = {
+        str(gold_ids[i]): int(motif_fits[i])
+        for i in range(len(gold))
+        if motif_fits[i] is not None
+    }
+    grades = grades_from_ranks(id_ranks)
+    metrics = sense_query_metrics(
+        flags=flags,
+        n_gold=len(gold),
+        ranked_grade_ids=ranked_ids,
+        grades=grades,
+        ndcg_ready=ndcg_ready and bool(grades),
+        ks=KS,
+        ndcg_ks=NDCG_KS,
+    )
+    found_at = [0]
+    for f in flags:
+        found_at.append(found_at[-1] + int(f))
+    for k in CURVE_KS:
+        metrics[f"curve{k}"] = (
+            found_at[min(k, len(flags))] / len(gold) if gold else 0.0
+        )
     return {
         "ask": group["ask"],
         "relation": group["relation"],
         "n_gold": len(gold),
         "n_returned": len(hits),
         "gold_ranks": ranks,
+        "gold_ids": gold_ids,
+        "gold_motif_fit": motif_fits,
         "gold_units": list(group.get("units") or []),
         "gold_sources": list(group.get("sources") or []),
         "gold_best_overlap": best,
         "other_pole_returned": leaks,
         "n_other_pole": len(group.get("other_pole") or []),
-        "metrics": {k: round(v, 4) for k, v in query_metrics(flags, len(gold)).items()},
+        "metrics": {k: round(float(v), 4) for k, v in metrics.items()},
         "top_hits": [
             {"source": h.get("source"), "text": (hit_texts(h) or [""])[0][:160]}
             for h in hits[:5]
@@ -284,7 +324,10 @@ def _agg(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     if not n:
         return {}
-    names = [k for k in rows[0]["metrics"] if not k.startswith("curve")]
+    key_sets = [
+        {k for k in r["metrics"] if not str(k).startswith("curve")} for r in rows
+    ]
+    names = sorted(set.intersection(*key_sets)) if key_sets else []
 
     def mean(vals: Sequence[float]) -> float:
         return round(sum(vals) / len(vals), 4)
@@ -294,9 +337,15 @@ def _agg(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "marked_passages": sum(r["n_gold"] for r in rows),
     }
     out["metrics"] = {k: mean([r["metrics"][k] for r in rows]) for k in names}
+    ci_keys = ["MRR", "MAP", "Recall@5", "Recall@10", "Hit@5", "Hit@10", "Precision@10"]
+    for k in NDCG_KS:
+        key = f"nDCG@{k}"
+        if all(key in r["metrics"] for r in rows):
+            ci_keys.append(key)
     out["ci95"] = {
         k: bootstrap_ci([r["metrics"][k] for r in rows])
-        for k in ("MRR", "MAP", "Recall@10")
+        for k in ci_keys
+        if all(k in r["metrics"] for r in rows)
     }
     out["recall_curve"] = {
         str(k): mean([r["metrics"][f"curve{k}"] for r in rows]) for k in CURVE_KS
@@ -531,11 +580,71 @@ def load_results(path: Path) -> list[dict[str, Any]]:
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
-def write_outputs(run_dir: Path, meta: Mapping[str, Any]) -> dict[str, Any]:
+def write_outputs(
+    run_dir: Path,
+    meta: Mapping[str, Any],
+    *,
+    pad_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> dict[str, Any]:
     results = load_results(run_dir / "per_query.jsonl")
     summary = summarize(results, {**meta, "queries_run": len(results)})
+    rows = list(pad_rows) if pad_rows is not None else load_sense_pad(
+        meta.get("pad_path") or DEFAULT_PAD
+    )
+    n_graded = sum(1 for r in rows if parse_motif_fit_rank(r.get("rank")) is not None)
+    ready = motif_fit_grades_ready(rows)
+    gate = ndcg_block_note(ready=ready, n_graded=n_graded)
+    summary["ndcg_gate"] = gate
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     (run_dir / "report.html").write_text(render_report(summary, results), encoding="utf-8")
+
+    # NEW Sense IR figures (separate from Sound; separate from legacy report.html).
+    blocks = {}
+    curves = {}
+    for rel in ("similar", "opposite"):
+        if rel not in summary:
+            continue
+        key = "retrieval" if meta.get("mode") == "retrieval" else "full"
+        # One block per relation for clarity in the Sense IR report.
+        label = f"{key}_{rel}"
+        blocks[label] = summary[rel]
+        curves[label] = summary[rel].get("recall_curve") or {}
+    # Color keys the figures know:
+    fig_blocks = {}
+    fig_curves = {}
+    for rel in ("similar", "opposite"):
+        if rel in summary:
+            fig_blocks[rel] = summary[rel]
+            fig_curves[rel] = {
+                str(k): float((summary[rel].get("recall_curve") or {}).get(str(k), 0))
+                for k in (1, 2, 3, 5, 10, 20)
+            }
+    miss_notes = []
+    for rel in ("similar", "opposite"):
+        if rel not in summary:
+            continue
+        bad = sum(
+            1
+            for x in results
+            if x.get("relation") == rel
+            and not x.get("error")
+            and not any(x.get("gold_ranks") or [])
+        )
+        miss_notes.append(
+            f"{rel}: {bad} Ask(s) returned none of the marked passages."
+        )
+    sense_dir = write_sense_ir_run(
+        str(meta.get("run") or run_dir.name),
+        title=f"Sense IR — pipeline ({meta.get('mode') or 'run'})",
+        embedder_note=EMBEDDER_NOTE,
+        meta={**dict(meta), "pad": Path(str(meta.get("pad") or "")).name},
+        blocks=fig_blocks,
+        ndcg_gate=gate,
+        recall_curves=fig_curves,
+        miss_notes=miss_notes,
+        summary_extra={"pipeline_summary": summary},
+    )
+    summary["sense_ir_figures"] = str(sense_dir / "figures.html")
     return summary
 
 
@@ -568,7 +677,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "opposite": ["opposite"],
         "both": ["similar", "opposite"],
     }[args.relations or ("similar" if args.mode == "retrieval" else "both")]
-    groups = build_groups(load_sense_pad(args.pad))
+    pad_rows = load_sense_pad(args.pad)
+    ndcg_ready = motif_fit_grades_ready(pad_rows)
+    groups = build_groups(pad_rows)
     chosen: list[dict[str, Any]] = []
     for rel in rels:
         gs = sorted((g for g in groups if g["relation"] == rel), key=lambda g: g["ask_norm"])
@@ -587,8 +698,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "mode": args.mode,
         "run": name,
         "pad": Path(args.pad).name,
+        "pad_path": str(Path(args.pad)),
         "overlap": args.overlap,
         "limit": args.limit,
+        "embedder": "gte-small (Sense SLM)",
+        "ndcg_ready": ndcg_ready,
     }
     run = run_retrieval if args.mode == "retrieval" else run_full
     with out_path.open("a", encoding="utf-8") as fh:
@@ -597,9 +711,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 continue
             t0 = time.time()
             try:
-                row = score_group(g, run(g, limit=args.limit), overlap=args.overlap)
+                row = score_group(
+                    g,
+                    run(g, limit=args.limit),
+                    overlap=args.overlap,
+                    ndcg_ready=ndcg_ready,
+                )
             except Exception as exc:
-                row = {**score_group(g, []), "error": f"{type(exc).__name__}: {exc}"}
+                row = {
+                    **score_group(g, [], ndcg_ready=ndcg_ready),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
             row["seconds"] = round(time.time() - t0, 1)
             fh.write(json.dumps(row) + "\n")
             fh.flush()
@@ -610,10 +732,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 flush=True,
             )
             if i % 10 == 0:
-                write_outputs(run_dir, meta)
-    summary = write_outputs(run_dir, meta)
+                write_outputs(run_dir, meta, pad_rows=pad_rows)
+    summary = write_outputs(run_dir, meta, pad_rows=pad_rows)
     print(json.dumps({k: v for k, v in summary.items() if k != "meta"}, indent=2))
     print(f"\nReport: {run_dir / 'report.html'}")
+    print(f"Sense IR figures: {summary.get('sense_ir_figures')}")
     return 0
 
 

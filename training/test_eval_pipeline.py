@@ -81,10 +81,11 @@ def test_full_evaluation_uses_displayed_ranking(monkeypatch, relation, expected_
     import research_graph
 
     gold = "The shepherd watches over all the flock."
+    # Similar sorts by Ask cosine (similar_rank_score). Contrary keeps citation order.
     hits = [
         {"full_text": "The distant mountains rise beyond the river.",
-         "similarity": 0.6, "concept_similarity": 0.6},
-        {"full_text": gold, "similarity": 0.1, "period_relevance": 0.8},
+         "similarity": 0.35, "concept_similarity": 0.35},
+        {"full_text": gold, "similarity": 0.72, "concept_similarity": 0.70},
     ]
     monkeypatch.setattr(research_graph, "step_research", lambda *args: {"citations": hits})
     group = {"ask": "example", "relation": relation, "gold": [gold]}

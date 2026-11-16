@@ -28,7 +28,7 @@ python db.py
 pg_restore --clean --if-exists -h localhost -U postgres -d postgres \
   backups/scriblerus-20260822.dump
 
-# 4b. Or scrape (fetches/caches HTML, parses, inserts + prosody + MiniLM)
+# 4b. Or scrape (fetches/caches HTML, parses, inserts + prosody + Sense SLM (gte-small))
 python run_scrapers.py
 # subset: python run_scrapers.py memoirs_scriblerus gulliver
 # one source failing does not abort the rest; bad output is not written
@@ -82,7 +82,7 @@ scrapers.py              Per-work state machine → nodes.py objects
 db.py                    Flatten → typed tables; analyze_prosody() on insert
         │
         ▼
-backfill_embeddings.py   all-MiniLM-L6-v2 into embedding FLOAT[]
+backfill_embeddings.py   thenlper/gte-small (Sense SLM) into embedding FLOAT[]
         │
         ▼
 main.py                  /scriblerus/search (Sense) + /search-by-sound (Sound)
@@ -142,9 +142,9 @@ Every row also has `source` (scraper name) and `category` (dict key from that sc
 ### Search columns
 
 - **Sound** uses `prosody_vector` / live phonetic scoring (`prosody_analyzer.py`), written during `push_scraper_output`. Explore-from-a-line also uses a **Sound tape** (shared variation, demotions, contour, joins, in-line chime) — see `TOOL_METHODS.md`.
-- **Sense** uses `embedding` (`all-MiniLM-L6-v2`). `run_scrapers.py` fills missing vectors at the end; `backfill_embeddings.py` does the same if you run it alone.
+- **Sense** uses `embedding` from **`thenlper/gte-small` (Sense SLM)**. Legacy rollback: `all-MiniLM-L6-v2` via `reembed.py rollback`. Do not confuse with **MLMs** (MacBERTh &c. — masked LMs, not sentence retrievers). `run_scrapers.py` fills missing vectors at the end; `backfill_embeddings.py` does the same if you run it alone.
 
-**Methods log.** `TOOL_METHODS.md` is the running capture (Greimas Ask, desk gold, quizzes, tape). It includes **Putting this build on the site**: restart API + Next, Try quiz, Save mix if you want the new prior live, then Ask / Explore sound. Do not re-embed MiniLM for this pass.
+**Methods log.** `TOOL_METHODS.md` is the running capture (Greimas Ask, desk gold, quizzes, tape). It includes **Putting this build on the site**: restart API + Next, Try quiz, Save mix if you want the new prior live, then Ask / Explore sound. Do not re-embed Sense SLM (gte-small) for this pass.
 
 ---
 
@@ -160,10 +160,10 @@ Live Ask is `POST /scriblerus/ask` → `research_graph.step_research()` → `_ru
 
 The product is **line cards**, not a topical essay. Specialists `_note` internally. The reader sees **Provide context** and **Explore sound** on a card. Distinctive Sense hits (`role: echo`) get a stronger Sound control.
 
-There is **no topic table**. The next Sense query is a **typed widen fan-out**: curated motif synonyms → `period_vocab` (MiniLM neighbors ∩ ECCO attestation from `croqaz/vintage-words`) → semantic MiniLM cousins → aside-mined short motifs → Ollama period forks. Club Matches still come from **one** Postgres MiniLM retrieve; vintage-words never becomes a second corpus index. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
+There is **no topic table**. The next Sense query is a **typed widen fan-out**: curated motif synonyms → `period_vocab` (Sense SLM (gte-small) neighbors ∩ ECCO attestation from `croqaz/vintage-words`) → semantic Sense SLM (gte-small) cousins → aside-mined short motifs → Ollama period forks. Club Matches still come from **one** Postgres gte-small (Sense SLM) retrieve; vintage-words never becomes a second corpus index. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
 
 
-Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). We are not using RiTa.js -- it wraps the same dictionary and does not improve corpus ranking. Provide context also does **not** use NLTK POS. Sense stays **all-MiniLM-L6-v2** in Postgres. Finally, we do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
+Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). We are not using RiTa.js -- it wraps the same dictionary and does not improve corpus ranking. Provide context also does **not** use NLTK POS. Sense stays **thenlper/gte-small (Sense SLM)** in Postgres. Finally, we do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
 
 ### Topology
 
@@ -177,7 +177,7 @@ dispatch          Resume by phase (intent on a new thread; followup after guide 
 intent            Greeting / how-to → reply, END. Else research; sense_query = the motif.
         │
         ▼
-search            Postgres MiniLM cosine (poem / play / short prose / chapter).
+search            Postgres gte-small (Sense SLM) cosine (poem / play / short prose / chapter).
                   Floor = _sense_floor (eases on later widen loops).
                   Caches unused neighbor queries from hit texts (_nearby_queries).
         │
@@ -225,9 +225,9 @@ python3 -c "from research_graph import build_langgraph; print(build_langgraph().
 
 JSON still has `channel`, `role`, `approved` for the pipeline. The UI does not show those labels. `citations` are approved lines. `echo` = stands apart (good Sound seed). `answer` is empty when there are lines; on `need_focus` it asks for a tighter motif and the cards stay.
 
-**Provide context** (`POST /scriblerus/context`): language reader signs each line; Agent 4 adds **couplet pairs** (two lines before and two after per span) while mean MiniLM relevance to the seed (and a little to the Ask) does not fall. The first signed couplet-pair is the baseline. A **drop** in that span score cuts the window — the dropped pair is not kept. Then the note is composed and **both** must sign it (language: window lines still signed; validator: note cosine to the cut window ≥ 0.18). Scene hint is stripped if validator refuses. No Ollama. No NLTK POS. Card verse display (`expand_verse_rhyme_unit`) stops on a closed rhyme cell ending in `.!?…` **or** `;:` — it only grows toward a fuller sentence when the cell has no stop (so `gore;` / `shore;` stays a couplet, not a stolen third line).
+**Provide context** (`POST /scriblerus/context`): language reader signs each line; Agent 4 adds **couplet pairs** (two lines before and two after per span) while mean Sense SLM (gte-small) relevance to the seed (and a little to the Ask) does not fall. The first signed couplet-pair is the baseline. A **drop** in that span score cuts the window — the dropped pair is not kept. Then the note is composed and **both** must sign it (language: window lines still signed; validator: note cosine to the cut window ≥ 0.18). Scene hint is stripped if validator refuses. No Ollama. No NLTK POS. Card verse display (`expand_verse_rhyme_unit`) stops on a closed rhyme cell ending in `.!?…` **or** `;:` — it only grows toward a fuller sentence when the cell has no stop (so `gore;` / `shore;` stays a couplet, not a stolen third line).
 
-**Explore sound** (`POST /scriblerus/search-by-sound`, `from_line=true`): CMU rhyme / stress / onsets / phone shape (`poetic=True`). That score is **not** MiniLM cosine — Augustan lines share meter and rhyme, so raw Sound % looks inflated next to Sense. The UI does not print a Sound percentage. Seed line excluded. No global Sound-edge dropdown.
+**Explore sound** (`POST /scriblerus/search-by-sound`, `from_line=true`): CMU rhyme / stress / onsets / phone shape (`poetic=True`). That score is **not** Sense SLM (gte-small) cosine — Augustan lines share meter and rhyme, so raw Sound % looks inflated next to Sense. The UI does not print a Sound percentage. Seed line excluded. No global Sound-edge dropdown.
 
 ### How to refine
 
@@ -251,7 +251,7 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 
 **Add a node:** write a function that takes/returns `ResearchState`, wrap with `_lg_node`, `g.add_node(...)`, wire edges in `build_langgraph()`. Internal log = `_note`; user-facing = `_append`. Do not wait except at `_guide` / `_narrow`/`need_focus`. Always `return dict(...)` (or a new dict from `_lg_node`).
 
-**Improve retrieve without swapping MiniLM:** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. Optional later: fine-tune **the same** MiniLM on Ask↔line pairs from this dump — do not re-embed on a historical MLM.
+**Improve retrieve without swapping Sense SLM (gte-small):** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. Optional later: fine-tune **the same** Sense SLM (gte-small) on Ask↔line pairs from this dump — do not re-embed on a historical MLM.
 
 **Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking.
 
@@ -281,15 +281,15 @@ A healthy research Ask returns `phase: guide` or `need_focus`, `awaiting_user: t
 
 ### Ollama (research sidecar — expected for desk use)
 
-Matches still come from **Postgres MiniLM**. Ollama does **not** write gold or invent Matches. It invents **Motif probes** the widen / Contrary pipeline would otherwise hardcode:
+Matches still come from **Postgres gte-small (Sense SLM)**. Ollama does **not** write gold or invent Matches. It invents **Motif probes** the widen / Contrary pipeline would otherwise hardcode:
 
 | Role | Small / deterministic path | Ollama (only if that fails / last resort) |
 |---|---|---|
-| Contrary poles | Curated `_MOTIF_ANTONYMS` when mapped | Invent antitheses (− MiniLM cousins) |
+| Contrary poles | Curated `_MOTIF_ANTONYMS` when mapped | Invent antitheses (− Sense SLM (gte-small) cousins) |
 | Sterile Similar | curated → period_vocab → cousins | period forks last |
 | Long Ask | heuristic motif compress | motif compress if heuristic weak |
 
-**Smallness (real + rhetorical):** Matches are always MiniLM + Postgres. Ollama is a large model used as a **narrow probe inventor** when there is no clear deterministic antonym — not a generative search engine, not gold, not chat.
+**Smallness (real + rhetorical):** Matches are always Sense SLM (gte-small) + Postgres. Ollama is a large model used as a **narrow probe inventor** when there is no clear deterministic antonym — not a generative search engine, not gold, not chat.
 
 **Workflow:**
 
@@ -318,7 +318,7 @@ python -m training.eval_contrary_poles          # needs Ollama; cousin-rate repo
 
 Sense pad / Sense@k gold does **not** require Ollama. LangSmith is never required. Chroma / `ingest_chroma.py` is unused.
 
-Sense and Ask ranking use **Postgres MiniLM FLOAT[]** + PyTorch cosine. Hugging Face here is that MiniLM already on disk. Ollama is local (no cloud token bill).
+Sense and Ask ranking use **Postgres gte-small (Sense SLM) FLOAT[]** + PyTorch cosine. Hugging Face here is that Sense SLM (gte-small) already on disk. Ollama is local (no cloud token bill).
 
 `postgres_vectors.embedded` should be tens of thousands if the dump/backfill ran. If it is 0, restore the dump or run `python backfill_embeddings.py`.
 
@@ -335,9 +335,20 @@ In the app: **Create Data** has two tabs. Method detail lives in [`TOOL_METHODS.
 
 **Sense pad defaults to the shared file** `sense_pad.jsonl` (repo root + `scribler-bot/public/sense_pad.jsonl` for the UI fetch). Marks in the browser grow a **local overlay** on top of that baseline — research origin can expand without a server write path. Download the full bag and commit both copies when promoting shared gold. Quality gates in the UI light when Method thresholds are met (distinct Asks, per-axis counts, hermetic test holdout, reportable space, figurative).
 
-Sense pad does **not** change live MiniLM ranking, claim bars, or Sound Save-mix. Sound and Sense bags stay separate.
+Sense pad does **not** change live gte-small (Sense SLM) ranking, claim bars, or Sound Save-mix. Sound and Sense bags stay separate.
+
+### Sense IR (pad metrics + figures)
+
+| Runner | What | Output |
+|---|---|---|
+| `python -m training.eval_pipeline --mode retrieval\|full` | Corpus / Research vs pad gold | `training/out/pipeline_eval/<run>/` + **`training/out/sense_ir/<run>/figures.html`** |
+| `python -m training.eval_sense_pad` | Hermetic pad-pool Sense SLM cliff | **`training/out/sense_ir/hermetic_sense_pad/figures.html`** |
+
+Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10 blocked** until Motif-fit ranks 1–5 are on the pad. Sound IR (`training/eval_sound.py`) is a separate instrument — do not overwrite its metrics or figures. Ablation peels are next; not in this pass.
 
 Running methods (hops, tape, Sense ranking proposal, quality gates): **`TOOL_METHODS.md`**.  
+Sense IR labeling → baselines → ablations → fine-tune: **`SENSE_IR_TODO.md`**.  
+Eval challenges (UI rank / ablations; polysemy, period Motif, satire axis): **`SENSE_IR_CHALLENGES.md`**.  
 Product locks (sentence-sound, pandemonium, Dunciad notes / exact-text reuse, ablation phases): **`PRODUCT_PLAN_SENSE_SOUND.md`**.
 
 <!-- EARLY METHODS IDEAS
@@ -346,7 +357,7 @@ Product locks (sentence-sound, pandemonium, Dunciad notes / exact-text reuse, ab
 A fixed multi-work corpus (Pope, Swift, Gay, and related pieces), stored as verse lines and prose passages with embeddings.
 
 2. Sense
-all-MiniLM-L6-v2 cosine retrieval over Postgres vectors. Rank modes: similar / contrary / orthogonal. Scope = collection lumps and optional nested works. No generative paraphrase of hits.
+thenlper/gte-small (Sense SLM) cosine retrieval over Postgres vectors. Rank modes: similar / contrary / orthogonal. Scope = collection lumps and optional nested works. No generative paraphrase of hits.
 
 3. Sound
 Symbolic prosody (CMU + stress/meter features; ScansionDesk links). Ranking blends rhyme, partial phone identity, and meter. Unit of attention = the poetic line / rhyme-period cell where possible—not document chunks and not ASR phone streams.
@@ -355,9 +366,9 @@ Symbolic prosody (CMU + stress/meter features; ScansionDesk links). Ranking blen
 Sense and Sound stay separate. Hops are attributed (sense hit → sound neighbors), not collapsed into one embedding. That separation is the design claim.
 
 5. Human supervision
-Create Data → Sound desk: hand-marked prosodic structure and links; Calibrate Sound reweights rhyme / partial / meter — not neural fine-tuning of MiniLM. Create Data → Sense pad: Ask↔passage gold on similar / contrary (`sense_pad.jsonl`, shared + local); hermetic Sense@k when gates are met — not Save-mix, not a snap MiniLM fine-tune. Holdout Sound@k reports MRR / Recall@10 / MAP; Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate.
+Create Data → Sound desk: hand-marked prosodic structure and links; Calibrate Sound reweights rhyme / partial / meter — not neural fine-tuning of Sense SLM (gte-small). Create Data → Sense pad: Ask↔passage gold on similar / contrary (`sense_pad.jsonl`, shared + local); hermetic Sense@k when gates are met — not Save-mix, not a snap Sense SLM (gte-small) fine-tune. Holdout Sound@k reports MRR / Recall@10 / MAP; Chicago AA end-words supply a couplet prior. Cross-check: Sense@k on Sound gold should stay low if channels are separate.
 
-**Sense vector smoke (assurance):** long Asks are compressed to a short motif before MiniLM embed (Ollama if up, else a content-word heuristic). To verify vectors are live and ranked correctly:
+**Sense vector smoke (assurance):** long Asks are compressed to a short motif before Sense SLM (gte-small) embed (Ollama if up, else a content-word heuristic). To verify vectors are live and ranked correctly:
 
 ```bash
 python -m training.eval_sense --skip-probes   # fast: coverage + live↔stored cosine
@@ -366,7 +377,7 @@ python -m training.eval_sense --json
 curl -s -X POST localhost:8000/scriblerus/ask/smoke -H 'content-type: application/json' -d '{}'
 ```
 
-Self-consistency compares live MiniLM to Postgres FLOAT[] (should be ~1.0). Motif probes run full corpus Sense searches. Sound remains `POST /scriblerus/train/test` + `training/eval_sound.py`.
+Self-consistency compares live gte-small (Sense SLM) to Postgres FLOAT[] (should be ~1.0). Motif probes run full corpus Sense searches. Sound remains `POST /scriblerus/train/test` + `training/eval_sound.py`.
 
 6. What this is not
 Not a substitute for critical editions; not a claim of SOTA retrieval; not an evaluation bake-off against nonexistent poetry-prosody baselines. Success = whether the instrument supports interpretive moves a concordance or chat interface discourages.

@@ -1979,6 +1979,50 @@ async def scraper_miscellanies(divs, sent_tokenize):
 # Memoirs of Martinus Scriblerus
 # ---------------------------------------------------------------------------
 
+def _clean_memoirs_prose(text: str) -> str:
+    """Normalize ECCO Memoirs prose before tokenize / store.
+
+    Michigan ECCO snapshots often prefix page-continuation chunks with the
+    literal token ``inline`` (and soft-hyphen ``∣`` mid-word). Those must not
+    reach chapter_prose_nodes or Motif windows start mid-garbage.
+    """
+    s = text or ""
+    s = s.replace("∣", "")
+    s = re.sub(r"\\r\\n|\\n|\\r", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # Leading page-continuation marker (optionally glued to a quote).
+    s = re.sub(r"^(?:inline\s*)+", "", s, flags=re.IGNORECASE)
+    # Mid-line ECCO "inline" before the continued words.
+    s = re.sub(r"\binline\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip()
+    # ", "Happy → ," Happy spacing after stripping inline before a quote.
+    s = re.sub(r',\s*"\s*', ', "', s)
+    s = re.sub(r"'\s+", "'", s) if s.startswith("'") else s
+    return s
+
+
+def _memoirs_prev_incomplete(prev_text: str) -> bool:
+    """Previous chunk looks cut mid-sentence (ECCO page break)."""
+    p = (prev_text or "").rstrip()
+    if not p:
+        return False
+    # Stop at strong/clause ends so "And …" after ';' stays its own seat.
+    return p[-1] not in '.?!…:;!"\'”’)'
+
+
+def _memoirs_is_page_continuation(
+    raw: str, cleaned: str, prev_text: str
+) -> bool:
+    """True when this chunk continues the previous page mid-sentence."""
+    raw_l = (raw or "").lstrip()
+    if re.match(r"inline\b", raw_l, flags=re.IGNORECASE):
+        return True
+    if not _memoirs_prev_incomplete(prev_text):
+        return False
+    c = (cleaned or "").lstrip("\"'“”‘’ ").strip()
+    return bool(c) and c[0].islower()
+
+
 async def scraper_memoirs_scriblerus(divs, sent_tokenize):
     start = time.time()
     print("in scrib memoirs -> scrape")
@@ -1995,8 +2039,7 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
         content_text = await div.inner_text()
         soup_memoirs = BeautifulSoup(content_text, "html.parser").get_text()
         # ECCO embeds the two-character sequence \n as soft wraps — spaces, not "n".
-        soup_memoirs = re.sub(r"\\r\\n|\\n|\\r", " ", soup_memoirs)
-        soup_memoirs = re.sub(r"\s+", " ", soup_memoirs).strip()
+        soup_memoirs = _clean_memoirs_prose(soup_memoirs)
         lines = sent_tokenize(soup_memoirs)
 
         # Hoisted out of the inner loop -- only depends on the div's full
@@ -2011,13 +2054,22 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
         for line in lines:
             if re.findall(r'END OF THE PROJECT GUTENBERG EBOOK', line):
                 continue
+            raw_line = line
             line = re.sub(r'PAGE \[UNNUMBERED\]', '', line)
             line = re.sub(r'PAGE \d+\.', '', line)
             # Any leftover ECCO soft-wrap markers → space (never strip `\` alone —
             # that left bare "n" between words).
-            line = re.sub(r"\\r\\n|\\n|\\r", " ", line)
             line = re.sub(r'[|/]', '', line)
-            line = re.sub(r"\s+", " ", line).strip()
+            line = _clean_memoirs_prose(line)
+            if not line:
+                continue
+            # Stitch ECCO page-break continuations onto the previous sentence.
+            if scriblerus_data["memoirs"] and _memoirs_is_page_continuation(
+                raw_line, line, scriblerus_data["memoirs"][-1].text
+            ):
+                prev = scriblerus_data["memoirs"][-1]
+                prev.text = _clean_memoirs_prose(f"{prev.text} {line}")
+                continue
             scriblerus_data['memoirs'].append(nodes.ChapterProseNode(
                 id=node_id,
                 chapter_number=curr_chapter,

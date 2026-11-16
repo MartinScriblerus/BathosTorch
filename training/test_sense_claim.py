@@ -173,6 +173,36 @@ def test_ability_able_claim_without_cosine_crown():
     )
 
 
+def test_ibility_ible_claim_intelligibility():
+    """-ibility Motif-locks -ible (Ask intelligibility ↔ line intelligible)."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    forms = _english_inflection_variants("intelligibility")
+    assert "intelligible" in forms
+    assert "intelligibility" in _english_inflection_variants("intelligible")
+    # activity↔active stays out (-ivity, not -ibility)
+    assert "active" not in _english_inflection_variants("activity")
+    hyde = (
+        "Such a jest there is that will not pass out of Covent Garden, "
+        "and such a one that is nowhere intelligible but at Hyde Park Corner."
+    )
+    iliad = (
+        "the Divine Spirit made use of no other words but what were "
+        "intelligible and common to men at that time"
+    )
+    assert lexical_match_score("intelligibility", hyde) >= 0.5
+    assert lexical_match_score("intelligibility", iliad) >= 0.5
+    assert _exact_claim_hit("intelligibility", {"text": hyde})
+    assert _exact_claim_hit("intelligibility", {"text": iliad})
+    # Title morphology is not the Motif adjective
+    assert (
+        lexical_match_score(
+            "intelligibility", "I am your faithful Friend, The INTELLIGENCER."
+        )
+        < 0.5
+    )
+
+
 def test_ism_family_bridges_without_overpeel():
     """-ism/-ist Motifs bridge finished residuals and silent-e lemmas only."""
     from scriblerus_search import _english_inflection_variants, lexical_match_score
@@ -492,6 +522,36 @@ def test_unswamp_lifts_gulliver_innocence_chapter_blob():
     assert lifted > 0.35
 
 
+def test_unswamp_period_cue_window_lifts_sterile_ask_on_prose_swamp():
+    """Ask is not on the line — Motif lock is the period cue (understanding)."""
+    from scriblerus_search import unswamp_ask_cosine
+
+    swamp = (
+        "A long Miscellanies digression about printers, booksellers, and the town "
+        "gossip of the day fills the head of this chapter without Motif. "
+        "Later the essay turns: The solid power of understanding fails when "
+        "warm imagination plays, and memory's soft figures melt away. "
+        "More filler about coffee-house dispute and pamphlet wars continues."
+    )
+    # Ask-only Motif lock finds nothing → stuck at swamp blob.
+    stuck = unswamp_ask_cosine(
+        "intelligence",
+        swamp,
+        0.16,
+        table="short_general_nodes",
+    )
+    assert stuck == 0.16
+    lifted = unswamp_ask_cosine(
+        "intelligence",
+        swamp,
+        0.16,
+        table="short_general_nodes",
+        window_query="understanding",
+    )
+    assert lifted >= 0.16
+    assert lifted > 0.16
+
+
 def test_line_sentence_prefers_motif_window_over_swamp_seed():
     """Sentence cosine must score the Motif clause, not the chapter head."""
     from research_graph import _line_sentence
@@ -520,6 +580,321 @@ def test_line_sentence_prefers_motif_window_over_swamp_seed():
     clip = _line_sentence(hit)
     assert "innocence" in clip.lower()
     assert "there are some laws" not in clip.lower()
+
+
+def test_motif_lock_span_prefers_sentence_over_prose_swamp():
+    """Motif inject must lock the Motif sentence, not the chapter opening."""
+    from scriblerus_search import motif_lock_span
+
+    swamp = (
+        "Opening matter about customs and laws at great length with no Motif token. "
+        "A second clause continues the swamp without the Ask form. "
+        "Only later does the prose become nowhere intelligible but at one corner."
+    )
+    span = motif_lock_span(
+        swamp,
+        "intelligibility",
+        table="chapter_prose_nodes",
+    )
+    assert "intelligible" in span.lower()
+    assert not span.lower().startswith("opening matter")
+    assert "second clause continues" not in span.lower()
+
+
+def test_collapse_duplicate_row_prefers_motif_rank_over_swamp_cosine():
+    """Corpus swamp copy must not overwrite Motif rank score (display untouched)."""
+    from scriblerus_search import collapse_duplicate_row_hits
+
+    motif = {
+        "table": "chapter_prose_nodes",
+        "id": 9766,
+        "source": "memoirs_scriblerus",
+        "text": "worlds philosophical, physical, moral, intelligible, and unintelligible!",
+        "match_text": "worlds philosophical, physical, moral, intelligible, and unintelligible!",
+        "similarity": 0.230,
+        "lexical_hit": True,
+        "exact_match": True,
+    }
+    swamp = {
+        "table": "chapter_prose_nodes",
+        "id": 9766,
+        "source": "memoirs_scriblerus",
+        "text": motif["text"],
+        "similarity": 0.410,
+    }
+    tub_motif = {
+        "table": "chapter_prose_nodes",
+        "id": 10726,
+        "source": "tale_of_a_tub",
+        "text": "nowhere intelligible but at Hyde Park Corner.",
+        "similarity": 0.265,
+        "lexical_hit": True,
+        "exact_match": True,
+    }
+    tub_swamp = {
+        "table": "chapter_prose_nodes",
+        "id": 10726,
+        "source": "tale_of_a_tub",
+        "text": tub_motif["text"],
+        "similarity": 0.380,
+    }
+    out = collapse_duplicate_row_hits([motif, swamp, tub_swamp, tub_motif])
+    assert len(out) == 2
+    by_src = {r["source"]: r for r in out}
+    assert by_src["memoirs_scriblerus"]["similarity"] == 0.230
+    assert by_src["memoirs_scriblerus"].get("lexical_hit") is True
+    assert by_src["tale_of_a_tub"]["similarity"] == 0.265
+    assert by_src["tale_of_a_tub"].get("lexical_hit") is True
+
+
+def test_prose_motif_rank_cosine_weak_residue_does_not_dilute():
+    """Motif sentence leads; residue rides a weak curve (scoring only)."""
+    from scriblerus_search import prose_motif_rank_cosine, MOTIF_RESIDUE_RANK_WEIGHT
+
+    swamp = (
+        "Opening matter about customs and laws at great length with no Motif token. "
+        "A second clause continues the swamp without the Ask form. "
+        "Only later does the prose become nowhere intelligible but at one corner."
+    )
+    ranked = prose_motif_rank_cosine(
+        "intelligibility",
+        swamp,
+        0.15,
+        table="chapter_prose_nodes",
+    )
+    # Semantic Motif-sentence path must beat a diluted blob floor — no exact crown.
+    assert ranked > 0.15
+    assert MOTIF_RESIDUE_RANK_WEIGHT <= 0.25
+    assert ranked < 0.90
+
+
+def test_prose_motif_rank_uses_surface_form_not_ask_noun_only():
+    """Morphology Motif on the line: score the adjective, not Ask-noun alone."""
+    from scriblerus_search import (
+        prose_motif_rank_cosine,
+        surface_motif_forms_on_line,
+        motif_cosine_focus,
+        embed_text,
+    )
+    import ml
+
+    line = (
+        "worlds philosophical, physical, moral, intelligible, and unintelligible!"
+    )
+    assert "intelligible" in surface_motif_forms_on_line("intelligibility", line)
+    ask_only = float(
+        ml.cosine_similarity(
+            embed_text("intelligibility").unsqueeze(0),
+            embed_text(line).unsqueeze(0),
+        )[0]
+    )
+    ranked = prose_motif_rank_cosine(
+        "intelligibility",
+        line,
+        ask_only,
+        table="chapter_prose_nodes",
+    )
+    form_cos = float(
+        ml.cosine_similarity(
+            embed_text("intelligible").unsqueeze(0),
+            embed_text(line).unsqueeze(0),
+        )[0]
+    )
+    assert ranked >= ask_only
+    assert ranked >= form_cos - 1e-5
+
+
+def test_prose_motif_cosine_focus_skips_period_head_catalogue():
+    """Long Augustan period: cosine uses Motif clause, not oceans/continents head."""
+    from scriblerus_search import motif_cosine_focus, prose_motif_rank_cosine, embed_text
+    import ml
+
+    period = (
+        "since to this we owe such immense discoveries, not only of Oceans, "
+        "Continents, Islands, with all their Inhabitants, minute, gigantick, "
+        "mortal, and immortal; but those yet more enlarged and astonishing Views, "
+        "of worlds philosophical, physical, moral, intelligible, and unintelligible!"
+    )
+    focus = motif_cosine_focus(period, "intelligibility")
+    assert "intelligible" in focus.lower()
+    assert "oceans" not in focus.lower()
+    blob = float(
+        ml.cosine_similarity(
+            embed_text("intelligibility").unsqueeze(0),
+            embed_text(period).unsqueeze(0),
+        )[0]
+    )
+    ranked = prose_motif_rank_cosine(
+        "intelligibility", period, blob, table="chapter_prose_nodes"
+    )
+    # Motif-local semantics must beat whole-period dilution — still pure cosine.
+    assert ranked > blob
+
+
+def test_footnote_motif_rank_skips_clause_micro_focus():
+    """Notes keep Motif-sentence cosine — no clause micro-focus that floods verse."""
+    from scriblerus_search import prose_motif_rank_cosine, motif_cosine_focus, embed_text
+    import ml
+
+    note = (
+        "Opening Curl digression about printers and booksellers at great length. "
+        "For which he might indeed seem in some degree accountable, having corrected "
+        "what that gentleman did. "
+        "Later digression on Theobald and the theatres continues for pages of filler."
+    )
+    # Chapter path would micro-focus; footnote path must not.
+    chapterish = prose_motif_rank_cosine(
+        "Accountability", note, 0.05, table="chapter_prose_nodes"
+    )
+    footnote = prose_motif_rank_cosine(
+        "Accountability", note, 0.05, table="poem_annotation_nodes"
+    )
+    tight = motif_cosine_focus(note, "Accountability")
+    assert "accountable" in tight.lower()
+    assert "opening curl" not in tight.lower()
+    # Footnote rank stays on Motif sentence — not forced above chapter micro-focus.
+    # Both must beat the swamp blob; footnote must not require clause scrap.
+    assert chapterish > 0.05
+    assert footnote > 0.05
+    blob = float(
+        ml.cosine_similarity(
+            embed_text("Accountability").unsqueeze(0),
+            embed_text(note).unsqueeze(0),
+        )[0]
+    )
+    assert footnote >= blob - 1e-6
+
+
+def test_motif_inject_focus_cosine_is_one_embed_fast_path():
+    """Common Motifs must not re-embed focus+forms+residue per ILIKE hit."""
+    from unittest.mock import patch
+
+    import torch
+    import ml
+
+    from scriblerus_search import motif_inject_focus_cosine
+
+    swamp = (
+        "A long preface about manners and customs with no Motif token yet. "
+        "Only later does the line name an Island in the South Sea."
+    )
+    calls = {"n": 0}
+
+    def fake_embed(text):
+        calls["n"] += 1
+        return torch.ones(8)
+
+    with patch("scriblerus_search.embed_text", side_effect=fake_embed):
+        with patch.object(
+            ml, "cosine_similarity", return_value=torch.tensor([0.42])
+        ):
+            sim = motif_inject_focus_cosine(
+                "Island",
+                swamp,
+                table="chapter_prose_nodes",
+                query_embedding=torch.ones(8),
+            )
+    assert sim is not None
+    # Focus embed only (Ask embedding reused) — not blob + forms + residue.
+    assert calls["n"] <= 2
+
+
+def test_motif_inject_cap_constant_bounds_common_motifs():
+    from scriblerus_search import MOTIF_INJECT_CAP
+
+    assert 12 <= MOTIF_INJECT_CAP <= 48
+
+
+def test_pin_lexical_motif_hits_survives_score_trim():
+    """Low Ask Motif prose must survive mid-scan reserve_verse trims."""
+    from scriblerus_search import pin_lexical_motif_hits, reserve_verse_hits
+
+    motifs = [
+        {
+            "table": "chapter_prose_nodes",
+            "id": 9766,
+            "source": "memoirs_scriblerus",
+            "text": "intelligible worlds",
+            "similarity": 0.230,
+            "lexical_hit": True,
+            "exact_match": True,
+        },
+        {
+            "table": "chapter_prose_nodes",
+            "id": 10726,
+            "source": "tale_of_a_tub",
+            "text": "intelligible jest",
+            "similarity": 0.265,
+            "lexical_hit": True,
+            "exact_match": True,
+        },
+    ]
+    flood = [
+        {
+            "table": "chapter_prose_nodes",
+            "id": 8000 + i,
+            "source": f"flood_{i % 8}",
+            "text": f"high neighbor {i} manners wit judgment reason unique",
+            "similarity": 0.55 - i * 0.001,
+        }
+        for i in range(80)
+    ]
+    pool = motifs + flood
+    trimmed = reserve_verse_hits(pool, "similar", 12)
+    pinned = pin_lexical_motif_hits(pool, trimmed)
+    pinned_motifs = [r for r in pinned if r.get("lexical_hit")]
+    assert {r["source"] for r in pinned_motifs} >= {
+        "memoirs_scriblerus",
+        "tale_of_a_tub",
+    }
+
+
+def test_enrich_sets_match_text_to_motif_window_for_prose_swamp():
+    """Enrich must not leave the swamp head in match_text after Motif focus."""
+    from scriblerus_search import enrich_results_with_sentence_context
+
+    swamp = (
+        "Opening matter about customs and laws at great length with no Motif token. "
+        "A second clause continues the swamp without the Ask form. "
+        "Only later does the prose become nowhere intelligible but at one corner."
+    )
+    focused = "Only later does the prose become nowhere intelligible but at one corner."
+    item = {
+        "table": "chapter_prose_nodes",
+        "id": 1,
+        "source": "synthetic_prose",
+        "category": "prose",
+        "text": swamp,
+        "full_text": swamp,
+        "similarity": 0.2,
+        "exact_match": True,
+    }
+
+    class _FakeDB:
+        def execute(self, *args, **kwargs):
+            raise RuntimeError("expand must not need DB when seed is self-contained")
+
+    # expand_display_unit for chapter_prose uses seed + focus only when the
+    # seed already ends in a stop — no DB grow. Patch expand to isolate enrich.
+    import scriblerus_search as ss
+
+    def _fake_expand(db, table, row_id, source, category, seed, contain_query=None):
+        from scriblerus_search import focus_prose_unit
+
+        out = focus_prose_unit(seed, soft_max=420, hard_max=720, contain_query=contain_query)
+        return out, {"display_kind": "prose"}
+
+    orig = ss.expand_display_unit
+    ss.expand_display_unit = _fake_expand
+    try:
+        done = enrich_results_with_sentence_context(_FakeDB(), [item], query="intelligibility")
+    finally:
+        ss.expand_display_unit = orig
+    assert len(done) == 1
+    mt = done[0].get("match_text") or ""
+    assert "intelligible" in mt.lower()
+    assert not mt.lower().startswith("opening matter")
+    assert focused.split()[0] in mt
 
 
 def test_footnote_focus_keeps_hit_neighborhood_not_whole_remark():
@@ -714,7 +1089,7 @@ def test_lexical_fetch_rolls_back_so_the_next_table_can_run():
 
 
 def test_semantic_widen_allows_non_stem_near_synonym():
-    # Sterile Ask: MiniLM neighbors need not share a stem with the Ask.
+    # Sterile Ask: Sense SLM (gte-small) neighbors need not share a stem with the Ask.
     assert _widen_query_ok("anachronism", "novelty", semantic=True)
     assert not _widen_query_ok("anachronism", "novelty")  # stem guard still default
     # Blocklist still wins even when semantic.
@@ -738,16 +1113,16 @@ def test_semantic_widen_allows_non_stem_near_synonym():
 
 
 def test_hf_nearby_words_does_not_require_stem_or_motif_map():
-    """Sterile modern Asks (terrifying) must get MiniLM cousins without hand Motif."""
+    """Sterile modern Asks (terrifying) must get Sense SLM (gte-small) cousins without hand Motif."""
     import pytest
     from research_graph import _hf_nearby_words, _hf_word_bank, _lexical_synonym_queries
 
     words, _vecs = _hf_word_bank()
     if not words:
-        pytest.skip("MiniLM word bank unavailable in this environment")
+        pytest.skip("Sense SLM (gte-small) word bank unavailable in this environment")
     # Stem-only guard would empty this list (horror/fear share no stem).
     near = _hf_nearby_words("terrifying", k=8, min_sim=0.45)
-    assert near, "expected MiniLM neighbors for terrifying"
+    assert near, "expected Sense SLM (gte-small) neighbors for terrifying"
     low = {w.lower() for w in near}
     assert low & {"horror", "fear", "scared", "afraid", "danger", "dangerous"}
     cousins = _lexical_synonym_queries("terrifying", min_sim=0.45)
