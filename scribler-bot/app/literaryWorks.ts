@@ -65,6 +65,7 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
                 title: "Warburton's Notes on An Essay on Criticism",
                 author: "warburton",
             },
+            { id: "universal_prayer_elwin", title: "Universal Prayer" },
             { id: "early_shorter_poems", title: "Early Shorter Poems" },
         ],
     },
@@ -85,6 +86,7 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
         author: "pope",
         works: [
             { id: "essay_on_man", title: "Essay on Man" },
+            { id: "universal_prayer", title: "Universal Prayer" },
             {
                 id: "warburton_essay_on_man_notes",
                 title: "Warburton's Notes on Essay on Man",
@@ -329,13 +331,16 @@ export function rollupWorkTitle(fine: string): string {
 /** Collection lump for strip / filter / charts (not the HitCard line label). */
 export function lumpTitleForHit(hit: {
     source?: string;
+    category?: string;
     work_title?: string;
     work?: string;
 }): string {
+    if (isUniversalPrayerCategory(hit.category)) return "Universal Prayer";
+    const fine = (hit.work_title || hit.work || "").trim();
+    if (fine.toLowerCase() === "universal prayer") return "Universal Prayer";
     const src = (hit.source || "").trim();
     if (src && SOURCE_LUMP_TITLES[src]) return SOURCE_LUMP_TITLES[src];
     if (src) return collectionTitle(src);
-    const fine = (hit.work_title || hit.work || "").trim();
     return rollupWorkTitle(fine);
 }
 
@@ -353,6 +358,8 @@ const CATEGORY_TITLES: Record<string, string> = {
     warburton_essay_on_man_notes: "Warburton's Notes on Essay on Man",
     warburton_universal_prayer_notes: "Warburton's Notes on Universal Prayer",
     universal_prayer: "Universal Prayer",
+    universal_prayer_poem: "Universal Prayer",
+    universal_prayer_elwin_intro: "Universal Prayer",
     eloisa_poem: "Eloisa to Abelard",
     eloisa_elwin_intro: "Eloisa to Abelard",
     eloisa_argument: "Eloisa to Abelard",
@@ -402,12 +409,25 @@ const CATEGORY_PREFIXES: { source: string; prefix: string; title: string }[] = [
     { source: "elwin_popeworks", prefix: "rol_", title: "The Rape of the Lock" },
     { source: "elwin_popeworks", prefix: "eloisa_", title: "Eloisa to Abelard" },
     { source: "elwin_popeworks", prefix: "essay_on_criticism_", title: "An Essay on Criticism" },
+    { source: "elwin_popeworks", prefix: "universal_prayer_", title: "Universal Prayer" },
     { source: "volume_one", prefix: "pastorals_", title: "Pastorals" },
     { source: "volume_one", prefix: "windsor_forest_", title: "Windsor Forest" },
     { source: "volume_one", prefix: "temple_of_fame_", title: "The Temple of Fame" },
     { source: "volume_one", prefix: "messiah_", title: "Messiah" },
     { source: "pope_iliad", prefix: "book_", title: "The Iliad" },
 ];
+
+function isUniversalPrayerCategory(category?: string): boolean {
+    const cat = category || "";
+    const key = cat.includes(".") ? cat.slice(cat.lastIndexOf(".") + 1) : cat;
+    return (
+        key === "universal_prayer" ||
+        key === "universal_prayer_poem" ||
+        key === "universal_prayer_elwin_intro" ||
+        key === "warburton_universal_prayer_notes" ||
+        cat.startsWith("universal_prayer_")
+    );
+}
 
 export const workTitle = (source?: string, category?: string): string => {
     const cat = category || "";

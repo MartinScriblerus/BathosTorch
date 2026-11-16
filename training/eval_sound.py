@@ -943,13 +943,13 @@ def _headline(results: Mapping[str, Any]) -> dict[str, Any]:
         "winner": winner,
         "winner_significant": winner_is_real,
         "verdict": (
-            f"{winner} leads and the gap survives bootstrap."
+            f"{winner} ranks first, and the gap over {runner_up} is larger than resampling noise."
             if winner_is_real
             else (
-                f"{winner} ranks first, but the gap over {runner_up} is within noise — "
-                "do not ship this as an improvement; add gold links."
+                f"{winner} ranks first, but its lead over {runner_up} is within resampling noise, "
+                "so it should not be treated as an improvement until more partners are marked."
                 if runner_up
-                else "Only one policy scored — nothing to compare."
+                else "Only one mix was scored, so there is nothing to compare it with."
             )
         ),
         "significance": significance,

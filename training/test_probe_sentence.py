@@ -109,6 +109,47 @@ def test_no_sentences_keeps_word_order():
     assert meta == {}
 
 
+def test_motif_named_sentence_holds_when_residue_collapses():
+    """disproportioned wings: Motif is the score — still a conceptual hold."""
+    rg.reset_search_caches()
+    wings = (
+        "It had a large body, two little disproportioned wings, "
+        "a prodigious tail, but no head."
+    )
+    sents = {"disproportions": [wings]}
+
+    def score(ask, texts):
+        out = []
+        for t in texts:
+            low = t.lower()
+            if "disproportioned" in low:
+                out.append(0.55)
+            elif "wings" in low and "disproportioned" not in low:
+                out.append(0.12)  # residue without the Motif word
+            else:
+                out.append(0.0)
+        return out
+
+    _order, meta = rg._rank_probes_by_sentence(
+        "disproportion",
+        [("disproportions", 0.90)],
+        sentences_for=lambda _ws: sents,
+        score_texts=score,
+        cues=["incongruity"],
+    )
+    assert meta["disproportions"]["sentence_hold"] is True
+    assert meta["disproportions"].get("motif_named") is True
+    # Period-cue distance must not strip a Motif-named archive line.
+    assert "cue_drift" not in meta["disproportions"]
+    key = rg._interest_label("disproportion").strip().lower()
+    rg._probe_sentence_cache[key] = {
+        "order": ["disproportions"],
+        "meta": meta,
+    }
+    held = rg._best_held_sentence("disproportion")
+    assert held is not None and "disproportioned" in held[0]
+
+
 def test_next_query_follows_the_sentence_order(monkeypatch):
     monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
@@ -421,6 +462,268 @@ def test_unsigned_floor_clear_moves_onto_matches():
     assert [h["id"] for h in held] == [8]
     assert held[0]["legible"] is True
     assert state["_unfollowed"] == []
+
+
+def test_phrase_ask_floor_survives_drift_filter_and_sentence_promotion():
+    rg._sentence_clip_cache.clear()
+    state = {
+        "relation": "similar",
+        "research_interest": "madness and dulness",
+        "approved_hits": [],
+        "_unfollowed": [
+            {
+                "table": "poem_nodes",
+                "id": 81,
+                "text": "Dulness is ever apt to magnify.",
+                "similarity": 0.63,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 82,
+                "text": "Dulness, good Queen, repeats the jest again.",
+                "similarity": 0.57,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 83,
+                "text": "Their madness continued during the long night.",
+                "similarity": 0.39,
+            },
+            {
+                "table": "poem_nodes",
+                "id": 84,
+                "text": "His madness was explicitly judged illegible here.",
+                "similarity": 0.65,
+                "legible": False,
+            },
+        ],
+    }
+
+    rg._sentence_boost_considered(
+        state, score_against=lambda _anchor, texts: [0.20 for _ in texts]
+    )
+
+    assert {h["id"] for h in state["approved_hits"]} == {81, 82}
+    assert {h["id"] for h in state["_unfollowed"]} == {83, 84}
+
+
+def test_phrase_ask_floor_promotion_in_reassess(monkeypatch):
+    rg._sentence_clip_cache.clear()
+    monkeypatch.setattr(rg, "_keep_concept_sentence_hits", lambda state: 0)
+    monkeypatch.setattr(rg, "_next_sense_query", lambda state: "")
+    monkeypatch.setattr(rg, "_cosines_against", lambda _anchor, texts: [0.2] * len(texts))
+    period = {
+        "table": "poem_nodes",
+        "id": 91,
+        "text": "The council assembled before the break of day.",
+        "similarity": 0.19,
+        "concept_similarity": 0.69,
+        "concept_hold": True,
+        "period_relevance": 0.69,
+        "legible": True,
+        "valid": True,
+    }
+    above_floor = {
+        "table": "poem_nodes",
+        "id": 92,
+        "text": "Her courage carried her through the long night.",
+        "similarity": 0.63,
+    }
+    state = {
+        "relation": "similar",
+        "research_interest": "courage and wisdom",
+        "sense_query": "courage and wisdom",
+        "hits": [period],
+        "_sense_pool": [period, above_floor],
+        "approved_hits": [],
+        "_unfollowed": [],
+        "loop_count": 0,
+        "target_n": 2,
+        "decision_trail": [],
+        "specialist_notes": [],
+    }
+
+    rg._reassess(state)
+
+    assert {h["id"] for h in state["approved_hits"]} == {91, 92}
+    assert 92 not in {h["id"] for h in state["_unfollowed"]}
+
+
+def test_period_fork_floor_and_ask_order_survive_reassess(monkeypatch):
+    rg._sentence_clip_cache.clear()
+    monkeypatch.setattr(rg, "_keep_concept_sentence_hits", lambda state: 0)
+    monkeypatch.setattr(rg, "_next_sense_query", lambda state: "")
+    monkeypatch.setattr(rg, "_cosines_against", lambda _anchor, texts: [0.19] * len(texts))
+    weak = {
+        "id": 101, "table": "poem_nodes", "text": "Folly clouds the mind of everyone.",
+        "similarity": 0.19, "sentence_similarity": 0.19,
+        "probe_similarity": 0.69, "legible": True, "valid": True,
+    }
+    strong = {
+        "id": 102, "table": "poem_nodes", "text": "Dulness gives her page the word.",
+        "similarity": 0.55, "concept_similarity": 0.41,
+        "legible": True, "valid": True,
+    }
+    state = {
+        "relation": "similar",
+        "research_interest": "madness and dulness",
+        "sense_query": "folly",
+        "_widen_meta": {"folly": {"relation": "period_fork"}},
+        "hits": [weak, strong],
+        "_sense_pool": [weak, strong],
+        "approved_hits": [], "_unfollowed": [],
+        "loop_count": 1, "target_n": 2,
+        "decision_trail": [], "specialist_notes": [],
+    }
+
+    rg._reassess(state)
+
+    assert [h["id"] for h in state["approved_hits"]] == [102]
+    assert state["approved_hits"][0]["rank_score"] == 0.55
+    assert 101 in {h["id"] for h in state["_unfollowed"]}
+
+
+def test_direct_high_ask_verse_survives_reassess_and_sentence_check(monkeypatch):
+    rg._sentence_clip_cache.clear()
+    monkeypatch.setattr(rg, "_keep_concept_sentence_hits", lambda state: 0)
+    monkeypatch.setattr(rg, "_next_sense_query", lambda state: "")
+    monkeypatch.setattr(rg, "_best_held_sentence", lambda ask: None)
+    monkeypatch.setattr(rg, "_cosines_against", lambda _anchor, texts: [0.41] * len(texts))
+    line = "And dies, when Dulness gives her Page the word."
+    hit = {
+        "id": 44348, "table": "poem_nodes",
+        "match_text": line,
+        "text": "Gasps, as they straiten at each end the cord,\n" + line,
+        "similarity": 0.553327,
+        "legible": True, "valid": True,
+    }
+    state = {
+        "relation": "similar",
+        "research_interest": "madness and dulness",
+        "sense_query": "madness and dulness",
+        "hits": [hit], "_sense_pool": [hit],
+        "approved_hits": [], "_unfollowed": [],
+        "loop_count": 0, "target_n": 1,
+        "decision_trail": [], "specialist_notes": [],
+    }
+    rg._reassess(state)
+    assert [h["id"] for h in state["approved_hits"]] == [44348]
+    assert not state["_unfollowed"]
+
+
+def test_similar_shortlist_keeps_strong_ask_over_weaker_source_seats():
+    scored = [
+        (28676, "elwin_popeworks", 0.633),
+        (41893, "dunciad", 0.605),
+        (22456, "moral_essays", 0.593),
+        (28700, "elwin_popeworks", 0.589),
+        (42498, "dunciad", 0.584),
+        (25084, "moral_essays", 0.579),
+        (27029, "moral_essays", 0.578),
+        (42397, "dunciad", 0.575),
+        (12523, "dunciad", 0.571),
+        (41539, "dunciad", 0.563),
+        (44348, "dunciad", 0.553327),
+        (42326, "dunciad", 0.549),
+        (9213, "pope_iliad", 0.540),
+        (10641, "tale_of_a_tub", 0.507),
+        (47164, "parnell_hermit", 0.485),
+        (11161, "miscellanies", 0.456),
+    ]
+    hits = [
+        {
+            "id": row_id, "table": "poem_nodes", "source": source,
+            "text": (
+                "And dies, when Dulness gives her Page the word."
+                if row_id == 44348 else f"A distinct passage numbered {row_id}."
+            ),
+            "similarity": score,
+        }
+        for row_id, source, score in scored
+    ]
+    selected = rg._shortlist_with_exacts(hits, "Madness and Dulness", 12, "similar")
+
+    assert [h["id"] for h in selected] == [row_id for row_id, _, _ in scored[:12]]
+
+
+def test_snapshot_refreshes_when_approved_hits_or_scores_change(monkeypatch):
+    import training.dual_space as dual_space
+
+    calls = []
+
+    def annotate(_ask, hits, **_kwargs):
+        calls.append(len(hits))
+        return [dict(hit) for hit in hits]
+
+    monkeypatch.setattr(dual_space, "annotate_sense_hits_with_sound", annotate)
+    monkeypatch.setattr(rg, "_expand_display_poems", lambda hits: hits)
+    hits = [
+        {
+            "id": i, "table": "poem_nodes", "source": "work",
+            "text": f"A distinct passage for the reader number {i}.",
+            "similarity": 0.9 - i * 0.001, "approved": True,
+        }
+        for i in range(32)
+    ]
+    state = {
+        "relation": "similar", "research_interest": "madness and dulness",
+        "approved_hits": hits, "_unfollowed": [],
+    }
+    assert len(rg._snapshot("test", state)["citations"]) == 32
+    target = {
+        "id": 44348, "table": "poem_nodes", "source": "dunciad",
+        "text": "And dies, when Dulness gives her Page the word.",
+        "similarity": 0.553327, "approved": True,
+    }
+    state["approved_hits"].append(target)
+    citations = rg._snapshot("test", state)["citations"]
+    assert len(citations) == 33
+    assert any(h["id"] == 44348 for h in citations)
+
+    target["similarity"] = 0.56
+    target["text"] = "And dies, when Dulness gives her Page the word!"
+    citations = rg._snapshot("test", state)["citations"]
+    revised = next(h for h in citations if h["id"] == 44348)
+    assert revised["similarity"] == 0.56
+    assert revised["text"].endswith("!")
+    rg._snapshot("test", state)
+    assert calls == [32, 33, 33]
+
+
+def test_sound_revision_skips_cache_for_non_json_hit_data(monkeypatch, caplog):
+    import training.dual_space as dual_space
+
+    calls = []
+
+    def annotate(_ask, hits, **_kwargs):
+        calls.append(len(hits))
+        return [dict(hit) for hit in hits]
+
+    monkeypatch.setattr(dual_space, "annotate_sense_hits_with_sound", annotate)
+    monkeypatch.setattr(rg, "_expand_display_poems", lambda hits: hits)
+    state = {"relation": "similar", "research_interest": "dulness"}
+    hit = {"id": 1, "table": "poem_nodes", "similarity": 0.5, "extra": {"x"}}
+    rg._with_sound_revision([hit], state, score=False)
+    hit["similarity"] = 0.6
+    revised = rg._with_sound_revision([hit], state, score=False)
+    assert revised[0]["similarity"] == 0.6
+    assert calls == [1, 1]
+    assert "Cannot cache sound revision" in caplog.text
+
+
+def test_phrase_drift_still_rejects_below_ask_floor_despite_sentence_score(monkeypatch):
+    monkeypatch.setitem(rg._bar_override, "similar", 0.5)
+    state = {"relation": "similar", "research_interest": "courage and wisdom"}
+    hit = {
+        "table": "poem_nodes",
+        "id": 93,
+        "text": "Her courage carried her through the long night.",
+        "similarity": 0.49,
+        "concept_similarity": 0.7,
+    }
+    assert rg._approve_hits(state, [hit]) == []
+    hit["similarity"] = 0.5
+    assert len(rg._approve_hits(state, [hit])) == 1
 
 
 def test_unsigned_sentence_clear_moves_onto_matches():

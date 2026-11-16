@@ -63,7 +63,7 @@ SOURCES = {
             "p, h3, h4",
         ],
         "min_items": 800,
-        "must_contain": ["Shut, shut the door"],
+        "must_contain": ["Of all the causes which conspire"],
     },
     "elwin_popeworks": {
         "cache": "elwin_popeworks.html",
@@ -73,7 +73,23 @@ SOURCES = {
             "div.chapter p, div.poem, h2, h3",
             "p, div.poem, h2, h3",
         ],
+        "skip_category_prefixes": ["rol_"],
         "min_items": 1500,
+        "must_contain": ["Of all the causes which conspire"],
+    },
+    "rape_of_the_lock": {
+        "scraper": "elwin_popeworks",
+        "cache": "elwin_popeworks.html",
+        "urls": _g(43271),
+        "selectors": [
+            "body > p, div.poem, h2, h3",
+            "div.chapter p, div.poem, h2, h3",
+            "p, div.poem, h2, h3",
+        ],
+        # Editor's introduction is not ingested.
+        "only_category_prefixes": ["rol_"],
+        "skip_category_prefixes": ["rol_elwin_intro"],
+        "min_items": 700,
         "must_contain": ["What dire offence"],
     },
     "three_hours": {
@@ -342,7 +358,14 @@ async def run_one(name: str, config: dict) -> None:
     if not divs:
         raise SourceSanityError(f"{name}: selector matched nothing: {selectors}")
 
-    result = await scrapers.SCRAPERS[name](divs, sent_tokenize)
+    result = await scrapers.SCRAPERS[config.get("scraper", name)](divs, sent_tokenize)
+    if isinstance(result, dict):
+        only = tuple(config.get("only_category_prefixes") or ())
+        skip = tuple(config.get("skip_category_prefixes") or ())
+        result = {
+            cat: items for cat, items in result.items()
+            if (not only or cat.startswith(only)) and not (skip and cat.startswith(skip))
+        }
     _log_result(name, result)
     check_sanity(name, config, result)
 
@@ -365,11 +388,11 @@ async def run_all(only: list[str] | None = None) -> None:
     failed: list[tuple[str, str]] = []
 
     for name in names:
-        if name not in scrapers.SCRAPERS:
-            print(f"[skip] {name}: not a known scraper")
-            continue
         if name not in SOURCES:
             print(f"[skip] {name}: not in SOURCES")
+            continue
+        if SOURCES[name].get("scraper", name) not in scrapers.SCRAPERS:
+            print(f"[skip] {name}: not a known scraper")
             continue
         try:
             await run_one(name, SOURCES[name])

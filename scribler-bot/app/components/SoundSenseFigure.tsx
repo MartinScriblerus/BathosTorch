@@ -408,9 +408,10 @@ function HighPairs() {
         );
     }
     if (!report) return null;
+    else console.log("REPORT!!! ", report)
     return (
         <section className="sound-sense-section">
-            <h3 className="sound-sense-kicker">Highest stored couplet pairs</h3>
+            {/* <h3 className="sound-sense-kicker">Highest stored couplet pairs</h3>
             <p className="sound-sense-note">
                 {report.above} pairs sit above {report.floor.toFixed(2)}. The rows below are the ones near the top, with a second printing named as a printing and a real repetition named as one. {report.note}
             </p>
@@ -449,7 +450,7 @@ function HighPairs() {
                         ))}
                     </tbody>
                 </table>
-            </div>
+            </div> */}
         </section>
     );
 }
@@ -471,6 +472,10 @@ export default function SoundSenseFigure() {
     const [coupletSections, setCoupletSections] = useState<CoupletSection[]>([]);
     const [coupletNote, setCoupletNote] = useState("");
     const [barSweep, setBarSweep] = useState<BarSweep | null>(null);
+
+    useEffect(() => {
+        console.log("WHAT IS EXPLORATORY: ", exploratory);
+    }, [exploratory]);
 
     async function run(test: "rhyme" | "seed" | "couplet" | "bar") {
         setRunning(true);

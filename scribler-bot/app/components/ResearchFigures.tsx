@@ -2,14 +2,15 @@
 
 import { useEffect, useState } from "react";
 import type { SearchGlance, SearchHit } from "../constants";
-import DualSpaceChart from "../lab/DualSpaceChart";
-import HeldAskCharts from "../lab/HeldAskCharts";
 import SoundAtKFigure from "./SoundAtKFigure";
 import SoundSenseFigure from "./SoundSenseFigure";
+import SearchLatencyFigure, {
+    type SearchLatencySnapshot,
+} from "./SearchLatencyFigure";
 import { loadLastSenseCheck } from "./SenseCheck";
 import { loadTrainPrefs } from "./trainPrefs";
 
-type FigureId = "held" | "dual" | "sound-sense" | "sound-k";
+export type FigureId = "sound-sense" | "sound-k" | "search-latency";
 
 function FiguresChannelNote() {
     const [note, setNote] = useState("");
@@ -20,19 +21,19 @@ function FiguresChannelNote() {
         const senseOk = Boolean(sense?.at && sense.similarMrr != null);
         if (soundOk && senseOk) {
             setNote(
-                `Channels checked · Sound mix saved · Sense@k Similar MRR ${sense!.similarMrr}. Richer figure ideas can build on both.`
+                `Your Sound mix is saved, and the last Sense check scored a Similar MRR of ${sense!.similarMrr}.`
             );
         } else if (soundOk) {
             setNote(
-                "Sound mix is saved. Run Check Sense on the pad so Motif gold is measured before inventing denser figures."
+                "Your Sound mix is saved. Run Check Sense on the pad to measure your marked passages too."
             );
         } else if (senseOk) {
             setNote(
-                `Sense@k ran (Similar MRR ${sense!.similarMrr}). Save a Sound mix from the Sound desk so both channels are trustworthy.`
+                `The last Sense check scored a Similar MRR of ${sense!.similarMrr}. Save a Sound mix from the Sound desk to check Sound as well.`
             );
         } else {
             setNote(
-                "Richer figures wait on two checks: Sound desk → Calibrate Sound → Save mix, and Check Sense (measure only)."
+                "Neither check has been run yet. Calibrate and save a Sound mix on the Sound desk, then run Check Sense."
             );
         }
     }, []);
@@ -51,45 +52,35 @@ type FigureDef = {
 /** Research desk figures — live Sense scores (+ Sound after Explore). */
 const FIGURES: FigureDef[] = [
     {
-        id: "held",
-        kicker: "Live · this Ask",
-        title: "What Sense matched",
-        blurb: "Works, score spread, and what was left aside — from the current Search.",
-        detail: [
-            "Filled from lines kept as Matches for this Ask.",
-            "Split bar = Matches vs Not followed. Histogram = how close each Match is. Work bars = count of Matches from each book (not a quality score).",
-        ],
-    },
-    {
-        id: "dual",
-        kicker: "Live · this Ask",
-        title: "Meaning nearness",
-        blurb: "Match scores as a graph. Sound scatter appears after Explore sound on a card.",
-        detail: [
-            "Bars = MiniLM cosine to your Ask (closest at the top). Click a bar to inspect one line.",
-            "After Explore sound, a Meaning × Sound scatter joins the same points — separate channels, not a fused score.",
-        ],
-    },
-    {
         id: "sound-sense",
         kicker: "Archive · verse",
         title: "Sound neighbors and sense",
-        blurb: "Run the bar sweep or the couplet test, or read the thirty highest stored couplet pairs.",
+        blurb: "Tests whether couplets that repeat each other sit closer in meaning than random lines.",
         detail: [
-            "A couplet is two end words. The test asks whether another instance is closer in meaning, including when the match sits on either line.",
-            "The highest pairs are couplets the same printing says again. A second edition is left off. The Similar bar is a floor, so a cosine near 1 still clears 0.56 and 0.70.",
-            "Real poem lines and stored MiniLM vectors. Nothing here changes Search. The reserved fifth is not scored.",
+            "This test asks whether another instance of a poetic couplet is closer in meaning than a randomly selected line.",
+            // "The highest pairs are couplets the same printing says again. A second edition is left off. The Similar bar is a floor, so a cosine near 1 still clears 0.56 and 0.70.",
+            // "Real poem lines and stored MiniLM vectors. Nothing here changes Search. The reserved fifth is not scored.",
         ],
     },
     {
         id: "sound-k",
         kicker: "Measure",
         title: "Sound@k",
-        blurb: "Partner rank on the saved mix. Open a work or a quiz line.",
+        blurb: "Shows where the line you marked as a sound partner ranks, for each quiz line.",
         detail: [
-            "The marked partner should land near the top of the sound list for that line.",
-            "Each mix is scored on the same quiz lines. Open a work or a line to see the rank.",
-            "This reads the saved Calibrate Sound mix. It does not change Sense Ask order.",
+            "The marked partner should land near the top of the sound ranking for that line.",
+            "Each mix is scored on the same quiz lines, and you can open a work or a line to see the rank.",
+            "This reads the saved Calibrate Sound mix and does not change how Research orders results.",
+        ],
+    },
+    {
+        id: "search-latency",
+        kicker: "Measure",
+        title: "Search latency",
+        blurb: "Wall-clock marks for the last Research Ask — search, next-query, concept, forks, reassess.",
+        detail: [
+            "Each Ask stamps major return points. The same numbers print in the API terminal as a paste block you can drop into chat.",
+            "This does not change how Research ranks or holds lines.",
         ],
     },
 ];
@@ -106,6 +97,7 @@ export default function ResearchFiguresDialog({
     relation = "similar",
     initialFigure = null,
     onOpenSenseCheck,
+    latency = null,
 }: {
     open: boolean;
     onClose: () => void;
@@ -113,11 +105,11 @@ export default function ResearchFiguresDialog({
     unfollowed?: SearchGlance[];
     query?: string;
     relation?: "similar" | "opposite" | "orthogonal";
-    initialFigure?: "held" | "dual" | null;
+    initialFigure?: FigureId | null;
     onOpenSenseCheck?: () => void;
+    latency?: SearchLatencySnapshot | null;
 }) {
     const [active, setActive] = useState<FigureId | null>(null);
-    const hasLive = hits.length > 0 || unfollowed.length > 0;
 
     useEffect(() => {
         if (!open) {
@@ -161,13 +153,13 @@ export default function ResearchFiguresDialog({
                     <header className="research-figures-popup-head">
                         <div>
                             <p className="lab-kicker" style={{ marginBottom: "0.2rem" }}>
-                                Figures · Sense scores
+                                Figures
                             </p>
                             <h2 id="research-figures-title" className="research-figures-title">
-                                Figures
+                                Checks you can run
                             </h2>
                             <p className="research-figures-lede">
-                                Live match graphs, the couplet test, Sound@k, and Sense@k.
+                                Each card below opens a check on your marked data.
                             </p>
                             <FiguresChannelNote />
                         </div>
@@ -184,12 +176,6 @@ export default function ResearchFiguresDialog({
                     <div className="research-figures-popup-body">
                         <div className="research-figures-catalog">
                             {FIGURES.map((f) => {
-                                const isTest = f.id === "sound-sense" || f.id === "sound-k";
-                                const pill = isTest
-                                    ? "run"
-                                    : hasLive
-                                      ? `${hits.length} matches`
-                                      : "needs Ask";
                                 return (
                                     <button
                                         key={f.id}
@@ -199,15 +185,7 @@ export default function ResearchFiguresDialog({
                                     >
                                         <span className="research-figure-card-kicker">
                                             {f.kicker}
-                                            <span
-                                                className={
-                                                    isTest || hasLive
-                                                        ? "research-figure-pill on"
-                                                        : "research-figure-pill"
-                                                }
-                                            >
-                                                {pill}
-                                            </span>
+                                            <span className="research-figure-pill on">run</span>
                                         </span>
                                         <span className="research-figure-card-title">
                                             {f.title}
@@ -230,7 +208,7 @@ export default function ResearchFiguresDialog({
                                     </span>
                                     <span className="research-figure-card-title">Check Sense</span>
                                     <span className="research-figure-card-blurb">
-                                        Sense@k on the pad gold. Measure only. The pad still has this too.
+                                        Scores how highly the embedding model ranks the passages you marked. It does not change Research.
                                     </span>
                                 </button>
                             ) : null}
@@ -242,7 +220,9 @@ export default function ResearchFiguresDialog({
             ) : (
                 <div
                     className={
-                        fig.id === "sound-sense" || fig.id === "sound-k"
+                        fig.id === "sound-sense" ||
+                        fig.id === "sound-k" ||
+                        fig.id === "search-latency"
                             ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
                             : "research-figures-popup research-figures-popup--figure"
                     }
@@ -290,38 +270,14 @@ export default function ResearchFiguresDialog({
                                         {p}
                                     </p>
                                 ))}
-                                {fig.id === "sound-sense" || fig.id === "sound-k" ? null : !hasLive ? (
-                                    <p className="lab-panel-body research-figure-live-gap">
-                                        No matches yet — run Search on the desk, then reopen.
-                                    </p>
-                                ) : (
-                                    <p className="lab-panel-body research-figure-live-ok">
-                                        Live for{query ? ` “${query}”` : " this Ask"} ·{" "}
-                                        {hits.length} matches
-                                        {unfollowed.length
-                                            ? ` · ${unfollowed.length} not followed`
-                                            : ""}
-                                    </p>
-                                )}
                             </div>
                             <div className="research-figure-detail-chart">
                                 {fig.id === "sound-sense" ? (
                                     <SoundSenseFigure />
-                                ) : fig.id === "sound-k" ? (
-                                    <SoundAtKFigure />
-                                ) : fig.id === "held" ? (
-                                    <HeldAskCharts
-                                        hits={hits}
-                                        unfollowed={unfollowed}
-                                        query={query}
-                                        relation={relation}
-                                    />
+                                ) : fig.id === "search-latency" ? (
+                                    <SearchLatencyFigure live={latency} />
                                 ) : (
-                                    <DualSpaceChart
-                                        height={280}
-                                        liveHits={hits}
-                                        allowSketch={false}
-                                    />
+                                    <SoundAtKFigure />
                                 )}
                             </div>
                         </article>

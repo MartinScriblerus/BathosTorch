@@ -1,4 +1,4 @@
-"""Hermetic Sense@k pad eval — load, Ask holdout, metrics (no MiniLM required)."""
+"""Hermetic Sense@k pad eval — load, Ask holdout, metrics (no Sense SLM (gte-small) required)."""
 
 from __future__ import annotations
 

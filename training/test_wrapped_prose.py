@@ -19,3 +19,11 @@ def test_abbreviation_not_sentence_end_and_trailing_buffer():
     assert list(join_wrapped_lines(["versified by Dr.", "Donne at the desire", "of friends"])) == [
         "versified by Dr. Donne at the desire of friends"
     ]
+
+
+def test_strip_note_markers():
+    from text_clean import strip_note_markers
+
+    assert strip_note_markers("authority of Horace [ 1 ] .") == "authority of Horace."
+    assert strip_note_markers("an \"alacrity of sinking [ 2 ] ;\" and") == 'an "alacrity of sinking;" and'
+    assert strip_note_markers("no marker here.") == "no marker here."

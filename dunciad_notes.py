@@ -20,6 +20,10 @@ import nodes
 _SIGNATURE_TAIL = re.compile(r"\b([A-Z][A-Za-z]{2,10})\s?\.?\s*\)?\s*\Z")
 _SCRIBLERUS_STEM = "scribl"
 
+# A fragment that opens "Ver. 55." starts a new note, even when the scraper
+# gave the whole run one line number (Book IV remarks came out as one node).
+_VER_START = re.compile(r"^\s*Ver\s*\.\s*\d")
+
 # Gap in scrape order that still counts as the same note (stray blank rows).
 _MAX_ID_GAP = 3
 
@@ -48,7 +52,12 @@ def group_note_fragments(
     for order, book, line, text in rows:
         if not (text or "").strip():
             continue
-        if groups and groups[-1][0] == (book, line) and order - groups[-1][2] <= _MAX_ID_GAP:
+        if (
+            groups
+            and groups[-1][0] == (book, line)
+            and order - groups[-1][2] <= _MAX_ID_GAP
+            and not _VER_START.match(text or "")
+        ):
             groups[-1][1].append(text)
             groups[-1][2] = order
         else:

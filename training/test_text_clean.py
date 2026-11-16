@@ -13,6 +13,60 @@ from text_clean import (
 )
 
 
+def test_memoirs_ecco_inline_page_break_clean_and_stitch():
+    """ECCO Memoirs page continuations: strip ``inline``, stitch mid-cut seats."""
+    from scrapers import (
+        _clean_memoirs_prose,
+        _memoirs_is_page_continuation,
+    )
+
+    assert (
+        _clean_memoirs_prose("inline and astonishing Views, of worlds")
+        == "and astonishing Views, of worlds"
+    )
+    assert "inline" not in _clean_memoirs_prose(
+        'cries out, inline" Happy, thrice happy day!'
+    )
+    head = (
+        "since to this we owe such immense discoveries, not only of Oceans, "
+        "Continents, Islands, with all their Inhabitants, minute, gigantick, "
+        "mortal, and immortal; but those yet more enlarged"
+    )
+    cont_raw = (
+        'inline and astonishing Views, of worlds philosophical, physical, '
+        'moral, intelligible, and unintelligible!"'
+    )
+    cont = _clean_memoirs_prose(cont_raw)
+    assert _memoirs_is_page_continuation(cont_raw, cont, head)
+    assert not _memoirs_is_page_continuation(
+        "And here therefore we end.",
+        "And here therefore we end.",
+        head + " and astonishing Views.",
+    )
+
+
+def test_strip_inline_html_leak_from_dunciad_verse():
+    """CSS class ``inline`` must not ride the couplet (Balance / Virg. cite)."""
+    assert (
+        clean_display_text(
+            "Where, in nice balance, truth with gold she weighs, inline Virg."
+        )
+        == "Where, in nice balance, truth with gold she weighs,"
+    )
+    assert (
+        clean_display_text(
+            "By his broad shoulders known, and length of ears, inline Virg."
+        )
+        == "By his broad shoulders known, and length of ears,"
+    )
+    assert "inline" not in clean_display_text('inline"Charles Johnson, famous')
+    assert "inline" not in clean_display_text(
+        "where the Angel inline To nobler sights"
+    )
+    # Real word stays.
+    assert "inline" in clean_display_text("an inline gloss is rare here")
+
+
 def test_peri_bathous_split_n_rejoins():
     """A soft-wrap that ate the letter n comes back as the word."""
     from training import period_vocab
@@ -145,6 +199,27 @@ def test_coalesce_dunciad_fleet_ditch_crumbs():
     assert should_join_verse_crumb(
         "Rolls the large tribute of dead dogs to", "Thames,"
     )
+
+
+def test_coalesce_gildon_rest_howard_over_word_cap():
+    """Mashed couplet + lowercase wrap must join even past the crumb word cap."""
+    left = (
+        "Safe, where no Critics damn, no duns molest, "
+        "Where wretched Withers, Banks, and Gildon"
+    )
+    right = "rest, And high-born Howard, more majestic sire,"
+    assert should_join_verse_crumb(left, right)
+    joined = coalesce_verse_crumbs(
+        [
+            left,
+            right,
+            "Impatient waits, till ** grace the quire.",
+        ]
+    )
+    assert joined[0].startswith("Safe,")
+    assert "Gildon rest," in joined[0]
+    assert "Howard" in joined[0]
+    assert joined[1].startswith("Impatient waits")
 
 
 def test_index_blob_detector():
@@ -315,7 +390,46 @@ def test_long_unterminated_prose_is_not_clipped_mid_sentence():
     assert clip_to_sentence_end(text, soft_max=100, hard_max=200) == text.strip()
 
 
-def test_verse_display_keeps_a_couplet_when_seed_closes():
+def test_split_sentences_does_not_break_on_bang_before_lowercase():
+    """Gulliver ``views! that a prince…`` is one period, not two."""
+    from text_clean import split_sentences
+
+    blob = (
+        "A strange effect of narrow principles and views! that a prince possessed "
+        "of every quality which procures veneration, love, and esteem; of strong "
+        "parts, great wisdom, and profound learning, endowed with admirable talents, "
+        "and almost adored by his subjects, should, from a nice, unnecessary scruple, "
+        "whereof in Europe we can have no conception, let slip an opportunity put "
+        "into his hands that would have made him absolute master of the lives, the "
+        "liberties, and the fortunes of his people!"
+    )
+    parts = split_sentences(blob)
+    assert len(parts) == 1
+    assert parts[0].startswith("A strange effect")
+    assert "that a prince" in parts[0]
+    # Capitalized continuation after ! is still a new sentence.
+    assert split_sentences("Hello! That was odd.") == ["Hello!", "That was odd."]
+
+
+def test_focus_prose_does_not_open_mid_sentence_after_exclamation():
+    from scriblerus_search import focus_prose_unit
+
+    blob = (
+        "A strange effect of narrow principles and views! that a prince possessed "
+        "of every quality which procures veneration, love, and esteem; of strong "
+        "parts, great wisdom, and profound learning, endowed with admirable talents, "
+        "and almost adored by his subjects, should, from a nice, unnecessary scruple, "
+        "whereof in Europe we can have no conception, let slip an opportunity put "
+        "into his hands that would have made him absolute master of the lives, the "
+        "liberties, and the fortunes of his people!"
+    )
+    focused = focus_prose_unit(blob, soft_max=420, hard_max=720, contain_query="liberties")
+    assert focused[:1].isupper()
+    assert focused.startswith("A strange effect")
+    assert not focused.startswith("that a prince")
+
+
+def test_verse_display_does_not_attach_next_line_to_closed_seed():
     from unittest.mock import patch
 
     from scriblerus_search import expand_verse_rhyme_unit
@@ -331,7 +445,95 @@ def test_verse_display_keeps_a_couplet_when_seed_closes():
             object(), "poem_nodes", 1, "test_work", "test_category", "A closed seed line."
         )
 
-    assert shown.splitlines() == ["A closed seed line.", "Another line follows,"]
+    assert shown.splitlines() == ["A closed seed line."]
+    assert meta["line_count"] == 1
+
+
+def test_verse_expansion_keeps_short_rows_and_pairs_closed_line(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    import scriblerus_search as ss
+
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(ss, "rhyme_unit_for_work", lambda *args: (2, "couplet"))
+    rows = [
+        (1, "As things seem large which we through mists descry,"),
+        (2, "Dulness is ever apt to magnify."),
+        (3, "Some foreign writers,"),
+        (4, "some our own despise;"),
+        (5, "The ancients only, or the moderns prize."),
+    ]
+    try:
+        with Session(engine) as db:
+            db.execute(text(
+                "CREATE TABLE poem_nodes "
+                "(id INTEGER, source TEXT, category TEXT, line TEXT, "
+                "book_number INTEGER, line_number INTEGER)"
+            ))
+            for row_id, line in rows:
+                db.execute(
+                    text("INSERT INTO poem_nodes (id, source, category, line) "
+                         "VALUES (:id, 'work', 'verse', :line)"),
+                    {"id": row_id, "line": line},
+                )
+            result, _ = ss.expand_display_unit(
+                db, "poem_nodes", 2, "work", "verse", rows[1][1]
+            )
+            adjacent, _ = ss.expand_display_unit(
+                db, "poem_nodes", 3, "work", "verse", rows[2][1]
+            )
+        assert result.splitlines() == [rows[0][1], rows[1][1]]
+        assert "Some foreign writers, some our own despise;" in adjacent
+    finally:
+        engine.dispose()
+
+
+def test_unpaired_closed_verse_survives_final_display_expansion(monkeypatch):
+    import database
+    import research_graph as rg
+    import scriblerus_search as ss
+
+    class FakeResult:
+        def fetchone(self):
+            return ("verse",)
+
+    class FakeDb:
+        def execute(self, *_args, **_kwargs):
+            return FakeResult()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(database, "SessionLocal", FakeDb)
+    monkeypatch.setattr(
+        ss, "expand_display_unit",
+        lambda *_args, **_kwargs: ("A complete line stands alone.", {"display_kind": "verse"}),
+    )
+    hit = {
+        "id": 1, "table": "poem_nodes", "source": "work",
+        "text": "A complete line stands alone.",
+    }
+
+    assert rg._expand_display_poems([hit])[0]["text"] == hit["text"]
+
+
+def test_verse_couplet_uses_alternative_rhyme_pronunciation():
+    from unittest.mock import patch
+
+    from scriblerus_search import expand_verse_rhyme_unit
+
+    before = ["Most strength the moving principle requires;"]
+    seed = "Active its task, it prompts, impels, inspires."
+    after = ["Sedate and quiet the comparing lies,"]
+    with (
+        patch("scriblerus_search.rhyme_unit_for_work", return_value=(2, "couplet")),
+        patch("scriblerus_search._fetch_line_run", return_value=(before, after, seed)),
+    ):
+        shown, meta = expand_verse_rhyme_unit(
+            object(), "poem_nodes", 1, "test_work", "test_category", seed
+        )
+    assert shown.splitlines() == before + [seed]
     assert meta["line_count"] == 2
 
 
@@ -350,6 +552,33 @@ def test_motif_embedding_reuses_the_query_vector():
 
     assert embed.call_count == len(content_keyword_spans(query))
     assert torch.equal(vectors[0], query_vector)
+
+
+def test_motif_embedding_includes_morphology_inflection_forms():
+    """Ask-noun Motif exacts often write the adjective — rank must embed that form."""
+    from unittest.mock import patch
+
+    import torch
+
+    from scriblerus_search import motif_query_embeddings
+
+    query_vector = torch.tensor([1.0, 0.0, 0.0])
+    forms = {}
+
+    def fake_embed(text):
+        key = str(text).lower()
+        if key not in forms:
+            forms[key] = torch.tensor([0.0, float(len(forms) + 1), 0.0])
+        return forms[key]
+
+    with patch("scriblerus_search.embed_text", side_effect=fake_embed):
+        vectors = motif_query_embeddings(
+            "accountability", query_embedding=query_vector
+        )
+
+    assert vectors.shape[0] >= 2
+    assert torch.equal(vectors[0], query_vector)
+    assert "accountable" in forms
 
 
 def test_editor_prose_in_verse_rejects_elwin_philips():

@@ -14,6 +14,7 @@ LiteraryWork = dict[str, Any]
 
 SOURCE_TITLES: dict[str, str] = {
     "elwin_popeworks": "Pope Early Poems",
+    "rape_of_the_lock": "The Rape of the Lock",
     "volume_one": "Pope Volume One",
     "essay_on_man_1751": "Essay on Man",
     "moral_essays": "Moral Satires and Epistles",
@@ -41,6 +42,7 @@ CATEGORY_TITLES: dict[str, str] = {
     "elwin_preface_essay_on_criticism": "An Essay on Criticism",
     "warburton_essay_on_eoc": "Warburton's Notes on An Essay on Criticism",
     "warburton_essay_on_eoc_elwin_intro": "An Essay on Criticism",
+    "rol_1712_poem": "The Rape of the Lock (1712 first edition)",
     "epistle_1": "Essay on Man, Epistle I",
     "epistle_2": "Essay on Man, Epistle II",
     "epistle_3": "Essay on Man, Epistle III",
@@ -49,6 +51,8 @@ CATEGORY_TITLES: dict[str, str] = {
     "warburton_essay_on_man_notes": "Warburton's Notes on Essay on Man",
     "warburton_universal_prayer_notes": "Warburton's Notes on Universal Prayer",
     "universal_prayer": "Universal Prayer",
+    "universal_prayer_poem": "Universal Prayer",
+    "universal_prayer_elwin_intro": "Universal Prayer",
     "eloisa_poem": "Eloisa to Abelard",
     "eloisa_elwin_intro": "Eloisa to Abelard",
     "eloisa_argument": "Eloisa to Abelard",
@@ -116,9 +120,16 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "id": "essay_on_man",
         "title": "Essay on Man",
         "source": "essay_on_man_1751",
+        # Universal Prayer is its own work (Warburton prints it apart from the Epistles).
         "categories": [
-            "epistle_1", "epistle_2", "epistle_3", "epistle_4", "universal_prayer",
+            "epistle_1", "epistle_2", "epistle_3", "epistle_4",
         ],
+    },
+    "universal_prayer": {
+        "id": "universal_prayer",
+        "title": "Universal Prayer",
+        "source": "essay_on_man_1751",
+        "categories": ["universal_prayer"],
     },
     "warburton_essay_on_man_notes": {
         "id": "warburton_essay_on_man_notes",
@@ -131,6 +142,13 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "title": "Warburton's Notes on Universal Prayer",
         "source": "essay_on_man_1751",
         "categories": ["warburton_universal_prayer_notes"],
+    },
+    "universal_prayer_elwin": {
+        "id": "universal_prayer_elwin",
+        "title": "Universal Prayer",
+        "source": "elwin_popeworks",
+        "categories": ["universal_prayer_poem"],
+        "category_prefixes": ["universal_prayer_"],
     },
     "dunciad": {
         "id": "dunciad",
@@ -155,7 +173,7 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
     "rape_of_the_lock": {
         "id": "rape_of_the_lock",
         "title": "The Rape of the Lock",
-        "source": "elwin_popeworks",
+        "source": "rape_of_the_lock",
         "category_prefixes": ["rol_"],
     },
     "eloisa": {
@@ -180,7 +198,7 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "id": "early_shorter_poems",
         "title": "Early Shorter Poems",
         "source": "elwin_popeworks",
-        "category_prefixes": ["universal_prayer_", "unfortunate_lady_"],
+        "category_prefixes": ["unfortunate_lady_"],
     },
     "pastorals": {
         "id": "pastorals",
@@ -485,12 +503,29 @@ def stamp_work_title(hit: dict[str, Any], seed: dict[str, Any] | None = None) ->
     return title
 
 
+def _is_universal_prayer_category(category: str) -> bool:
+    cat = str(category or "")
+    key = cat.split(".")[-1] if cat else ""
+    return key in {
+        "universal_prayer",
+        "universal_prayer_poem",
+        "universal_prayer_elwin_intro",
+        "warburton_universal_prayer_notes",
+    } or cat.startswith("universal_prayer_")
+
+
 def lump_title_for_hit(hit: dict[str, Any]) -> str:
     """Collection lump for work breakdowns — features roll into their source.
 
     Hit cards keep the fine ``work_title`` (Modest Proposal, Tub §VII, …);
     Matches-by-work bars / looking_at must not count those beside the parent.
+    Universal Prayer stays its own lump (not Essay on Man / Early Poems).
     """
+    if _is_universal_prayer_category(str(hit.get("category") or "")):
+        return "Universal Prayer"
+    fine = str(hit.get("work_title") or "").strip()
+    if fine.lower() == "universal prayer":
+        return "Universal Prayer"
     source = str(hit.get("source") or "").strip()
     if source and source in SOURCE_TITLES:
         return SOURCE_TITLES[source]

@@ -4,11 +4,11 @@ Cross-channel eval: does Sound calibration help Sense retrieval?
 Two questions (do not conflate):
 
 1) Separability — Sense@k on *Sound* gold (rhyme/echo links).
-   Expect LOW under MiniLM alone. That is the dual-space thesis:
+   Expect LOW under Sense SLM (gte-small) alone. That is the dual-space thesis:
    phonetic partners are often meaning-distant.
 
 2) Fusion lift — Sense@k on *Sense* gold (Ask↔line / sense_pairs.jsonl).
-   Compare MiniLM alone vs late fusion with default Sound vs calibrated Sound.
+   Compare Sense SLM (gte-small) alone vs late fusion with default Sound vs calibrated Sound.
    This is the only fair test of “did prosody training improve meaning retrieve?”
 
 If you only have Sound links, we still run (1) plus a diagnostic fusion on
@@ -191,9 +191,9 @@ def run_cross_eval(
     except Exception as e:
         return {
             "ok": False,
-            "error": f"MiniLM unavailable for cross-eval ({e})",
+            "error": f"Sense SLM (gte-small) unavailable for cross-eval ({e})",
             "note": (
-                "Sound@k eval does not need MiniLM. Re-run when all-MiniLM-L6-v2 "
+                "Sound@k eval does not need MiniLM. Re-run when thenlper/gte-small (Sense SLM) "
                 "is cached locally to get Sense×Sound separability / fusion lift."
             ),
             "headline": {
@@ -235,7 +235,7 @@ def run_cross_eval(
     separability = {
         "gold": "sound_links",
         "hypothesis": (
-            "MiniLM Sense@k on rhyme/echo gold should stay low if channels are separate. "
+            "Sense SLM (gte-small) Sense@k on rhyme/echo gold should stay low if channels are separate. "
             "Fusion lifting this is Sound doing the work — not ‘better Sense’."
         ),
         "sense_only": _aggregate(sound_qrels, lines, sense_only),
@@ -307,7 +307,7 @@ def run_cross_eval(
                 else (
                     "No meaningful Sense@k lift from Sound fusion"
                     if abs(m_fc - m_so) <= 0.02
-                    else "Fusion hurts Sense@k vs MiniLM alone"
+                    else "Fusion hurts Sense@k vs Sense SLM (gte-small) alone"
                 )
             ),
             "note": (

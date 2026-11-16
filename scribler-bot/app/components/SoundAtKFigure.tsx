@@ -12,6 +12,11 @@ type PolicyRow = {
     "Recall@10"?: number;
 };
 
+function brief(text: string, max = 90): string {
+    const flat = text.replace(/\s+/g, " ").trim();
+    return flat.length > max ? `${flat.slice(0, max).trimEnd()}…` : flat;
+}
+
 type ExampleHit = {
     id?: string;
     score?: number;
@@ -156,15 +161,16 @@ export default function SoundAtKFigure() {
         0;
     const loo = evalSound?.leave_one_poem_out?.ok ? evalSound.leave_one_poem_out : null;
     const looOrder = ["defaults", "equal", "chicago_couplet_prior", "calibrated"];
-    const open = lines.find((line) => line.seed_id === openLine) || null;
     const poem = poems.find((p) => p.poem_id === openPoem) || null;
 
     return (
         <div className="sound-sense">
             <p className="sound-sense-note">
-                Partner rank on the saved Sound mix. Sense Ask order is unchanged.
-                {roundId ? ` Mix ${roundId}.` : ""}
-                {nQueries ? ` ${nQueries} quiz lines.` : ""}
+                For each quiz line, the sound ranking should place the line you marked as its
+                partner near the top. This page shows where each partner landed. It reads the
+                saved Sound mix and does not change how Research orders results.
+                {roundId ? ` The saved mix is ${roundId}.` : ""}
+                {nQueries ? ` The quiz has ${nQueries} lines.` : ""}
             </p>
             {status ? <p className="sound-sense-status">{status}</p> : null}
             {error ? <p className="sound-sense-error">{error}</p> : null}
@@ -181,9 +187,10 @@ export default function SoundAtKFigure() {
                 <section className="sound-sense-section">
                     <h3 className="sound-sense-kicker">Each work held out in turn</h3>
                     <p className="sound-sense-note">
-                        Each work is the quiz once. The fitted ranker is refit on the other
-                        works only, so it never sees the quiz work. MRR, {loo.n_queries} quiz
-                        lines over {loo.n_poems} works.
+                        Each work takes a turn as the quiz. The fitted ranker is refit on the other
+                        works only, so it never sees the quiz work. The table shows MRR, where a
+                        higher number means the partner ranks nearer the top. It covers{" "}
+                        {loo.n_queries} quiz lines across {loo.n_poems} works.
                     </p>
                     <div className="sound-sense-table-wrap">
                         <table className="sound-sense-table">
@@ -279,9 +286,10 @@ export default function SoundAtKFigure() {
             ) : null}
             {lines.length ? (
                 <section className="sound-sense-section">
-                    <h3 className="sound-sense-kicker">Quiz lines</h3>
+                    {/* <h3 className="sound-sense-kicker">Quiz lines</h3>
                     <p className="sound-sense-note">
-                        Open a line to see where the marked partner landed.
+                        Open a line to see where its marked partner ranked and which three lines
+                        sounded nearest.
                     </p>
                     {lines.map((line) => {
                         const id = line.seed_id || line.seed_text || "";
@@ -289,31 +297,33 @@ export default function SoundAtKFigure() {
                             (n): n is number => typeof n === "number"
                         );
                         const best = ranks.length ? Math.min(...ranks) : null;
+                        const isOpen = openLine === id;
                         return (
                             <article key={id} className="sound-sense-hit">
                                 <button
                                     type="button"
                                     className="sound-at-k-open"
+                                    aria-expanded={isOpen}
                                     onClick={() =>
                                         setOpenLine((cur) => (cur === id ? null : id))
                                     }
                                 >
-                                    {line.seed_text || id}
-                                    {best != null ? ` · partner at ${best}` : ""}
+                                    {brief(line.seed_text || id)}
+                                    {best != null ? ` (partner ranked ${best})` : " (partner was not ranked)"}
                                 </button>
+                                {isOpen && line.top3?.length ? (
+                                    <div className="sound-sense-section">
+                                        <p className="sound-sense-note">The three lines that sound nearest are:</p>
+                                        {line.top3.map((hit, i) => (
+                                            <p key={`${hit.id || i}`} className="sound-sense-line">
+                                                {i + 1}. {brief(hit.text || hit.id || "")}
+                                            </p>
+                                        ))}
+                                    </div>
+                                ) : null}
                             </article>
                         );
-                    })}
-                    {open?.top3?.length ? (
-                        <div className="sound-sense-section">
-                            <p className="sound-sense-note">Nearest lines</p>
-                            {open.top3.map((hit, i) => (
-                                <p key={`${hit.id || i}`} className="sound-sense-line">
-                                    {i + 1}. {hit.text || hit.id}
-                                </p>
-                            ))}
-                        </div>
-                    ) : null}
+                    })} */}
                 </section>
             ) : null}
         </div>

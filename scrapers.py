@@ -1127,13 +1127,21 @@ def _wikisource_note_text(li) -> str:
 
 
 def _parse_dunciad_footnote(note_text: str) -> tuple[int | None, str, bool]:
-    """Return (line_number, body, is_remark)."""
+    """Return (line_number, body, is_remark).
+
+    Cue line is the *lemma at the head* of the note (``Ver. 517. …`` /
+    ``Ver . 517, his Cup``). Wikisource often puts a space before the period
+    (``Ver . 517``). Never take a later body citation such as
+    ``Invocation ver. 5`` — that mis-filed the Mysteries/Initiation note as
+    line 5 and left only the short Cup note searchable.
+    """
+    t = (note_text or "").strip()
     is_remark = bool(re.match(
-        r'^(The Dunciad, Book IV\.|Ver\.\s*1,\s*&?c\.|Ver\.\s*1\.)',
-        note_text,
+        r"^(The Dunciad,\s*Book IV\.|Ver\s*\.\s*1,\s*&?c\.|Ver\s*\.\s*1\.)",
+        t,
         re.I,
     ))
-    match = re.search(r'Ver\.?\s*(\d+)', note_text, re.I)
+    match = re.match(r"^Ver\s*\.?\s*(\d+)", t, re.I)
     line_number = int(match.group(1)) if match else None
     return line_number, note_text, is_remark
 
@@ -1151,8 +1159,16 @@ async def scraper_dunciad_book4(divs, sent_tokenize):
     start = time.time()
     print("in dunciad book 4 -> scrape")
 
-    url = 'https://en.wikisource.org/wiki/The_Dunciad/Book_4'
-    html = _fetch_wikisource_html(url)
+    url = "https://en.wikisource.org/wiki/The_Dunciad/Book_4"
+    # Prefer the named cache used by run_scrapers.py so a verified local dump
+    # is what we ingest (same bytes as the remote Book_4 mirror when present).
+    import html_cache
+
+    prefer = html_cache.cache_path("dunciad_book4.html")
+    if prefer.exists() and prefer.stat().st_size > 1000:
+        html = prefer.read_text(encoding="utf-8", errors="ignore")
+    else:
+        html = _fetch_wikisource_html(url)
     soup = BeautifulSoup(html, 'html.parser')
     content = soup.select_one('div.mw-parser-output')
     if content is None:
@@ -1529,7 +1545,9 @@ async def scraper_peri_bathous(divs, sent_tokenize):
             continue
         
         # Tokenize and store sentences
-        sentences = sent_tokenize(content_text, "english")
+        from text_clean import strip_note_markers
+
+        sentences = sent_tokenize(strip_note_markers(content_text), "english")
         for sent in sentences:
             sent = sent.strip()
             if len(sent) > 5:
@@ -1961,6 +1979,50 @@ async def scraper_miscellanies(divs, sent_tokenize):
 # Memoirs of Martinus Scriblerus
 # ---------------------------------------------------------------------------
 
+def _clean_memoirs_prose(text: str) -> str:
+    """Normalize ECCO Memoirs prose before tokenize / store.
+
+    Michigan ECCO snapshots often prefix page-continuation chunks with the
+    literal token ``inline`` (and soft-hyphen ``∣`` mid-word). Those must not
+    reach chapter_prose_nodes or Motif windows start mid-garbage.
+    """
+    s = text or ""
+    s = s.replace("∣", "")
+    s = re.sub(r"\\r\\n|\\n|\\r", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # Leading page-continuation marker (optionally glued to a quote).
+    s = re.sub(r"^(?:inline\s*)+", "", s, flags=re.IGNORECASE)
+    # Mid-line ECCO "inline" before the continued words.
+    s = re.sub(r"\binline\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip()
+    # ", "Happy → ," Happy spacing after stripping inline before a quote.
+    s = re.sub(r',\s*"\s*', ', "', s)
+    s = re.sub(r"'\s+", "'", s) if s.startswith("'") else s
+    return s
+
+
+def _memoirs_prev_incomplete(prev_text: str) -> bool:
+    """Previous chunk looks cut mid-sentence (ECCO page break)."""
+    p = (prev_text or "").rstrip()
+    if not p:
+        return False
+    # Stop at strong/clause ends so "And …" after ';' stays its own seat.
+    return p[-1] not in '.?!…:;!"\'”’)'
+
+
+def _memoirs_is_page_continuation(
+    raw: str, cleaned: str, prev_text: str
+) -> bool:
+    """True when this chunk continues the previous page mid-sentence."""
+    raw_l = (raw or "").lstrip()
+    if re.match(r"inline\b", raw_l, flags=re.IGNORECASE):
+        return True
+    if not _memoirs_prev_incomplete(prev_text):
+        return False
+    c = (cleaned or "").lstrip("\"'“”‘’ ").strip()
+    return bool(c) and c[0].islower()
+
+
 async def scraper_memoirs_scriblerus(divs, sent_tokenize):
     start = time.time()
     print("in scrib memoirs -> scrape")
@@ -1977,8 +2039,7 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
         content_text = await div.inner_text()
         soup_memoirs = BeautifulSoup(content_text, "html.parser").get_text()
         # ECCO embeds the two-character sequence \n as soft wraps — spaces, not "n".
-        soup_memoirs = re.sub(r"\\r\\n|\\n|\\r", " ", soup_memoirs)
-        soup_memoirs = re.sub(r"\s+", " ", soup_memoirs).strip()
+        soup_memoirs = _clean_memoirs_prose(soup_memoirs)
         lines = sent_tokenize(soup_memoirs)
 
         # Hoisted out of the inner loop -- only depends on the div's full
@@ -1993,13 +2054,22 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
         for line in lines:
             if re.findall(r'END OF THE PROJECT GUTENBERG EBOOK', line):
                 continue
+            raw_line = line
             line = re.sub(r'PAGE \[UNNUMBERED\]', '', line)
             line = re.sub(r'PAGE \d+\.', '', line)
             # Any leftover ECCO soft-wrap markers → space (never strip `\` alone —
             # that left bare "n" between words).
-            line = re.sub(r"\\r\\n|\\n|\\r", " ", line)
             line = re.sub(r'[|/]', '', line)
-            line = re.sub(r"\s+", " ", line).strip()
+            line = _clean_memoirs_prose(line)
+            if not line:
+                continue
+            # Stitch ECCO page-break continuations onto the previous sentence.
+            if scriblerus_data["memoirs"] and _memoirs_is_page_continuation(
+                raw_line, line, scriblerus_data["memoirs"][-1].text
+            ):
+                prev = scriblerus_data["memoirs"][-1]
+                prev.text = _clean_memoirs_prose(f"{prev.text} {line}")
+                continue
             scriblerus_data['memoirs'].append(nodes.ChapterProseNode(
                 id=node_id,
                 chapter_number=curr_chapter,
@@ -2029,6 +2099,14 @@ async def scraper_memoirs_scriblerus(divs, sent_tokenize):
 
 def _rom_num_converter_small(rom_num: str) -> int:
     return {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5}.get(rom_num, 0)
+
+
+# Title-page furniture, canto headings and the Martial epigraph are not verse.
+_ROL_FRONT_MATTER = re.compile(
+    r"^(THE|RAPE OF THE LOCK\.?|CANTO\s+[IVX]+\.?|Mart\.?|First Edition\.?|"
+    r"Nolueram,.*|Sed juvat,?.*|ELEGY|TO THE MEMORY OF|AN UNFORTUNATE LADY\.?)$",
+    re.IGNORECASE,
+)
 
 
 async def scraper_elwin_popeworks(divs, sent_tokenize):
@@ -2216,7 +2294,7 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                     current_line_num += 1
 
                 line = re.sub(r"\d+", '', line)
-                if len(line) < 1:
+                if len(line) < 1 or _ROL_FRONT_MATTER.match(line.strip()):
                     continue
                 scriblerus_data['rol_poem'].append(nodes.PoemNode(
                     book_number=current_canto, line_number=current_line_num, line=line
@@ -2241,6 +2319,9 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                 if re.findall(r'See the Duke of', line, re.IGNORECASE):
                     last_line_num = []
                     current_state = "unfortunate_lady_elwin_intro"
+                    break
+                if _ROL_FRONT_MATTER.match(line.strip()):
+                    continue
 
                 possible_line_numbers = re.findall(r'(?<!\[)\b\d+\b(?!\])', line)
                 if len(possible_line_numbers) > 0:

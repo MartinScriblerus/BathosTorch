@@ -234,11 +234,23 @@ export type SearchHit = {
     widen_probe?: string;
     /** Held sentence score. The line names that path, so this ranks it. */
     concept_similarity?: number;
+    /** Semantic similarity to a model-checked period search term. */
+    period_relevance?: number;
     /** Sentence check against the Ask, including when it stayed below the line. */
     sentence_similarity?: number;
     concept_hold?: boolean;
     /** Archive spelling of the Ask. A MiniLM cousin is not a lane. */
     vocab_lane?: "period";
+    /** Lexical Motif lock (exact / stem) — may hold below the Ask cosine bar. */
+    exact_match?: boolean;
+    lexical_hit?: boolean;
+    /** Desk claim path: exact | composed | probe | cosine */
+    sense_claim?: string;
+    sense_claim_form?: string;
+    sense_claim_note?: string;
+    /** Backend Similar order score (Ask cosine). */
+    rank_score?: number;
+    rank_source?: string;
 };
 
 /** One step on the Research hop stack (Ask → Sound → Sense bridge). */
@@ -352,6 +364,18 @@ export type AskResult = {
     sense_query?: string;
     /** This Contrary run: lines read, words ignored, paths and caps. Session proof. */
     contrary_fan?: ContraryFanReceipt | null;
+    /** Wall-clock marks from the last Ask (Figures → Search latency). */
+    latency?: {
+        ask?: string;
+        relation?: string;
+        total_ms?: number;
+        marks?: {
+            name: string;
+            dt_ms: number;
+            total_ms: number;
+            [key: string]: string | number | boolean | null | undefined;
+        }[];
+    };
     stats?: {
         count?: number;
         target?: number;

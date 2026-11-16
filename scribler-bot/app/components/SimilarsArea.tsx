@@ -17,22 +17,31 @@ import { CircularProgress } from "@mui/material";
 
 export type { SoundDeskActivity };
 
+/** Desk page size when Matches glut and the Ask was not scoped tighter. */
+const DESK_MATCH_BATCH = 20;
+
 /** Prefer a complete sentence: stretch past a soft length to the next . ! ? ;.
  *  Skip terminators inside open quotes (Tub dialogue) and common abbreviations.
+ *  Straight/curly apostrophes in contractions must NOT toggle quote state —
+ *  that left Tub prose hard-cut at 480 chars mid-word ("swingeing fall o…").
  */
-function clipToSentenceEnd(text: string, softMax = 280, hardMax = 480): string {
+function clipToSentenceEnd(text: string, softMax = 480, hardMax = 1200): string {
     const t = text.trim();
     if (!t || t.length <= softMax) return t;
 
-    const window = t.slice(0, hardMax);
-    const openers = "\"\u201c\u2018'";
-    const closers = "\"\u201d\u2019'";
+    const stretchMax = Math.max(hardMax * 2, hardMax + 600, 1600);
+    const window = t.slice(0, Math.min(t.length, stretchMax));
+    const openers = "\"\u201c\u2018";
+    const closers = "\"\u201d\u2019";
     const abbrev = /(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c|cent|Esq|Jr|Sr)\.$/i;
 
     const quoteDelta = (ch: string, inQuote: boolean): boolean => {
-        if (ch === '"' || ch === "'") return !inQuote;
-        if (!inQuote && (ch === "\u201c" || ch === "\u2018")) return true;
-        if (inQuote && (ch === "\u201d" || ch === "\u2019")) return false;
+        // Only paired quotation marks — never ASCII/curly apostrophe alone.
+        if (ch === '"') return !inQuote;
+        if (!inQuote && ch === "\u201c") return true;
+        if (inQuote && ch === "\u201d") return false;
+        if (!inQuote && ch === "\u2018") return true;
+        if (inQuote && ch === "\u2019") return false;
         return inQuote;
     };
 
@@ -91,7 +100,8 @@ function clipToSentenceEnd(text: string, softMax = 280, hardMax = 480): string {
         }
     }
     if (lastEnd != null) return window.slice(0, lastEnd).trimEnd();
-    return window.trimEnd();
+    // No safe stop inside the window — keep the full span rather than a mid-word cut.
+    return t;
 }
 
 function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
@@ -104,7 +114,7 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
         // hit.display_unit?.display_kind === "prose" && "match_text" in hit && typeof hit.full_text === "string" && hit.full_text 
         //     ? hit.match_text
         //     :
-                "match_text" in hit && typeof hit.full_text === "string" && hit.full_text
+                typeof hit.full_text === "string" && hit.full_text
                     ? hit.full_text
                     : hit.text;
     const unit =
@@ -131,7 +141,7 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
                 : typeof unit.rhyme_unit === "number" && unit.rhyme_unit > 0
                     ? unit.rhyme_unit
                     : lines.length;
-        return lines.slice(0, Math.max(1, n)).join("\n").trim();
+        return lines.slice(0, Math.max(2, n)).join("\n").trim();
     }
     // Play speech: already clipped to one speaker on the backend.
     if (unit?.display_kind === "speech") {
@@ -252,6 +262,25 @@ function highlightHitText(hit: SearchHit | SearchHitVariant): ReactNode {
     );
 }
 
+/** Similar claim bar — exact Motif locks may sit below this without being a bug. */
+const SIMILAR_CLAIM_BAR = 0.4;
+
+function sentenceScore(hit: SearchHit | SearchHitVariant): number | null {
+    if (
+        "concept_similarity" in hit &&
+        typeof hit.concept_similarity === "number"
+    ) {
+        return hit.concept_similarity;
+    }
+    if (
+        "sentence_similarity" in hit &&
+        typeof hit.sentence_similarity === "number"
+    ) {
+        return hit.sentence_similarity;
+    }
+    return null;
+}
+
 function hitMeta(hit: SearchHit | SearchHitVariant): string {
     const fine =
         ("work_title" in hit && typeof hit.work_title === "string" && hit.work_title.trim()) ||
@@ -261,6 +290,7 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
         workTitle(hit.source, hit.category) ||
         lumpTitleForHit({
             source: hit.source,
+            category: "category" in hit ? hit.category : undefined,
             work_title: fine || undefined,
         }) ||
         "Untitled";
@@ -268,19 +298,48 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
     const isSound =
         ("channel" in hit && hit.channel === "sound") ||
         ("role" in hit && hit.role === "sound");
-    const concept =
-        "concept_similarity" in hit && typeof hit.concept_similarity === "number"
-            ? hit.concept_similarity
-            : "sentence_similarity" in hit && typeof hit.sentence_similarity === "number"
-                ? hit.sentence_similarity
-                : null;
+    const concept = sentenceScore(hit);
     const conceptLabel = concept == null ? "" : ` · sentence ${concept.toFixed(2)}`;
+    const period =
+        "period_relevance" in hit && typeof hit.period_relevance === "number"
+            ? hit.period_relevance
+            : null;
+    // Show period when it beats sentence (even < 0.40), or when it clears the bar.
+    const showPeriod =
+        period != null &&
+        (period >= SIMILAR_CLAIM_BAR ||
+            (concept != null && period > concept) ||
+            (concept == null && period > 0));
+    const periodLabel = showPeriod
+        ? ` · period${
+              "widen_probe" in hit && hit.widen_probe
+                  ? ` “${hit.widen_probe}”`
+                  : ""
+          } ${period!.toFixed(2)}`
+        : "";
+    const exactForm =
+        ("sense_claim_form" in hit &&
+            typeof hit.sense_claim_form === "string" &&
+            hit.sense_claim_form.trim()) ||
+        "";
+    const isExact =
+        ("exact_match" in hit && hit.exact_match === true) ||
+        ("lexical_hit" in hit && hit.lexical_hit === true) ||
+        ("sense_claim" in hit &&
+            (hit.sense_claim === "exact" || hit.sense_claim === "composed"));
+    // Exact/stem Motif lock below the Ask bar — not a threshold glitch.
+    const exactLabel =
+        !isSound &&
+        isExact &&
+        (sim == null || sim < SIMILAR_CLAIM_BAR)
+            ? ` · exact “${(exactForm || "match").toLowerCase()}”`
+            : "";
     const fitness =
         sim == null
             ? ""
             : isSound
                 ? ` · Sound ${sim.toFixed(2)}`
-                : ` · Ask ${sim.toFixed(2)}${conceptLabel}`;
+                : ` · Ask ${sim.toFixed(2)}${conceptLabel}${periodLabel}${exactLabel}`;
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
@@ -299,12 +358,6 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
         unit?.act_number != null && unit?.scene_number != null
             ? ` · ${unit.act_number}.${unit.scene_number}`
             : "";
-    const schemeRaw = (unit?.rhyme_scheme || "").trim();
-    const scheme =
-        schemeRaw && !/^(couplet|aa|heroic(\s+couplet)?)$/i.test(schemeRaw)
-            ? ` · ${schemeRaw}`
-            : "";
-    // return `${title}${fitness}${cue}${locus}${scheme}`;
     return `${title}${fitness}${cue}${locus}`;
 }
 
@@ -1395,7 +1448,7 @@ export function MotifHud({
 
     return (
         <div className="not-followed-motifs" aria-label="Motif suggestions">
-            <p className="not-followed-motifs-label">Nearby motifs</p>
+            {/* <p className="not-followed-motifs-label">Nearby motifs</p>
             <div className="not-followed-motifs-chips">
                 {motifs.map((m) => (
                     <button
@@ -1408,7 +1461,7 @@ export function MotifHud({
                         {m}
                     </button>
                 ))}
-            </div>
+            </div> */}
         </div>
     );
 }
@@ -1453,17 +1506,25 @@ export function NotFollowedFeed({
     }, [glances]);
 
     const [cursor, setCursor] = useState(0);
+    /** One full rotation then pause until the aside set changes — stops the
+     * same Not Followed lines spinning forever during a long reassess. */
+    const [cyclePaused, setCyclePaused] = useState(false);
     useEffect(() => {
         setCursor(0);
+        setCyclePaused(false);
     }, [unique.length, unique[0]?.key]);
 
     useEffect(() => {
-        if (!live || unique.length <= windowSize) return;
+        if (!live || cyclePaused || unique.length <= windowSize) return;
         const id = window.setInterval(() => {
-            setCursor((c) => (c + 1) % unique.length);
+            setCursor((c) => {
+                const next = (c + 1) % unique.length;
+                if (next === 0) setCyclePaused(true);
+                return next;
+            });
         }, Math.max(700, paceMs));
         return () => window.clearInterval(id);
-    }, [live, unique.length, windowSize, paceMs]);
+    }, [live, cyclePaused, unique.length, windowSize, paceMs]);
 
     const listRef = useRef<HTMLUListElement>(null);
     const rows = useMemo(() => {
@@ -1632,7 +1693,7 @@ export function ResearchLiveDesk({
     askResult?: AskResult | null;
     live?: boolean;
     compact?: boolean;
-    onOpenFigures?: (figure?: "held" | "dual") => void;
+    onOpenFigures?: () => void;
     onDismissHit?: (hit: SearchHit) => void;
     onSoundEchoes?: (hit: SearchHit, echoes: SearchHit[]) => void;
     onBridgeSense?: (
@@ -1647,6 +1708,9 @@ export function ResearchLiveDesk({
 }) {
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
     const [workFilter, setWorkFilter] = useState<string | null>(null);
+    /** Desk paging for a Matches glut — not a retrieval top-k. */
+    const [matchPage, setMatchPage] = useState(0);
+    const [matchListExpanded, setMatchListExpanded] = useState(false);
     /** Strip never retreats within one Ask — widen/bear-down re-enter Sense at verse. */
     const [stripHigh, setStripHigh] = useState(0);
     const askLabel =
@@ -1667,7 +1731,13 @@ export function ResearchLiveDesk({
     const resultsSig = `${sense}|${results.length}|${results[0]?.id ?? ""}|${results[results.length - 1]?.id ?? ""}`;
     useEffect(() => {
         setWorkFilter(null);
+        setMatchPage(0);
+        setMatchListExpanded(false);
     }, [resultsSig]);
+    useEffect(() => {
+        setMatchPage(0);
+        setMatchListExpanded(false);
+    }, [workFilter]);
     const livePhase = phaseIndex(progress?.phase);
     useEffect(() => {
         setStripHigh(0);
@@ -1684,6 +1754,28 @@ export function ResearchLiveDesk({
         : results;
     const visibleWorkResults = visibleResults.filter((hit) => !isWarburtonNotesHit(hit));
     const visibleWarburtonResults = visibleResults.filter(isWarburtonNotesHit);
+    // Works then Warburton — same order as the unpaged desk list.
+    const orderedVisible = [...visibleWorkResults, ...visibleWarburtonResults];
+    const matchTotal = orderedVisible.length;
+    const needsMatchBatch = matchTotal > DESK_MATCH_BATCH;
+    const matchPageCount = Math.max(1, Math.ceil(matchTotal / DESK_MATCH_BATCH));
+    const safeMatchPage = Math.min(matchPage, matchPageCount - 1);
+    const pagedVisible = matchListExpanded
+        ? orderedVisible
+        : orderedVisible.slice(
+              safeMatchPage * DESK_MATCH_BATCH,
+              (safeMatchPage + 1) * DESK_MATCH_BATCH
+          );
+    const pageWorkResults = pagedVisible.filter((hit) => !isWarburtonNotesHit(hit));
+    const pageWarburtonResults = pagedVisible.filter(isWarburtonNotesHit);
+    const batchFrom = matchListExpanded
+        ? 1
+        : matchTotal === 0
+          ? 0
+          : safeMatchPage * DESK_MATCH_BATCH + 1;
+    const batchTo = matchListExpanded
+        ? matchTotal
+        : Math.min(matchTotal, (safeMatchPage + 1) * DESK_MATCH_BATCH);
 
     const renderLiveHit = (hit: SearchHit) => {
         const key = `${hit.table ?? "hit"}-${hit.id}`;
@@ -2054,17 +2146,14 @@ export function ResearchLiveDesk({
                                     {live ? "Matches so far" : "Matches"}
                                     {` · ${visibleResults.length}`}
                                     {workFilter ? ` of ${results.length}` : ""}
+                                    {needsMatchBatch && !matchListExpanded
+                                        ? ` · ${batchFrom}–${batchTo}`
+                                        : ""}
                                     {relation === "opposite"
                                         ? " · lowest Ask cosine first (contrary)"
                                         : relation === "orthogonal"
                                             ? " · Ask cosine nearest zero first"
-                                            : results.some(
-                                                (h) =>
-                                                    typeof h.concept_similarity ===
-                                                    "number",
-                                            )
-                                                ? " · sentence score first"
-                                                : " · highest Ask cosine first"}
+                                            : " · highest Ask score first"}
                                 </span>
                                 {workFilter ? (
                                     <button
@@ -2077,6 +2166,62 @@ export function ResearchLiveDesk({
                                     </button>
                                 ) : null}
                             </p>
+                            {needsMatchBatch ? (
+                                <div
+                                    className="desk-match-batch"
+                                    role="navigation"
+                                    aria-label="Matches pages"
+                                >
+                                    <span className="desk-match-batch-range">
+                                        {matchListExpanded
+                                            ? `All ${matchTotal}`
+                                            : `${batchFrom}–${batchTo} of ${matchTotal}`}
+                                    </span>
+                                    {!matchListExpanded ? (
+                                        <>
+                                            <button
+                                                type="button"
+                                                className="desk-match-batch-btn"
+                                                disabled={safeMatchPage <= 0}
+                                                onClick={() =>
+                                                    setMatchPage((p) => Math.max(0, p - 1))
+                                                }
+                                                aria-label="Previous Matches page"
+                                            >
+                                                ←
+                                            </button>
+                                            <span className="desk-match-batch-page">
+                                                {safeMatchPage + 1}/{matchPageCount}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                className="desk-match-batch-btn"
+                                                disabled={safeMatchPage >= matchPageCount - 1}
+                                                onClick={() =>
+                                                    setMatchPage((p) =>
+                                                        Math.min(matchPageCount - 1, p + 1)
+                                                    )
+                                                }
+                                                aria-label="Next Matches page"
+                                            >
+                                                →
+                                            </button>
+                                        </>
+                                    ) : null}
+                                    <button
+                                        type="button"
+                                        className="desk-match-batch-expand"
+                                        onClick={() => {
+                                            setMatchListExpanded((v) => !v);
+                                            if (matchListExpanded) setMatchPage(0);
+                                        }}
+                                    >
+                                        {matchListExpanded
+                                            ? "Show pages"
+                                            : "Expand list"}
+                                    </button>
+                                </div>
+                            ) : null}
                             {relation === "similar" &&
                                 allExactTokenMatches(results) ? (
                                 <p className="research-motif-refine-hint">
@@ -2121,12 +2266,12 @@ export function ResearchLiveDesk({
                                 </div>
                             ) : null}
                         </div>
-                        {visibleWarburtonResults.length > 0 &&
-                        visibleWorkResults.length > 0 ? (
+                        {pageWarburtonResults.length > 0 &&
+                        pageWorkResults.length > 0 ? (
                             <h3 className="research-ui-label">Works</h3>
                         ) : null}
-                        {visibleWorkResults.map(renderLiveHit)}
-                        {visibleWarburtonResults.length > 0 ? (
+                        {pageWorkResults.map(renderLiveHit)}
+                        {pageWarburtonResults.length > 0 ? (
                             <section
                                 className="space-y-2"
                                 aria-label="Warburton notes by William Warburton"
@@ -2134,8 +2279,50 @@ export function ResearchLiveDesk({
                                 <h3 className="research-ui-label">
                                     Warburton's notes · William Warburton
                                 </h3>
-                                {visibleWarburtonResults.map(renderLiveHit)}
+                                {pageWarburtonResults.map(renderLiveHit)}
                             </section>
+                        ) : null}
+                        {needsMatchBatch && !matchListExpanded ? (
+                            <div
+                                className="desk-match-batch desk-match-batch--foot"
+                                role="navigation"
+                                aria-label="Matches pages"
+                            >
+                                <button
+                                    type="button"
+                                    className="desk-match-batch-btn"
+                                    disabled={safeMatchPage <= 0}
+                                    onClick={() =>
+                                        setMatchPage((p) => Math.max(0, p - 1))
+                                    }
+                                    aria-label="Previous Matches page"
+                                >
+                                    ← Prev
+                                </button>
+                                <span className="desk-match-batch-page">
+                                    {safeMatchPage + 1}/{matchPageCount}
+                                </span>
+                                <button
+                                    type="button"
+                                    className="desk-match-batch-btn"
+                                    disabled={safeMatchPage >= matchPageCount - 1}
+                                    onClick={() =>
+                                        setMatchPage((p) =>
+                                            Math.min(matchPageCount - 1, p + 1)
+                                        )
+                                    }
+                                    aria-label="Next Matches page"
+                                >
+                                    Next →
+                                </button>
+                                <button
+                                    type="button"
+                                    className="desk-match-batch-expand"
+                                    onClick={() => setMatchListExpanded(true)}
+                                >
+                                    Expand list
+                                </button>
+                            </div>
                         ) : null}
                     </>
                 ) : null }

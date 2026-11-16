@@ -53,7 +53,7 @@ def _reading(left: dict, right: dict) -> tuple[str, str]:
         cat.startswith("fourbk_dunciad") for cat in cats
     ):
         return (_OMIT, "")
-    if left["source"] == "elwin_popeworks" and "rol_poem" in cats:
+    if left["source"] == "rape_of_the_lock" and "rol_poem" in cats:
         return (_OMIT, "")
     same_place = left["source"] == right["source"] and left["category"] == right["category"] and left["book"] == right["book"]
     if (

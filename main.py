@@ -851,11 +851,10 @@ async def sense_pad_eval(
     report["persisted"] = False
     report["changes_research"] = False
     report["judge"] = (
-        "Measure only. Similar = can MiniLM put your Similar gold near the top "
-        "among other pad passages? Contrary = do Similar Ask↔passage pairs "
-        "score closer than Contrary pairs (works when each Ask has one pole)? "
-        "Same-Ask both-pole checks appear when you mark both. Mid-similarity "
-        "beat-rate is constructed hard-case pressure. Does not change Research."
+        "How to read this: the embedding model is shown each Ask and must rank "
+        "your marked Similar passage near the top of the pad. Contrary is judged "
+        "by whether marked-Similar passages score higher than marked-Contrary ones. "
+        "Nothing here changes Research."
     )
     return report
 
