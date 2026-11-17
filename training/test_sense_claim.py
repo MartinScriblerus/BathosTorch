@@ -260,6 +260,24 @@ def test_hyphenated_motif_matches_spaced_and_head_compound():
     assert lexical_match_score("Ebn-Hai", "Ebn Hai of the desert") >= 0.92
 
 
+def test_closed_to_hyphen_form_one_addition():
+    from scriblerus_search import (
+        closed_to_hyphen_form,
+        lexical_match_score,
+        lexical_search_patterns,
+    )
+
+    assert closed_to_hyphen_form("Neoplatonism") == "neo-platonism"
+    assert closed_to_hyphen_form("antenna") is None
+    assert "neo-platonism" in lexical_search_patterns("Neoplatonism")
+    assert (
+        lexical_match_score(
+            "Neoplatonism", "the neo-platonism of the later schools"
+        )
+        >= 0.92
+    )
+
+
 def test_overlapping_verse_spans_cluster():
     """EoM couplet + continuation sharing a verse line nest as one hit."""
     from scriblerus_search import (

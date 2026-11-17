@@ -2906,6 +2906,67 @@ def add_derived_forms(base: str, add) -> None:
                 add(base + suf)
 
 
+# Combining prefixes that often take a hyphen (neo-/post-/proto-/ante-/anti-/…).
+_COMBINING_HYPHEN_PREFIXES = tuple(
+    sorted(
+        (
+            "counter",
+            "pseudo",
+            "proto",
+            "quasi",
+            "multi",
+            "trans",
+            "inter",
+            "intra",
+            "infra",
+            "supra",
+            "ultra",
+            "super",
+            "under",
+            "ante",
+            "anti",
+            "post",
+            "semi",
+            "meta",
+            "mono",
+            "poly",
+            "neo",
+            "pan",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def closed_to_hyphen_form(token: str) -> Optional[str]:
+    """If closed and a combining prefix + word-stem fit, return one ``prefix-stem``.
+
+    Mere addition beside existing hyphen→compact / inflection handling.
+    """
+    t = (token or "").strip().lower()
+    if len(t) < 8 or "-" in t or not re.fullmatch(r"[a-z]+", t):
+        return None
+    for pref in _COMBINING_HYPHEN_PREFIXES:
+        if not t.startswith(pref):
+            continue
+        rest = t[len(pref) :]
+        if len(rest) < 4 or not re.search(r"[aeiouy]", rest):
+            return None
+        try:
+            from training.period_vocab import ecco_freq
+
+            if int(ecco_freq(rest) or 0) > 0:
+                return f"{pref}-{rest}"
+            for form in _english_inflection_variants(rest)[:8]:
+                if int(ecco_freq(form) or 0) > 0:
+                    return f"{pref}-{rest}"
+        except Exception:
+            return f"{pref}-{rest}"
+        return None
+    return None
+
+
 def _hyphen_motif_parts(spans: List[str]) -> Optional[List[str]]:
     """Parts of a single hyphenated Motif for two-word Motif search/lock rules.
 
@@ -3025,6 +3086,10 @@ def lexical_search_patterns(query: str) -> List[str]:
             compact = token.replace("-", "")
             if len(compact) >= 6:
                 patterns.append(compact)
+        if len(spans) == 1:
+            hyp = closed_to_hyphen_form(spans[0])
+            if hyp:
+                patterns.append(hyp)
     seen = set()
     out = []
     for p in patterns:
@@ -3136,6 +3201,10 @@ def _span_lexical_hit(
     """
     best = 0.0
     forms = _english_inflection_variants(span) if "-" not in span else [span]
+    if "-" not in span:
+        hyp = closed_to_hyphen_form(span)
+        if hyp:
+            forms = list(forms) + [hyp]
     for form in forms:
         compact = form.replace("-", "")
         spaced = form.replace("-", " ")
@@ -3498,6 +3567,10 @@ def motif_query_embeddings(query: str, query_embedding=None):
                 continue
             seen.add(key)
             vecs.append(embed_text(form))
+        hyp = closed_to_hyphen_form(content[0])
+        if hyp and hyp.lower() not in seen:
+            seen.add(hyp.lower())
+            vecs.append(embed_text(hyp))
     return torch.stack(vecs)
 
 

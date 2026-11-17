@@ -67,6 +67,24 @@ def test_strip_inline_html_leak_from_dunciad_verse():
     assert "inline" in clean_display_text("an inline gloss is rare here")
 
 
+def test_non_latin_standins_marked_real_greek_kept():
+    """ECCO gaps become [Gk.] (not deleted); real Νοῦς stays."""
+    from text_clean import clean_display_text
+
+    albertus = (
+        "we excel them in the 〈 in non-Latin alphabet 〉 "
+        "〈 in non-Latin alphabet 〉 , or the art of Tumbling."
+    )
+    out = clean_display_text(albertus)
+    assert "non-Latin" not in out
+    assert "〈" not in out
+    assert "[Gk.]" in out
+    assert "in the [Gk.], or the art of Tumbling" in out
+    assert "[Gk.]" in clean_display_text("lost glyph 〈◊〉 here")
+    kept = clean_display_text("Divinity without a Νοῦς remains")
+    assert "Νοῦς" in kept
+
+
 def test_peri_bathous_split_n_rejoins():
     """A soft-wrap that ate the letter n comes back as the word."""
     from training import period_vocab

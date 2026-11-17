@@ -287,6 +287,24 @@ def strip_inline_html_leak(text: str) -> str:
     return _INLINE_HTML_LEAK.sub("", text)
 
 
+# ECCO/TCP gap markers where Greek (etc.) never made it into the dump
+# (``<span class="gap">〈 in non-Latin alphabet 〉``). Real Greek already in
+# the text (Νοῦς) is never wrapped this way — leave those alone. Do not
+# delete the gap: that leaves broken English ("in the, or the art of…").
+_NON_LATIN_STANDIN = re.compile(
+    r"(?:〈\s*(?:in\s+non-Latin\s+alphabet|◊)\s*〉\s*)+",
+    re.IGNORECASE,
+)
+
+
+def strip_non_latin_standins(text: str) -> str:
+    """Replace ECCO non-Latin gaps with ``[Gk.]``; keep real Greek letters."""
+    if not text:
+        return ""
+    cleaned = _NON_LATIN_STANDIN.sub("[Gk.]", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned)
+
+
 def clean_display_text(text: str) -> str:
     """Normalize scraper junk but keep poetic line breaks."""
     if not text:
@@ -306,6 +324,7 @@ def clean_display_text(text: str) -> str:
     cleaned = re.sub(r"(?<=[A-Za-z])\|(?=[A-Za-z])", "", cleaned)
 
     cleaned = strip_inline_html_leak(cleaned)
+    cleaned = strip_non_latin_standins(cleaned)
     cleaned = repair_newline_as_n(cleaned)
     # ``me\ntion`` has already become ``me tion``. Put the letter back
     # when the two halves are one word.
