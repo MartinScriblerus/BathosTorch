@@ -101,6 +101,29 @@ ensure_ollama() {
   unload_other_models
 }
 
+# Offline widen caches (shipped in git for easy setup). Warn if missing; do not
+# block Ask — Motif / forks still work. Non-techies should not rebuild DNB.
+ensure_widen_caches() {
+  local dnb="data/dnb_aliases/aliases.json"
+  local ecco="data/period_vocab/words-v2/words-ECCO.json"
+  if [[ -f "$dnb" ]]; then
+    echo "Widen · DNB aliases present ($(wc -c <"$dnb" | tr -d ' ') bytes)"
+  else
+    echo "Widen · DNB aliases missing ($dnb) — entity bridges off until restored from git"
+  fi
+  if [[ -f "$ecco" ]]; then
+    echo "Widen · ECCO period vocab present"
+  else
+    echo "Widen · ECCO freqs missing — fetching once (needs network)…"
+    if ./venv/bin/python -m training.period_vocab; then
+      echo "Widen · ECCO period vocab ready"
+    else
+      echo "Widen · ECCO fetch failed — sterile period_vocab edges will be skipped"
+    fi
+  fi
+}
+
+ensure_widen_caches
 ensure_ollama
 
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then

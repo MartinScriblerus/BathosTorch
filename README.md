@@ -36,13 +36,15 @@ python run_scrapers.py
 # 5. Optional: re-embed only (safe; skips rows that already have a vector)
 python backfill_embeddings.py
 
-# 6. API (original command)
-uvicorn main:app --reload
+# 6. Day-to-day: one command (Ollama + API). Widen caches ship in git.
+./run_api.sh
 # quieter on an 8GB Mac: ./run_api.sh --no-reload
 
 # 7. Frontend (proxies /api-backend → http://127.0.0.1:8000)
 cd scribler-bot && npm install && npm run dev
 ```
+
+**After the first restore:** `git pull` then `./run_api.sh` is enough for Ask. DNB aliases and ECCO period-vocab JSON are committed so non-techies never crawl Wikisource or fetch HF by hand. (UI is still `npm run dev` in `scribler-bot/` until a Docker one-shot wraps both.)
 
 `.env` should contain:
 
@@ -160,8 +162,39 @@ Live Ask is `POST /scriblerus/ask` → `research_graph.step_research()` → `_ru
 
 The product is **line cards**, not a topical essay. Specialists `_note` internally. The reader sees **Provide context** and **Explore sound** on a card. Distinctive Sense hits (`role: echo`) get a stronger Sound control.
 
-There is **no topic table**. The next Sense query is a **typed widen fan-out**: curated motif synonyms → `period_vocab` (Sense SLM (gte-small) neighbors ∩ ECCO attestation from `croqaz/vintage-words`) → semantic Sense SLM (gte-small) cousins → aside-mined short motifs → Ollama period forks. Club Matches still come from **one** Postgres gte-small (Sense SLM) retrieve; vintage-words never becomes a second corpus index. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
+There is **no topic table**. The next Sense query is a **typed widen fan-out**: curated motif synonyms → **`dnb_alias`** (19c DNB entity / periodical bridges) → `period_vocab` (Sense SLM (gte-small) neighbors ∩ ECCO attestation from `croqaz/vintage-words`) → semantic Sense SLM (gte-small) cousins → aside-mined short motifs → Ollama period forks. Club Matches still come from **one** Postgres gte-small (Sense SLM) retrieve; vintage-words and DNB never become a second corpus index. The user’s Ask is the first query, unchanged. Do not map “dystopia” → Dunciad or pin sources on narrow.
 
+### DNB aliases (entity / periodical bridges)
+
+**Problem.** Club lines often name the *other* label (“Quakers”, “Addison”) while a modern Ask uses the institutional or periodical name (“Society of Friends”, “Spectator”). Motif synonym lists and ECCO word freqs do not bridge those.
+
+**What it is.** An offline, general alias map built from the public-domain *Dictionary of National Biography* (1885–1900) on Wikisource — not a hand list of eval Asks, and not ODNB. `training/dnb_aliases.py` crawls DNB Page: leads once, extracts sparse edges (founder / “also known as” / Society↔Quakers co-occurrence / repeated quoted work titles), and writes a compact inverted map at `data/dnb_aliases/aliases.json` (**committed** — tens of KB to a few MB, not the full DNB text).
+
+**Users / Docker:** do nothing. Clone includes the map; `./run_api.sh` checks it is present. Ask-time never downloads.
+
+```bash
+# Maintainers only — refresh the shipped map (slow; Wikisource rate limits)
+python -m training.dnb_aliases                 # volumes 1–63
+python -m training.dnb_aliases --volumes 1,20 --merge
+```
+
+**Where it sits in the RAG flow (early enough to help):**
+
+1. **Pass 0 search** — after the Ask retrieve (and Motif synonym probes), up to **two** `dnb_alias` probes are retrieved against Club Sense immediately (`DNB alias · probing …`). Example: Ask “Society of Friends” → probe “Quakers” / “George Fox” in the same loop, before reassess / widen.
+2. **Widen** — `_next_sense_query` order is `curated_motif` → **`dnb_alias`** → `period_spelling` → `period_fork` → `period_vocab` → cousins. Trail stamp: `relation: dnb_alias`.
+3. **Not** a DNB passage index, Wikidata live call, or Club re-embed.
+
+**Cost / noise guards:**
+
+| Guard | Effect |
+|---|---|
+| Offline cache only | Ask-time = dict lookup; empty cache → no-op |
+| ≤2 pass-0 probes; ≤3 widen candidates | Bounds extra Postgres retrieves |
+| No member-name flood | Institutions do not map to every Quaker biography |
+| Work titles need repetition | One random “Spectator” citation ≠ authorship |
+| Same Club retrieve | No second embedding space; no DNB text in Matches |
+
+**Not hardcoding.** Edges come from DNB lead extraction for any headword/institution/title the crawl sees — including Asks beyond the Quaker / Spectator examples. Rebuild the cache to widen coverage; do not add Ask→probe rows by hand for evals.
 
 Sound scoring is **CMUdict** (`pronouncing` in `prosody_analyzer.py`). We are not using RiTa.js -- it wraps the same dictionary and does not improve corpus ranking. Provide context also does **not** use NLTK POS. Sense stays **thenlper/gte-small (Sense SLM)** in Postgres. Finally, we do not re-embed on MacBERTh / historical BERT (those are MLMs, not sentence retrievers; the Ask is modern English against Augustan lines).
 
@@ -245,7 +278,7 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 | `_reassess` order | thin→widen, then multi-path bear_down on peer tops, then scatter wait | peer band `BEAR_DOWN_PEER_BAND` (0.05); elite merge `MERGE_SCORE_BAND` |
 | Exact lexical hits | always held | if they exceed `target_n` / limit, `target_n` expands to fit them |
 | `_PREVIEW` | one label per node | spinner copy; `_preview_for` picks search vs search_wide vs search_hit |
-| `_next_sense_query` | curated_motif → period_vocab → semantic_cousin → aside cache | next widen pebble; trail stamps `relation` / `ecco_n` |
+| `_next_sense_query` | curated_motif → **dnb_alias** → period_spelling → period_fork → period_vocab → cousins | next widen pebble; trail stamps `relation` / `ecco_n` |
 | `_bear_down_seed` | unused approved line, echo then cosine | the “test what we have” query |
 | `_circle_out` | couplet=2, max_each=8 | language signs lines; Agent 4 cuts on the first span-score drop |
 
@@ -286,7 +319,7 @@ Matches still come from **Postgres gte-small (Sense SLM)**. Ollama does **not** 
 | Role | Small / deterministic path | Ollama (only if that fails / last resort) |
 |---|---|---|
 | Contrary poles | Curated `_MOTIF_ANTONYMS` when mapped | Invent antitheses (− Sense SLM (gte-small) cousins) |
-| Sterile Similar | curated → period_vocab → cousins | period forks last |
+| Sterile Similar | curated → **dnb_alias** → period_vocab → cousins | period forks last |
 | Long Ask | heuristic motif compress | motif compress if heuristic weak |
 
 **Smallness (real + rhetorical):** Matches are always Sense SLM (gte-small) + Postgres. Ollama is a large model used as a **narrow probe inventor** when there is no clear deterministic antonym — not a generative search engine, not gold, not chat.

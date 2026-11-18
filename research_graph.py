@@ -1438,6 +1438,34 @@ def _motif_synonym_queries(query: str) -> list[str]:
     return out
 
 
+def _dnb_alias_queries(query: str, *, limit: int = 3) -> list[str]:
+    """DNB (1885–1900) entity / title aliases as typed ``dnb_alias`` widen bait.
+
+    Offline cache only (``data/dnb_aliases/``). Not a passage index; does not
+    touch Club Sense retrieve. Empty when the cache was never built.
+    """
+    q = _interest_label(query).strip()
+    if not q:
+        return []
+    try:
+        from training import dnb_aliases
+    except ImportError:
+        return []
+    dnb_aliases.ensure_cached(download=False)
+    out: list[str] = []
+    used: set[str] = set()
+    for probe in dnb_aliases.resolve_probes(q, limit=max(1, int(limit))):
+        t = " ".join((probe or "").split())
+        if not t or t.lower() == q.lower() or t.lower() in used:
+            continue
+        # Entity bridges rarely share a stem (Friends↛Quakers); allow like period forks.
+        if not _widen_query_ok(q, t, semantic=True):
+            continue
+        used.add(t.lower())
+        out.append(t)
+    return out
+
+
 def _motif_antonym_queries(query: str) -> list[str]:
     """Hand period antitheses for Contrary Asks (not WordNet, not Sense SLM (gte-small) negation)."""
     q = _interest_label(query).strip().lower()
@@ -8658,9 +8686,10 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
 
     seed_q: list[str] = []
     motif_q: list[str] = []
+    dnb_q: list[str] = []
     # Always cache typed widen bait — not only when the first retrieve is empty
     # (otherwise a mediocre Sense SLM (gte-small) hit set never tries period cues).
-    # Order: curated_motif → period_vocab → semantic_cousin.
+    # Order: curated_motif → dnb_alias → period_vocab → semantic_cousin.
     if (
         relation == "similar"
         and int(state.get("loop_count") or 0) == 0
@@ -8670,6 +8699,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     ):
         ask0 = str(state.get("research_interest") or query).strip()
         motif_q = _motif_synonym_queries(ask0)
+        dnb_q = _dnb_alias_queries(ask0)
         period_q = _period_vocab_queries(ask0)
         cousin_q = _filter_sterile_cousins(
             ask0, _lexical_synonym_queries(ask0), state=state
@@ -8683,9 +8713,10 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 pole_q = [pole]
                 _note_widen_meta(state, pole_q, "motif_pole")
         _note_widen_meta(state, motif_q, "curated_motif")
+        _note_widen_meta(state, dnb_q, "dnb_alias")
         _note_widen_meta(state, period_q, "period_vocab")
         _note_widen_meta(state, cousin_q, "semantic_cousin")
-        seed_q = motif_q + pole_q + period_q + cousin_q
+        seed_q = motif_q + dnb_q + pole_q + period_q + cousin_q
 
     if (
         not candidates
@@ -8695,6 +8726,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     ):
         if not seed_q:
             motif_q = _motif_synonym_queries(query)
+            dnb_q = _dnb_alias_queries(query)
             period_q = _period_vocab_queries(query)
             cousin_q = _filter_sterile_cousins(
                 query, _lexical_synonym_queries(query), state=state
@@ -8707,9 +8739,10 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                     pole_q = [pole]
                     _note_widen_meta(state, pole_q, "motif_pole")
             _note_widen_meta(state, motif_q, "curated_motif")
+            _note_widen_meta(state, dnb_q, "dnb_alias")
             _note_widen_meta(state, period_q, "period_vocab")
             _note_widen_meta(state, cousin_q, "semantic_cousin")
-            seed_q = motif_q + pole_q + period_q + cousin_q
+            seed_q = motif_q + dnb_q + pole_q + period_q + cousin_q
         for hit in scriblerus_search.search_literature(
             db,
             query=query.strip(),
@@ -8789,6 +8822,77 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                         seen_this.add(fp)
                     if item not in candidates:
                         candidates.append(item)
+
+    # DNB entity / periodical aliases on pass 0 (Society of Friends → Quakers;
+    # Spectator → Addison). Same Club retrieve as Motif synonyms — not a second
+    # index. Cap 2. Fire even when the Ask-surface already has soft hits: the
+    # point is the *other name* Club actually uses.
+    if not dnb_q and ask_motif:
+        dnb_q = _dnb_alias_queries(ask_motif)
+    if (
+        relation == "similar"
+        and int(state.get("loop_count") or 0) == 0
+        and dnb_q
+        and ask_motif
+    ):
+        dnb_seen: set[str] = set(seen_this)
+        for dq in dnb_q[:2]:
+            # Already have Motif-exact of this alias on the desk — skip the retrieve.
+            if any(_exact_claim_hit(dq, h) for h in candidates):
+                continue
+            state["preview"] = f"DNB alias · probing “{dq}”…"
+            _emit_custom_progress(state, step="dnb-alias", partial=False)
+            batch = []
+            for hit in scriblerus_search.search_literature(
+                db,
+                query=dq,
+                sources=state.get("sources") or None,
+                works=state.get("works") or None,
+                limit=min(raw_limit, 16),
+                relation="similar",
+                min_similarity=NEIGHBOR_PROBE_MIN,
+                name_lock=False,
+                lexical_strict=False,
+                enrich_results=False,
+                lexical_limit=24,
+            ):
+                item = _sense_item(hit, channel="sense", role="probe")
+                if _is_known_hit(item, known_keys, known_texts):
+                    continue
+                fp = _text_fingerprint(item)
+                if fp and fp in dnb_seen:
+                    continue
+                if fp:
+                    dnb_seen.add(fp)
+                item["widen_probe"] = dq
+                item["probe_query"] = dq
+                batch.append(item)
+                neighbors.append(item)
+            if batch and ask_motif:
+                _anchor_hits_to_ask(batch, ask_motif, probe_query=dq)
+            for item in batch:
+                # Claim against the *alias* wording Club may actually use.
+                item["exact_match"] = bool(
+                    _exact_claim_hit(dq, item) or _exact_claim_hit(ask_motif, item)
+                )
+                ask_sim = float(item.get("similarity") or 0)
+                probe_sim = float(item.get("probe_similarity") or 0)
+                if (
+                    item.get("exact_match")
+                    or ask_sim >= (hold_floor if hold_floor is not None else 0.0)
+                    or probe_sim >= claim_sim()
+                ):
+                    fp = _text_fingerprint(item)
+                    if fp and fp in seen_this and item not in candidates:
+                        continue
+                    if fp and fp not in seen_this:
+                        seen_this.add(fp)
+                    if item not in candidates:
+                        candidates.append(item)
+            tried = list(state.get("tried_queries") or [])
+            if dq.lower() not in {t.lower() for t in tried}:
+                tried.append(dq)
+                state["tried_queries"] = tried
 
     # One Contrary search. Every opposing path is measured against this Ask.
     # Poles are not the next Similar query.
@@ -8985,13 +9089,15 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         # (familiarity → acquaintance); rich Motif keeps curated only.
         mined = []
         if _motif_claim_rich(candidates, ask_for_nearby or query):
-            nearby = list(motif_q)
+            # Keep DNB aliases even on a rich Motif desk (Spectator hits ≠ Addison).
+            nearby = list(dict.fromkeys(list(motif_q) + list(dnb_q)))
         else:
             keep_rel = {
                 "period_fork",
                 "period_vocab",
                 "period_spelling",
                 "curated_motif",
+                "dnb_alias",
             }
             period_bait = [
                 q
@@ -10679,6 +10785,16 @@ def _next_sense_query(state: ResearchState) -> str:
     if curated:
         _note_widen_meta(state, curated, "curated_motif")
         return pick(curated[0], "curated_motif")
+
+    # DNB entity / periodical aliases (Society of Friends → Quakers) — general
+    # offline map, not a hand Ask list. Before embedding lookalikes.
+    dnb_q = _unused_queries(
+        state,
+        [q for q in _dnb_alias_queries(orig) if usable(q, semantic=True)],
+    )
+    if dnb_q:
+        _note_widen_meta(state, dnb_q, "dnb_alias")
+        return pick(dnb_q[0], "dnb_alias")
 
     # Archive spelling of a modern word, before embedding lookalikes.
     spellings = _unused_queries(state, _period_spelling_queries(orig))

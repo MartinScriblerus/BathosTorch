@@ -50,6 +50,14 @@ out/
 build/
 .turbo/
 data/chicago_rhyme/
-# croqaz/vintage-words ECCO/EEBO freqs (fetch: python -m training.period_vocab)
-data/period_vocab/
+# Period vocab: ship ECCO (+ EEBO) freqs for zero-setup widen.
+# Maintainers may still refresh with: python -m training.period_vocab
+data/period_vocab/**
+!data/period_vocab/words-v2/
+data/period_vocab/words-v2/**
+!data/period_vocab/words-v2/words-ECCO.json
+!data/period_vocab/words-v2/words-EEBO.json
+# DNB aliases: ship the compact map (~tens of KB–a few MB). Rebuild optional.
+data/dnb_aliases/**
+!data/dnb_aliases/aliases.json
 .hf_cache/
