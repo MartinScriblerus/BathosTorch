@@ -104,7 +104,13 @@ export default function SearchLatencyFigure({
     }
 
     const marks = snap.marks || [];
-    const maxDt = Math.max(1, ...marks.map((m) => Number(m.dt_ms) || 0));
+    // Share of wall-clock total — not of the largest step (that made one
+    // corpus blob look like 100% and every other mark empty).
+    const totalMs = Math.max(
+        1,
+        Number(snap.total_ms) || 0,
+        ...marks.map((m) => Number(m.total_ms) || 0),
+    );
 
     return (
         <div className="search-latency-figure">
@@ -126,6 +132,10 @@ export default function SearchLatencyFigure({
                     </span>
                 ) : null}
             </p>
+            <p className="lab-panel-body" style={{ marginBottom: "0.65rem", opacity: 0.75 }}>
+                Share is each mark’s +time as a fraction of total wall time.
+                Zero-width bars are real (sub-second steps after a long corpus pass).
+            </p>
 
             <div className="sound-sense-table-wrap">
                 <table className="sound-sense-table">
@@ -134,13 +144,13 @@ export default function SearchLatencyFigure({
                             <th>Mark</th>
                             <th>+time</th>
                             <th>Cumulative</th>
-                            <th>Share</th>
+                            <th>Share of total</th>
                         </tr>
                     </thead>
                     <tbody>
                         {marks.map((m, i) => {
                             const dt = Number(m.dt_ms) || 0;
-                            const share = Math.round((dt / maxDt) * 100);
+                            const share = Math.min(100, Math.round((dt / totalMs) * 1000) / 10);
                             return (
                                 <tr key={`${m.name}-${i}`}>
                                     <td>
@@ -153,8 +163,12 @@ export default function SearchLatencyFigure({
                                             <div
                                                 className="search-latency-bar"
                                                 style={{ width: `${share}%` }}
+                                                title={`${share}% of total`}
                                             />
                                         </div>
+                                        <span style={{ opacity: 0.55, fontSize: "0.75em" }}>
+                                            {share}%
+                                        </span>
                                     </td>
                                 </tr>
                             );

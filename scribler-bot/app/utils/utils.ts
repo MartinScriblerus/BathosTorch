@@ -292,11 +292,16 @@ export const streamAsk = async (
             error: e instanceof Error ? e.message : e,
         });
         if (doneSnap) return doneSnap;
-        throw new Error("Search stream cut before a result");
+        // Keep the failure visible — do not soft-retry or invent a result.
+        throw new Error(
+            "Search stream cut before a result (connection dropped while the Ask was still running — often tab sleep, display sleep, or an idle timeout). Re-run the Ask.",
+        );
     }
     if (buf.trim()) takeFrame(buf);
     if (!doneSnap) {
-        throw new Error("Ask stream ended without a result");
+        throw new Error(
+            "Ask stream ended without a result (upstream closed with no done frame).",
+        );
     }
     return doneSnap;
 };

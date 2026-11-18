@@ -240,10 +240,20 @@ PERIOD_FORK_MIN_SENTENCE = 0.30
 # Period-only Matches with Ask under the claim bar: keep the best N.
 # Exact / claim-bar cosine are uncapped.
 PERIOD_ONLY_MATCH_CAP = 5
+# Motif exact under the claim bar (often Club sense ≠ modern Ask): keep the best N
+# so Ask-weak Motif exacts do not swamp the modern Sense of the Ask.
+WEAK_MOTIF_MATCH_CAP = 6
+# Archive-supported period cues: fewer than this triggers one refill invent.
+# A single fork (wit → wits/critics) is too narrow a Motif window.
+PERIOD_FORK_MIN_KEEP = 2
+# Bare cosine neighbor: displayed sentence must keep this share of Ask cosine.
+# Catches embedding spikes where the cue word is near the Ask but the line is
+# a different idea. Unscored sentences are not parked by this gate.
+BARE_COSINE_SENTENCE_SHARE = 0.70
 # Light cue-strip check: after removing the period cue word, the sentence must
 # still keep this share of its Ask cosine. Only judged when the full sentence
 # Ask score clears PERIOD_SANS_CUE_MIN_FULL — otherwise leave other gates alone.
-PERIOD_SANS_CUE_KEEP_SHARE = 0.50
+PERIOD_SANS_CUE_KEEP_SHARE = 0.55
 PERIOD_SANS_CUE_MIN_FULL = 0.12
 # A line that names the period probe often re-anchors near zero: the word is
 # one token in a long sentence. Keep that line when the probe *word* is this
@@ -1477,10 +1487,20 @@ _SIMILAR_PERIOD_FORK_PROMPT = (
     "Given one Ask, name 2-4 single words or short frozen phrases an essayist or poet of that century would use for the SAME idea or state.\n"
     "If the Ask contains multiple words, treat it as a single, unbreakable conceptual unit. Do not split the words or create forks based on an isolated single word from the phrase.\n"
     "If the Ask is a modern word that did not exist then, name the older words people used for that idea.\n"
-    "Prefer plain, common period words over rare, technical, or Latinate ones.\n"
+    "Return at least two forks when period equivalents exist.\n"
+    "Fork #1 only: the plainest common period word for the idea "
+    "(not rare, technical, or Latinate when a plainer synonym exists).\n"
+    "Fork #2 (and later): may be a more precise period equivalent — including "
+    "Latinate or scholastic terms — when that word actually names the same idea "
+    "in these texts (e.g. foresight then prescience; understanding then intellect).\n"
+    "Do not fill later slots with looser neighbours just to avoid Latinate precision.\n"
     "Each word must mean the idea itself, not an opposite, a cause, a result, or a neighbouring topic.\n"
     "Same doctrinal or thematic field is not enough: the words must be interchangeable for the Ask's idea.\n"
-    "Most common word first.\n"
+    "When the Ask is polysemous, translate the primary modern abstract sense "
+    "(faculty, quality, doctrine), not a Club sense that only shares the spelling.\n"
+    "Prefer a period word whose ordinary Club use is the Ask idea. A word that can "
+    "touch the Ask in one sense but usually means something else in these texts is a "
+    "weak fork — omit it when a clearer equivalent exists.\n"
     "If the Ask has no period equivalent, return {\"forks\":[]}.\n"
     "Output JSON only. Do not include any commentary, prose, quotes, or conversational text.\n\n"
     "Ask: anger\n"
@@ -1510,6 +1530,9 @@ _SIMILAR_PERIOD_VERIFY_PROMPT = (
     "target 'accountability': 'punishment' is false; "
     "target 'foreknowledge': 'providence' is false — divine care is not knowing beforehand; "
     "'foresight' and 'prescience' are true). "
+    "When the target is polysemous, judge against its primary modern abstract sense. "
+    "Set same_meaning = false when the term's ordinary 18th-century use is a different "
+    "idea from that sense, even if a rarer sense of the term could touch the target. "
     "Return one verdict per term, in the same order, copying each term exactly. "
     "Examples: target 'anger': wrath true, calm false. "
     "target 'ambivalence': doubt true, irresolution true, banquet false. "
@@ -1806,17 +1829,37 @@ def _emit_ollama_wait(
 
 
 def _llm_period_forks(
-    ask: str, state: "ResearchState | None" = None, *, prompt: str | None = None
+    ask: str,
+    state: "ResearchState | None" = None,
+    *,
+    prompt: str | None = None,
+    avoid: list[str] | None = None,
 ) -> list[str]:
-    """Optional Ollama period motifs when the hand map has nothing for this Ask."""
+    """Optional Ollama period motifs when the hand map has nothing for this Ask.
+
+    ``avoid`` lists period words already rejected (archive sense, verify). One
+    refill invent must not re-offer them when the first pool was emptied late.
+    """
     q = _interest_label(ask).strip()
     if not q or len(q) > 64:
         return []
     if _ollama_preflight() == "ok":
         _emit_ollama_wait(state, _OLLAMA_WAIT_FORK, step="ollama-period-fork")
+    banned = [
+        " ".join(str(w or "").split()).strip()
+        for w in (avoid or [])
+        if str(w or "").strip()
+    ][:8]
+    user = q
+    if banned:
+        user = (
+            f"{q}\n"
+            f"Do not repeat these rejected period words: {', '.join(banned)}. "
+            f"Name other period words for the same idea."
+        )
     raw = _chat(
         prompt or _PERIOD_FORK_PROMPT,
-        q,
+        user,
         json_mode=True,
         timeout=_OLLAMA_INVENT_TIMEOUT,
         num_predict=_OLLAMA_INVENT_NUM_PREDICT,
@@ -1838,15 +1881,21 @@ def _llm_period_forks(
             continue
         if len(t.split()) > 4:
             continue
+        if banned and low in {b.lower() for b in banned}:
+            continue
         seen.add(low)
         out.append(t)
         if len(out) >= 4:
             break
     corrected = _correct_period_forks(out)
     deduped: list[str] = []
+    banned_l = {b.lower() for b in banned}
     for t in corrected:
-        if t.lower() != ask_l and t.lower() not in {d.lower() for d in deduped}:
-            deduped.append(t)
+        if t.lower() == ask_l or t.lower() in {d.lower() for d in deduped}:
+            continue
+        if t.lower() in banned_l:
+            continue
+        deduped.append(t)
     return deduped
 
 
@@ -3543,6 +3592,40 @@ def _period_fork_shape_ok(ask: str, fork: str) -> bool:
     return True
 
 
+def _period_fork_archive_supports_ask(
+    ask: str,
+    fork: str,
+    *,
+    sentences_for=None,
+    score_texts=None,
+) -> bool:
+    """False when Club archive use of the fork is a different idea from the Ask.
+
+    SLM invent+verify may accept a polysemic synonym (acuity↔a common period
+    word). Lexical Motif of that word then carries lines whose Club sense is
+    something else. The archive residue test is the concept gate: at least one
+    Club sentence must still match the Ask after the fork word is removed.
+    No archive lines / unjudged → True (do not invent a veto).
+    """
+    ask0 = (ask or "").strip()
+    fork0 = (fork or "").strip()
+    if not ask0 or not fork0:
+        return False
+    word_sim = _text_cosine(ask0, fork0)
+    if word_sim is None:
+        word_sim = 0.0
+    _ordered, meta = _rank_probes_by_sentence(
+        ask0,
+        [(fork0, float(word_sim))],
+        sentences_for=sentences_for,
+        score_texts=score_texts,
+    )
+    m = meta.get(fork0.lower()) or {}
+    if not m:
+        return True
+    return bool(m.get("sentence_hold"))
+
+
 def _untried_period_forks(state: "ResearchState", ask: str) -> list[str]:
     """Period words for this Ask that this search has not Sensed yet.
 
@@ -5156,10 +5239,45 @@ _CUE_DRIFT_RATIO = 0.5
 _similar_cue_cache: dict[str, list[str]] = {}
 
 
+def _filter_period_forks_by_archive(
+    ask: str,
+    forks: list[str],
+    *,
+    sentences_for=None,
+    score_texts=None,
+) -> tuple[list[str], list[str]]:
+    """Split verified forks into archive-supported vs Club-sense mismatches."""
+    kept: list[str] = []
+    dropped: list[str] = []
+    for fork in forks:
+        if _period_fork_archive_supports_ask(
+            ask,
+            fork,
+            sentences_for=sentences_for,
+            score_texts=score_texts,
+        ):
+            kept.append(fork)
+            continue
+        dropped.append(fork)
+        print(BRIGHT_RED, "period fork DROP archive-sense ", fork, RESET)
+        _search_trace(
+            "similar.period.fork_drop",
+            ask=ask,
+            term=fork,
+            why="archive_sense",
+        )
+    return kept, dropped
+
+
 def _similar_period_forks_verified(
     ask: str, state: "ResearchState | None" = None
 ) -> list[str]:
-    """Invent + verify period synonyms once per Ask (shared by cues and period search)."""
+    """Invent + verify + archive-sense period synonyms once per Ask.
+
+    When archive sense leaves fewer than ``PERIOD_FORK_MIN_KEEP`` cues, invent
+    once more with tried/rejected words banned and merge survivors. One fork
+    alone (wit → wits/critics) is too narrow a Motif window.
+    """
     key = _interest_label(ask).strip().lower()
     if not key:
         return []
@@ -5183,13 +5301,43 @@ def _similar_period_forks_verified(
         print(BRIGHT_GREEN, "forks 111: ", forks, RESET)
         cues = _verified_similar_period_forks(ask, forks) if forks else []
         print(BRIGHT_GREEN, "forks 111 verified: ", cues, RESET)
+        cues, dropped = _filter_period_forks_by_archive(ask, cues)
+        # Top up when archive left a thin pool (0 or 1). Ban first-round tries
+        # so refill adds different cues; merge with any survivor.
+        if forks and len(cues) < PERIOD_FORK_MIN_KEEP:
+            avoid = list(
+                dict.fromkeys([*forks, *dropped, *cues])
+            )
+            if state is not None:
+                _latency_mark(
+                    state,
+                    "period_fork.refill",
+                    avoid=avoid,
+                    kept=len(cues),
+                )
+            refill = _llm_period_forks(
+                ask,
+                state=state,
+                prompt=_SIMILAR_PERIOD_FORK_PROMPT,
+                avoid=avoid,
+            )
+            print(BRIGHT_GREEN, "forks 111 refill: ", refill, RESET)
+            refill = _verified_similar_period_forks(ask, refill) if refill else []
+            refill, _dropped2 = _filter_period_forks_by_archive(ask, refill)
+            seen = {c.lower() for c in cues}
+            for fork in refill:
+                if fork.lower() in seen:
+                    continue
+                seen.add(fork.lower())
+                cues.append(fork)
+            print(BRIGHT_GREEN, "forks 111 after refill: ", cues, RESET)
     except Exception:
         # Do not cache failures — a down Ollama must not pinwheel forever
         # with a permanent empty fork list for this Ask.
         if state is not None:
             _latency_mark(state, "period_fork.invent.done", n=0, error=1)
         return []
-    # Cache successful replies (including empty verify) for this process.
+    # Cache successful replies (including empty verify / empty archive) for this process.
     _similar_cue_cache[key] = list(cues)
     if state is not None:
         _latency_mark(
@@ -6037,6 +6185,24 @@ def _period_ask_sans_cue_ok(hit: dict[str, Any]) -> bool:
     return float(sans) >= full_f * PERIOD_SANS_CUE_KEEP_SHARE
 
 
+def _bare_cosine_sentence_ok(hit: dict[str, Any]) -> bool:
+    """False when Ask cosine clears the bar but the displayed sentence does not.
+
+    Embedding spike neighbors (``smart`` couplets near ``intelligence``) score
+    Ask-high on a short cue while the line is about pain or fashion. Unscored
+    sentences pass — do not invent a park.
+    """
+    ask_sim = float(hit.get("similarity") or 0)
+    if ask_sim < claim_sim():
+        return True
+    sent = hit.get("concept_similarity")
+    if sent is None:
+        sent = hit.get("sentence_similarity")
+    if sent is None:
+        return True
+    return float(sent) >= ask_sim * BARE_COSINE_SENTENCE_SHARE
+
+
 def _hit_hold_worthy(
     hit: dict[str, Any],
     *,
@@ -6075,6 +6241,8 @@ def _hit_hold_worthy(
         return True
     if hit.get("exact_match"):
         return True
+    if ask0 and _is_bare_cosine_hit(ask0, hit) and not _bare_cosine_sentence_ok(hit):
+        return False
     return _hit_claim_worthy(hit, ask=ask0, floor=floor)
 
 
@@ -6582,9 +6750,22 @@ def _motif_claim_rich(hits: list[dict[str, Any]], ask: str) -> bool:
     """True when Motif exacts are enough that period-fork invent is padding.
 
     One Familiarities hit must not lock out acquaintance for “familiarity”.
-    Rich = ≥3 Motif exacts on the desk (not a single claim-bar Motif).
+    Rich = ≥3 *Ask-strong* Motif exacts (at/above the claim bar, or sentence
+    evidence at that bar). Form-only Motif whose Club sense is Ask-weak
+    (spy/news “intelligence” under a faculty Ask) must not skip period invent.
     """
-    return len(_motif_exact_hits(hits, ask)) >= 3
+    floor = claim_sim()
+    strong = 0
+    for h in _motif_exact_hits(hits, ask):
+        ask_sim = float(h.get("similarity") or 0)
+        sent = float(
+            h.get("concept_similarity")
+            or h.get("sentence_similarity")
+            or 0
+        )
+        if ask_sim >= floor or sent >= floor:
+            strong += 1
+    return strong >= 3
 
 
 def _prepare_probe_claim_hits(
@@ -6818,6 +6999,37 @@ def _cap_period_only_matches(
     return others + kept, dropped
 
 
+def _weak_motif_below_claim(hit: dict[str, Any]) -> bool:
+    """Motif exact whose Ask cosine sits under the claim bar."""
+    if not hit.get("exact_match"):
+        return False
+    return float(hit.get("similarity") or 0) < claim_sim()
+
+
+def _cap_weak_motif_matches(
+    hits: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep the best ``WEAK_MOTIF_MATCH_CAP`` Ask-weak Motif exacts; park the rest.
+
+    Polysemic Motif form (spy/news ``intelligence``) otherwise fills Matches
+    and crowds out faculty Sense / period seats that clear the claim bar.
+    """
+    weak = [h for h in hits if _weak_motif_below_claim(h)]
+    others = [h for h in hits if not _weak_motif_below_claim(h)]
+    if len(weak) <= WEAK_MOTIF_MATCH_CAP:
+        return hits, []
+    weak.sort(
+        key=lambda h: (
+            float(h.get("similarity") or 0),
+            _sentence_evidence(h),
+        ),
+        reverse=True,
+    )
+    kept = weak[:WEAK_MOTIF_MATCH_CAP]
+    dropped = weak[WEAK_MOTIF_MATCH_CAP:]
+    return others + kept, dropped
+
+
 def _relinquish_unclaimed_holds(state: ResearchState) -> int:
     """Drop Similar holds under the claim bar, and non-contrary holds.
 
@@ -6854,6 +7066,8 @@ def _relinquish_unclaimed_holds(state: ResearchState) -> int:
     if relation == "similar":
         keep, capped = _cap_period_only_matches(keep)
         drop_weak.extend(capped)
+        keep, motif_capped = _cap_weak_motif_matches(keep)
+        drop_weak.extend(motif_capped)
     if not drop_weak:
         state["approved_hits"] = (
             _rank_hits_by_sense(keep, relation=relation) if keep else []
@@ -8097,10 +8311,8 @@ def _similar_period_hits(
     db, ask: str, state: ResearchState, hits: list[dict[str, Any]], limit: int
 ) -> list[dict[str, Any]]:
     """Search model-checked period synonyms alongside initial Similar results."""
-    # Cue must be near the Ask (acquaintance↔familiarity). Filters
-    # incongruity/oversight false friends when Motif exact is already thin.
-    # SLM invent+verify already judged same_meaning. Do not re-gate with
-    # embedding nearness (providence dies at 0.18) or orthographic lookalike.
+    # Verified list is already archive-sense filtered (with one refill if the
+    # first pool was emptied late). Shape-only here — do not re-hit the archive.
     forks = [
         fork
         for fork in _similar_period_forks_verified(ask, state)
@@ -8241,6 +8453,29 @@ def _similar_period_hits(
                     ask_score=round(float(item.get("similarity") or 0), 4),
                     period_score=round(float(period_score), 4),
                     why="below_period_floor",
+                )
+                continue
+            # Per-line sense: cue on the line is not enough when removing the
+            # cue collapses Ask (lexical carryover into a different Club sense).
+            if not _period_ask_sans_cue_ok(item):
+                print(
+                    BRIGHT_RED,
+                    "period DROP cue-only ",
+                    fork,
+                    item.get("id"),
+                    "sans",
+                    item.get("ask_sans_cue"),
+                    RESET,
+                )
+                _search_trace(
+                    "similar.period.drop",
+                    ask=ask,
+                    term=fork,
+                    id=item.get("id"),
+                    ask_score=round(float(item.get("similarity") or 0), 4),
+                    period_score=round(float(period_score), 4),
+                    sans_cue=item.get("ask_sans_cue"),
+                    why="cue_only_sense",
                 )
                 continue
             floor_ok.append(item)
@@ -8840,8 +9075,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     else:
         hits = _shortlist_with_exacts(candidates, rank_q, limit, relation)
     # Period cues add cross-work variety when the Ask Motif is thin/sterile.
-    # Skip invent only when Motif exacts are already rich (≥3 or claim-bar Motif).
-    # One Familiarities hit must not block acquaintance/intimacy for familiarity.
+    # Skip invent only when ≥3 Ask-strong Motif exacts already clear the claim bar.
+    # Form-only Motif (spy/news “intelligence”) must not block faculty period invent.
     motif_rich = (
         _motif_claim_rich(list(hits) + list(candidates) + list(neighbors), ask)
         if ask

@@ -87,12 +87,34 @@ export async function POST(req: Request) {
     }
     const encoder = new TextEncoder();
     const nodeStream = upstream.stream;
+    // Keep the browser↔proxy pipe alive during long quiet corpus/Ollama stretches.
+    // SSE comments are ignored by the client parser; they do not invent a result.
+    const HEARTBEAT_MS = 12_000;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
     const stream = new ReadableStream<Uint8Array>({
         start(controller) {
             let closed = false;
+            let lastByteAt = Date.now();
+            heartbeat = setInterval(() => {
+                if (closed) return;
+                // Only ping when upstream has been quiet — avoid noise during busy streams.
+                if (Date.now() - lastByteAt < HEARTBEAT_MS - 500) return;
+                try {
+                    controller.enqueue(
+                        encoder.encode(`: keepalive ${Date.now()}\n\n`)
+                    );
+                } catch {
+                    if (heartbeat) clearInterval(heartbeat);
+                    heartbeat = null;
+                }
+            }, HEARTBEAT_MS);
             const finish = (step: string, error?: unknown) => {
                 if (closed) return;
                 closed = true;
+                if (heartbeat) {
+                    clearInterval(heartbeat);
+                    heartbeat = null;
+                }
                 if (error != null) {
                     trace(step, { ask, error });
                     try {
@@ -119,6 +141,7 @@ export async function POST(req: Request) {
                 }
             };
             nodeStream.on("data", (chunk: Buffer) => {
+                lastByteAt = Date.now();
                 try {
                     controller.enqueue(new Uint8Array(chunk));
                 } catch {
@@ -130,6 +153,10 @@ export async function POST(req: Request) {
             nodeStream.on("aborted", () => finish("proxy.cut", "upstream aborted"));
         },
         cancel() {
+            if (heartbeat) {
+                clearInterval(heartbeat);
+                heartbeat = null;
+            }
             nodeStream.destroy();
         },
     });

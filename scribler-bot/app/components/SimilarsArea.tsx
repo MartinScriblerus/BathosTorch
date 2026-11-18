@@ -33,7 +33,8 @@ function clipToSentenceEnd(text: string, softMax = 480, hardMax = 1200): string 
     const window = t.slice(0, Math.min(t.length, stretchMax));
     const openers = "\"\u201c\u2018";
     const closers = "\"\u201d\u2019";
-    const abbrev = /(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c|cent|Esq|Jr|Sr)\.$/i;
+    const abbrev =
+        /(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c|cent|Esq|Jr|Sr|ver|vv|cf|ibid|ib|pp|ll)\.$/i;
 
     const quoteDelta = (ch: string, inQuote: boolean): boolean => {
         // Only paired quotation marks — never ASCII/curly apostrophe alone.
@@ -1594,7 +1595,9 @@ export function NotFollowedFeed({
                     className={
                         mode === "scoring" || mode === "sound"
                             ? "not-followed-feed not-followed-feed--scoring"
-                            : "not-followed-feed"
+                            : live
+                              ? "not-followed-feed not-followed-feed--live"
+                              : "not-followed-feed"
                     }
                     onClick={() => listRef.current?.focus()}
                 >
@@ -1625,7 +1628,12 @@ export function NotFollowedFeed({
                                             onClick={() => onTuneAsk?.(g.text)}
                                             className="not-followed-row-btn"
                                         >
-                                            <p className="not-followed-row-text">{g.text}</p>
+                                            <p
+                                                className="not-followed-row-text"
+                                                title={g.text}
+                                            >
+                                                {g.text}
+                                            </p>
                                             <p className="not-followed-row-meta">
                                                 {typeof g.similarity === "number"
                                                     ? `Ask ${Number(g.similarity).toFixed(2)} · `

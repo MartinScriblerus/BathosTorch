@@ -292,6 +292,22 @@ def test_cent_abbrev_period_not_crumb_barrier():
     assert any("cent. per cent" in L for L in joined)
 
 
+def test_ver_abbrev_keeps_warburton_verse_cue():
+    """Warburton / Dunciad notes: ``from ver. 19`` is not a sentence stop."""
+    from text_clean import split_sentences
+
+    assert ends_with_abbrev_period("…is next considered, from ver.")
+    blob = (
+        "Vice is a monster, &c.] There is another error, an error of practice, "
+        "which hath more general and hurtful effects; and is next considered, "
+        "from ver. 19 to 26."
+    )
+    parts = split_sentences(blob)
+    joined = " ".join(parts)
+    assert "from ver. 19 to 26" in joined
+    assert not any(p.rstrip().endswith("from ver.") for p in parts)
+
+
 def test_page_break_word_join_requires_evidence():
     from training import period_vocab
     from text_clean import should_join_split_word

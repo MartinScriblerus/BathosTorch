@@ -354,6 +354,7 @@ _VERSE_CRUMB_MAX_WORDS = 14
 
 # Period after these tokens is abbreviation, not a Sense/verse sentence stop.
 # ``cent.`` (per cent.) is the Sir Balaam / Moral Essays case.
+# ``ver.`` / ``vv.`` are verse cues in Warburton / Dunciad notes ("from ver. 19").
 _ABBREV_BEFORE_DOT = frozenset(
     {
         "mr",
@@ -375,6 +376,14 @@ _ABBREV_BEFORE_DOT = frozenset(
         "esq",
         "jr",
         "sr",
+        "ver",
+        "vv",
+        "cf",
+        "ibid",
+        "ib",
+        "p",
+        "pp",
+        "ll",
     }
 )
 _ABBREV_PERIOD_TAIL = re.compile(
