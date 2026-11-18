@@ -4113,7 +4113,11 @@ def search_literature(
         and (relation or "similar").lower() == "similar"
         and lexical_search_patterns(query)
     ):
-        _ping("lexical", 0, message="Looking up Motif text hits")
+        _ping(
+            "lexical",
+            0,
+            message=f"Looking up Motif text · “{(query or '').strip()[:40]}”",
+        )
         before_n = len(results)
         for hit in fetch_lexical_hits(
             db,
@@ -4209,7 +4213,10 @@ def search_literature(
         _ping(
             table,
             0,
-            message=f"Scanning {_TABLE_LABEL.get(table, table.replace('_', ' '))} for exact hits",
+            message=(
+                f"Scoring Sense neighbors · "
+                f"{_TABLE_LABEL.get(table, table.replace('_', ' '))}"
+            ),
         )
 
         # Stream rows in batches so we never hold ~34k Python float arrays at once.

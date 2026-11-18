@@ -6083,6 +6083,11 @@ def _hit_claim_worthy(
         return False
     if hit.get("soft_fill"):
         return False
+    # DNB entity / periodical Motif: line names the resolved alias (institution,
+    # denomination, work title, …). Do not require Ask-cosine ≥ 0.38 — that
+    # floor buried alias Motifs under shared glue words in the Ask surface.
+    if hit.get("dnb_alias_hold"):
+        return True
     if hit.get("exact_match") or hit.get("concept_hold"):
         return True
     if float(hit.get("concept_similarity") or 0) >= floor:
@@ -7249,6 +7254,19 @@ def _stamp_sense_claim_meta(hit: dict[str, Any], ask: str) -> None:
     """Desk-facing claim note: exact · machine / composed · leaden / probe · …"""
     ask0 = _interest_label(ask).strip()
     prior_claim = str(hit.get("sense_claim") or "")
+    if hit.get("dnb_alias_hold") or prior_claim == "dnb_alias":
+        probe = str(
+            hit.get("sense_claim_form")
+            or hit.get("widen_probe")
+            or hit.get("probe_query")
+            or ""
+        ).strip()
+        hit["exact_match"] = True
+        hit["dnb_alias_hold"] = True
+        hit["sense_claim"] = "dnb_alias"
+        hit["sense_claim_form"] = probe
+        hit["sense_claim_note"] = f"dnb · {probe}" if probe else "dnb alias"
+        return
     form = _matched_motif_form(ask0, hit) if ask0 else ""
     if form:
         hit["exact_match"] = True
@@ -7368,11 +7386,20 @@ def _shortlist_with_exacts(
         return []
     rel = (relation or "similar").lower()
     for h in candidates:
-        # Always recompute against the Ask (or Ask+motifs). Never keep a sticky
-        # exact_match from a widen probe like \"another\".
-        h["exact_match"] = _exact_claim_hit(query, h) if rel == "similar" else False
+        # Recompute Ask Motif exact. Keep any DNB alias hold (institution /
+        # proper-name Motif from the resolver) — not sticky widen glue.
+        ask_exact = _exact_claim_hit(query, h) if rel == "similar" else False
+        dnb_hold = bool(h.get("dnb_alias_hold"))
+        h["exact_match"] = bool(ask_exact or dnb_hold) if rel == "similar" else False
         if rel == "similar":
-            _stamp_exact_surface(query, h)
+            if dnb_hold and not ask_exact:
+                probe = str(h.get("widen_probe") or h.get("probe_query") or "").strip()
+                h["exact_surface"] = True
+                h["sense_claim"] = "dnb_alias"
+                h["sense_claim_form"] = probe or h.get("sense_claim_form")
+                h["sense_claim_note"] = f"dnb · {probe}" if probe else "dnb alias"
+            else:
+                _stamp_exact_surface(query, h)
     ranked = _rank_hits_by_sense(candidates, relation=rel)
     desk_n = max(int(limit), 1)
     if rel in {"opposite", "contrary"}:
@@ -8776,7 +8803,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     ):
         motif_seen: set[str] = set(seen_this)
         for mq in motif_q[:3]:
-            state["preview"] = f"Motif · probing synonym “{mq}”…"
+            state["preview"] = f"Motif synonym · Sense retrieve “{mq}”…"
             _emit_custom_progress(state, step="motif-synonym", partial=False)
             batch: list[dict[str, Any]] = []
             for hit in scriblerus_search.search_literature(
@@ -8836,25 +8863,23 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         and ask_motif
     ):
         dnb_seen: set[str] = set(seen_this)
+        # Lexical-only: entity aliases are Motif text (Quaker/Quakers), not an
+        # embedding tour. Full corpus Sense scans here hung the desk ~90s/probe.
         for dq in dnb_q[:2]:
-            # Already have Motif-exact of this alias on the desk — skip the retrieve.
-            if any(_exact_claim_hit(dq, h) for h in candidates):
+            if any(
+                h.get("dnb_alias_hold") or _exact_claim_hit(dq, h) for h in candidates
+            ):
                 continue
-            state["preview"] = f"DNB alias · probing “{dq}”…"
+            state["preview"] = f"DNB alias · Motif text “{dq}”…"
             _emit_custom_progress(state, step="dnb-alias", partial=False)
-            batch = []
-            for hit in scriblerus_search.search_literature(
+            batch: list[dict[str, Any]] = []
+            for hit in scriblerus_search.fetch_lexical_hits(
                 db,
-                query=dq,
-                sources=state.get("sources") or None,
-                works=state.get("works") or None,
-                limit=min(raw_limit, 16),
-                relation="similar",
-                min_similarity=NEIGHBOR_PROBE_MIN,
-                name_lock=False,
-                lexical_strict=False,
-                enrich_results=False,
-                lexical_limit=24,
+                dq,
+                state.get("sources") or None,
+                state.get("works") or None,
+                None,
+                limit_per_table=24,
             ):
                 item = _sense_item(hit, channel="sense", role="probe")
                 if _is_known_hit(item, known_keys, known_texts):
@@ -8866,29 +8891,48 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                     dnb_seen.add(fp)
                 item["widen_probe"] = dq
                 item["probe_query"] = dq
+                item["lexical_hit"] = True
                 batch.append(item)
                 neighbors.append(item)
             if batch and ask_motif:
                 _anchor_hits_to_ask(batch, ask_motif, probe_query=dq)
             for item in batch:
-                # Claim against the *alias* wording Club may actually use.
-                item["exact_match"] = bool(
-                    _exact_claim_hit(dq, item) or _exact_claim_hit(ask_motif, item)
+                alias_exact = bool(
+                    _exact_claim_hit(dq, item) or _exact_sense_hit(dq, item)
                 )
-                ask_sim = float(item.get("similarity") or 0)
-                probe_sim = float(item.get("probe_similarity") or 0)
-                if (
-                    item.get("exact_match")
-                    or ask_sim >= (hold_floor if hold_floor is not None else 0.0)
-                    or probe_sim >= claim_sim()
+                item["dnb_alias_hold"] = alias_exact
+                item["probe_exact"] = alias_exact
+                item["exact_match"] = bool(
+                    alias_exact or _exact_claim_hit(ask_motif, item)
+                )
+                if alias_exact:
+                    item["sense_claim"] = "dnb_alias"
+                    item["sense_claim_form"] = dq
+                    item["sense_claim_note"] = f"dnb · {dq}"
+                    # Small Ask-score lift for any DNB entity Motif so it is not
+                    # buried under shared surface words (friends, society, …).
+                    ask_sim = float(item.get("similarity") or 0)
+                    item["similarity"] = max(ask_sim, min(0.48, ask_sim + 0.12))
+                if not (
+                    item.get("dnb_alias_hold")
+                    or item.get("exact_match")
+                    or float(item.get("similarity") or 0)
+                    >= (hold_floor if hold_floor is not None else 0.0)
                 ):
-                    fp = _text_fingerprint(item)
-                    if fp and fp in seen_this and item not in candidates:
-                        continue
-                    if fp and fp not in seen_this:
-                        seen_this.add(fp)
-                    if item not in candidates:
-                        candidates.append(item)
+                    continue
+                fp = _text_fingerprint(item)
+                if fp and fp in seen_this and item not in candidates:
+                    continue
+                if fp and fp not in seen_this:
+                    seen_this.add(fp)
+                if item not in candidates:
+                    candidates.append(item)
+            n_alias = sum(1 for h in batch if h.get("dnb_alias_hold"))
+            state["preview"] = (
+                f"DNB alias · “{dq}” · {n_alias} Motif hit"
+                f"{'s' if n_alias != 1 else ''}"
+            )
+            _emit_custom_progress(state, step="dnb-alias-done", partial=True)
             tried = list(state.get("tried_queries") or [])
             if dq.lower() not in {t.lower() for t in tried}:
                 tried.append(dq)
@@ -10227,10 +10271,15 @@ def similar_sort_key(hit: dict[str, Any]) -> tuple:
         exact_tier = 2
     elif hit.get("exact_match") and hit.get("exact_surface") is False:
         exact_tier = 1
+    elif hit.get("dnb_alias_hold"):
+        # Any DNB-resolved institution / proper-name Motif outranks soft cosine
+        # on Ask-surface glue.
+        exact_tier = 1
     else:
         exact_tier = 0
     return (
         exact_tier,
+        1 if hit.get("dnb_alias_hold") else 0,
         similar_rank_score(hit),
         _sentence_evidence(hit),
     )
@@ -12968,17 +13017,17 @@ def _run_until_wait(state: ResearchState) -> ResearchState:
 # Intent / plain Sense scan have no chant — Ask is already on screen.
 _PREVIEW: dict[str, str] = {
     "intent": "",
-    "search": "",
-    "search_plays": "",
-    "search_short": "",
-    "search_prose": "",
-    "search_wide": "Wider",
-    "search_hit": "Tightening",
+    "search": "Sense retrieve",
+    "search_plays": "Scoring plays",
+    "search_short": "Scoring short prose",
+    "search_prose": "Scoring prose",
+    "search_wide": "Widen retrieve",
+    "search_hit": "Bear-down retrieve",
     "language": "Language pass",
     "topic": "Signing lines",
     "echo": "Echo pass",
     "reassess": "Reassess",
-    "widen": "Widen search",
+    "widen": "Choosing next Motif",
     "bear_down": "Bear down",
     "need_focus": "Need a focus",
     "narrow": "Need a focus",
@@ -13067,6 +13116,18 @@ def _motive_for(node: str, state: ResearchState) -> str:
 
 def _preview_for(node: str, state: ResearchState) -> str:
     name = (node or "").lstrip("_")
+    # Live progress from search_literature / DNB already set a precise preview.
+    live = str(state.get("preview") or "").strip()
+    if live and name in {"search", "widen"} and (
+        live.startswith("Scoring Sense")
+        or live.startswith("Looking up Motif")
+        or live.startswith("DNB alias")
+        or live.startswith("Motif ·")
+        or live.startswith("Ranking Sense")
+        or live.startswith("ECCO")
+        or live.startswith("period ")
+    ):
+        return live
     if name == "search":
         if state.get("_bore_down"):
             base = _PREVIEW["search_hit"]
@@ -13079,8 +13140,17 @@ def _preview_for(node: str, state: ResearchState) -> str:
     q = str(state.get("sense_query") or "").strip()
     if name == "search" and q:
         short = q if len(q) <= 42 else q[:39] + "…"
-        # Prefer the motif itself over "Sense retrieve: …" theatre.
-        return f"{base}: {short!r}" if base else short
+        rel = ""
+        meta = _widen_meta_for(state, q)
+        if meta.get("relation"):
+            rel = f" · {meta['relation']}"
+        return f"{base} · “{short}”{rel}" if base else f"“{short}”{rel}"
+    if name == "widen":
+        nxt = str(state.get("_next_query") or "").strip()
+        meta = _widen_meta_for(state, nxt) if nxt else {}
+        if nxt:
+            tag = str(meta.get("relation") or "neighbor")
+            return f"Next Motif · “{nxt[:40]}” · {tag}"
     return base
 
 

@@ -203,8 +203,38 @@ def lookup_rows(ask: str, *, limit: int = ASK_TIME_LIMIT) -> list[dict[str, str]
 
 
 def resolve_probes(ask: str, *, limit: int = ASK_TIME_LIMIT) -> list[str]:
-    """Probe strings for widen (order preserved, deduped)."""
-    return [r["probe"] for r in lookup_rows(ask, limit=limit) if r.get("probe")]
+    """Probe strings for widen (order preserved, deduped).
+
+    Prefers short identity / work-title bridges (Quakers, Spectator→Addison)
+    over biography headwords (George Fox) so Club lexical search hits first.
+    Adds a simple singular for *-s identity tokens (Quakers→Quaker).
+    """
+    rows = lookup_rows(ask, limit=max(int(limit) * 3, 6))
+    prefer = [r for r in rows if str(r.get("kind")) in {"cooccur", "aka", "work_title"}]
+    rest = [r for r in rows if r not in prefer]
+    # Short probes before multi-word person dumps.
+    prefer.sort(key=lambda r: (len(str(r.get("probe") or "").split()), str(r.get("probe"))))
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push(probe: str) -> None:
+        t = " ".join((probe or "").split()).strip()
+        k = _norm_key(t)
+        if not t or not k or k in seen or not _probe_ok(t):
+            return
+        seen.add(k)
+        out.append(t)
+
+    for row in prefer + rest:
+        probe = str(row.get("probe") or "")
+        push(probe)
+        # Quakers → also Quaker (Club lines use both).
+        toks = probe.split()
+        if len(toks) == 1 and toks[0].endswith("s") and len(toks[0]) > 4:
+            push(toks[0][:-1])
+        if len(out) >= max(1, int(limit)):
+            break
+    return out[: max(1, int(limit))]
 
 
 # --- extraction (offline) -------------------------------------------------

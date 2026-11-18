@@ -105,4 +105,5 @@ def test_research_graph_dnb_alias_queries_uses_index(monkeypatch):
         }
     )
     got = rg._dnb_alias_queries("Society of Friends")
-    assert got == ["Quakers"]
+    assert got[0] == "Quakers"
+    assert "Quaker" in got  # singular for Club lines that say Quaker
