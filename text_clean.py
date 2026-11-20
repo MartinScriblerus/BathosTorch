@@ -402,6 +402,56 @@ def ends_with_abbrev_period(text: str | None) -> bool:
     return m.group(1).lower() in _ABBREV_BEFORE_DOT
 
 
+# Title / honorific crumbs from NLTK ``sent_tokenize`` (Pope letters ``than Mr.`` /
+# ``As for Mrs.``). Not ``&c.`` / ``etc.`` — those often close a letter.
+_TITLE_ABBREV_MERGE = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "st",
+        "prof",
+        "rev",
+        "hon",
+        "gen",
+        "col",
+        "sgt",
+        "esq",
+        "jr",
+        "sr",
+    }
+)
+
+
+def abbrev_token_at_end(text: str | None) -> str:
+    """Lowercased token before a final abbreviation period, else empty."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    m = _ABBREV_PERIOD_TAIL.search(t)
+    if not m:
+        return ""
+    tok = m.group(1).lower()
+    return tok if tok in _ABBREV_BEFORE_DOT else ""
+
+
+def should_merge_abbrev_sentence_crumb(left: str | None, right: str | None) -> bool:
+    """True when ``left`` was amputated on a title abbrev and ``right`` continues it.
+
+    ``…than Mr.`` + ``Gay and my Lady…`` → merge. ``Your, &c.`` + next letter → not.
+    """
+    ab = abbrev_token_at_end(left)
+    if ab not in _TITLE_ABBREV_MERGE:
+        return False
+    nxt = (right or "").strip()
+    if not nxt:
+        return False
+    # Continuation of the name / phrase after Mr./Mrs./Dr.…
+    # Underscore runs are TCP redactions names (``Mr. _____ _____``).
+    return nxt[0].isalpha() or nxt[0] in "_*"
+
+
 _NOTE_MARKER = re.compile(r"\s*\[\s*\d{1,3}\s*\]")
 
 
@@ -462,13 +512,18 @@ def _verse_word_count(line: str) -> int:
 
 
 def short_exclamation_head(line: str) -> bool:
-    """True for a shard like ``Blest paper-credit!``, not a finished verse line."""
+    """True for a shard like ``Blest paper-credit!``, not a finished verse line.
+
+    Cap is 5 so Moral Essays ``The same for ever!`` still rejoins
+    ``and described by all`` (4 words). Longer closed lines stay out
+    (``Ye gods! shall Cibber's son, without rebuke!``).
+    """
     a = (line or "").strip()
     if not a or a.rstrip()[-1:] not in "!?":
         return False
     if re.match(r"(?i)^(\d+\b|[A-Z]\.\s)|inline\b", a):
         return False
-    return _verse_word_count(a) <= 3
+    return _verse_word_count(a) <= 5
 
 
 def should_join_verse_crumb(left: str, right: str) -> bool:
@@ -516,7 +571,11 @@ def coalesce_verse_crumbs(lines: list[str]) -> list[str]:
         if not line:
             continue
         if out and should_join_verse_crumb(out[-1], line):
-            out[-1] = f"{out[-1].rstrip()} {line.lstrip()}"
+            # Bare ``.`` / ``;`` crumbs glue without a space (``Queen`` + ``.``).
+            if re.fullmatch(r"[.!?;:,]+", line):
+                out[-1] = f"{out[-1].rstrip()}{line}"
+            else:
+                out[-1] = f"{out[-1].rstrip()} {line.lstrip()}"
             out[-1] = re.sub(r" +", " ", out[-1]).strip()
         else:
             out.append(line)

@@ -106,18 +106,12 @@ function clipToSentenceEnd(text: string, softMax = 480, hardMax = 1200): string 
 }
 
 function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
-    // const hitMatchText = hit?.match_text || "";
-    // const hitFullText = hit?.full_text || ""
-    // if ((hitMatchText.length ?? 0) > (hitFullText.length ?? 0)) {
-    //     console.log("**** @@@@ SHOULD HAVE USED HITMATCH TEXT!!! ", hit);
-    // }
-    const raw =
-        // hit.display_unit?.display_kind === "prose" && "match_text" in hit && typeof hit.full_text === "string" && hit.full_text 
-        //     ? hit.match_text
-        //     :
-                typeof hit.full_text === "string" && hit.full_text
-                    ? hit.full_text
-                    : hit.text;
+    const match = (hit.match_text || "").trim();
+    const full =
+        typeof hit.full_text === "string" && hit.full_text
+            ? hit.full_text.trim()
+            : "";
+    const body = (hit.text || "").trim();
     const unit =
         "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
             ? (hit.display_unit as {
@@ -126,8 +120,34 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
                 rhyme_unit?: number | null;
             })
             : null;
+    // Motif exact / DNB alias: prefer the Motif sentence in match_text over a
+    // longer swamp full_text (Utopia→Thomas More was showing Brutus swamp).
+    // Never do that to verse — match_text may still be the seed line while
+    // full_text is the couplet (Quaker DNB amputate).
+    const motifish = Boolean(
+        hit.exact_match ||
+            hit.lexical_hit ||
+            hit.dnb_alias_hold ||
+            hit.sense_claim === "exact" ||
+            hit.sense_claim === "dnb_alias"
+    );
+    const verseish =
+        unit?.display_kind === "verse" ||
+        hit.table === "poem_nodes" ||
+        hit.table === "play_nodes";
+    let raw = full || body || match;
+    if (
+        motifish &&
+        !verseish &&
+        match &&
+        raw &&
+        match.length < raw.length * 0.85
+    ) {
+        raw = match;
+    } else if (!raw) {
+        raw = match;
+    }
 
-    // console.log("@@@ RAW: ", raw, "UNIT: ", unit);
     // Footnote / note: seed only — never pad with neighbors.
     if (unit?.display_kind === "footnote") {
         return (raw || "").trim();
@@ -152,6 +172,11 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
     // (second pass was cutting Tub quotes / Mr./Dr. abbreviations).
     if (unit?.display_kind === "prose") {
         return (raw || "").trim();
+    }
+    // Motif-focused span is already a defendable sentence — do not soft-clip
+    // at ';' and amputate the Motif.
+    if (motifish && match && raw === match) {
+        return raw;
     }
     return clipToSentenceEnd(raw || "");
 }

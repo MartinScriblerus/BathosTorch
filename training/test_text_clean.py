@@ -274,6 +274,51 @@ def test_short_exclamation_joins_its_own_line():
     )
 
 
+def test_epistle_to_a_lady_exclamation_continuation():
+    """Scrape split on ! — rejoin before the all/ball couplet displays mid-line."""
+    assert should_join_verse_crumb("The same for ever!", "and described by all")
+    joined = coalesce_verse_crumbs(
+        [
+            "Which Heaven has varnished out, and made a",
+            "Queen",
+            ".",
+            "The same for ever!",
+            "and described by all",
+            "With truth and goodness, as with crown and ball.",
+        ]
+    )
+    assert any("made a Queen." in L for L in joined)
+    assert any(
+        L.startswith("The same for ever! and described by all") for L in joined
+    )
+    assert joined[-1].startswith("With truth and goodness")
+
+
+def test_pope_letter_mr_abbrev_not_sentence_stop():
+    """Pope letters: NLTK cut ``…than Mr.`` / ``Gay and…`` — keep one period."""
+    from text_clean import (
+        should_merge_abbrev_sentence_crumb,
+        split_sentences,
+    )
+
+    left = (
+        "Pray put Mr. Congreve in mind that he has one on this side of the World "
+        "who loves him; and that there are more Men and Women in the Universe, than Mr."
+    )
+    right = (
+        "Gay and my Lady Dutchess of M. There are Ladies in and about Richmond "
+        "that pretend to value him and yourself; and one of 'em at least may be "
+        "thought to do it without Affectation, namely Mrs. Howard."
+    )
+    assert ends_with_abbrev_period(left)
+    assert should_merge_abbrev_sentence_crumb(left, right)
+    assert not should_merge_abbrev_sentence_crumb("I am, Your, &c.", "Dear Sir,")
+    parts = split_sentences(left + " " + right)
+    assert any("than Mr. Gay" in p for p in parts)
+    assert not any(p.rstrip().endswith("than Mr.") for p in parts)
+    assert should_merge_abbrev_sentence_crumb("As for Mrs.", "Blounts (whom you mercifully")
+
+
 def test_cent_abbrev_period_not_crumb_barrier():
     """Sir Balaam: ``cent.`` must not amputate ``per cent.``."""
     assert ends_with_abbrev_period("In one abundant shower of cent.")

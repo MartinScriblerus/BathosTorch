@@ -26,6 +26,8 @@ from text_clean import (
     clean_display_text,
     looks_like_index_blob,
     should_join_verse_crumb,
+    should_merge_abbrev_sentence_crumb,
+    split_sentences,
 )
 
 _SOFT_HYPHEN_TARGETS: list[tuple[str, str]] = [
@@ -339,6 +341,73 @@ def heal_note_markers(*, dry_run: bool = False) -> dict[str, int]:
     return {"note_markers_stripped": changed}
 
 
+def heal_abbrev_sentence_crumbs(
+    *, source: str = "pope_letters", dry_run: bool = False
+) -> dict[str, int]:
+    """Merge NLTK ``Mr.`` / ``Mrs.`` amputations in short prose; re-split cleanly.
+
+    Pope letters were sentence-tokenized with NLTK, which cuts on title
+    abbreviations (``…than Mr.`` / ``As for Mrs.``). Merge those crumbs with
+    the next row, then ``split_sentences`` so Sense rows are whole periods.
+    """
+    merged_groups = 0
+    rows_removed = 0
+    rows_created = 0
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, category, title, text FROM short_general_nodes "
+                "WHERE source = :src ORDER BY id"
+            ),
+            {"src": source},
+        ).mappings().all()
+        i = 0
+        while i < len(rows):
+            group = [rows[i]]
+            buf = str(rows[i]["text"] or "")
+            while i + 1 < len(rows) and should_merge_abbrev_sentence_crumb(
+                buf, str(rows[i + 1]["text"] or "")
+            ):
+                i += 1
+                nxt = str(rows[i]["text"] or "")
+                buf = (buf.rstrip() + " " + nxt.lstrip()).strip()
+                group.append(rows[i])
+            i += 1
+            if len(group) < 2:
+                continue
+            merged_groups += 1
+            parts = [p for p in split_sentences(buf) if len(p.strip()) > 5]
+            if not parts:
+                parts = [buf]
+            rows_removed += len(group)
+            rows_created += len(parts)
+            if dry_run:
+                continue
+            meta = group[0]
+            for body in parts:
+                conn.execute(
+                    text(
+                        "INSERT INTO short_general_nodes "
+                        "(source, category, title, text, embedding) "
+                        "VALUES (:s, :c, :t, :x, NULL)"
+                    ),
+                    {
+                        "s": source,
+                        "c": meta["category"],
+                        "t": meta["title"],
+                        "x": body,
+                    },
+                )
+            _delete_ids_from(
+                conn, "short_general_nodes", [int(r["id"]) for r in group]
+            )
+    return {
+        "abbrev_groups_merged": merged_groups,
+        "rows_removed": rows_removed,
+        "rows_created": rows_created,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--soft-hyphen", action="store_true")
@@ -346,10 +415,19 @@ def main() -> None:
     ap.add_argument("--dunciad-notes", action="store_true")
     ap.add_argument("--wrapped-prose", action="store_true")
     ap.add_argument("--note-markers", action="store_true")
+    ap.add_argument("--abbrev-crumbs", action="store_true")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    if not (args.soft_hyphen or args.dunciad_crumbs or args.dunciad_notes or args.wrapped_prose or args.note_markers or args.all):
+    if not (
+        args.soft_hyphen
+        or args.dunciad_crumbs
+        or args.dunciad_notes
+        or args.wrapped_prose
+        or args.note_markers
+        or args.abbrev_crumbs
+        or args.all
+    ):
         ap.error("pass --soft-hyphen and/or --dunciad-crumbs (or --all)")
 
     if args.all or args.soft_hyphen:
@@ -369,6 +447,9 @@ def main() -> None:
     if args.note_markers:
         stats = heal_note_markers(dry_run=args.dry_run)
         print("note-markers", stats, "(dry-run)" if args.dry_run else "")
+    if args.all or args.abbrev_crumbs:
+        stats = heal_abbrev_sentence_crumbs(dry_run=args.dry_run)
+        print("abbrev-crumbs", stats, "(dry-run)" if args.dry_run else "")
     if not args.dry_run:
         print(
             "Next: python backfill_embeddings.py  "

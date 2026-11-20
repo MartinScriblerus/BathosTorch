@@ -195,6 +195,9 @@ def lookup_rows(ask: str, *, limit: int = ASK_TIME_LIMIT) -> list[dict[str, str]
         # Single-token keys that are work titles stay; identity tokens via aka/cooccur.
         if len(pk.split()) == 1 and kind not in {"work_title", "aka", "cooccur", "role"}:
             continue
+        headword = str(row.get("headword") or "")
+        if _ambiguous_person_surname_probe(probe, headword, kind):
+            continue
         seen.add(pk)
         out.append({**row, "probe": probe})
         if len(out) >= max(1, int(limit)):
@@ -361,7 +364,30 @@ def _clean_person_probe(probe: str) -> str:
     p = re.sub(r"\b\d{4}\b", " ", p)
     p = re.sub(r'["“”]+', "", p)
     p = re.sub(r"\s+", " ", p).strip(" ,;:")
+    # "Ralph, fl. Robinson" (Utopia translator) → "Ralph Robinson"
+    m = re.match(
+        r"^([A-Za-z][A-Za-z'-]+),\s*(?:fl\.?\s*)?([A-Za-z][A-Za-z'-]+)$",
+        p,
+    )
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
     return p
+
+
+def _ambiguous_person_surname_probe(probe: str, headword: str, kind: str) -> bool:
+    """Bare surname from a person headword — floods Club (Utopia→Robinson).
+
+    Ralph Robinson translated More's Utopia; probing ``Robinson`` alone hits
+    every Robinson in the archive (Gulliver's Captain William Robinson), not
+    the translator or Crusoe. Keep ``Thomas More`` / ``Ralph Robinson``.
+    """
+    if str(kind or "") != "work_title":
+        return False
+    toks = " ".join((probe or "").split()).split()
+    if len(toks) != 1:
+        return False
+    hw = str(headword or "")
+    return "," in hw
 
 
 def _add_edge(

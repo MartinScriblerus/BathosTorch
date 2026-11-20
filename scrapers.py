@@ -1577,6 +1577,7 @@ def _month_name_to_number(month: str):
 async def scraper_pope_letters(divs, sent_tokenize):
     start = time.time()
     print("in pope letters -> scrape")
+    from text_clean import split_sentences
 
     results = []
     
@@ -1598,8 +1599,8 @@ async def scraper_pope_letters(divs, sent_tokenize):
         if len(content_text) < 10:  # Skip tiny divs
             continue
         
-        # Tokenize into sentences
-        sentences = sent_tokenize(content_text, "english")
+        # Abbreviation-aware split — NLTK sent_tokenize cuts on ``Mr.`` / ``Mrs.``.
+        sentences = split_sentences(content_text)
         
         for sent in sentences:
             sent = sent.strip()

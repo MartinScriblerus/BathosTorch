@@ -2258,14 +2258,23 @@ def enrich_results_with_sentence_context(
         table = item.get("table") or ""
         row_id = item.get("id")
         source = item.get("source") or ""
-        # Period / probe seat: focus on the cue the line names (foresight),
-        # not the sterile Ask (foreknowledge) — Ask-focus misses the token and
-        # the client then hard-cuts the paragraph mid-clause.
+        # Period / probe / Motif-claim seat: focus on the cue the line names
+        # (foresight, Thomas More), not the sterile Ask (foreknowledge, Utopia)
+        # — Ask-focus misses the token and clips the swamp before the Motif.
         probe = (
             str(item.get("widen_probe") or item.get("probe_query") or "").strip()
             or None
         )
-        contain = probe or ask
+        claim_form = str(item.get("sense_claim_form") or "").strip() or None
+        claim_kind = str(item.get("sense_claim") or "")
+        if (
+            claim_kind in {"exact", "dnb_alias"}
+            and claim_form
+            and (" " in claim_form or "-" in claim_form)
+        ):
+            contain = claim_form
+        else:
+            contain = probe or ask
         if table and row_id is not None and source:
             expanded, meta = expand_display_unit(
                 db,
@@ -2333,7 +2342,15 @@ def enrich_results_with_sentence_context(
                 str(v.get("widen_probe") or v.get("probe_query") or probe or "").strip()
                 or None
             )
-            v_contain = v_probe or ask
+            v_claim = str(v.get("sense_claim_form") or claim_form or "").strip() or None
+            if (
+                str(v.get("sense_claim") or item.get("sense_claim") or "") == "exact"
+                and v_claim
+                and (" " in v_claim or "-" in v_claim)
+            ):
+                v_contain = v_claim
+            else:
+                v_contain = v_probe or ask
             if v_table and v_id is not None and v_source:
                 v_expanded, v_meta = expand_display_unit(
                     db,
@@ -2561,11 +2578,16 @@ def _token_is_name_like(token: str, *, first: bool = False, sole: bool = False) 
     A name is hyphenated (Ebn-Hai) or capitalized (Scriblerus).
     Ordinary lowercase English is not a name, even at 5+ letters.
     Leading title-case in a longer line is sentence case, not a name.
+    Capitalized stopwords in a multi-token Ask are surname material
+    (Thomas More) — not English ``more`` filler.
     """
     if not token:
         return False
     if token.lower() in _LEXICAL_STOP:
-        return False
+        # Bare stop alone is never a name; titled stop beside another token is.
+        if sole or not any(c.isupper() for c in token) or len(token) < 3:
+            return False
+        return True
     if "-" in token:
         return True
     if not any(c.isupper() for c in token):
@@ -2573,6 +2595,21 @@ def _token_is_name_like(token: str, *, first: bool = False, sole: bool = False) 
     if first and not sole and token[0].isupper() and token[1:].islower():
         return False
     return True
+
+
+def query_is_person_motif(query: str) -> bool:
+    """True when the Ask reads as a person name (two+ name-like chunks).
+
+    Person Motifs need the name as a name — adjacent phrase or literal
+    forename-surname hyphen — never composed-anywhere stems (``Sir Thomas``
+    + unrelated ``more``) and never forename-hyphen-anything.
+    """
+    chunks = _query_chunks_original(query)
+    if len(chunks) < 2:
+        return False
+    return all(
+        _token_is_name_like(c, first=False, sole=False) for c in chunks[:2]
+    )
 
 
 def name_spans_from_query(query: str) -> List[str]:
@@ -2609,16 +2646,21 @@ def content_keyword_spans(query: str) -> List[str]:
     Short motif / keyword Asks where the exact token matters more than Sense SLM (gte-small)
     neighborhood (\"dogs\" must not become Iliad feast/prey; \"automaton\" must
     not become \"train\"). Case-insensitive; 1–2 content words, little filler.
-    Length floor is 3 so dog / wit / art still lock; stopwords stay out.
+    Length floor is 3 so dog / wit / art still lock; lowercase stopwords stay out.
+    Capitalized stopwords in a multi-word Ask stay (Thomas More — not Thomas-only).
     """
     chunks = _query_chunks_original(query)
     if not chunks or len(chunks) > 3:
         return []
-    content = [
-        c.lower()
-        for c in chunks
-        if c.lower() not in _LEXICAL_STOP and len(c) >= 3
-    ]
+    multi = len(chunks) >= 2
+    content: List[str] = []
+    for c in chunks:
+        if len(c) < 3:
+            continue
+        cl = c.lower()
+        if cl in _LEXICAL_STOP and not (multi and c[0].isupper()):
+            continue
+        content.append(cl)
     if 1 <= len(content) <= 2:
         return content
     return []
@@ -2653,6 +2695,7 @@ def _english_inflection_variants(token: str) -> List[str]:
 
     Whole-token only — not substring stemming (demon must not claim demonstrate).
     Bridges: -al→noun, -ion↔verb stem, -ive↔-ate, -antry→-ant/-antic,
+    -ability↔-able, -ibility↔-ible, -ency/-ancy↔-ent/-ant (not -ence/-ance),
     -ism/-ist family (finished residual or silent-e lemma; never a shorter
     peel of a finished residual), and a small US/UK spelling map
     (offense↔offence).
@@ -2679,9 +2722,12 @@ def _english_inflection_variants(token: str) -> List[str]:
         if not base or not base.isascii() or base.endswith("s"):
             return
         # Participles / deverbal adjectives are not plural nouns
-        # (disproportioned↛disproportioneds). Do NOT block bare -ly/-ic/-al —
-        # that killed butterfly→butterflies and animal→animals.
-        if base.endswith(("ed", "ing", "ous", "ive", "ate", "ated", "ible", "able")):
+        # (disproportioned↛disproportioneds). Adverbs in -ently/-antly stay
+        # singular (transparently↛transparentlies). Do NOT block bare -ly/-ic/-al
+        # — that killed butterfly→butterflies and animal→animals.
+        if base.endswith(
+            ("ed", "ing", "ous", "ive", "ate", "ated", "ible", "able", "ently", "antly")
+        ):
             return
         if base.endswith("y") and len(base) > 3 and base[-2] not in "aeiou":
             add(base[:-1] + "ies")
@@ -2808,6 +2854,51 @@ def _english_inflection_variants(token: str) -> List[str]:
             add(stem + "ibility")
             add(stem + "ibilities")
             add(stem + "ibly")
+    # Quality noun -ency/-ancy ↔ adjective -ent/-ant (transparency→transparent;
+    # pregnancy→pregnant). Parallel to -ability↔-able. Not -ence/-ance (sentence
+    # ↛ sentent; conference↛conferent). Stem floor keeps agency↛agent.
+    if t.endswith("ency") and len(t) >= 7:
+        stem = t[:-4]  # transparency → transpar
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ent")
+            add(stem + "ently")
+    elif t.endswith("ancies") and len(t) >= 10:
+        stem = t[:-7]
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ant")
+            add(stem + "antly")
+            add(stem + "ancy")
+    elif t.endswith("ancy") and len(t) >= 7:
+        stem = t[:-4]  # pregnancy → pregn
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ant")
+            add(stem + "antly")
+    elif t.endswith("encies") and len(t) >= 10:
+        stem = t[:-7]
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ent")
+            add(stem + "ently")
+            add(stem + "ency")
+    if (
+        t.endswith("ent")
+        and not t.endswith("ment")
+        and len(t) >= 8
+    ):
+        stem = t[:-3]  # transparent → transpar
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            add(stem + "ency")
+            add(stem + "encies")
+            add(stem + "ently")
+    if (
+        t.endswith("ant")
+        and not t.endswith(("want", "plant", "grant", "chant", "meant"))
+        and len(t) >= 7
+    ):
+        stem = t[:-3]  # pregnant → pregn
+        if len(stem) >= 4 and re.search(r"[aeiouy]", stem):
+            add(stem + "ancy")
+            add(stem + "ancies")
+            add(stem + "antly")
     # Doctrine -ism ↔ agent / finished residual / silent-e lemma.
     # Finished residuals stay whole; bare shorter peels are not generated.
     if t.endswith("ism") and len(t) >= 7:
@@ -2837,6 +2928,7 @@ def _english_inflection_variants(token: str) -> List[str]:
             add(stem + "istic")
     # Quality noun ↔ -ous adjective (rigor/rigour→rigorous; danger→dangerous).
     # Skip -ious/-eous reverse (curious↛curi). Skip short stems (fame↛fameous).
+    # Skip -ent/-ant adjectives (transparent↛transparentous).
     if t.endswith("our") and len(t) >= 6:
         add(t[:-3] + "orous")
     elif t.endswith("or") and not t.endswith(("oor", "ior")) and len(t) >= 5:
@@ -2846,7 +2938,7 @@ def _english_inflection_variants(token: str) -> List[str]:
         and not t.endswith(
             (
                 "ous", "ing", "ed", "ly", "ion", "ive", "ate", "al", "ic", "y",
-                "ism", "ist",
+                "ism", "ist", "ent", "ant", "ency", "ancy", "ence", "ance",
             )
         )
     ):
@@ -2873,8 +2965,9 @@ def _english_inflection_variants(token: str) -> List[str]:
         and not base.endswith(
             (
                 "ism", "ist", "ness", "ment", "ion", "ity", "ous", "ical",
-                "ance", "ence", "ship", "hood", "dom", "able", "ibility",
-                "ability", "abilities", "ibly", "ably",
+                "ance", "ence", "ancy", "ency", "ship", "hood", "dom", "able",
+                "ibility", "ability", "abilities", "ibly", "ably",
+                "ent", "ant", "ently", "antly",
                 "ed", "ing", "er", "ers", "ate", "ated", "ioned", "fly",
             )
         )
@@ -3174,7 +3267,11 @@ def lone_word_drift(query: str, text: str) -> bool:
         return False
     # Full idiom — never drift. Do not use bare lexical_match_score here:
     # a common-word hyphen (free-born) used to score 1.0 and skip this filter.
-    if _adjacent_phrase_hit(query, hay) or all_content_stems_present(query, text):
+    # Person Motifs: composed-anywhere stems are not the name (Sir Thomas + more).
+    if _adjacent_phrase_hit(query, hay) or (
+        not query_is_person_motif(query)
+        and all_content_stems_present(query, text)
+    ):
         return False
     if phrase_named_by_hyphen_compound(query, text):
         return False
@@ -3301,6 +3398,10 @@ def phrase_named_by_hyphen_compound(query: str, text: str) -> bool:
     not that: ``free`` is the common word, so a free-* hyphen is not the
     idiom. ``brazen head`` / ``head-ache`` is not: a later prompt word as a
     hyphen head is a different compound.
+
+    Person Motifs (``Thomas More``): never lock on forename-hyphen-anything
+    (``Thomas-a-Kempis``). Only the literal ``thomas-more`` compound (or the
+    adjacent phrase) counts.
     """
     spans = content_keyword_spans(query)
     if len(spans) < 2:
@@ -3308,6 +3409,16 @@ def phrase_named_by_hyphen_compound(query: str, text: str) -> bool:
     hay = clean_display_text(text).lower()
     if _adjacent_phrase_hit(query, hay):
         return True
+    if query_is_person_motif(query):
+        a, b = spans[0], spans[1]
+        return bool(
+            re.search(
+                rf"(?<![a-z0-9]){re.escape(a)}-{re.escape(b)}(?![a-z0-9])", hay
+            )
+            or re.search(
+                rf"(?<![a-z0-9]){re.escape(b)}-{re.escape(a)}(?![a-z0-9])", hay
+            )
+        )
     # Only the distinctive Motif span may lock as a hyphen head. Common-word
     # heads (free-born for free speech) are single-word drift, not Motif.
     pole = rare_motif_pole(spans) or spans[0]
@@ -3786,6 +3897,17 @@ def fetch_lexical_hits(
             # crowns 1.00 — tribe-alone must not latch \"tribal horde\".
             if lexical_match_score(query, text_content) < 0.5:
                 continue
+            # Motif sentence, not chapter swamp. DNB alias / Motif inject both
+            # consume this path — shipping the blob made Utopia→Thomas More
+            # show the Brutus swamp while claiming exact.
+            locked = motif_lock_span(
+                text_content,
+                query,
+                table=table_name,
+                category=row_map.get("category"),
+            )
+            if locked and lexical_match_score(query, locked) >= 0.5:
+                text_content = locked
             hits.append({
                 "table": table_name,
                 "id": row_map["id"],
@@ -4150,19 +4272,33 @@ def search_literature(
             )
             if ask_sim is None:
                 continue
+            # Ship the Motif sentence, not the chapter swamp head. Otherwise
+            # enrich may re-focus with a sterile Ask (Utopia) and clip before
+            # the Motif while claim still reads the full blob.
+            locked = motif_lock_span(
+                raw,
+                query,
+                table=hit.get("table"),
+                category=hit.get("category"),
+            )
+            display = (
+                locked
+                if locked and lexical_match_score(query, locked) >= 0.5
+                else raw
+            )
             is_exact = True
             results.append({
                 "table": hit["table"],
                 "id": hit["id"],
                 "source": hit["source"],
                 "category": hit["category"],
-                "text": raw,
-                "full_text": raw,
-                "match_text": raw,
+                "text": display,
+                "full_text": display,
+                "match_text": display,
                 "similarity": ask_sim,
                 "lexical_hit": True,
                 "exact_match": is_exact,
-                "exact_surface": ask_surface_on_line(query, raw),
+                "exact_surface": ask_surface_on_line(query, display),
                 "syllable_count": hit.get("syllable_count"),
             })
         if len(results) > before_n:

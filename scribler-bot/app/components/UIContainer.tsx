@@ -738,7 +738,12 @@ export default function UIContainer() {
                 contrary_fan: result?.contrary_fan ?? null,
                 latency: result?.latency ?? undefined,
             });
-            if (result?.latency && (result.latency.marks?.length || result.latency.total_ms)) {
+            if (
+                result?.latency &&
+                (result.latency.marks?.length ||
+                    result.latency.retrieves?.length ||
+                    result.latency.total_ms)
+            ) {
                 saveLastSearchLatency({
                     ask: String(
                         result.latency.ask ||
@@ -750,8 +755,17 @@ export default function UIContainer() {
                         result.latency.relation || data.relation || "similar"
                     ),
                     total_ms: Number(result.latency.total_ms) || 0,
+                    hits:
+                        typeof result.latency.hits === "number"
+                            ? result.latency.hits
+                            : Array.isArray(result?.citations)
+                              ? result.citations.length
+                              : undefined,
                     marks: Array.isArray(result.latency.marks)
                         ? result.latency.marks
+                        : [],
+                    retrieves: Array.isArray(result.latency.retrieves)
+                        ? result.latency.retrieves
                         : [],
                 });
             }
