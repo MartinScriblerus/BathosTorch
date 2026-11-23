@@ -120,17 +120,23 @@ export type PreviewAreaProps = {
 
 export type PostsAreaProps = {
     currentUser: User | undefined;
-    posts: any;
+    posts: Post[];
     names: Record<number, string>;
     clickedPost: number;
     getSimilarPosts: (number: number) => void;
 }
+
+export type SourcesLoadState = "loading" | "ok" | "error";
 
 export type SourcesAreaProps = {
     availableSources: Map<string, boolean> | undefined;
     selectedWorks: Map<string, boolean>;
     updateAvailableSources: (nextMap: Map<string, boolean>) => void;
     updateSelectedWorks: (nextMap: Map<string, boolean>) => void;
+    /** Live corpus inventory from the API (optional — panel still works offline). */
+    sourcesLoadState?: SourcesLoadState;
+    sourcesLoadError?: string | null;
+    onRetrySources?: () => void;
 }
 
 export type HitDisplayUnit = {
@@ -164,6 +170,11 @@ export type SearchHitVariant = {
     work_title?: string;
     speaker?: string;
     display_unit?: HitDisplayUnit;
+    exact_match?: boolean;
+    lexical_hit?: boolean;
+    dnb_alias_hold?: boolean;
+    sense_claim?: string;
+    sense_claim_form?: string;
 }
 
 export type SearchHit = {
@@ -224,8 +235,8 @@ export type SearchHit = {
     contrary_relation?: string;
     contrary_sense?: string;
     contrary_rationale?: string;
-    /** strong | plausible | semantic (line reading) · geometric · association */
-    contrary_tier?: "strong" | "plausible" | "semantic" | "geometric" | "association";
+    /** strong | plausible | semantic (line reading) · dense (embedding-only) · association */
+    contrary_tier?: "strong" | "plausible" | "semantic" | "dense" | "geometric" | "association";
     /** Words quoted from this passage that express the opposing concept. */
     contrary_evidence?: string[];
     /** "concept" = the concept's own word; "cues" = model-suggested cue words only. */
@@ -244,7 +255,9 @@ export type SearchHit = {
     /** Lexical Motif lock (exact / stem) — may hold below the Ask cosine bar. */
     exact_match?: boolean;
     lexical_hit?: boolean;
-    /** Desk claim path: exact | composed | probe | cosine */
+    /** DNB entity / title alias Motif seat. */
+    dnb_alias_hold?: boolean;
+    /** Desk claim path: exact | composed | probe | cosine | dnb_alias */
     sense_claim?: string;
     sense_claim_form?: string;
     sense_claim_note?: string;
@@ -288,6 +301,9 @@ export type InputAreaProps = {
     searchPreview?: string;
     searchProgress?: SearchProgress | null;
     updateSelectedWorks: (nextMap: Map<string, boolean>) => void;
+    sourcesLoadState?: SourcesLoadState;
+    sourcesLoadError?: string | null;
+    onRetrySources?: () => void;
     askResult?: AskResult | null;
     liveResults?: SearchHit[];
     onOpenFigures?: (figure?: "held" | "dual") => void;
@@ -307,6 +323,8 @@ export type InputAreaProps = {
     hopStack?: HopFrame[];
     hopIndex?: number;
     onHopSelect?: (index: number) => void;
+    /** Soft stall copy while Ask is live (banner under Search). */
+    askStallHint?: string | null;
 };
 
 export type SimilarsProps = {
@@ -422,7 +440,7 @@ export type AskQuery = {
     limit?: number;
     /** Similar claim bar. Default 0.40 when omitted. */
     similar_min?: number;
-    /** Geometric contrary ceiling. Default −0.14 when omitted. */
+    /** Embedding-only contrary ceiling. Default −0.14 when omitted. */
     contrary_max?: number;
     /** Cap on Matches. Omit for no cap. */
     result_limit?: number | null;

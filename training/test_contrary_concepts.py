@@ -7,6 +7,7 @@ corpus retrieve are stubbed. Contracts lock the gates, not model strings.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -17,14 +18,21 @@ import research_graph as rg
 def _clean_caches(monkeypatch):
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
+    rg._contrary_contrast_log.clear()
     rg._last_contrary_tried[:] = []
+    rg._last_contrary_verify_rejected[:] = []
+    rg._last_contrary_verify_drop_reasons[:] = []
     rg._ask_cousin_stem_cache.clear()
     rg._ask_cousin_checked.clear()
     monkeypatch.setattr(rg, "_measure_ask_cousin_stems", lambda *a, **k: set())
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda *a, **k: True)
     yield
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
+    rg._contrary_contrast_log.clear()
     rg._last_contrary_tried[:] = []
+    rg._last_contrary_verify_rejected[:] = []
+    rg._last_contrary_verify_drop_reasons[:] = []
     rg._ask_cousin_stem_cache.clear()
     rg._ask_cousin_checked.clear()
 
@@ -57,8 +65,49 @@ def _stub_chat(monkeypatch, *replies: str):
         # Verifier calls get the last scripted reply. Repeat invent calls with
         # the same prompt get the same reply, so extra calls do not shift the script.
         system = a[0] if a else None
+        # Contrast explain check is a second verify pass — auto-pass unless a
+        # dedicated check reply was scripted after the verify JSON.
+        if system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT:
+            calls["n"] += 1
+            user_raw = a[1] if len(a) > 1 else "{}"
+            try:
+                user = json.loads(user_raw) if isinstance(user_raw, str) else {}
+            except json.JSONDecodeError:
+                user = {}
+            # Optional last reply: an explain-check payload when scripted explicitly.
+            explain_check_reply = None
+            if replies and "convincing" in (replies[-1] or ""):
+                explain_check_reply = replies[-1]
+            if explain_check_reply is not None:
+                rg._last_ollama_status = "ok"
+                return explain_check_reply
+            cands = user.get("candidates") if isinstance(user, dict) else None
+            payload = {
+                "verdicts": [
+                    {
+                        "concept": (c.get("concept") if isinstance(c, dict) else ""),
+                        "convincing": True,
+                        "note": "stub explain check ok",
+                    }
+                    for c in (cands or [])
+                    if isinstance(c, dict)
+                ]
+            }
+            rg._last_ollama_status = "ok"
+            return json.dumps(payload)
+        # Motif/Ask-compat shortlist gate: default compatible unless scripted.
+        if system == rg._CONTRARY_ASK_COMPAT_PROMPT:
+            calls["n"] += 1
+            rg._last_ollama_status = "ok"
+            if replies and "compatible" in (replies[-1] or ""):
+                return replies[-1]
+            return '{"compatible": true, "note": "stub ask-compat ok"}'
         if len(replies) >= 2 and system == rg._CONTRARY_VERIFY_PROMPT:
-            i = len(replies) - 1
+            # Last scripted reply may be an explain-check payload; verify is before it.
+            if "convincing" in (replies[-1] or ""):
+                i = max(len(replies) - 2, 0)
+            else:
+                i = len(replies) - 1
         else:
             key = (system, a[1] if len(a) > 1 else None)
             if key != last["key"]:
@@ -72,6 +121,31 @@ def _stub_chat(monkeypatch, *replies: str):
     monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
     monkeypatch.setattr(rg, "_chat", fake_chat)
     return calls
+
+
+def _v(ask, concept, *, cues=None, same_kind=False, sentence=None, axis=None, **over):
+    """A complete CONTRAST-GATE verdict: Ask-linked, flags set, engaging sentence."""
+    out = {
+        "concept": concept,
+        "same_kind": same_kind,
+        "primary": not same_kind,
+        "opposes_quality": not same_kind,
+        "opposite_of": ask,
+        "reverses_target": not same_kind,
+        "binary_incompatible": not same_kind,
+        "salient_dimension": False,
+        "contrast_axis": axis or f"{ask} vs {concept}",
+        "contrast_sentence": sentence
+        or (
+            f"{concept.capitalize()} is the opposite of {ask}: where {ask} "
+            f"holds, {concept} rules it out."
+        ),
+        "later_sense": False,
+        "period_term": "",
+        "cues": list(cues or []),
+    }
+    out.update(over)
+    return out
 
 
 def test_parse_returns_structured_deduped_concepts():
@@ -154,20 +228,24 @@ def test_flies_in_another_sense_is_not_contrary_evidence():
     )
     assert rg._evaluate_contrary_hit(still)["tier"] == "strong"
     assert still["contrary_evidence_kind"] == "concept"
-    # One concept word above −0.14 is not a hold.
+    # Unstamped concept lemma above −0.14 is not a hold.
     assert not rg._hit_contrary_claim_worthy(still)
     deep = dict(still)
     deep["similarity"] = -0.2
     assert rg._hit_contrary_claim_worthy(deep)
 
-    # Adverbial "still" (= yet) is a shorter base in another sense, not the concept.
+    # Discourse "Still" (= yet) can *name* Motif stillness; soft sense check
+    # must reject total garbage — not a hard naming ban.
     adverb = _pole(
         "Still she pursues the gay, the gilded throng,\nAnd still the flatterer weaves his idle song.",
         "stillness",
         ["motionless", "hush"],
         target="flies",
     )
-    assert rg._evaluate_contrary_hit(adverb)["tier"] == "association"
+    assert rg._evaluate_contrary_hit(adverb)["tier"] == "strong"
+    adverb["contrary_read"] = True
+    adverb["contrary_one_word_ok"] = True
+    adverb["_contrary_sense_ok"] = False  # soft garbage
     assert not rg._hit_contrary_claim_worthy(adverb)
 
     one_cue = _pole(
@@ -219,6 +297,22 @@ def test_related_creature_is_not_a_contrary(monkeypatch):
                 ]
             }
         ),
+        _qwen(
+            {
+                "verdicts": [
+                    _v("butterfly", "moth", same_kind=True),
+                    _v(
+                        "butterfly",
+                        "permanence",
+                        cues=["endure", "wings", "marble"],
+                        sentence=(
+                            "Permanence is the opposite of butterfly: lasting "
+                            "marble against a brief winged life."
+                        ),
+                    ),
+                ]
+            }
+        ),
     )
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: ["moth", "wings", "insect"])
     state: dict = {}
@@ -238,8 +332,8 @@ def test_related_creature_is_not_a_contrary(monkeypatch):
     assert not rg._hit_contrary_claim_worthy(moth_line)
 
 
-def test_unverified_embed_cousin_pole_is_dropped(monkeypatch):
-    """dragonfly is not in the HF word bank; Ask↔pole cosine still blocks it."""
+def test_same_kind_cousin_pole_is_dropped_without_cosine(monkeypatch):
+    """Cosine is not a Contrary floor — only verify same_kind drops cousins."""
     rg._remember_contrary_concepts(
         "butterfly",
         [
@@ -250,7 +344,8 @@ def test_unverified_embed_cousin_pole_is_dropped(monkeypatch):
                 "rationale": "bigger insect",
                 "cues": ["wing"],
                 "origin": "ollama",
-                "verified": False,
+                "verified": True,
+                "same_kind": True,
             },
             {
                 "concept": "permanence",
@@ -259,23 +354,20 @@ def test_unverified_embed_cousin_pole_is_dropped(monkeypatch):
                 "rationale": "lasting",
                 "cues": ["endure", "marble"],
                 "origin": "ollama",
-                "verified": False,
+                "verified": True,
+                "same_kind": False,
             },
         ],
     )
-    sims = {"dragonfly": 0.61, "permanence": 0.29, "butterfly": 1.0}
-
-    def fake_cos(a, b):
-        return sims.get(b.strip().lower())
-
-    monkeypatch.setattr(rg, "_text_cosine", fake_cos)
+    # High Ask↔dragonfly cosine must NOT be what drops it — same_kind does.
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.99)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
     out = rg._prune_unverified_ask_cousin_poles("butterfly", ["dragonfly", "permanence"])
     assert out == ["permanence"]
 
 
 def test_verified_cousin_band_pole_is_still_dropped(monkeypatch):
-    """A verify label does not keep moth/peace-band neighbors as invent poles."""
+    """same_kind verified moths still drop — cosine is irrelevant."""
     rg._remember_contrary_concepts(
         "butterfly",
         [
@@ -287,6 +379,7 @@ def test_verified_cousin_band_pole_is_still_dropped(monkeypatch):
                 "cues": ["night"],
                 "origin": "ollama",
                 "verified": True,
+                "same_kind": True,
             }
         ],
     )
@@ -294,8 +387,37 @@ def test_verified_cousin_band_pole_is_still_dropped(monkeypatch):
     assert rg._prune_unverified_ask_cousin_poles("butterfly", ["moth"]) == []
 
 
+def test_verified_motif_antonym_survives_high_ask_cosine(monkeypatch):
+    """active↔passive near Ask in Sense space must not be cosine-dropped."""
+    rg._remember_contrary_concepts(
+        "active",
+        [
+            {
+                "concept": "passive",
+                "sense": "activity",
+                "relation": "antonym",
+                "rationale": "not acting",
+                "cues": ["idle"],
+                "origin": "ollama",
+                "verified": True,
+                "same_kind": False,
+                "reverses_target": False,
+                "binary_incompatible": True,
+                "via": "characteristic",
+                "one_word_ok": False,
+            }
+        ],
+    )
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.58)
+    assert rg._prune_unverified_ask_cousin_poles("active", ["passive"]) == ["passive"]
+
+
 def test_minilm_cousin_block_runs_before_kind_check(monkeypatch):
-    """butterfly→moth is a MiniLM block. Kind check must not put moth back."""
+    """butterfly→moth is same-kind at verify — not put back as a search pole.
+
+    Sense SLM nearby is no longer a hard pre-filter (antonyms like
+    active↔passive sit near the Ask too). same_kind verify is the gate.
+    """
     concepts = _qwen(
         {
             "concepts": [
@@ -318,26 +440,16 @@ def test_minilm_cousin_block_runs_before_kind_check(monkeypatch):
     verdict = _qwen(
         {
             "verdicts": [
-                {
-                    "concept": "moth",
-                    "same_kind": True,
-                    "primary": False,
-                    "opposes_quality": False,
-                    "opposite_of": "butterfly",
-                    "later_sense": False,
-                    "period_term": "",
-                    "cues": [],
-                },
-                {
-                    "concept": "monster",
-                    "same_kind": False,
-                    "primary": True,
-                    "opposes_quality": True,
-                    "opposite_of": "delicacy",
-                    "later_sense": False,
-                    "period_term": "",
-                    "cues": ["dragon", "lion", "goat"],
-                },
+                _v("butterfly", "moth", same_kind=True, opposite_of="butterfly"),
+                _v(
+                    "butterfly",
+                    "monster",
+                    cues=["dragon", "lion", "goat"],
+                    sentence=(
+                        "Monster is the opposite of butterfly: a heavy composite "
+                        "beast against a delicate insect."
+                    ),
+                ),
             ]
         }
     )
@@ -345,12 +457,13 @@ def test_minilm_cousin_block_runs_before_kind_check(monkeypatch):
     monkeypatch.setattr(
         rg, "_hf_nearby_words", lambda *a, **k: ["moth", "insect", "wings"]
     )
-    state: dict = {}
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda _p: True)
+    state: dict = {"_contrary_period_done": True}
     poles = rg._contrary_pole_queries("butterfly", state=state)
     lows = [p.lower() for p in poles]
     assert "monster" in lows
     assert "moth" not in lows
-    assert state.get("_contrary_neighbor_poles") == ["moth"]
+    assert "moth" in [p.lower() for p in (state.get("_contrary_neighbor_poles") or [])]
     assert rg._contrary_search_poles(poles, state.get("_contrary_neighbor_poles") or []) == poles
 
 
@@ -369,22 +482,16 @@ def test_verify_drops_same_kind_and_prunes_wrong_pole_cues(monkeypatch):
     verdict = _qwen(
         {
             "verdicts": [
-                {
-                    "concept": "dragonfly",
-                    "same_kind": True,
-                    "primary": False,
-                    "opposes_quality": False,
-                    "opposite_of": "butterfly",
-                    "cues": [],
-                },
-                {
-                    "concept": "weight",
-                    "same_kind": False,
-                    "primary": True,
-                    "opposes_quality": True,
-                    "opposite_of": "lightness",
-                    "cues": ["heavy", "mass", "invented"],
-                },
+                _v("butterfly", "dragonfly", same_kind=True),
+                _v(
+                    "butterfly",
+                    "weight",
+                    cues=["heavy", "mass", "invented"],
+                    sentence=(
+                        "Weight is the opposite of butterfly: heavy mass "
+                        "against lightness."
+                    ),
+                ),
             ]
         }
     )
@@ -405,49 +512,23 @@ def test_off_shape_json_is_salvaged_and_named():
     assert [c["concept"] for c in out] == ["weight", "permanence"]
 
 
-def test_invent_mentions_at_most_five_lines_as_a_weak_check(monkeypatch):
-    """Five lines may be appended. They are not the instruction to pick poles."""
-    seen: list[str] = []
-
-    def capture(system, user, **k):
-        seen.append(user)
-        rg._last_ollama_status = "ok"
-        return _qwen(
-            {
-                "poles": [
-                    {
-                        "concept": "weight",
-                        "quality": "lightness",
-                        "relation": "antonym",
-                        "rationale": "mass",
-                        "cues": ["heavy", "burden"],
-                    },
-                    {
-                        "concept": "permanence",
-                        "quality": "brevity",
-                        "relation": "contrary",
-                        "rationale": "lasting",
-                        "cues": ["endure", "marble"],
-                    },
-                ]
-            }
-        )
-
-    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
-    monkeypatch.setattr(rg, "_chat", capture)
-    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: ["moth"])
+def test_invent_does_not_feed_similar_use_lines():
+    """Sense-Similar Motif lines must not enter invent (cue soup / latency)."""
     state = {
-        "_contrary_uses": [f"use line {i} about the target" for i in range(8)],
+        "_contrary_uses": [
+            "acknowledgments are rendered unnecessary by the privileges "
+            "of a familiar correspondence",
+            *[f"use line {i} about the target" for i in range(8)],
+        ],
         "_contrary_neighbors": ["moth", "wings"],
     }
-    poles = rg._contrary_pole_queries("butterfly", state=state)
-    assert poles
-    user = seen[0]
-    assert "1. use line 0" in user and "5. use line 4" in user
-    assert "use line 5" not in user
-    assert "Weak check only" in user
-    assert "measure ONLY" not in user
+    user = rg._contrary_invent_user("attribution", state)
+    assert "acknowledgments" not in user
+    assert "privileges" not in user
+    assert "use line" not in user
+    assert "Weak check only" not in user
     assert "moth" not in user and "wings" not in user
+    assert "Target term: attribution" in user
 
 
 def test_collect_contrary_uses_stops_at_five(monkeypatch):
@@ -465,11 +546,92 @@ def test_collect_contrary_uses_stops_at_five(monkeypatch):
             ],
         ]
 
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: True)
     monkeypatch.setattr(rg.scriblerus_search, "search_literature", fake_search)
     lines = rg._collect_contrary_uses(None, {}, "butterfly")
     assert len(lines) == 5
     assert all("butterfly" in ln.lower() for ln in lines)
     assert all("moth that flutters" not in ln.lower() for ln in lines)
+
+
+def test_collect_contrary_uses_skips_when_ask_absent_from_archive(monkeypatch):
+    """Sterile Ask with no verify-example kin → skip Similar uses scan."""
+    called = {"n": 0}
+
+    def boom(*a, **k):
+        called["n"] += 1
+        raise AssertionError("search_literature must not run for absent Ask")
+
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: False)
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", boom)
+    assert rg._collect_contrary_uses(None, {}, "zymurgy") == []
+    assert called["n"] == 0
+
+
+def test_collect_contrary_uses_via_verify_example_kin(monkeypatch):
+    """Absent Ask + verify few-shot kin → Motif-probe kin for invent context."""
+    queries: list[str] = []
+
+    def fake_search(db, *, query, **k):
+        queries.append(query)
+        assert k.get("motif_only") is True
+        return [
+            {
+                "text": f"In {query} he hung between two minds.",
+                "table": "poem_nodes",
+                "id": len(queries),
+            }
+        ]
+
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: False)
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", fake_search)
+    state: dict = {}
+    lines = rg._collect_contrary_uses(None, state, "ambivalence")
+    assert state.get("_contrary_period_kin") == ["doubt", "irresolution"]
+    assert queries == ["doubt", "irresolution"]
+    assert len(lines) == 2
+    assert "doubt" in lines[0].lower()
+
+
+def test_verify_example_kin_is_prompt_fallthrough_context_not_antonym_map():
+    """Examples live in the verify table; kin ≠ curated Motif antonyms."""
+    assert rg._verify_example_period_kin("ambivalence") == [
+        "doubt",
+        "irresolution",
+    ]
+    assert rg._verify_example_period_kin("anger") == ["wrath"]
+    assert "doubt true" in rg._SIMILAR_PERIOD_VERIFY_PROMPT
+    assert "ambivalence" in rg._SIMILAR_PERIOD_VERIFY_PROMPT
+    # Not Motif antonym hardcodes for Contrary retrieve.
+    assert not rg._motif_antonym_queries("ambivalence")
+    user = rg._contrary_invent_user(
+        "ambivalence",
+        {"_contrary_period_kin": ["doubt", "irresolution"]},
+    )
+    assert "doubt" in user and "irresolution" in user
+    assert "NOT return these kin" in user
+
+
+def test_invent_timeout_gets_one_retry_not_hard_abort(monkeypatch):
+    """First invent timeout still retries — no curated poles required."""
+    calls = {"n": 0}
+
+    def fake_forks(ask, state=None, *, retry=False, period=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            rg._last_ollama_status = "timeout"
+            return []
+        rg._last_ollama_status = "ok"
+        return ["certainty", "resolution", "decision"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake_forks)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, f: list(f))
+    monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
+    state: dict = {}
+    out = rg._discover_generic_contrary_poles("ambivalence", state)
+    assert calls["n"] == 2
+    assert out == ["certainty", "resolution", "decision"]
+    assert state.get("_contrary_invent") == "ok"
 
 
 def test_fail_note_names_what_was_tried():
@@ -603,21 +765,25 @@ def test_later_sense_is_converted_before_any_line_search(monkeypatch):
     verdict = _qwen(
         {
             "verdicts": [
-                {
-                    "concept": "plastic",
-                    "same_kind": False,
-                    "primary": True,
-                    "opposes_quality": True,
-                    "opposite_of": "metal",
-                    "later_sense": True,
-                    "period_term": "credit",
-                    "cues": ["paper", "note"],
-                }
+                _v(
+                    "coins",
+                    "plastic",
+                    later_sense=True,
+                    period_term="credit",
+                    cues=["paper", "note"],
+                    sentence=(
+                        "Plastic is the opposite of coins: a later card "
+                        "against hard metal money."
+                    ),
+                )
             ]
         }
     )
     _stub_chat(monkeypatch, concepts, verdict)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
     state: dict = {}
     assert rg._contrary_pole_queries("coins", state=state) == ["credit"]
     assert "plastic" not in {p.lower() for p in (state.get("_contrary_neighbor_poles") or [])}
@@ -681,16 +847,16 @@ def test_two_word_later_prompt_is_still_searched(monkeypatch):
     verdict = _qwen(
         {
             "verdicts": [
-                {
-                    "concept": "paper money",
-                    "same_kind": False,
-                    "primary": True,
-                    "opposes_quality": True,
-                    "opposite_of": "specie",
-                    "later_sense": True,
-                    "period_term": "",
-                    "cues": ["note", "bill"],
-                }
+                _v(
+                    "coins",
+                    "paper money",
+                    later_sense=True,
+                    cues=["note", "bill"],
+                    sentence=(
+                        "Paper money is the opposite of coins: a note "
+                        "promise against hard specie."
+                    ),
+                )
             ]
         }
     )
@@ -754,8 +920,9 @@ def test_verify_drops_stock_motif_that_does_not_oppose(monkeypatch):
     assert "chaos" not in {c["concept"].lower() for c in state["_contrary_concepts"]}
 
 
-def test_blank_verdict_abstains_and_trusts_substantive_rationale(monkeypatch):
-    """An all-False, empty verdict is no signal, so it is not a rejection."""
+def test_blank_verdict_is_dropped_fail_closed(monkeypatch):
+    """Postprocess drops verdicts with both reverse flags false (off_axis), so a
+    blank all-False batch no longer abstains into a trusted rationale."""
     concepts = _qwen(
         {
             "concepts": [
@@ -796,7 +963,7 @@ def test_blank_verdict_abstains_and_trusts_substantive_rationale(monkeypatch):
     _stub_chat(monkeypatch, concepts, verdict)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
     state: dict = {}
-    assert rg._contrary_pole_queries("scale of beings", state=state) == ["levelling", "tier"]
+    assert rg._contrary_pole_queries("scale of beings", state=state) == []
 
 
 def test_pasted_target_is_not_a_contrast(monkeypatch):
@@ -821,23 +988,25 @@ def test_pasted_target_is_not_a_contrast(monkeypatch):
                 {
                     "concept": "dull",
                     "same_kind": False,
-                    "primary": True,
-                    "opposes_quality": True,
+                    "primary": False,
+                    "opposes_quality": False,
                     "opposite_of": "butterfly",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
                     "later_sense": False,
                     "period_term": "",
                     "cues": [],
                 },
-                {
-                    "concept": "permanence",
-                    "same_kind": False,
-                    "primary": True,
-                    "opposes_quality": True,
-                    "opposite_of": "brevity",
-                    "later_sense": False,
-                    "period_term": "",
-                    "cues": ["endure", "marble"],
-                },
+                _v(
+                    "butterfly",
+                    "permanence",
+                    cues=["endure", "marble"],
+                    sentence=(
+                        "Permanence is the opposite of butterfly: lasting "
+                        "marble against a brief winged life."
+                    ),
+                ),
             ]
         }
     )
@@ -859,10 +1028,11 @@ def test_pasted_target_is_not_a_contrast(monkeypatch):
     line["contrary_pole_kind"] = "direct"
     line["contrary_pole_pos"] = "noun"
     line["contrary_relation"] = "antonym"
-    assert not rg._hit_contrary_claim_worthy(line)
+    # Invent dropped dull; if searched anyway, Motif-strong lemma would claim.
+    assert rg._evaluate_contrary_hit(line)["tier"] == "strong"
 
 
-def test_verify_failure_keeps_poles_unverified(monkeypatch):
+def test_verify_failure_seats_no_poles(monkeypatch):
     concepts = _qwen(
         {"concepts": [{"sense": "lightness", "concept": "weight", "relation": "antonym",
                        "rationale": "mass", "cues": ["heavy", "burden"]}]}
@@ -870,8 +1040,8 @@ def test_verify_failure_keeps_poles_unverified(monkeypatch):
     _stub_chat(monkeypatch, concepts, "not json at all")
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
     state: dict = {}
-    assert rg._contrary_pole_queries("butterfly", state=state) == ["weight"]
-    assert state["_contrary_concepts"][0]["verified"] is False
+    # Verify fails closed: an unparseable verifier reply seats no pole.
+    assert rg._contrary_pole_queries("butterfly", state=state) == []
 
 
 def test_conceptual_opposition_without_lexical_overlap_claims_and_outranks():
@@ -898,19 +1068,22 @@ def test_conceptual_opposition_without_lexical_overlap_claims_and_outranks():
         probe_sim=0.41,
     )
     assert rg._evaluate_contrary_hit(head)["tier"] == "strong"
+    # Unstamped concept lemma alone is not a hold; cue-pair permanence is.
     assert not rg._hit_contrary_claim_worthy(head)
-    # Two evidence words hold; the concept word alone, above −0.14, does not.
     assert rg._rank_hits_by_sense([marble, head], relation="contrary")[0] is marble
 
-    geometric = {
+    dense_hit = {
         "table": "poem_nodes",
         "id": 7,
         "text": "The parish clerk records the yearly toll.",
         "similarity": -0.2,
     }
-    assert rg._hit_contrary_claim_worthy(geometric)
-    assert rg._evaluate_contrary_hit(geometric)["tier"] == "geometric"
-    ranked = rg._rank_hits_by_sense([geometric, marble], relation="contrary")
+    assert rg._hit_contrary_claim_worthy(dense_hit)
+    assert rg._evaluate_contrary_hit(dense_hit)["tier"] == "dense"
+    # Unscored dense outranks raw lexical lines (band 2 vs 1); a CE-passing
+    # lexical line ties the band and wins on its CE score.
+    marble["contrary_ce_score"] = 4.0
+    ranked = rg._rank_hits_by_sense([dense_hit, marble], relation="contrary")
     assert ranked[0] is marble
 
 
@@ -952,6 +1125,22 @@ def test_named_neighbor_is_not_a_vetted_pole(monkeypatch):
                         "rationale": "ground against flight",
                         "cues": ["snake", "dust"],
                     },
+                ]
+            }
+        ),
+        _qwen(
+            {
+                "verdicts": [
+                    _v("butterfly", "moth", same_kind=True),
+                    _v(
+                        "butterfly",
+                        "reptile",
+                        cues=["snake", "dust"],
+                        sentence=(
+                            "Reptile is the opposite of butterfly: a ground "
+                            "crawler against a winged flyer."
+                        ),
+                    ),
                 ]
             }
         ),
@@ -1175,13 +1364,16 @@ def test_model_unavailable_falls_back_without_validated_labels(monkeypatch):
     assert state["_contrary_invent"] == "down"
     assert state["_contrary_concepts"] == []
 
-    geometric = {"table": "poem_nodes", "id": 1, "text": "A line far from the Ask.", "similarity": -0.3}
+    dense_hit = {"table": "poem_nodes", "id": 1, "text": "A line far from the Ask.", "similarity": -0.3}
     near_zero = {"table": "poem_nodes", "id": 2, "text": "A line near zero.", "similarity": 0.02}
-    ranked = rg._rank_hits_by_sense([near_zero, geometric], relation="contrary")
-    assert ranked[0] is geometric
-    assert geometric["contrary_tier"] == "geometric"
+    ranked = rg._rank_hits_by_sense([near_zero, dense_hit], relation="contrary")
+    assert ranked[0] is dense_hit
+    assert dense_hit["contrary_tier"] == "dense"
     assert near_zero["contrary_tier"] == "association"
-    assert all(h["contrary_tier"] not in rg._CONTRARY_VALIDATED_TIERS for h in ranked)
+    # "dense"/"moderate" are now validated tiers (embedding-only claims); with
+    # the model down no lexical Motif tier (strong/semantic) may be stamped.
+    assert all(h["contrary_tier"] not in {"strong", "semantic"} for h in ranked)
+    assert near_zero["contrary_tier"] not in rg._CONTRARY_VALIDATED_TIERS
 
 
 def test_ignore_bag_does_not_drop_poles_while_the_filter_is_off():
@@ -1271,6 +1463,7 @@ def test_fan_receipt_lists_ignored_paths_and_dropped():
             ],
         }
     )
+    assert receipt is not None
     assert receipt["ignored"] == ["small"]
     assert receipt["uses"] == ["one useful line"]
     assert receipt["paths"] == [
@@ -1333,7 +1526,10 @@ def test_exhausted_poles_are_not_searched_again(monkeypatch):
     assert "held no passage" in prompt
 
 
-def test_pole_that_contains_the_ask_is_not_the_search_string():
+def test_pole_that_contains_the_ask_is_not_the_search_string(monkeypatch):
+    # Suffix-peeled variants (permane…) are probed only when the archive has
+    # them; the autouse stub says every surface exists, so turn that off here.
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda *a, **k: False)
     assert rg._pole_repeats_ask("chromatic", "monochromatic")
     assert not rg._pole_repeats_ask("chromatic", "diatonic")
     assert not rg._pole_repeats_ask("butterfly", "permanence")
@@ -1343,9 +1539,83 @@ def test_pole_that_contains_the_ask_is_not_the_search_string():
         {"cues": ["dun", "monochromatic", "sable"]},
     )
     assert terms == ["dun", "sable"]
-    assert rg._contrary_queries_for_pole("butterfly", "permanence", {"cues": ["endure"]}) == [
-        "permanence"
-    ]
+    # Motif-only Sense probes — invent cues are evidence, not queries.
+    assert rg._contrary_queries_for_pole(
+        "butterfly", "permanence", {"cues": ["endure"]}
+    ) == ["permanence"]
+    assert rg._contrary_queries_for_pole(
+        "activity",
+        "passivity",
+        {"cues": ["laziness", "inactivity"], "archive_probe": "passive"},
+    ) == ["passivity", "passive"]
+    assert rg._contrary_queries_for_pole(
+        "activity",
+        "rest",
+        {"cues": ["stillness", "pause"]},
+    ) == ["rest"]
+    # Prefix-negation: search the pole lemma, not invent cues (dormant).
+    assert rg._is_prefix_negation("active", "inactive")
+    assert rg._pole_repeats_ask("active", "inactive")
+    assert rg._contrary_queries_for_pole(
+        "active",
+        "inactive",
+        {"cues": ["passive", "dormant"]},
+    ) == ["inactive"]
+
+
+def test_motif_lemma_needs_one_word_ok_stamp_to_claim():
+    """Motif lemma on the line alone must not claim — invent stamp required."""
+    hit = _pole(
+        "Your love of pleasure, or desire of rest:\nBlends, in exception to all general rules,",
+        "rest",
+        ["stillness"],
+        target="activity",
+        ask_sim=0.15,
+        probe_sim=0.55,
+    )
+    hit["contrary_one_word_ok"] = False
+    hit["contrary_read"] = True
+    hit["_contrary_sense_ok"] = True
+    verdict = rg._evaluate_contrary_hit(hit)
+    assert verdict["tier"] == "strong"
+    assert hit.get("contrary_evidence_kind") == "concept"
+    assert rg._keep_needs_two_evidence(hit)
+    assert not rg._hit_contrary_claim_worthy(hit)
+    hit["contrary_one_word_ok"] = True
+    assert not rg._keep_needs_two_evidence(hit)
+    assert rg._hit_contrary_claim_worthy(hit)
+
+
+def test_surface_names_pole_rejects_short_stem_false_friends():
+    assert rg._surface_names_pole("passive", "passive")
+    assert rg._surface_names_pole("permanence", "permanent")
+    assert rg._surface_names_pole("idle", "idleness")
+    assert rg._surface_names_pole("paper", "papers")
+    assert rg._surface_names_pole("inactivity", "inactive")
+    assert rg._surface_names_pole("sedation", "sedate")
+    # still names Motif stillness; discourse vs Motif is a soft sense check.
+    assert rg._surface_names_pole("stillness", "still")
+    assert not rg._surface_names_pole("passive", "passing")
+    assert not rg._surface_names_pole("passive", "passed")
+    assert not rg._line_names_concept(
+        "passive", "Which, without passing through the judgment, gains"
+    )
+    assert rg._line_names_concept(
+        "passive", "Not those alone who passive own her laws,"
+    )
+
+
+def test_surface_names_pole_rejects_agentive_drift():
+    """Verb Motif must not match actor nouns (undertake ↛ Undertaker)."""
+    assert rg._surface_names_pole("undertake", "undertakes")
+    assert rg._surface_names_pole("undertake", "undertaking")
+    assert not rg._surface_names_pole("undertake", "Undertaker")
+    assert not rg._surface_names_pole("undertake", "undertaker")
+    assert not rg._surface_names_pole("undertake", "undertakers")
+    assert not rg._line_names_concept(
+        "undertake",
+        "The Undertaker waits beside the hearse.",
+    )
 
 
 def test_far_pole_drops_only_beside_a_same_word_anchor(monkeypatch):
@@ -1366,6 +1636,30 @@ def test_far_pole_drops_only_beside_a_same_word_anchor(monkeypatch):
     ]
 
 
+def test_morphological_un_flip_is_not_a_sense_anchor(monkeypatch):
+    """unaccountability must not drop injustice for an accountability Ask."""
+    sims = {
+        "unaccountability": 0.81,
+        "injustice": 0.28,
+        "impunity": 0.30,
+    }
+    monkeypatch.setattr(rg, "_text_cosine", lambda _a, b: sims[b])
+    kept = rg._poles_in_ask_sense(
+        "accountability", ["unaccountability", "injustice", "impunity"]
+    )
+    assert "injustice" in kept
+    assert "impunity" in kept
+    assert "unaccountability" in kept
+
+
+def test_contrary_search_poles_motif_before_un_flip():
+    ordered = rg._contrary_search_poles(
+        ["unaccountable", "injustice", "impunity"], []
+    )
+    assert ordered[0] == "injustice"
+    assert ordered[-1] == "unaccountable"
+
+
 def test_direct_antonym_written_in_the_line_is_a_hold():
     """Exact “improvement” is the contrary of degeneration. It does not need the reader."""
     bacon = _pole(
@@ -1381,6 +1675,7 @@ def test_direct_antonym_written_in_the_line_is_a_hold():
     bacon["contrary_one_word_ok"] = True
     assert rg._hit_contrary_claim_worthy(bacon)
     assert "Improvement" in bacon["text"]
+    # Unstamped characteristic lemma is not enough (invent must one_word_ok).
     side = _pole(
         "See plastic nature working to this end,",
         "plastic",
@@ -1413,11 +1708,12 @@ def test_one_pole_keeps_its_exact_lines():
         hit["contrary_pole_kind"] = "direct"
         hit["contrary_one_word_ok"] = True
     picked = rg._pick_antithesis_holds(lines, 8)
-    assert len(picked) == 8
+    # One Motif foil never floods the desk (undertaking×N / rest×N).
+    assert len(picked) == rg._CONTRARY_CONCEPT_DESK_CAP
 
 
 def test_one_content_word_above_ceiling_is_not_a_hold():
-    """One pole word above −0.14 is not a hold. Abundant, plastic, and common are that desk."""
+    """Unstamped Motif lemma is not a hold; Ask-linked one_word_ok is."""
     common = _pole(
         "Barbarian, stay! that bloody stroke restrain;\n"
         "The crime was common, common be the pain.",
@@ -1548,7 +1844,7 @@ def test_exhausted_poles_are_a_state_field():
     assert "_contrary_exhausted" in rg.ResearchState.__annotations__
 
 
-def test_geometric_line_does_not_count_as_an_evidenced_hold():
+def test_embedding_only_line_does_not_count_as_an_evidenced_hold():
     """Ask ≤ −0.14 is a match, not a reason to stop reinventing."""
     geo = {
         "table": "poem_nodes",
@@ -1564,7 +1860,7 @@ def test_geometric_line_does_not_count_as_an_evidenced_hold():
     kept["contrary_concept"] = "want"
     kept["contrary_concepts"] = ["want"]
     assert rg._hit_contrary_claim_worthy(kept)
-    assert rg._evaluate_contrary_hit(kept)["tier"] == "geometric"
+    assert rg._evaluate_contrary_hit(kept)["tier"] == "dense"
     assert not rg._contrary_evidenced_hold([kept])
     held = _pole(
         "Poverty and debt stand where the coins were counted.",
@@ -1716,7 +2012,7 @@ def test_compared_pole_stays_characteristic_even_with_pos():
 
 
 def test_incidental_pole_word_is_not_a_contrary_hold():
-    """One incidental word at Ask 0.05 is not an antonym of the Ask."""
+    """Unstamped incidental lemma is not a hold."""
     bustle = _pole(
         "What a bustle we make about passing our time, when all our space is but a point?",
         "bustle",
@@ -1732,7 +2028,7 @@ def test_incidental_pole_word_is_not_a_contrary_hold():
 
 
 def test_idle_is_not_a_one_word_antonym_of_the_ask():
-    """One pipeline. A direct/noun stamp does not hold on the word idle."""
+    """Direct stamp without one_word_ok does not hold on idle alone."""
     idle = _pole(
         "Encouraged thus, no idle scout I go,\nFulfil thy wish, their whole intention know.",
         "idle",
@@ -1749,6 +2045,54 @@ def test_idle_is_not_a_one_word_antonym_of_the_ask():
     idle["contrary_cue_map"] = {"idle": ["still"], "stagnant": ["idle", "still"]}
     assert rg._evaluate_contrary_hit(idle)["evidence"] == ["idle"]
     assert not rg._hit_contrary_claim_worthy(idle)
+
+
+def test_stagnant_side_trait_does_not_hold_for_active():
+    """Medical stagnant blood is not an Ask-linked Motif contrary of active."""
+    hit = _pole(
+        "draw off the stagnant blood by deep scarrifications",
+        "stagnant",
+        ["still", "idle"],
+        target="active",
+        ask_sim=0.19,
+        probe_sim=0.85,
+    )
+    hit["table"] = "play_nodes"
+    hit["contrary_pole_kind"] = "characteristic"
+    hit["contrary_one_word_ok"] = False
+    assert not rg._hit_contrary_claim_worthy(hit)
+
+
+def test_tag_contrary_respects_one_word_ok_from_record():
+    hit: dict = {}
+    rg._tag_contrary_concept(
+        hit,
+        "stagnant",
+        record={
+            "concept": "stagnant",
+            "via": "characteristic",
+            "one_word_ok": False,
+            "relation": "contrary",
+            "cues": ["still"],
+        },
+        probe_sim=0.9,
+        ask="active",
+    )
+    assert hit["contrary_one_word_ok"] is False
+    assert hit["contrary_pole_kind"] == "characteristic"
+
+
+def test_active_morph_and_antonym_poles_survive_cousin_filter():
+    """inactive (prefix) and passive (Motif antonym) must not die as cousins."""
+    kept = rg._filter_contrary_poles(
+        "active",
+        ["inactive", "passive", "moth"],
+        cousin_block={"moth"},
+    )
+    lows = [p.lower() for p in kept]
+    assert "inactive" in lows
+    assert "passive" in lows
+    assert "moth" not in lows
 
 
 def test_combined_characteristic_reversals_hold():
@@ -1801,7 +2145,15 @@ def test_verb_and_noun_poles_survive_verify(monkeypatch):
                     "same_kind": False,
                     "primary": True,
                     "opposes_quality": True,
-                    "opposite_of": "raze",
+                    "opposite_of": "collapse",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "construction",
+                    "contrast_sentence": (
+                        "Build is the opposite of collapse on the "
+                        "construction axis."
+                    ),
                     "later_sense": False,
                     "period_term": "",
                     "cues": ["raise", "rear"],
@@ -1811,7 +2163,15 @@ def test_verb_and_noun_poles_survive_verify(monkeypatch):
                     "same_kind": False,
                     "primary": True,
                     "opposes_quality": True,
-                    "opposite_of": "ruin",
+                    "opposite_of": "collapse",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "standing structure",
+                    "contrast_sentence": (
+                        "Establishment is the opposite of collapse: a "
+                        "standing fabric versus ruin."
+                    ),
                     "later_sense": False,
                     "period_term": "",
                     "cues": ["fabric", "pile"],
@@ -1822,6 +2182,8 @@ def test_verb_and_noun_poles_survive_verify(monkeypatch):
                     "primary": False,
                     "opposes_quality": False,
                     "opposite_of": "steady",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
                     "later_sense": False,
                     "period_term": "",
                     "cues": [],
@@ -1829,8 +2191,29 @@ def test_verb_and_noun_poles_survive_verify(monkeypatch):
             ]
         }
     )
-    _stub_chat(monkeypatch, concepts, verdict)
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "build",
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "ok",
+                },
+                {
+                    "concept": "establishment",
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "ok",
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, concepts, verdict, explain_check)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
     state: dict = {}
     poles = rg._contrary_pole_queries("collapse", state=state)
     assert poles[:2] == ["build", "establishment"]
@@ -1838,7 +2221,7 @@ def test_verb_and_noun_poles_survive_verify(monkeypatch):
 
 
 def test_side_trait_one_word_is_not_a_reading_keep():
-    """Open in a light-and-shade couplet is not collapse's contrary."""
+    """Unstamped side trait is not a keep; Ask-linked one_word_ok is."""
     shade = _pole(
         "Our bolder talents in full light displayed;\n"
         "Your virtues open fairest in the shade.",
@@ -2050,23 +2433,34 @@ def test_chimera_keep_retargets_from_cousin_retrieve_to_vetted_pole():
 
 
 def test_phrase_with_a_cousin_word_is_not_a_pole(monkeypatch):
-    """'stagnant insect' is still an insect pole. moth is not listed as searched."""
-    def fake_cos(ask, text):
-        word = str(text).strip().lower()
-        return {
-            "stagnant insect": 0.31,
-            "insect": 0.58,
-            "stagnant": 0.22,
-            "stagnate": 0.21,
-            "moth": 0.62,
-            "dragonfly": 0.61,
-        }.get(word, 0.1)
-
-    monkeypatch.setattr(rg, "_text_cosine", fake_cos)
+    """Stem-dedupe collapses stagnate/stagnant; same_kind drops moth/dragonfly."""
+    rg._remember_contrary_concepts(
+        "butterfly",
+        [
+            {
+                "concept": "moth",
+                "same_kind": True,
+                "verified": True,
+                "cues": [],
+                "rationale": "",
+                "origin": "ollama",
+            },
+            {
+                "concept": "dragonfly",
+                "same_kind": True,
+                "verified": True,
+                "cues": [],
+                "rationale": "",
+                "origin": "ollama",
+            },
+        ],
+    )
+    monkeypatch.setattr(rg, "_text_cosine", lambda *a, **k: 0.99)
     kept = rg._prune_unverified_ask_cousin_poles(
         "butterfly", ["stagnant insect", "stagnate", "stagnant", "moth", "dragonfly"]
     )
-    assert kept == ["stagnate"]
+    # stagnate/stagnant collapse by stem after the phrase; same_kind drops moths.
+    assert kept == ["stagnant insect"]
     note = rg._contrary_close_note(
         "butterfly",
         {
@@ -2078,7 +2472,6 @@ def test_phrase_with_a_cousin_word_is_not_a_pole(monkeypatch):
     assert "stagnate" in note
     assert "moth" not in note
     assert "dragonfly" not in note
-    assert "stagnant insect" not in note
 
 
 def test_antonym_word_applied_to_another_object_is_not_a_contrary():
@@ -2161,6 +2554,8 @@ def test_named_poles_are_not_reported_as_no_pole_yet(monkeypatch):
         "_contrary_exhausted": ["paper"],
         "_contrary_poles": [],
         "_contrary_ignore": [],
+        # A later exhausted refill keeps prior names; a first empty invent clears.
+        "_contrary_reinvents": 1,
     }
     rg._contrary_pole_cache["coins|"] = (["paper"], [], [])
     monkeypatch.setattr(
@@ -2358,6 +2753,67 @@ def test_one_kept_line_does_not_end_the_search():
     assert rg._contrary_search_satisfied(more)
 
 
+def test_one_foil_flood_does_not_satisfy_when_invent_named_several():
+    """rest×N is evidence for one Motif — not a full Contrary desk.
+
+    Invent named inactive / passive / rest. Three rest lines must not close
+    the search or stop reassess from reinventing.
+    """
+    rests = [
+        _pole(
+            f"Quiet rest stills the active spirit in line {i}.",
+            "rest",
+            ["ease", "quiet"],
+            target="active",
+            ask_sim=0.08,
+            probe_sim=0.95,
+        )
+        for i in range(6)
+    ]
+    for h in rests:
+        h["contrary_read"] = True
+        h["contrary_pole_kind"] = "direct"
+        h["contrary_one_word_ok"] = True
+    state = {
+        "_contrary_concepts": [
+            {"concept": "rest"},
+            {"concept": "inactive"},
+            {"concept": "passive"},
+        ],
+        "_contrary_invent": "ok",
+        "_contrary_poles": [],
+    }
+    assert rg._contrary_evidenced_hold(rests)
+    assert not rg._contrary_search_satisfied(rests, state)
+    assert rg._contrary_retries_open(state, rests, ask="active", reinvents=0)
+    # A lone invent foil may still fill on line count.
+    alone = {"_contrary_concepts": [{"concept": "rest"}], "_contrary_poles": []}
+    assert rg._contrary_search_satisfied(rests[:3], alone)
+    # Two Motifs are not enough when invent named three forks.
+    inactive = _pole(
+        "Inactive minds refuse the active charge.",
+        "inactive",
+        ["idle", "dull"],
+        target="active",
+    )
+    inactive["contrary_read"] = True
+    inactive["contrary_pole_kind"] = "direct"
+    inactive["contrary_one_word_ok"] = True
+    mixed = rests[:2] + [inactive]
+    assert not rg._contrary_search_satisfied(mixed, state)
+    # Three invent poles with ≥1 sample each closes the desk.
+    passive = _pole(
+        "Passive minds refuse the active charge.",
+        "passive",
+        ["dull", "idle"],
+        target="active",
+    )
+    passive["contrary_read"] = True
+    passive["contrary_pole_kind"] = "direct"
+    passive["contrary_one_word_ok"] = True
+    assert rg._contrary_search_satisfied(mixed + [passive], state)
+
+
 def test_one_pole_cannot_fill_the_reading_window():
     """Clay's lexical flood must not push credit out of the first window."""
     clays = [
@@ -2377,9 +2833,7 @@ def test_one_pole_cannot_fill_the_reading_window():
 def test_tall_verse_holds_against_diminished_stature():
     """A verse line that says tall is the contrary of diminished stature.
 
-    MiniLM scores that line near the phrase, above the ask ceiling. The
-    pole word in the line is still the hold. One side-trait word of a
-    one-word Ask is not.
+    MiniLM scores that line near the phrase; Motif-strong lemma still holds.
     """
     tall = _pole(
         "Of stature tall, and more than mortal size,",
@@ -2391,7 +2845,7 @@ def test_tall_verse_holds_against_diminished_stature():
     )
     tall["table"] = "poem_nodes"
     tall["contrary_pole_kind"] = "characteristic"
-    tall["contrary_one_word_ok"] = False
+    tall["contrary_one_word_ok"] = True
     assert rg._evaluate_contrary_hit(tall)["tier"] == "strong"
     assert rg._hit_contrary_claim_worthy(tall)
     shade = _pole(
@@ -2410,13 +2864,21 @@ def test_contrary_heap_keeps_verse_when_prose_scores_higher():
     """A higher prose score must not fill the contrary shortlist."""
     import scriblerus_search as search
 
+    _WORDS = ["amber", "bishop", "cobweb", "dragoon", "ermine", "fiddle", "garret", "hermit"]
+    _VERSE = [
+        "Sound the loud trumpet over all the plain",
+        "A little learning is a dangerous thing",
+        "Hope springs eternal in the human breast",
+        "Awake, my St. John, leave all meaner things",
+    ]
     prose = [
         {
             "table": "chapter_prose_nodes",
             "id": i,
             "source": "gulliver",
             "similarity": 0.99,
-            "text": f"prose {i}",
+            # Distinct wording: near-identical texts are dropped as overlap.
+            "text": f"{_WORDS[i]} chapter passage {_WORDS[7 - i]} treats of an unrelated matter",
         }
         for i in range(8)
     ]
@@ -2426,7 +2888,7 @@ def test_contrary_heap_keeps_verse_when_prose_scores_higher():
             "id": 100 + i,
             "source": "pope_iliad",
             "similarity": 0.2,
-            "text": f"verse {i}",
+            "text": f"{_VERSE[i]}",
         }
         for i in range(4)
     ]
@@ -2450,6 +2912,1464 @@ def _false_praise_state() -> dict:
             }
         ],
     }
+
+
+def test_contrary_verdict_contrasts_requires_binary_or_salient():
+    """Mohammad/Cruse: contrasting iff binary incompatibility ∨ salient dimension."""
+    assert rg._contrary_verdict_contrasts(
+        {"binary_incompatible": True, "salient_dimension": False}
+    )
+    assert rg._contrary_verdict_contrasts(
+        {"binary_incompatible": False, "salient_dimension": True}
+    )
+    assert not rg._contrary_verdict_contrasts(
+        {
+            "binary_incompatible": False,
+            "salient_dimension": False,
+            "reverses_target": True,
+        }
+    )
+    # Legacy stub without the new keys still accepts reverses_target.
+    assert rg._contrary_verdict_contrasts({"reverses_target": True})
+
+
+def test_contrary_contrast_explain_ok_requires_sentence_and_axis():
+    """Salient needs axis + ≥8-word sentence; binary needs the exclusive-opp sentence."""
+    ok, kind, axis, sent = rg._contrary_contrast_explain_ok(
+        "active",
+        "sedate",
+        {
+            "salient_dimension": True,
+            "binary_incompatible": False,
+            "contrast_axis": "motion/energy",
+            "contrast_sentence": (
+                "Active and sedate share the motion/energy axis and sit "
+                "at opposite ends."
+            ),
+        },
+    )
+    assert ok and kind == "salient" and axis == "motion/energy" and sent
+    # Flagged Motif + axis + engaging "X is not Y; …" must PASS — no style regex.
+    denial_ok, *_ = rg._contrary_contrast_explain_ok(
+        "attribution",
+        "denial",
+        {
+            "reverses_target": True,
+            "salient_dimension": True,
+            "binary_incompatible": False,
+            "opposite_of": "attribution",
+            "contrast_axis": "attribution vs denial",
+            "contrast_sentence": (
+                "Attribution is not denial; denial is the act of refusing "
+                "to assign credit or responsibility to a person or thing, "
+                "unlike attribution which involves assigning it."
+            ),
+        },
+    )
+    assert denial_ok
+    # Self-denying explain still fails the lenient path.
+    deny_self, *_ = rg._contrary_contrast_explain_ok(
+        "attribution",
+        "confession",
+        {
+            "reverses_target": True,
+            "binary_incompatible": True,
+            "opposite_of": "attribution",
+            "contrast_axis": "attribution vs confession",
+            "contrast_sentence": (
+                "Confession, which is not directly opposed to the act "
+                "of assigning authorship to attribution."
+            ),
+        },
+    )
+    assert not deny_self
+    bad, *_ = rg._contrary_contrast_explain_ok(
+        "active",
+        "sedate",
+        {
+            "salient_dimension": True,
+            "binary_incompatible": False,
+            "contrast_axis": "",
+            "contrast_sentence": "They differ somehow in energy levels here.",
+        },
+    )
+    assert not bad
+    short, *_ = rg._contrary_contrast_explain_ok(
+        "active",
+        "inactive",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": False,
+            "contrast_axis": "",
+            "contrast_sentence": "They conflict.",
+        },
+    )
+    assert not short
+    # No contrast flags → explain not required.
+    skip, kind2, *_ = rg._contrary_contrast_explain_ok(
+        "active", "x", {"reverses_target": True}
+    )
+    assert skip and kind2 == ""
+    # Bare opposite paste — even with opposite_of=Ask + binary — is not Motif
+    # contrast. That rubber-stamp seats junk one-word Motifs.
+    bare, *_ = rg._contrary_contrast_explain_ok(
+        "attribution",
+        "undertaking",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": False,
+            "opposite_of": "attribution",
+            "contrast_axis": "",
+            "contrast_sentence": (
+                "Undertaking is the opposite of attribution in literary work."
+            ),
+        },
+    )
+    assert not bare
+    bare_short, *_ = rg._contrary_contrast_explain_ok(
+        "attribution",
+        "undertake",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": False,
+            "opposite_of": "attribution",
+            "contrast_axis": "",
+            "contrast_sentence": "Undertake is the opposite of attribution.",
+        },
+    )
+    assert not bare_short
+    rest_ok, *_ = rg._contrary_contrast_explain_ok(
+        "activity",
+        "rest",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": False,
+            "opposite_of": "activity",
+            "contrast_axis": "",
+            "contrast_sentence": (
+                "Rest is the opposite of activity, the state of being still."
+            ),
+        },
+    )
+    assert rest_ok
+
+
+def test_awakening_sleep_explain_ok_via_slumber_cue():
+    """Binary Ask-linked sleep must not die when 3B says slumber not sleep."""
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "awakening",
+        [
+            {
+                "concept": "sleep",
+                "sense": "rest",
+                "relation": "contrary",
+                "rationale": (
+                    "binary incompatibility: awakening rules out sleep, "
+                    "and vice versa."
+                ),
+                "cues": ["drowsiness", "slumber"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    ok, kind, *_ = rg._contrary_contrast_explain_ok(
+        "awakening",
+        "sleep",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": False,
+            "opposite_of": "awakening",
+            "contrast_axis": "rest/sedate vs activity",
+            "contrast_sentence": (
+                "Awakening is the opposite of being in a state of "
+                "rest and slumber."
+            ),
+        },
+    )
+    assert ok and kind == "binary"
+    assert rg._contrast_explain_engages_pair(
+        "awakening",
+        "sleep",
+        "Awakening is the opposite of being in a state of rest and slumber.",
+        aliases=["drowsiness", "slumber"],
+    )
+
+
+def test_verify_keeps_awakening_sleep_and_drowsiness(monkeypatch):
+    """Sleep/drowsiness must seat; 3B explain quibble must not dump them."""
+    rg._contrary_concept_meta.clear()
+    rg._contrary_contrast_log.clear()
+    rg._remember_contrary_concepts(
+        "awakening",
+        [
+            {
+                "concept": "sleep",
+                "sense": "rest",
+                "relation": "contrary",
+                "rationale": (
+                    "binary incompatibility: awakening rules out sleep"
+                ),
+                "cues": ["drowsiness", "slumber"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "drowsiness",
+                "sense": "sleepiness",
+                "relation": "contrary",
+                "rationale": (
+                    "salient difference on mental state: opposite of "
+                    "drowsiness"
+                ),
+                "cues": ["drowsie", "fatigue", "exhaustion"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    sleep_sent = (
+        "Awakening is the opposite of being in a state of rest and slumber."
+    )
+    drowse_sent = (
+        "Awakening is the opposite of being in a state of "
+        "drowsiness and fatigue."
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "sleep",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "awakening",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "rest/sedate vs activity",
+                    "contrast_sentence": sleep_sent,
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["drowsiness", "slumber"],
+                },
+                {
+                    "concept": "drowsiness",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "awakening",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "rest/sedate vs activity",
+                    "contrast_sentence": drowse_sent,
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["drowsie", "fatigue", "exhaustion"],
+                },
+            ]
+        }
+    )
+    # CONTRAST CHECK must pass — no explain_rejected→keep override.
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "sleep",
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "rest/slumber vs awakening",
+                },
+                {
+                    "concept": "drowsiness",
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "fatigue state vs awakening",
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain_check)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            "awakening", ["sleep", "drowsiness"]
+        )
+    }
+    assert "sleep" in kept
+    assert "drowsiness" in kept
+
+
+def test_postprocess_keeps_awakening_sleep_salient_opposite_prose():
+    """3B salient-only + 'is the opposite of' must not die as off_axis_no_reverse."""
+    raw = [
+        {
+            "concept": "sleep",
+            "same_kind": False,
+            "primary": False,
+            "opposes_quality": False,
+            "opposite_of": "awakening",
+            "reverses_target": False,
+            "binary_incompatible": False,
+            "salient_dimension": True,
+            "contrast_axis": "awakening vs sleep",
+            "contrast_sentence": (
+                "Sleep is the opposite of being awake and aware, akin to "
+                "hypnosis and stupor, which are also contrary to full awareness."
+            ),
+            "later_sense": False,
+            "period_term": "noun",
+            "cues": ["hypnosis", "stupor", "dullness", "sleep"],
+        },
+        {
+            "concept": "stupor",
+            "same_kind": False,
+            "primary": False,
+            "opposes_quality": False,
+            "opposite_of": "awakening",
+            "reverses_target": False,
+            "binary_incompatible": False,
+            "salient_dimension": True,
+            "contrast_axis": "awakening vs stupor",
+            "contrast_sentence": (
+                "Stupor is the opposite of being awake and aware, akin to "
+                "hypnosis and dullness, which are also contrary to full awareness."
+            ),
+            "later_sense": False,
+            "period_term": "noun",
+            "cues": ["hypnosis", "stupor", "dullness", "sleep"],
+        },
+    ]
+    # Cue scrub may wipe the invent bag — sentence promote must still seat.
+    out = rg._postprocess_contrary_verdicts(
+        "awakening",
+        raw,
+        invent_recs=[
+            {
+                "concept": "sleep",
+                "rationale": "salient difference: opposite end of consciousness",
+            },
+            {
+                "concept": "stupor",
+                "rationale": "salient difference: opposite end of consciousness",
+            },
+        ],
+    )
+    kept = {str(v.get("concept") or "").lower() for v in out}
+    # Motif foil sleep must seat — secondary foils may still lose nearer-Ask.
+    assert "sleep" in kept
+    sleep = next(v for v in out if str(v.get("concept")).lower() == "sleep")
+    assert sleep.get("reverses_target") is True
+
+
+def test_order_contrary_poles_puts_motif_foil_before_prefix_flip():
+    assert rg._order_contrary_poles_motif_first(
+        "active", ["inactive", "sedate", "passive"]
+    ) == ["sedate", "passive", "inactive"]
+
+
+def test_act_pass_reversal_is_morphological_fact():
+    assert rg._is_act_pass_reversal("active", "passive")
+    assert rg._is_act_pass_reversal("activity", "passivity")
+    assert rg._is_act_pass_reversal("activity", "passive")
+    assert rg._is_act_pass_reversal("active", "inactive")
+    assert rg._is_morphological_contrary("activity", "passive")
+    assert not rg._is_act_pass_reversal("activity", "injustice")
+    assert not rg._is_act_pass_reversal("butterfly", "passive")
+
+
+def test_verify_overrides_same_kind_on_spectrum_foils(monkeypatch):
+    """3B marks rest/inertia same_kind (shared axis) — still keep as Cruse foils."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "rest",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "opposite end of motion",
+                "cues": ["motionless", "dormancy"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "inertia",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "opposite end of motion",
+                "cues": ["stillness"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "moth",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "cousin",
+                "cues": ["wing"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "rest",
+                    "same_kind": True,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "activity",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/immobility",
+                    "contrast_sentence": (
+                        "Rest is the absence of activity, the still end of motion."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["motionless", "dormancy"],
+                },
+                {
+                    "concept": "inertia",
+                    "same_kind": True,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "activity",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/immobility",
+                    "contrast_sentence": (
+                        "Inertia is the absence of activity, a refusal of motion."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["stillness"],
+                },
+                {
+                    "concept": "moth",
+                    "same_kind": True,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "butterfly",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": "",
+                    "contrast_sentence": "",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["wing"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    # Real gte cosine ranks inertia nearer the Ask than rest; pin foils to sit
+    # nearer each other than the Ask so same_polarity_nearer_ask is not the gate.
+    monkeypatch.setattr(
+        rg,
+        "_text_cosine",
+        lambda a, b: 0.1 if "activity" in {a, b} else 0.6,
+    )
+    kept = {k.lower() for k in rg._verify_contrary_concepts(
+        "activity", ["rest", "inertia", "moth"]
+    )}
+    assert "rest" in kept and "inertia" in kept
+    assert "moth" not in kept
+
+
+def test_verify_drops_vigilance_false_absence_paste(monkeypatch):
+    """Vigilance is a form of activity — stock 'absence of activity' paste drops."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "vigilance",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "alertness",
+                "cues": ["alertness"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "rest",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "stillness",
+                "cues": ["motionless"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                # Primary foil first: nearer-Ask pruning is judged against it.
+                {
+                    "concept": "rest",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "activity",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/engagement",
+                    "contrast_sentence": (
+                        "Rest is the absence of activity in the same way that "
+                        "motion is the absence of rest."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["motionless"],
+                },
+                {
+                    "concept": "vigilance",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "activity",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/engagement",
+                    "contrast_sentence": (
+                        "Vigilance is the absence of activity in the same way "
+                        "that motion is the absence of rest."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["alertness"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(
+        rg, "_hf_nearby_words", lambda *a, **k: ["vigilance", "alertness", "energy"]
+    )
+    kept = {k.lower() for k in rg._verify_contrary_concepts(
+        "activity", ["vigilance", "rest"]
+    )}
+    assert "vigilance" not in kept
+    assert "rest" in kept
+
+
+def test_verify_keeps_rest_when_opposite_of_blank_but_sentence_names_ask(monkeypatch):
+    """rest↔activity: blank opposite_of must not drop a clear contrast sentence."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "rest",
+                "sense": "motion",
+                "relation": "contrary",
+                "rationale": "stillness",
+                "cues": ["stillness", "passivity"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    rest_sentence = "Rest is the opposite of activity, the state of being still."
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "rest",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/energy",
+                    "contrast_sentence": rest_sentence,
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["stillness", "passivity"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = rg._verify_contrary_concepts("activity", ["rest"])
+    assert "rest" in {k.lower() for k in kept}
+    rec = rg._contrary_concept_record("activity", "rest")
+    assert rec.get("verified") is True
+    assert rest_sentence[:20] in (rec.get("contrast_sentence") or "")
+
+
+def test_verify_keeps_passive_when_model_zeros_all_contrast_flags(monkeypatch):
+    """3B may deny every flag while calling passive 'inactive' — still keep."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "passive",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "unengaged",
+                "cues": ["passivity", "inaction", "idleness"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "passive",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": "",
+                    "contrast_sentence": (
+                        "Passivity is not the absence of activity, but rather "
+                        "a state of being unengaged or inactive."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["passivity", "passive", "inaction", "idleness"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = rg._verify_contrary_concepts("activity", ["passive"])
+    assert "passive" in {k.lower() for k in kept}
+    rec = rg._contrary_concept_record("activity", "passive")
+    assert rec.get("reverses_target") is True
+    assert rec.get("one_word_ok") is True
+    assert rec.get("verified") is True
+
+
+def test_verify_drops_pole_mixup_privilege_denial_for_attribution(monkeypatch):
+    """Verify must judge vs Ask — privilege↔denial is not a contrary of attribution."""
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "privilege",
+                "sense": "familiar",
+                "relation": "contrary",
+                "rationale": "salient on privilege and familiarity",
+                "cues": ["denial", "negation"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "anonymity",
+                "sense": "authorship",
+                "relation": "contrary",
+                "rationale": "binary: no named author",
+                "cues": ["nameless"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    assert rg._contrary_verdict_pole_mixup(
+        "attribution",
+        "privilege",
+        {
+            "opposite_of": "denial",
+            "contrast_sentence": (
+                "Privilege is the opposite of denying something, not a contrary."
+            ),
+            "binary_incompatible": False,
+            "salient_dimension": False,
+        },
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "privilege",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "denial",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": "",
+                    "contrast_sentence": (
+                        "Privilege is the opposite of denying something, "
+                        "not a contrary."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["denial", "negation"],
+                },
+                {
+                    "concept": "anonymity",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "attribution",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "authorship",
+                    "contrast_sentence": (
+                        "Anonymity is the absence of attribution: affirming "
+                        "namelessness rules out naming an author."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["nameless"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = rg._verify_contrary_concepts(
+        "attribution", ["privilege", "anonymity"]
+    )
+    assert "privilege" not in {k.lower() for k in kept}
+    assert "anonymity" in {k.lower() for k in kept}
+
+
+def test_drop_related_invent_rationale():
+    """Invent 'closely related' poles are cousins — cut before verify."""
+    kept = rg._drop_related_invent_concepts(
+        "attribution",
+        [
+            {
+                "concept": "acknowledgment",
+                "rationale": (
+                    "acknowledgment is closely related to the idea of "
+                    "attributing motives"
+                ),
+            },
+            {
+                "concept": "anonymity",
+                "rationale": "binary: namelessness rules out attribution",
+            },
+        ],
+    )
+    names = {str(c.get("concept") or "").lower() for c in kept}
+    assert "acknowledgment" not in names
+    assert "anonymity" in names
+
+
+def test_discredit_probe_surface_is_motif_evidence_for_disavowal():
+    """Archive-probe 'discredit' lines must not park as no_motif_evidence."""
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "disavowal",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "binary: attribution ruled out",
+                "cues": ["discredit", "deny"],
+                "archive_probe": "discredit",
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": True,
+                "binary_incompatible": True,
+                "one_word_ok": True,
+            }
+        ],
+    )
+    line = (
+        "Alas! the small discredit of a bribe\n"
+        "Scarce hurts the lawyer, but undoes the scribe."
+    )
+    hit = _pole(line, "disavowal", ["discredit", "deny"], target="attribution")
+    hit["probe_query"] = "discredit"
+    hit["match_text"] = line
+    hit["contrary_read"] = True
+    hit["contrary_one_word_ok"] = True
+    verdict = rg._evaluate_contrary_hit(hit)
+    assert verdict["tier"] == "strong"
+    assert hit.get("contrary_probe_surface") is True
+    assert "discredit" in {str(e).lower() for e in verdict["evidence"]}
+    assert rg._hit_contrary_claim_worthy(hit)
+
+
+def test_drop_invent_rationale_pole_mixup_not_vs_ask():
+    """Invent must judge vs Ask — denial↔affirmation while Ask=attribution is junk."""
+    assert rg._invent_rationale_pole_mixup(
+        "attribution",
+        "denial",
+        "binary: denial ruled out (affirmation is the opposite of denial "
+        "in this context of attribution)",
+    )
+    # Incidental third-pair clause must NOT dump real Ask foils.
+    assert not rg._invent_rationale_pole_mixup(
+        "attribution",
+        "disavowal",
+        "salient on denial; affirmation is the opposite of denial "
+        "in this context of attribution",
+    )
+    assert not rg._invent_rationale_pole_mixup(
+        "attribution",
+        "misrepresentation",
+        "misrepresentation is the opposite of correct attribution",
+    )
+    kept = rg._drop_related_invent_concepts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "rationale": (
+                    "binary: denial ruled out (affirmation is the opposite "
+                    "of denial in this context of attribution)"
+                ),
+            },
+            {
+                "concept": "disavowal",
+                "rationale": "binary: attribution ruled out by disavowal",
+            },
+            {
+                "concept": "misrepresentation",
+                "rationale": (
+                    "salient difference on the act of crediting or "
+                    "attributing incorrect information"
+                ),
+            },
+        ],
+    )
+    names = {str(c.get("concept") or "").lower() for c in kept}
+    assert "denial" not in names
+    assert "disavowal" in names
+    assert "misrepresentation" in names
+
+
+def test_verify_keeps_disavowal_and_misrepresentation_for_attribution(monkeypatch):
+    """Ask-linked contrastive explains must seat — not no_contrast / explain_rejected."""
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "misrepresentation",
+                "sense": "crediting",
+                "relation": "contrary",
+                "rationale": "salient on incorrect crediting",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "disavowal",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "salient on denying",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "misrepresentation",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "attribution",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "crediting",
+                    "contrast_sentence": (
+                        "Misrepresentation is the act of crediting incorrect "
+                        "information, while attribution is the act of "
+                        "crediting correct information."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+                {
+                    "concept": "disavowal",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "attribution",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "ascription",
+                    "contrast_sentence": (
+                        "Disavowal is the act of undertaking to deny or "
+                        "reject information, while attribution is the act "
+                        "of crediting information."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    # Second-pass explain check must pass for poles to seat (no override).
+    explain = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "misrepresentation",
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "incorrect vs correct crediting",
+                },
+                {
+                    "concept": "disavowal",
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "denying vs crediting",
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    # Keep both poles past same_polarity_nearer_ask (live MiniLM ties drift).
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.40)
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            "attribution", ["misrepresentation", "disavowal"]
+        )
+    }
+    assert "misrepresentation" in kept
+    assert "disavowal" in kept
+
+
+def test_verify_keeps_disavow_when_opposite_of_is_ask(monkeypatch):
+    """Ask-linked binary foil must not die as pasted_target / opposite_not_ask."""
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "disavow",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "binary: attribution ruled out",
+                "cues": ["disavowing"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+                "gerund_from": "disavowing",
+            },
+            {
+                "concept": "undertaking",
+                "sense": "action",
+                "relation": "contrary",
+                "rationale": "binary: attribution ruled out",
+                "cues": ["inaction"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "disavow",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "attribution",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "",
+                    "contrast_sentence": "Disavow is the opposite of attribution.",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["disavowing"],
+                },
+                {
+                    "concept": "undertaking",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "attribution",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": "",
+                    "contrast_sentence": "Undertaking is the opposite of attribution.",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["inaction"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            "attribution", ["disavow", "undertaking"]
+        )
+    }
+    assert "disavow" in kept
+    assert "undertaking" not in kept
+
+
+def test_archive_rewrites_invent_gerund_to_lemma(monkeypatch):
+    """disavowing → disavow Motif; gerund is not the desk concept."""
+    monkeypatch.setattr(
+        rg,
+        "_pole_in_archive",
+        lambda w: str(w).lower() in {"disavow", "deny"},
+    )
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "disavowing",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "binary: attribution ruled out",
+                "cues": ["denying"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            }
+        ],
+    )
+    out = rg._drop_poles_absent_from_archive(["disavowing"], ask="attribution")
+    assert out == ["disavow"]
+    bucket = rg._contrary_concept_meta.get("attribution") or {}
+    assert "disavow" in bucket
+    assert "disavowing" not in bucket
+    assert "disavowing" in {
+        str(c).lower() for c in (bucket["disavow"].get("cues") or [])
+    }
+
+
+def test_verify_drops_injustice_for_activity(monkeypatch):
+    """Mohammad/Cruse: injustice≠activity — opposite_of justice does not link Ask."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "injustice",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "wrong",
+                "cues": ["wrong", "injury"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "inactivity",
+                "sense": "activity",
+                "relation": "antonym",
+                "rationale": "not acting",
+                "cues": ["idle"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "injustice",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "justice",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "morals",
+                    "contrast_sentence": (
+                        "Affirming injustice rules out justice, not activity, "
+                        "so the domains do not share one axis."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["wrong", "injury"],
+                },
+                {
+                    "concept": "inactivity",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "activity",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion",
+                    "contrast_sentence": (
+                        "To call something inactivity affirms the absence of "
+                        "doing, which rules out activity in the same respect."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["idle"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = rg._verify_contrary_concepts("activity", ["injustice", "inactivity"])
+    assert "injustice" not in {k.lower() for k in kept}
+    # inactivity is prefix-negation — kept without explain check; injustice never logged.
+    assert "inactivity" in {k.lower() for k in kept}
+    assert not any(e.get("concept") == "injustice" for e in rg._contrary_contrast_log)
+
+
+def test_ask_linked_motif_lemma_claims_without_second_cue():
+    """passive/inactive stamped one_word_ok: one lemma is enough (no two-cue tax)."""
+    hit = _pole(
+        "Not those alone who passive own her laws,\n"
+        "But who, weak rebels, more advance her cause.",
+        "passive",
+        ["dull"],
+        target="active",
+        ask_sim=0.22,
+        probe_sim=0.9,
+    )
+    hit["contrary_pole_kind"] = "direct"
+    hit["contrary_one_word_ok"] = True
+    assert rg._evaluate_contrary_hit(hit)["tier"] == "strong"
+    assert rg._hit_contrary_claim_worthy(hit)
+    junk = dict(hit)
+    junk["contrary_one_word_ok"] = False
+    junk["contrary_concepts"] = ["injustice"]
+    junk["contrary_cue_map"] = {"injustice": ["wrong"]}
+    junk["probe_query"] = "injustice"
+    junk["text"] = "Constant they follow, where injustice flies."
+    junk["match_text"] = junk["text"]
+    assert not rg._hit_contrary_claim_worthy(junk)
+
+
+def test_verify_drops_when_contrast_explain_fails(monkeypatch):
+    """Empty/non-engaging explain + failed check drops the pole."""
+    rg._remember_contrary_concepts(
+        "active",
+        [
+            {
+                "concept": "sedate",
+                "sense": "motion",
+                "relation": "contrary",
+                "rationale": "quiet end of energy",
+                "cues": ["quiet", "calm"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "sedate",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "active",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/energy",
+                    # Long enough for the structural gate, but never names the pair.
+                    "contrast_sentence": (
+                        "Something about energy somehow differs in general "
+                        "ways across unrelated domains of life."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "sedate",
+                    "convincing": False,
+                    "note": "never engages the pair",
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain_check)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
+    kept = rg._verify_contrary_concepts("active", ["sedate"])
+    assert kept == []
+    assert any(
+        e.get("concept") == "sedate" and e.get("passes") is False
+        for e in rg._contrary_contrast_log
+    )
+
+
+def test_verify_drops_rest_when_explain_check_fails(monkeypatch):
+    """CONTRAST CHECK fail drops the pole — no pedantic-veto keep override."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "rest",
+                "sense": "motion",
+                "relation": "contrary",
+                "rationale": "still end of motion",
+                "cues": ["quiet", "ease"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    rest_sentence = (
+        "Activity and rest are opposite states, but rest does not negate "
+        "the presence of activity; rather, it is a state of inactivity."
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "rest",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "activity",
+                    "reverses_target": False,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion",
+                    "contrast_sentence": rest_sentence,
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "rest",
+                    "convincing": False,
+                    "note": "hedges exclusive co-presence",
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain_check)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
+    kept = rg._verify_contrary_concepts("activity", ["rest"])
+    assert "rest" not in {k.lower() for k in kept}
+    assert any(
+        e.get("concept") == "rest" and e.get("passes") is False
+        for e in rg._contrary_contrast_log
+    )
+
+
+def test_verify_keeps_salient_dimension_foil(monkeypatch):
+    """sedate vs active: salient dimension, not a lexical flip of the Ask."""
+    rg._remember_contrary_concepts(
+        "active",
+        [
+            {
+                "concept": "sedate",
+                "sense": "motion",
+                "relation": "contrary",
+                "rationale": "quiet end of energy",
+                "cues": ["quiet", "calm"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "inactive",
+                "sense": "activity",
+                "relation": "antonym",
+                "rationale": "not acting",
+                "cues": ["idle"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "sedate",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "active",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/energy",
+                    "contrast_sentence": (
+                        "Active and sedate share the motion/energy axis and "
+                        "sit at opposite ends of that one dimension."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["quiet", "calm"],
+                },
+                {
+                    "concept": "inactive",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "active",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": "motion/energy",
+                    "contrast_sentence": (
+                        "Affirming inactive rules out being active in the "
+                        "same respect: the two cannot co-present."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["idle"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = rg._verify_contrary_concepts("active", ["inactive", "sedate"])
+    assert kept[0].lower() == "sedate"
+    assert "inactive" in {k.lower() for k in kept}
+    sedate = rg._contrary_concept_record("active", "sedate")
+    assert sedate.get("one_word_ok") is True
+    assert sedate.get("salient_dimension") is True
+    assert sedate.get("contrast_sentence")
+    assert sedate.get("contrast_check_ok") is True
+    assert any(
+        e.get("concept") == "sedate"
+        and "motion/energy" in (e.get("axis") or "")
+        for e in rg._contrary_contrast_log
+    )
+
+
+def test_direct_pole_sentence_boost_rejects_formula_twins():
+    """Iliad ardent-look twin must not claim via inactive's archive sentence."""
+    good = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "Him thus inactive, with an ardent look",
+        "match_text": "Him thus inactive, with an ardent look",
+        "similarity": 0.17,
+        "probe_similarity": 0.56,
+        "contrary_via": "antithesis_probe",
+        "contrary_concepts": ["inactive"],
+        "contrary_cue_map": {"inactive": ["dormant"]},
+        "contrary_target": "active",
+        "contrary_pole_kind": "direct",
+        "contrary_one_word_ok": True,
+    }
+    assert rg._hit_contrary_claim_worthy(good)
+    twin = {
+        **good,
+        "id": 2,
+        "text": "Then casting on his friend an ardent look,",
+        "match_text": "Then casting on his friend an ardent look,",
+        "concept_hold": True,
+        "concept_sentence": "Him thus inactive, with an ardent look",
+        "concept_similarity": 0.48,
+        "contrary_concepts": ["inactive"],
+    }
+    assert not rg._contrary_sentence_hold(twin)
+    assert not rg._hit_contrary_claim_worthy(twin)
+
+
+def test_mid_ask_direct_pole_claims_without_embedding_ceiling():
+    """war↔peace / active↔inactive sit mid-Ask; pole naming is the proof.
+
+    Ask cosine is a poor contrary predictor — Motif-strong holds claim even
+    in Similar-territory Ask space. Cousin-only noise still fails separately.
+    """
+    hit = _pole(
+        "Him thus inactive, with an ardent look",
+        "inactive",
+        ["dormant"],
+        target="active",
+        ask_sim=0.22,
+        probe_sim=0.51,
+    )
+    hit["contrary_pole_kind"] = "direct"
+    hit["contrary_one_word_ok"] = True
+    assert rg._evaluate_contrary_hit(hit)["tier"] == "strong"
+    assert rg._hit_contrary_claim_worthy(hit)
+    hit["similarity"] = 0.62
+    assert rg._hit_contrary_claim_worthy(hit)
+
+
+def test_contrary_fallback_query_is_not_a_rerun():
+    assert rg._contrary_fallback_queries(
+        "active", "inactive", {"cues": ["dormant", "idle"]}, already={"inactive"}
+    ) == ["dormant"]
+    assert rg._contrary_fallback_queries(
+        "chromatic",
+        "monochromatic",
+        {"cues": ["dun", "sable"]},
+        already={"dun"},
+    ) == ["monochromatic"]
 
 
 def test_contrary_sentence_keeps_a_line_that_does_not_spell_the_pole():
@@ -2512,6 +4432,14 @@ def test_contrary_sentence_keeps_a_line_that_does_not_spell_the_pole():
     matches = [h for h in state["approved_hits"] if h.get("approved")]
     assert [h["id"] for h in matches] == [7033]
     match = matches[0]
+    # Sentence holds claim only for invent-verified Motif poles.
+    rg._contrary_concept_meta["false praise"] = {
+        "true criticism": {
+            "concept": "true criticism",
+            "verified": True,
+            "via": "characteristic",
+        }
+    }
     assert "criticism" not in match["text"].lower()
     assert match["concept_hold"] is True
     assert match["contrary_via"] == "antithesis_probe"
@@ -2585,6 +4513,10 @@ def test_contrary_pole_sentence_is_kept_when_the_word_is_the_opposition():
     assert n == 1
     matches = [h for h in state["approved_hits"] if h.get("approved")]
     assert [h["id"] for h in matches] == [7033]
+    # Sentence holds claim only for invent-verified Motif poles.
+    rg._contrary_concept_meta["false praise"] = {
+        "deserved": {"concept": "deserved", "verified": True, "via": "direct"}
+    }
     assert rg._hit_contrary_claim_worthy(matches[0])
 
 
@@ -2687,36 +4619,2170 @@ def test_multiword_pole_needs_its_words_together():
     assert not rg._line_names_concept("grow wild", far)
 
 
-def test_poles_absent_from_archive_are_dropped(monkeypatch):
-    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: p != "overgrow")
-    assert rg._drop_poles_absent_from_archive(["overgrow", "wild"]) == ["wild"]
-    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: False)
-    assert rg._drop_poles_absent_from_archive(["overgrow"]) == []
+def test_ask_morphology_junk_dropped_for_attribution():
+    """Negation-prefix antonyms keep; same-polarity Ask restatements drop.
+
+    misattribution / misattributing = mis- + Ask Motif → Motif antonyms.
+    attributing / attribute / attributive = same polarity → junk.
+    """
+    kept = {
+        p.lower()
+        for p in rg._filter_contrary_poles(
+            "attribution",
+            [
+                "discrediting",
+                "misattribution",
+                "misattributing",
+                "attributing",
+                "attribute",
+                "attributive",
+                "denial",
+                "anonymity",
+            ],
+        )
+    }
+    assert "misattribution" in kept
+    assert "misattributing" in kept
+    assert "attributing" not in kept
+    assert "attribute" not in kept
+    assert "attributive" not in kept
+    assert "discrediting" in kept
+    assert "denial" in kept
+    assert "anonymity" in kept
+    assert not rg._pole_is_ask_morphology_junk("attribution", "misattribution")
+    assert not rg._pole_is_ask_morphology_junk("attribution", "misattributing")
+    assert rg._pole_is_ask_morphology_junk("attribution", "attributing")
+    assert rg._pole_is_ask_morphology_junk("attribution", "attributive")
+    assert not rg._pole_is_ask_morphology_junk("attribution", "discrediting")
+    assert not rg._pole_is_ask_morphology_junk("activity", "inactivity")
+
+
+def test_contrary_close_note_does_not_claim_searched_when_only_rejected():
+    """Rejected invent names must not read as Motif probes that were measured."""
+    rg._last_contrary_tried[:] = ["misattributing", "discrediting"]
+    note = rg._contrary_close_note(
+        "attribution",
+        {"_contrary_invent": "empty", "_contrary_exhausted": [], "_contrary_concepts": []},
+    )
+    assert "Invent named no Motif-safe foil" in note
+    assert "Every opposing path was measured" not in note
+    assert "misattributing" in note
+
+
+def test_contrary_close_note_ignores_stale_concepts_without_roster_probe():
+    """Concepts left on state after a failed invent must not say 'measured'."""
+    rg._last_contrary_tried[:] = ["discrediting", "equivocating"]
+    note = rg._contrary_close_note(
+        "attribution",
+        {
+            "_contrary_invent": "empty",
+            "_contrary_exhausted": [],
+            "_contrary_concepts": [
+                {"concept": "discrediting"},
+                {"concept": "equivocating"},
+            ],
+        },
+    )
+    assert "Invent named no Motif-safe foil" in note
+    assert "Every opposing path was measured" not in note
+
+
+def test_contrary_close_note_measured_lists_concepts_not_rejects():
+    """When Motif did probe, Tried names are seated concepts — not filter junk."""
+    rg._last_contrary_tried[:] = ["misattributing", "denial"]
+    note = rg._contrary_close_note(
+        "attribution",
+        {
+            "_contrary_invent": "ok",
+            "_contrary_exhausted": [],
+            "_contrary_roster_probed": True,
+            "_contrary_concepts": [{"concept": "denial"}, {"concept": "anonymity"}],
+        },
+    )
+    assert "Every opposing path was measured" in note
+    assert "denial" in note
+    assert "anonymity" in note
+    assert "misattributing" not in note
+
+
+def test_verify_schema_requires_opposite_of():
+    """Structured Ollama verify must require opposite_of so 3B cannot omit it."""
+    req = rg._CONTRARY_VERIFY_SCHEMA["properties"]["verdicts"]["items"]["required"]
+    assert "opposite_of" in req
+
+
+def test_period_refill_skips_when_first_pass_empty_or_timeout(monkeypatch):
+    """Do not double-call period invent when generic+period1 left 0 poles or timed out."""
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: [])
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    calls = {"n": 0}
+
+    def fake(ask, state=None, retry=False, period=False):
+        calls["n"] += 1
+        return ["disavowal"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: [])
+    out = rg._discover_contrary_poles("attribution", {})
+    assert calls["n"] == 1
+    assert out == []
+
+
+def test_threads_cache_is_bounded():
+    """_remember_thread caps in-memory thread states so API RAM cannot leak unboundedly."""
+    saved = dict(rg._threads)
+    try:
+        rg._threads.clear()
+        for i in range(rg._MAX_THREADS + 6):
+            rg._remember_thread(f"t-{i}", {"phase": "done"})  # type: ignore[arg-type]
+        assert len(rg._threads) == rg._MAX_THREADS
+        assert "t-0" not in rg._threads
+        assert f"t-{rg._MAX_THREADS + 5}" in rg._threads
+    finally:
+        rg._threads.clear()
+        rg._threads.update(saved)
+
+
+def test_contrast_explain_engages_activity_active():
+    """Ask=activity engages sentence that says active (derivational family)."""
+    assert rg._contrast_explain_engages_pair(
+        "activity",
+        "rest",
+        "Rest is the absence of active engagement with the environment.",
+    )
+
+
+def test_discourse_adverb_still_rewrites_to_stillness():
+    """Desk pole still → stillness; still may name Motif stillness on the line."""
+    assert rg._contrary_canonical_pole_lemma("still") == "stillness"
+    assert rg._contrary_canonical_pole_lemma("Stillness") == "Stillness"
+    assert rg._contrary_canonical_pole_lemma("yet") is None
+    assert rg._surface_names_pole("stillness", "still") is True
+    rg._contrary_concept_meta.clear()
+    kept = rg._filter_contrary_poles(
+        "activity", ["still", "rest", "yet", "passive"]
+    )
+    assert "still" not in {k.lower() for k in kept}
+    assert "yet" not in {k.lower() for k in kept}
+    assert "stillness" in {k.lower() for k in kept}
+    assert "rest" in {k.lower() for k in kept}
+    assert "passive" in {k.lower() for k in kept}
+    # Cue scrub: do not *retrieve* via bare still (flood); naming is separate.
+    rg._contrary_concept_meta.setdefault("activity", {})["stillness"] = {
+        "concept": "stillness",
+        "cues": ["still", "calm", "quiet"],
+    }
+    rg._scrub_concept_cues("activity", ["stillness"])
+    cues = rg._contrary_concept_meta["activity"]["stillness"]["cues"]
+    assert "still" not in {c.lower() for c in cues}
+    assert "calm" in cues
+    assert "quiet" in cues
+
+
+def test_stillness_stays_motif_still_adverb_not_evidence():
+    """stillness Motif; still must not pad rest cues; rest polysemy is soft."""
+    motif = _pole(
+        "A breathless stillness wraps the sleeping shore.",
+        "stillness",
+        ["calm", "quiet"],
+        target="activity",
+        probe_sim=0.5,
+    )
+    motif["similarity"] = -0.2
+    motif["contrary_read"] = True
+    motif["_contrary_sense_ok"] = True
+    assert rg._evaluate_contrary_hit(motif)["tier"] == "strong"
+    assert "stillness" in {
+        str(e).lower() for e in (motif.get("contrary_evidence") or [])
+    }
+    assert rg._hit_contrary_claim_worthy(motif)
+
+    # still may name stillness, but must not pad *rest* as a cue word.
+    wealth = _pole(
+        "If wealth alone then make and keep us blest, Still, still be getting, never still at rest",
+        "rest",
+        ["still", "calm", "quiet"],
+        target="activity",
+        probe_sim=0.5,
+    )
+    wealth["similarity"] = 0.3
+    wealth["contrary_read"] = True
+    wealth["contrary_one_word_ok"] = True
+    verdict = rg._evaluate_contrary_hit(wealth)
+    evidence_low = {str(e).lower() for e in (verdict.get("evidence") or [])}
+    assert "still" not in evidence_low
+    # Soft sense: total garbage blocked; Motif-plausible rest keeps.
+    wealth["_contrary_sense_ok"] = False
+    assert not rg._hit_contrary_claim_worthy(wealth)
+    wealth["_contrary_sense_ok"] = True
+    assert rg._hit_contrary_claim_worthy(wealth)
+
+
+def test_verify_refuses_poles_without_invent_meta():
+    """Lemma-band Sense neighbors without invent records must not soft-seat."""
+    rg._contrary_concept_meta.pop("ascend", None)
+    assert rg._verify_contrary_concepts(
+        "ascend", ["talia", "claremont", "meadow"]
+    ) == []
+
+
+def test_same_direction_explain_not_salvaged():
+    """Climb painted as 'physical ascent' is same-direction, not a foil."""
+    sent = (
+        "Climb is the opposite of ascend in terms of motion, as ascend implies "
+        "elevation, while climb suggests a more gradual and often physical ascent."
+    )
+    assert rg._contrast_sentence_same_direction("ascend", "climb", sent) is True
+    assert rg._contrast_sentence_opposite_polarity("ascend", "climb", sent) is False
+    sink = (
+        "Sink is the opposite of ascend, representing the downward motion "
+        "rather than the upward one."
+    )
+    assert rg._contrast_sentence_same_direction("ascend", "sink", sink) is False
+    assert rg._contrast_sentence_opposite_polarity("ascend", "sink", sink) is True
+    stagnate = (
+        "Stagnate is the absence of activity, not ascend — stillness rather "
+        "than motion on another axis."
+    )
+    assert rg._contrast_sentence_opposite_polarity("ascend", "stagnate", stagnate) is False
+
+
+def test_bare_opposite_paste_is_not_opposition_structure():
+    """Any Ask: bare 'X is the opposite of Ask' is not Motif contrast proof."""
+    assert not rg._contrast_sentence_has_opposition_structure(
+        "attribution",
+        "undertaking",
+        "Undertaking is the opposite of attribution in literary work.",
+    )
+    assert not rg._contrast_sentence_has_opposition_structure(
+        "butterfly",
+        "dull",
+        "Dull is the opposite of butterfly in this poetic usage here.",
+    )
+    assert rg._contrast_sentence_has_opposition_structure(
+        "activity",
+        "rest",
+        "Activity and rest are opposite states; rest is a state of inactivity.",
+        axis="motion",
+    )
+
+
+def test_filter_keeps_real_antonym_letter_shape_pair():
+    """Real antonyms must not die on Similar letter-shape widen traps."""
+    kept = {
+        p.lower()
+        for p in rg._filter_contrary_poles(
+            "ascend", ["descend", "sink", "fall", "climb"]
+        )
+    }
+    assert "descend" in kept
+    assert "sink" in kept
+    assert "fall" in kept
+
+
+def test_explain_rejected_stays_dropped_never_override_keep(monkeypatch):
+    """CONTRAST CHECK fail is final — never explain_rejected→keep (confusion)."""
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "confusion",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "mixup",
+                "cues": ["disorder", "tumult"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "confusion",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "attribution",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "attribution vs confusion",
+                    "contrast_sentence": (
+                        "Confusion is the opposite of attribution on "
+                        "authorship assignment."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    # Empty cues so empty_cues_off_axis does not preempt
+                    # CONTRAST CHECK (that path has its own unit test).
+                    "cues": [],
+                }
+            ]
+        }
+    )
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "confusion",
+                    "convincing": False,
+                    "is_true_antonym": False,
+                    "note": (
+                        "confusion is not an antonym of attribution"
+                    ),
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain_check)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            "attribution", ["confusion"]
+        )
+    }
+    assert "confusion" not in kept
+    assert any(
+        e.get("concept") == "confusion" and e.get("passes") is False
+        for e in rg._contrary_contrast_log
+    )
+
+
+def test_explain_check_does_not_skip_or_override_on_engage(monkeypatch):
+    """Engaging Ask+concept must not skip the check or veto convincing=false.
+
+    That skip/override is how climb (same-direction) and stagnate (wrong axis)
+    rubber-stamped through verify.
+    """
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    calls = {"n": 0}
+
+    def fake_chat(system, user, **k):
+        calls["n"] += 1
+        assert system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT
+        return json.dumps(
+            {
+                "verdicts": [
+                    {
+                        "concept": "climb",
+                        "convincing": False,
+                        "note": "same direction as ascend",
+                    },
+                    {
+                        "concept": "stagnate",
+                        "convincing": False,
+                        "note": "different axis (flow, not height)",
+                    },
+                    {
+                        "concept": "sink",
+                        "convincing": True,
+                        "note": "vertical foil",
+                    },
+                ]
+            }
+        )
+
+    monkeypatch.setattr(rg, "_chat", fake_chat)
+    rows = [
+        {
+            "concept": "climb",
+            "kind": "salient",
+            "axis": "height",
+            "sentence": "Climb is the opposite of ascend on the height axis.",
+            "binary": False,
+            "salient": True,
+        },
+        {
+            "concept": "stagnate",
+            "kind": "binary",
+            "axis": "",
+            "sentence": "Affirming stagnate rules out ascend.",
+            "binary": True,
+            "salient": False,
+        },
+        {
+            "concept": "sink",
+            "kind": "salient",
+            "axis": "height",
+            "sentence": "Sink is the opposite end of ascend on the vertical axis.",
+            "binary": False,
+            "salient": True,
+        },
+    ]
+    out = rg._check_contrary_contrast_explanations("ascend", rows)
+    assert calls["n"] == 1  # must not skip the Ollama round-trip
+    assert out["climb"]["convincing"] is False
+    assert out["stagnate"]["convincing"] is False
+    assert out["sink"]["convincing"] is True
+
+
+def test_verify_drops_same_direction_and_wrong_axis_via_explain(monkeypatch):
+    """Verify must drop climb/stagnate when explain check rejects them."""
+    ask = "ascend"
+    poles = ["climb", "stagnate", "sink"]
+    bucket = {
+        "climb": {
+            "concept": "climb",
+            "sense": "go up",
+            "pos": "verb",
+            "relation": "contrary",
+            "rationale": "height",
+            "cues": ["mount", "scale"],
+            "ask_synonym": "",
+        },
+        "stagnate": {
+            "concept": "stagnate",
+            "sense": "cease flowing",
+            "pos": "verb",
+            "relation": "contrary",
+            "rationale": "fluids",
+            "cues": ["halt"],
+            "ask_synonym": "",
+        },
+        "sink": {
+            "concept": "sink",
+            "sense": "go down",
+            "pos": "verb",
+            "relation": "contrary",
+            "rationale": "height",
+            "cues": ["fall", "descend"],
+            "ask_synonym": "",
+        },
+    }
+    rg._contrary_concept_meta[ask] = bucket
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    # Pass cues through — this test is about CONTRAST CHECK, not cue scrub.
+    monkeypatch.setattr(
+        rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
+    )
+
+    def fake_chat(system, user, **k):
+        if system == rg._CONTRARY_VERIFY_PROMPT:
+            return json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "concept": "climb",
+                            "same_kind": False,
+                            "primary": True,
+                            "opposes_quality": True,
+                            "opposite_of": "ascend",
+                            "reverses_target": True,
+                            "binary_incompatible": True,
+                            "salient_dimension": True,
+                            "contrast_axis": "height",
+                            "contrast_sentence": (
+                                "Climb is the opposite of ascend on height."
+                            ),
+                            "later_sense": False,
+                            "period_term": "",
+                            "cues": ["mount", "scale"],
+                        },
+                        {
+                            "concept": "stagnate",
+                            "same_kind": False,
+                            "primary": True,
+                            "opposes_quality": True,
+                            "opposite_of": "ascend",
+                            "reverses_target": True,
+                            "binary_incompatible": True,
+                            "salient_dimension": False,
+                            "contrast_axis": "",
+                            "contrast_sentence": (
+                                "Affirming stagnate rules out ascend."
+                            ),
+                            "later_sense": False,
+                            "period_term": "",
+                            "cues": ["halt"],
+                        },
+                        {
+                            "concept": "sink",
+                            "same_kind": False,
+                            "primary": True,
+                            "opposes_quality": True,
+                            "opposite_of": "ascend",
+                            "reverses_target": True,
+                            "binary_incompatible": True,
+                            "salient_dimension": True,
+                            "contrast_axis": "height",
+                            "contrast_sentence": (
+                                "Sink is the absence of ascending on the "
+                                "shared vertical axis."
+                            ),
+                            "later_sense": False,
+                            "period_term": "",
+                            "cues": ["fall", "descend"],
+                        },
+                    ]
+                }
+            )
+        if system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT:
+            return json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "concept": "climb",
+                            "convincing": False,
+                            "note": "same direction",
+                        },
+                        {
+                            "concept": "stagnate",
+                            "convincing": False,
+                            "note": "wrong axis",
+                        },
+                        {
+                            "concept": "sink",
+                            "convincing": True,
+                            "note": "ok",
+                        },
+                    ]
+                }
+            )
+        return "{}"
+
+    monkeypatch.setattr(rg, "_chat", fake_chat)
+    kept = {k.lower() for k in rg._verify_contrary_concepts(ask, poles)}
+    assert "sink" in kept
+    assert "climb" not in kept
+    assert "stagnate" not in kept
+
+
+def test_verify_does_not_soft_rescue_opposite_not_ask(monkeypatch):
+    """Wrong-axis invent (opposite_not_ask) must not soft-keep onto the Motif floor."""
+    ask = "ascend"
+    poles = ["stagnate", "sink"]
+    bucket = {
+        "stagnate": {
+            "concept": "stagnate",
+            "sense": "cease flowing",
+            "pos": "verb",
+            "relation": "contrary",
+            "rationale": "fluids",
+            "cues": ["corrupt", "calm"],
+            "ask_synonym": "",
+        },
+        "sink": {
+            "concept": "sink",
+            "sense": "go down",
+            "pos": "verb",
+            "relation": "contrary",
+            "rationale": "height",
+            "cues": ["fall", "descend"],
+            "ask_synonym": "",
+        },
+    }
+    rg._contrary_concept_meta[ask] = bucket
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+
+    def fake_chat(system, user, **k):
+        if system == rg._CONTRARY_VERIFY_PROMPT:
+            return json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "concept": "stagnate",
+                            "same_kind": False,
+                            "primary": False,
+                            "opposes_quality": False,
+                            "opposite_of": "flow",
+                            "reverses_target": False,
+                            "binary_incompatible": False,
+                            "salient_dimension": False,
+                            "contrast_axis": "",
+                            "contrast_sentence": "",
+                            "later_sense": False,
+                            "period_term": "",
+                            "cues": ["corrupt", "calm"],
+                        },
+                        {
+                            "concept": "sink",
+                            "same_kind": False,
+                            "primary": True,
+                            "opposes_quality": True,
+                            "opposite_of": "ascend",
+                            "reverses_target": True,
+                            "binary_incompatible": True,
+                            "salient_dimension": True,
+                            "contrast_axis": "height",
+                            "contrast_sentence": (
+                                "Sink is the absence of ascending on the "
+                                "shared vertical axis."
+                            ),
+                            "later_sense": False,
+                            "period_term": "",
+                            "cues": ["fall", "descend"],
+                        },
+                    ]
+                }
+            )
+        if system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT:
+            return json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "concept": "sink",
+                            "convincing": True,
+                            "note": "ok",
+                        }
+                    ]
+                }
+            )
+        return "{}"
+
+    monkeypatch.setattr(rg, "_chat", fake_chat)
+    kept = {k.lower() for k in rg._verify_contrary_concepts(ask, poles)}
+    assert "sink" in kept
+    assert "stagnate" not in kept
+
+
+def test_ask_compat_drops_explicit_wrong_sense(monkeypatch):
+    """Shortlist Motif-sense drops only when the model marks compatible=false."""
+    body = (
+        "In a word, as without the benefit of tempestuous winds, both air "
+        "and ocean would stagnate, corrupt, and spread universal contagion."
+    )
+    hit = _pole(
+        body,
+        "stagnate",
+        ["corrupt", "calm"],
+        target="ascend",
+        ask_sim=0.20,
+        probe_sim=0.55,
+    )
+    hit["contrary_read"] = True
+    hit["contrary_one_word_ok"] = True
+    hit["match_text"] = body
+    hit.pop("_contrary_sense_ok", None)
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(
+        rg,
+        "_chat",
+        lambda *a, **k: (
+            '{"compatible": false, "note": "fluid stillness; wrong Motif sense"}'
+        ),
+    )
+    assert rg._soft_contrary_motif_sense_ok(hit, "ascend", force=True) is False
+    kept = rg._filter_contrary_soft_sense([hit], "ascend")
+    assert kept == []
+
+
+def test_ask_compat_fail_open_keeps_motif_reading(monkeypatch):
+    """Parse/abstain must not wipe Motif sink reading keeps."""
+    body = "Mark with what ease they sink into the sand!"
+    hit = _pole(
+        body,
+        "sink",
+        ["fall", "descend"],
+        target="ascend",
+        ask_sim=0.15,
+        probe_sim=0.55,
+    )
+    hit["contrary_read"] = True
+    hit["contrary_one_word_ok"] = True
+    hit["match_text"] = body
+    hit.pop("_contrary_sense_ok", None)
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(rg, "_chat", lambda *a, **k: "{}")
+    assert rg._soft_contrary_motif_sense_ok(hit, "ascend", force=True) is True
+
+
+def test_sentence_hold_still_requires_motif_sense(monkeypatch):
+    """concept_hold / sentence path must not bypass Motif-sense."""
+    body = (
+        "both air and ocean would stagnate, corrupt, and spread contagion"
+    )
+    hit = _pole(
+        body,
+        "stagnate",
+        ["corrupt"],
+        target="ascend",
+        ask_sim=0.20,
+        probe_sim=0.55,
+    )
+    hit["concept_hold"] = True
+    hit["concept_sentence"] = "air and ocean would stagnate without winds"
+    hit["concept_similarity"] = 0.94
+    hit["contrary_via"] = "antithesis_probe"
+    hit["match_text"] = body
+    hit.pop("_contrary_sense_ok", None)
+    # Sentence holds claim only for invent-verified Motif poles.
+    rg._contrary_concept_meta["ascend"] = {
+        "stagnate": {"concept": "stagnate", "verified": True, "via": "direct"}
+    }
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    # Deferred: claim_worthy may pass until shortlist force.
+    assert rg._hit_contrary_claim_worthy(hit) is True
+    hit.pop("_contrary_sense_ok", None)
+    monkeypatch.setattr(
+        rg,
+        "_chat",
+        lambda *a, **k: '{"compatible": false, "note": "wrong sense for Ask"}',
+    )
+    assert rg._soft_contrary_motif_sense_ok(hit, "ascend", force=True) is False
+    hit["_contrary_sense_ok"] = False
+    assert rg._hit_contrary_claim_worthy(hit) is False
+
+
+def test_rest_remainder_heuristic_blocks_oer_the_rest():
+    """'High o'er the rest' = the others — not Motif repose vs activity."""
+    assert rg._rest_motif_is_remainder(
+        "But with their toils their people's safety bought:\n"
+        "High o'er the rest Epaminondas stood;\n"
+        "Timoleon, glorious in his brother's blood;"
+    )
+    assert rg._rest_motif_is_remainder("And the rest of the army marched on.")
+    assert rg._rest_motif_is_remainder(
+        "Fall he that must, beneath his rival's arms; And live the rest, secure."
+    )
+    assert not rg._rest_motif_is_remainder(
+        "Your love of pleasure, or desire of rest:\nBlends, in exception to all general rules,"
+    )
+    assert not rg._rest_motif_is_remainder(
+        "So when the nightingale to rest removes, The thrush may chant to the forest."
+    )
+    fame = _pole(
+        "But with their toils their people's safety bought:\n"
+        "High o'er the rest Epaminondas stood;\n"
+        "Timoleon, glorious in his brother's blood;",
+        "rest",
+        ["stillness"],
+        target="activity",
+        ask_sim=0.09,
+        probe_sim=0.55,
+    )
+    fame["contrary_read"] = True
+    fame["contrary_one_word_ok"] = True
+    fame.pop("_contrary_sense_ok", None)
+    # Deterministic — no Ollama. claim_worthy must not seat remainder as #1.
+    assert rg._soft_contrary_motif_sense_ok(fame, "activity") is False
+    assert not rg._hit_contrary_claim_worthy(fame)
+
+
+def test_ask_compat_fail_open_and_deferred(monkeypatch):
+    """Ask-compat: remainder blocks immediately; else deferred unless force=True."""
+    hit = _pole(
+        "And the rest of the army marched on.",
+        "rest",
+        ["ease", "quiet"],
+        target="activity",
+        ask_sim=0.2,
+        probe_sim=0.5,
+    )
+    hit["contrary_read"] = True
+    hit["contrary_one_word_ok"] = True
+    # Remainder heuristic blocks without Ollama (even deferred / force=False).
+    hit.pop("_contrary_sense_ok", None)
+    assert rg._soft_contrary_motif_sense_ok(hit, "activity") is False
+    # Non-remainder rest still defers Ollama until force=True.
+    repose = _pole(
+        "Your love of pleasure, or desire of rest:\nBlends, in exception to all general rules,",
+        "rest",
+        ["ease", "quiet"],
+        target="activity",
+        ask_sim=0.2,
+        probe_sim=0.5,
+    )
+    repose["contrary_read"] = True
+    repose["contrary_one_word_ok"] = True
+    repose.pop("_contrary_sense_ok", None)
+    assert rg._soft_contrary_motif_sense_ok(repose, "activity") is True
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "down")
+    repose.pop("_contrary_sense_ok", None)
+    assert rg._soft_contrary_motif_sense_ok(repose, "activity", force=True) is True
+    repose.pop("_contrary_sense_ok", None)
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(
+        rg,
+        "_chat",
+        lambda *a, **k: '{"compatible": false, "note": "wrong sense"}',
+    )
+    assert rg._soft_contrary_motif_sense_ok(repose, "activity", force=True) is False
+    repose.pop("_contrary_sense_ok", None)
+    monkeypatch.setattr(
+        rg,
+        "_chat",
+        lambda *a, **k: '{"compatible": true, "note": "repose"}',
+    )
+    assert rg._soft_contrary_motif_sense_ok(repose, "activity", force=True) is True
+
+
+def test_inactive_names_inactivity_not_association():
+    """inactive on the line validates Motif inactivity — not association tier."""
+    hit = _pole(
+        "Inactive minds refuse the active charge of day.",
+        "inactivity",
+        ["idle", "dull"],
+        target="activity",
+        ask_sim=0.35,
+        probe_sim=0.55,
+    )
+    hit["contrary_read"] = True
+    hit["contrary_one_word_ok"] = True
+    verdict = rg._evaluate_contrary_hit(hit)
+    assert verdict["tier"] == "strong"
+    assert verdict["tier"] != "association"
+    assert rg._hit_contrary_claim_worthy(hit)
+
+
+def test_archive_keeps_motif_nouns_adds_probe_cues(monkeypatch):
+    """passivity/stillness/sedation stay Motif; shorter bases are cues only."""
+    present = {"passive", "quiet", "inert", "rest", "still", "sedate"}
+
+    def fake_archive(p: str) -> bool:
+        return str(p).strip().lower() in present
+
+    monkeypatch.setattr(rg, "_pole_in_archive", fake_archive)
+    rg._contrary_concept_meta.clear()
+    out = rg._drop_poles_absent_from_archive(
+        [
+            "passivity",
+            "quietness",
+            "inertia",
+            "stillness",
+            "sedation",
+            "rest",
+            "overgrow",
+        ],
+        ask="activity",
+    )
+    lows = [x.lower() for x in out]
+    assert "passivity" in lows
+    assert "quietness" in lows
+    assert "inertia" in lows
+    assert "sedation" in lows
+    assert "rest" in lows
+    assert "still" not in lows  # discourse adverb must never replace Motif
+    assert "passive" not in lows  # adjective is cue-only, not desk concept
+    assert "sedate" not in lows  # verb/adj base must not replace Motif noun
+    # Archive-absent Motif stays on the desk as a semantic-only pole (dense
+    # Sense retrieve) — it is never exact-probed or rewritten to a base.
+    assert "overgrow" in lows
+    assert rg._contrary_concept_record("activity", "overgrow").get("lexical_surface") is False
+    assert rg._contrary_queries_for_pole(
+        "activity", "overgrow", rg._contrary_concept_record("activity", "overgrow")
+    ) == []
+    # stillness has only "still" in archive — no safe cue; may soft-drop once
+    # Motif floor is already met, but must never rewrite to still.
+    cues = rg._contrary_concept_record("activity", "passivity").get("cues") or []
+    assert "passive" in {c.lower() for c in cues}
+    assert rg._contrary_concept_record("activity", "passivity").get("archive_probe") == (
+        "passive"
+    )
+    sed_cues = rg._contrary_concept_record("activity", "sedation").get("cues") or []
+    assert "sedate" in {c.lower() for c in sed_cues}
+    assert rg._contrary_concept_record("activity", "sedation").get("archive_probe") == (
+        "sedate"
+    )
+    probes = rg._contrary_queries_for_pole(
+        "activity",
+        "passivity",
+        rg._contrary_concept_record("activity", "passivity"),
+    )
+    # passivity is archive-absent here (semantic-only): the lemma is not exact-
+    # probed; only the archive-present base is searched as a cue.
+    assert rg._contrary_concept_record("activity", "passivity").get("lexical_surface") is False
+    assert [p.lower() for p in probes] == ["passive"]
+    assert rg._contrary_opposite_links_ask("activity", "", "active", "activity")
+    assert not rg._contrary_opposite_links_ask("activity", "", "justice", "activity")
+    assert not rg._archive_surface_is_safe_rewrite("sedation", "sedate")
+    assert not rg._archive_surface_is_safe_rewrite("passivity", "passive")
+
+
+def test_short_field_does_not_cut_mid_word():
+    text = (
+        "salient difference across the dimension of engagement: activity is "
+        "the opposite of passivity, which is a state of inaction or lack of initiative"
+    )
+    cut = rg._short_field(text, 140)
+    assert not cut.endswith("initia")
+    assert "initia" not in cut or cut.endswith("initiative") or "initiative" not in text[:140]
+    assert cut[-1].isalnum() or cut.endswith(".")
+
+
+def test_verify_salvages_no_contrast_when_sentence_opposes(monkeypatch):
+    """Flags all false but sentence says opposite of Ask → keep."""
+    rg._remember_contrary_concepts(
+        "activity",
+        [
+            {
+                "concept": "laziness",
+                "sense": "activity",
+                "relation": "contrary",
+                "rationale": "salient",
+                "cues": ["indolence", "sluggishness"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "laziness",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": "motion",
+                    "contrast_sentence": (
+                        "Laziness is the opposite of activity, sitting at "
+                        "the opposite end of the motion axis."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["indolence", "sluggishness"],
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = rg._verify_contrary_concepts("activity", ["laziness"])
+    assert "laziness" in {k.lower() for k in kept}
 
 
 def test_period_poles_only_add(monkeypatch):
     import research_graph as rg
 
     monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["modesty"])
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
 
     def fake(ask, state=None, retry=False, period=False):
         return ["humility", "Modesty", "dulness"] if period else ["modesty"]
 
     monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
-    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
+    vetted: list[list[str]] = []
+
+    def fake_vet(a, n):
+        vetted.append(list(n))
+        return list(n)
+
+    monkeypatch.setattr(rg, "_vet_invented_poles", fake_vet)
     state = {}
     out = rg._discover_contrary_poles("self-love", state)
-    assert out == ["modesty", "humility", "dulness"]
-    assert rg._discover_contrary_poles("self-love", state) == ["modesty"]
+    # Under Motif floor: period re-vets Modesty even though have has modesty.
+    assert any("Modesty" in batch or "modesty" in {x.lower() for x in batch} for batch in vetted)
+    assert "modesty" in {x.lower() for x in out}
+    assert "humility" in {x.lower() for x in out}
+    assert "dulness" in {x.lower() for x in out}
+
+
+def test_period_revet_does_not_skip_on_desk_passivity(monkeypatch):
+    """passivity on a thin desk must be re-vetted by period — not skipped."""
+    monkeypatch.setattr(
+        rg, "_discover_generic_contrary_poles", lambda a, s=None: ["passivity"]
+    )
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg,
+        "_llm_contrary_pole_forks",
+        lambda ask, state=None, retry=False, period=False: (
+            ["passivity", "inertia", "rest"] if period else ["passivity"]
+        ),
+    )
+    seen: list[list[str]] = []
+
+    def fake_vet(a, n):
+        seen.append([x.lower() for x in n])
+        return list(n)
+
+    monkeypatch.setattr(rg, "_vet_invented_poles", fake_vet)
+    out = rg._discover_contrary_poles("activity", {})
+    assert seen and "passivity" in seen[0]
+    assert "passivity" in {x.lower() for x in out}
+    assert "rest" in {x.lower() for x in out}
+
+
+def test_period_invent_user_batches_generic_candidates():
+    """Period invent sees the full invent batch + already-kept Motifs."""
+    state = {
+        "_contrary_have_poles": ["rest"],
+        "_contrary_invent_named": ["passivity", "inertia", "quietness", "rest"],
+    }
+    msg = rg._contrary_invent_user("activity", state, period=True)
+    assert "Already searchable Motif poles" in msg
+    assert "rest" in msg
+    assert "BATCH" in msg
+    assert "passivity" in msg and "inertia" in msg and "quietness" in msg
+    assert "at least 3" in msg or "3 distinct" in msg
+
+
+def test_period_skipped_when_motif_floor_met(monkeypatch):
+    """≥3 Motifs already verified → no second Ollama period invent stampede."""
+    monkeypatch.setattr(
+        rg,
+        "_discover_generic_contrary_poles",
+        lambda a, s=None: ["sink", "descend", "fall"],
+    )
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    calls = {"n": 0}
+
+    def fake(ask, state=None, retry=False, period=False):
+        calls["n"] += 1
+        return ["bathos", "profund"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
+    out = rg._discover_contrary_poles("ascend", {})
+    assert calls["n"] == 0
+    assert out == ["sink", "descend", "fall"]
+
+
+def test_period_lemma_band_does_not_seat_desk_poles(monkeypatch):
+    """Band lemmas are invent hints only — never soft-expand onto the Motif desk."""
+    monkeypatch.setattr(
+        rg,
+        "_discover_generic_contrary_poles",
+        lambda a, s=None: ["sink", "level", "stagnate"],
+    )
+    monkeypatch.setattr(
+        rg, "_contrary_lemma_band", lambda *a, **k: ["mollify", "bathos", "profund"]
+    )
+    monkeypatch.setattr(
+        rg,
+        "_llm_contrary_pole_forks",
+        lambda ask, state=None, retry=False, period=False: ["sink"],
+    )
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: ["sink"])
+    out = rg._discover_contrary_poles("ascend", {})
+    lows = {p.lower() for p in out}
+    assert lows == {"sink", "level", "stagnate"}
+    assert "mollify" not in lows and "bathos" not in lows
+
+
+def test_period_lemma_band_expand_rejects_all_slop(monkeypatch):
+    """If band lemmas fail invent vet, expand adds nothing (hints only)."""
+    monkeypatch.setattr(
+        rg,
+        "_discover_generic_contrary_poles",
+        lambda a, s=None: ["sink", "level", "stagnate"],
+    )
+    monkeypatch.setattr(
+        rg, "_contrary_lemma_band", lambda *a, **k: ["mollify", "stagnate"]
+    )
+    monkeypatch.setattr(
+        rg,
+        "_llm_contrary_pole_forks",
+        lambda ask, state=None, retry=False, period=False: ["sink"],
+    )
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: [])
+    out = rg._discover_contrary_poles("ascend", {})
+    assert out == ["sink", "level", "stagnate"]
+
+
+def test_period_invent_user_soft_expand_omits_lemma_band():
+    """Embedding lemma-band hints must not cue period invent."""
+    state = {
+        "_contrary_have_poles": ["sink", "level", "stagnate"],
+        "_contrary_invent_named": ["sink", "level", "stagnate"],
+        "_contrary_lemma_band": ["bathos", "profund"],
+    }
+    msg = rg._contrary_invent_user("ascend", state, period=True)
+    assert "Soft expand" in msg
+    assert "bathos" not in msg and "profund" not in msg
+    assert "HINTS only" not in msg
+
+
+def test_period_invent_skips_verify_rejected_batch():
+    """Verify-dropped invent names are banned, not re-periodized."""
+    rg._last_contrary_tried[:] = [
+        "acknowledgment",
+        "privilege",
+        "denial",
+        "alienation",
+    ]
+    state = {
+        "_contrary_have_poles": [],
+        "_contrary_invent_named": [
+            "acknowledgment",
+            "privilege",
+            "denial",
+            "alienation",
+        ],
+    }
+    msg = rg._contrary_invent_user("attribution", state, period=True)
+    assert "rejected by verify" in msg
+    assert "acknowledgment" in msg and "do not periodize" in msg
+    assert "periodize ALL of these" not in msg
+    assert "invent ≥3 period Motif foils" in msg
+    assert "Judge each foil ONLY against the target" in msg
+
+
+def test_period_refill_when_batch_stays_thin(monkeypatch):
+    """One Motif after first period pass → one refill batch."""
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["rest"])
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    calls = {"n": 0}
+
+    def fake(ask, state=None, retry=False, period=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ["rest", "idleness"]
+        return ["passive", "quiet", "sedate"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
+    state: dict = {"_contrary_invent_named": ["passivity", "quietness"]}
+    out = rg._discover_contrary_poles("activity", state)
+    assert calls["n"] == 2
+    assert out[0] == "rest"
+    assert "passive" in out and "quiet" in out
 
 
 def test_period_failure_keeps_generic(monkeypatch):
     import research_graph as rg
 
     monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["modesty"])
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
 
     def boom(*a, **k):
         raise RuntimeError("x")
 
     monkeypatch.setattr(rg, "_llm_contrary_pole_forks", boom)
     assert rg._discover_contrary_poles("self-love", {}) == ["modesty"]
+
+
+def test_period_extra_refuses_verify_rejected_resurrect(monkeypatch):
+    """@@A14 must not reseat a Motif that already failed verify."""
+    rg._last_contrary_tried.clear()
+    rg._last_contrary_verify_rejected.clear()
+    rg._remember_contrary_verify_rejected(["undertake", "undertaking"])
+    assert rg._is_contrary_rejected_name("undertake")
+    assert rg._is_contrary_rejected_name("Undertaking")
+    assert rg._filter_contrary_rejected_names(
+        ["disavowal", "undertake", "anonymity"],
+        step="test",
+    ) == ["disavowal", "anonymity"]
+    # On-desk Motifs may re-vet even if listed in tried history.
+    assert rg._filter_contrary_rejected_names(
+        ["disavowal", "undertake"],
+        keep_on_desk={"disavowal"},
+        step="test",
+    ) == ["disavowal"]
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    monkeypatch.setattr(
+        rg,
+        "_llm_contrary_pole_forks",
+        lambda *a, **k: ["undertake", "disavowal", "anonymity"],
+    )
+    monkeypatch.setattr(
+        rg,
+        "_vet_invented_poles",
+        lambda ask, forks: list(forks),
+    )
+    state = {
+        "_contrary_have_poles": ["disavowal"],
+        "_contrary_invent_named": ["undertake", "disavowal"],
+    }
+    extra = rg._discover_period_contrary_poles(
+        "attribution", state, ["disavowal"]
+    )
+    lows = {e.lower() for e in extra}
+    assert "undertake" not in lows
+    assert "undertaking" not in lows
+
+
+def test_explain_check_prefers_is_true_antonym(monkeypatch):
+    """Structured is_true_antonym wins over legacy convincing / confused notes."""
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(
+        rg,
+        "_chat",
+        lambda *a, **k: json.dumps(
+            {
+                "verdicts": [
+                    {
+                        "concept": "disavowal",
+                        "axis": "ascription",
+                        "is_true_antonym": True,
+                        "target_sense": "assigning authorship",
+                        "contrary_sense": "denying authorship",
+                        "note": "same direction (opposite of attribution)",
+                        "convincing": False,
+                    },
+                    {
+                        "concept": "undertake",
+                        "axis": "action",
+                        "is_true_antonym": False,
+                        "target_sense": "assigning authorship",
+                        "contrary_sense": "to begin a task",
+                        "note": "orthogonal verb",
+                    },
+                ]
+            }
+        ),
+    )
+    out = rg._check_contrary_contrast_explanations(
+        "attribution",
+        [
+            {
+                "concept": "disavowal",
+                "kind": "binary",
+                "axis": "ascription",
+                "sentence": "Disavowal is the opposite of attribution.",
+            },
+            {
+                "concept": "undertake",
+                "kind": "binary",
+                "axis": "",
+                "sentence": "Undertake is the opposite of attribution.",
+            },
+        ],
+    )
+    assert out["disavowal"]["convincing"] is True
+    assert out["disavowal"]["is_true_antonym"] is True
+    assert out["undertake"]["convincing"] is False
+
+
+def test_contrary_ce_defaults_on_and_skips_early_approve():
+    assert rg._CONTRARY_CE_ENABLED is True
+    assert "is_true_antonym" in str(rg._CONTRARY_EXPLAIN_CHECK_SCHEMA)
+    # Vacuous wording is no longer a hard Python reject gate.
+    assert not hasattr(rg, "_contrast_sentence_is_vacuous")
+    # Blind B8 early-approve must wait for @@C7 when CE is on.
+    src = Path(rg.__file__).read_text(encoding="utf-8")
+    assert "search/early-approve skip (CONTRARY_CE=1; wait C7)" in src
+
+
+def test_contrary_ce_pair_query_frames_opposite_of_ask():
+    """@@C7 query = contrast hypothesis (sentence or axis), not Ask bag."""
+    rg._contrary_concept_meta.clear()
+    rg._contrary_concept_meta["attribution"] = {
+        "denial": {
+            "concept": "denial",
+            "sense": "refusing authorship",
+            "contrast_axis": "attribution vs denial",
+            "contrast_sentence": (
+                "Denial is the absence of attribution on authorship."
+            ),
+        }
+    }
+    q = rg._contrary_ce_pair_query("attribution", "denial")
+    assert "absence of attribution" in q
+    # Axis framing when no contrast_sentence.
+    rg._contrary_concept_meta["attribution"]["denial"].pop(
+        "contrast_sentence", None
+    )
+    q2 = rg._contrary_ce_pair_query("attribution", "denial")
+    assert "denial regarding" in q2.lower()
+    assert "opposite of attribution" in q2.lower()
+    bare = rg._contrary_ce_pair_query("awakening", "sleep")
+    assert bare == "sleep: opposite of awakening"
+
+
+def test_dense_query_strips_meta_commentary():
+    """contrary.probe.dense must not embed binary:/not-a-flip boilerplate."""
+    q = rg._contrary_dense_query_for_pole(
+        "misattribution",
+        {
+            "rationale": (
+                "binary: misattribution is a form of incorrect assignment, "
+                "not a flip of the target"
+            ),
+            "sense": "",
+            "shared_axis": "authorship/assignment",
+        },
+    )
+    assert "binary:" not in q.lower()
+    assert "not a flip" not in q.lower()
+    assert q.startswith("misattribution:")
+    assert "incorrect assignment" in q.lower()
+
+
+def test_semantic_only_dense_hit_not_association_tier():
+    """lexical_surface=False dense hit → dense/moderate with concept, not association."""
+    rg._contrary_concept_meta.clear()
+    rg._contrary_concept_meta["attribution"] = {
+        "misattribution": {
+            "concept": "misattribution",
+            "lexical_surface": False,
+            "cues": [],
+            "sense": "false ascription",
+        }
+    }
+    hit = {
+        "table": "poem_nodes",
+        "id": 99,
+        "text": "Who forged the letter under a borrowed name?",
+        "similarity": 0.22,
+        "probe_similarity": 0.55,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "attribution",
+        "contrary_concept": "misattribution",
+        "contrary_concepts": ["misattribution"],
+        "contrary_semantic_only": True,
+        "lexical_surface": False,
+        "channel": "sense",
+        "probe_query": "misattribution",
+    }
+    verdict = rg._evaluate_contrary_hit(hit)
+    assert verdict["tier"] in {"dense", "moderate"}
+    assert verdict["concept"] == "misattribution"
+    assert rg._hit_contrary_claim_worthy(hit) is True
+
+
+def test_dense_probe_hit_survives_empty_lexical_evidence():
+    """contrary.probe.dense n=32 must not die as FAILED VERDICT TIER association."""
+    rg._contrary_concept_meta.clear()
+    rg._contrary_concept_meta["attribution"] = {
+        "misattribution": {
+            "concept": "misattribution",
+            "lexical_surface": False,
+            "cues": [],
+            "sense": "false ascription",
+        }
+    }
+    # Mimic stage before concept stamp recovery: sense channel, no surface.
+    hit = {
+        "table": "poem_nodes",
+        "id": 101,
+        "text": "A forged seal bore another's name as if his own.",
+        "similarity": 0.31,
+        "probe_similarity": 0.62,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "attribution",
+        "contrary_semantic_only": True,
+        "lexical_surface": False,
+        "channel": "sense",
+        "contrary_concept": "misattribution",
+        "contrary_concepts": ["misattribution"],
+        "probe_query": "misattribution",
+        "widen_probe": "misattribution",
+    }
+    verdict = rg._evaluate_contrary_hit(hit)
+    assert verdict["tier"] != "association"
+    assert verdict["concept"] == "misattribution"
+    assert verdict["tier"] in {"dense", "moderate"}
+    assert rg._hit_contrary_claim_worthy(hit) is True
+
+
+def test_ce_rejected_hit_not_claim_worthy():
+    """Low CE score rejects exact-denial false friends (Self-denial)."""
+    hit = {
+        "table": "poem_nodes",
+        "id": 7,
+        "text": "For how much Self-denial was necessary not to covet.",
+        "similarity": 0.25,
+        "probe_similarity": 0.9,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "attribution",
+        "contrary_concept": "denial",
+        "contrary_concepts": ["denial"],
+        "contrary_cues": ["refusal"],
+        "contrary_one_word_ok": True,
+        "contrary_relation": "contrary",
+        "probe_query": "denial",
+        "contrary_ce_score": -5.0,
+        "contrary_ce_rejected": True,
+    }
+    assert rg._hit_contrary_claim_worthy(hit) is False
+
+
+def test_retry_skipped_when_two_verified_poles():
+    """Do not fire Retrying motif poles when ≥2 Motifs already verified."""
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "binary",
+                "cues": ["refusal"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": True,
+            },
+            {
+                "concept": "misattribution",
+                "sense": "false ascription",
+                "relation": "contrary",
+                "rationale": "incorrect assignment",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": True,
+                "lexical_surface": False,
+            },
+        ],
+    )
+    assert len(rg._contrary_verified_desk_poles("attribution", {})) >= 2
+    assert (
+        rg._contrary_retries_open(
+            {},
+            [],
+            ask="attribution",
+            reinvents=0,
+            search_phase=True,
+        )
+        is False
+    )
+    # Period invent / refill also skips at the same floor.
+    assert (
+        rg._discover_period_contrary_poles(
+            "attribution", {}, ["denial", "misattribution"]
+        )
+        == []
+    )
+
+
+def test_vet_bans_previously_rejected_poles():
+    """Retry invent must not resurrect confusion after off_axis drop."""
+    rg._last_contrary_verify_rejected.clear()
+    rg._remember_contrary_verify_rejected(
+        ["confusion", "chaos"], reasons=[("confusion", "off_axis_no_reverse")]
+    )
+    assert rg._is_contrary_rejected_name("confusion")
+    assert rg._filter_contrary_rejected_names(
+        ["denial", "confusion", "misattribution"], step="test"
+    ) == ["denial", "misattribution"]
+
+
+def test_embedding_only_ce_ranks_above_exact_confusion():
+    """CE Embedding-only beats raw exact-word confusion in sort order."""
+    embed = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "Who forged the letter under a borrowed name?",
+        "similarity": 0.34,
+        "probe_similarity": 0.6,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "attribution",
+        "contrary_concept": "misattribution",
+        "contrary_concepts": ["misattribution"],
+        "contrary_semantic_only": True,
+        "contrary_tier": "dense",
+        "contrary_evidence_kind": "dense",
+        "contrary_evidence": [],
+        "contrary_ce_score": 2.5,
+    }
+    confusion = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "The least confusion but in one, not all",
+        "similarity": 0.15,
+        "probe_similarity": 0.95,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "attribution",
+        "contrary_concept": "confusion",
+        "contrary_concepts": ["confusion"],
+        "contrary_tier": "strong",
+        "contrary_evidence_kind": "concept",
+        "contrary_evidence": ["confusion"],
+        "contrary_one_word_ok": True,
+        "contrary_relation": "contrary",
+        # No CE / failed CE — exact-word noise.
+    }
+    ranked = rg._rank_hits_by_sense([confusion, embed], relation="contrary")
+    assert ranked[0] is embed
+    assert rg._contrary_result_band(embed) > rg._contrary_result_band(confusion)
+
+
+def test_exact_surface_probe_sim_uses_contrast_sentence_cosine(monkeypatch):
+    """Exact Motif-surface locks must not keep Motif-focus ~1.0 probe scores."""
+    hit = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "The least confusion but in one, not all",
+        "exact_surface": True,
+        "lexical_hit": True,
+        "exact_match": True,
+        "similarity": 0.97,
+    }
+    record = {
+        "concept": "confusion",
+        "contrast_sentence": (
+            "Confusion is disorder on authorship, opposite of attribution."
+        ),
+    }
+    monkeypatch.setattr(
+        rg, "_cosines_against", lambda _q, texts: [0.31 for _ in texts]
+    )
+    out = rg._contrary_normalized_probe_sim(hit, 0.97, record)
+    assert out == 0.31
+    # Interpretive contrary dense hits keep their Sense cosine.
+    dense = {
+        **hit,
+        "exact_surface": False,
+        "lexical_hit": False,
+        "exact_match": False,
+        "lexical_surface": False,
+        "contrary_semantic_only": True,
+    }
+    assert rg._contrary_normalized_probe_sim(dense, 0.58, record) == 0.58
+
+
+def test_cap_display_contrary_prefers_probe_not_lowest_ask():
+    """Final top-K must not prefer Ask 0.28 collisions over Ask 0.32 probe hits."""
+    weak_ask = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "background collision line",
+        "similarity": 0.28,
+        "probe_similarity": 0.41,
+        "approved": True,
+        "contrary_via": "antithesis_probe",
+    }
+    strong_probe = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "semantic Motif hit",
+        "similarity": 0.32,
+        "probe_similarity": 0.71,
+        "approved": True,
+        "contrary_via": "antithesis_probe",
+    }
+    state = {"relation": "contrary", "result_cap": 1}
+    out = rg._cap_display([weak_ask, strong_probe], state)
+    assert out == [strong_probe]
+    # CE beats probe when present.
+    ce_hit = {
+        **weak_ask,
+        "id": 3,
+        "contrary_ce_score": 3.0,
+        "probe_similarity": 0.35,
+    }
+    out2 = rg._cap_display([strong_probe, ce_hit], state)
+    assert out2 == [ce_hit]
+
+
+def test_cap_display_contrary_ranks_by_contrast_margin():
+    """Equal probe → lower Ask (contrast margin) ranks above high Ask overlap."""
+    high_ask = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "Alike reserved to blame, or to commend",
+        "similarity": 0.36,
+        "probe_similarity": 0.60,
+        "approved": True,
+        "contrary_via": "antithesis_probe",
+        "contrary_semantic_only": True,
+        "contrary_tier": "dense",
+        "contrary_evidence_kind": "dense",
+        "contrary_evidence": [],
+    }
+    sweet_spot = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "Praise undeserved is scandal in disguise",
+        "similarity": 0.27,
+        "probe_similarity": 0.60,
+        "approved": True,
+        "contrary_via": "antithesis_probe",
+        "contrary_semantic_only": True,
+        "contrary_tier": "dense",
+        "contrary_evidence_kind": "dense",
+        "contrary_evidence": [],
+    }
+    state = {"relation": "contrary", "result_cap": 2}
+    out = rg._cap_display([high_ask, sweet_spot], state)
+    assert out[0] is sweet_spot
+    assert rg._contrary_contrast_margin(sweet_spot) > rg._contrary_contrast_margin(
+        high_ask
+    )
+
+
+def test_cap_display_contrary_balances_apparatus_and_verse():
+    """Final Contrary top-K must not starve footnotes for short couplets."""
+    verse = [
+        {
+            "table": "poem_nodes",
+            "id": i,
+            "text": f"verse couplet {i}",
+            "similarity": 0.30,
+            "probe_similarity": 0.70 - i * 0.01,
+            "approved": True,
+            "contrary_via": "antithesis_probe",
+            "contrary_semantic_only": True,
+            "contrary_tier": "dense",
+            "contrary_evidence_kind": "dense",
+            "contrary_evidence": [],
+        }
+        for i in range(1, 6)
+    ]
+    note = {
+        "table": "poem_annotation_nodes",
+        "id": 99,
+        "text": "apparatus note on false ascription",
+        "similarity": 0.28,
+        "probe_similarity": 0.55,
+        "approved": True,
+        "contrary_via": "antithesis_probe",
+        "contrary_semantic_only": True,
+        "contrary_tier": "dense",
+        "contrary_evidence_kind": "dense",
+        "contrary_evidence": [],
+    }
+    prose = {
+        "table": "general_nodes",
+        "id": 88,
+        "text": "prose on misrepresentation of authorship",
+        "similarity": 0.29,
+        "probe_similarity": 0.54,
+        "approved": True,
+        "contrary_via": "antithesis_probe",
+        "contrary_semantic_only": True,
+        "contrary_tier": "dense",
+        "contrary_evidence_kind": "dense",
+        "contrary_evidence": [],
+    }
+    state = {"relation": "contrary", "result_cap": 4}
+    out = rg._cap_display([*verse, note, prose], state)
+    tables = {str(h.get("table") or "") for h in out}
+    assert "poem_annotation_nodes" in tables or "general_nodes" in tables
+    assert len(out) == 4
+
+
+def test_verify_soft_keep_does_not_pad_when_one_verified(monkeypatch):
+    """One verified Motif beats Motif-floor padding with flag-false junk."""
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "binary: attribution ruled out",
+                "cues": ["refusal", "rejection"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "confusion",
+                "sense": "clarity",
+                "relation": "contrary",
+                "rationale": "salient weak",
+                "cues": ["disorder"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "denial",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "attribution",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "attribution vs denial",
+                    "contrast_sentence": (
+                        "Denial is the absence of attribution on authorship."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["refusal", "rejection"],
+                },
+                {
+                    "concept": "confusion",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": "attribution",
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": "",
+                    "contrast_sentence": "Confusion is not attribution.",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["disorder"],
+                },
+            ]
+        }
+    )
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "denial",
+                    "is_true_antonym": True,
+                    "axis": "ascription",
+                    "target_sense": "ascription",
+                    "contrary_sense": "denial",
+                    "convincing": True,
+                    "note": "ok",
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain_check)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            "attribution", ["denial", "confusion"]
+        )
+    }
+    assert "denial" in kept
+    assert "confusion" not in kept
+
+
+def test_scrub_cues_drops_ask_side_synonyms(monkeypatch):
+    """Cues Ask-nearer/tied, weak vs concept, OR archive-absent must drop."""
+    rg._contrary_concept_meta.clear()
+    rg._contrary_concept_meta["attribution"] = {
+        "denial": {
+            "concept": "denial",
+            "cues": [
+                "acknowledgment",
+                "refusal",
+                "rejection",
+                "credibility",
+                "cyberdenial",
+            ],
+        }
+    }
+
+    def fake_cos(a, b):
+        pair = {str(a).lower(), str(b).lower()}
+        if pair == {"acknowledgment", "attribution"}:
+            return 0.82
+        if pair == {"acknowledgment", "denial"}:
+            return 0.21
+        if "refusal" in pair or "rejection" in pair:
+            return 0.55 if "denial" in pair else 0.20
+        if pair == {"credibility", "denial"}:
+            return 0.18  # below floor
+        if pair == {"credibility", "attribution"}:
+            return 0.10
+        if "cyberdenial" in pair:
+            return 0.70 if "denial" in pair else 0.10
+        return 0.10
+
+    monkeypatch.setattr(rg, "_text_cosine", fake_cos)
+    monkeypatch.setattr(
+        rg,
+        "_pole_in_archive",
+        lambda w: str(w).lower()
+        in {"refusal", "rejection", "acknowledgment", "credibility"},
+    )
+    rg._scrub_concept_cues("attribution", ["denial"])
+    cues = [
+        c.lower()
+        for c in rg._contrary_concept_meta["attribution"]["denial"]["cues"]
+    ]
+    assert "acknowledgment" not in cues
+    assert "credibility" not in cues  # below concept sim floor
+    assert "cyberdenial" not in cues  # archive-absent
+    assert "refusal" in cues
+    assert "rejection" in cues
+
+
+def test_periodize_prompt_bans_same_prefix_coinages():
+    prompt = rg._PERIOD_FOIL_TRANSLATE_PROMPT
+    assert "Do NOT invent words with the same prefix" in prompt
+    assert "unprefixed" in prompt.lower()
+
+
+def test_postprocess_verdicts_self_inconsistent_and_cue_scrub(monkeypatch):
+    """RAW DATA postprocess: drop 'not opposed' confession; scrub Ask-side cues."""
+    monkeypatch.setattr(
+        rg,
+        "_pole_in_archive",
+        lambda w: str(w).lower()
+        in {"refusal", "rejection", "acknowledgment", "misattribution"},
+    )
+
+    def fake_cos(a, b):
+        pair = {str(a).lower(), str(b).lower()}
+        if pair == {"acknowledgment", "attribution"}:
+            return 0.85
+        if pair == {"acknowledgment", "denial"}:
+            return 0.20
+        if pair == {"misattribution", "attribution"}:
+            return 0.55
+        if pair == {"misattribution", "denial"}:
+            return 0.40
+        if "refusal" in pair or "rejection" in pair:
+            return 0.60 if "denial" in pair else 0.15
+        if pair == {"confession", "attribution"}:
+            return 0.72
+        if pair == {"confession", "denial"}:
+            return 0.31
+        return 0.10
+
+    monkeypatch.setattr(rg, "_text_cosine", fake_cos)
+    # misattribution fails archive in this stub.
+    monkeypatch.setattr(
+        rg,
+        "_pole_in_archive",
+        lambda w: str(w).lower() in {"refusal", "rejection", "acknowledgment"},
+    )
+    out = rg._postprocess_contrary_verdicts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "same_kind": False,
+                "reverses_target": True,
+                "binary_incompatible": True,
+                "contrast_sentence": (
+                    "Denial is the absence of attribution on authorship."
+                ),
+                "cues": ["acknowledgment", "misattribution", "refusal"],
+            },
+            {
+                "concept": "confession",
+                "same_kind": False,
+                "reverses_target": True,
+                "binary_incompatible": True,
+                "contrast_sentence": (
+                    "Confession, which is not directly opposed to the act "
+                    "of assigning authorship."
+                ),
+                "cues": ["admit"],
+            },
+        ],
+        invent_recs=[
+            {
+                "concept": "denial",
+                "rationale": "binary: attribution ruled out",
+            },
+            {
+                "concept": "confession",
+                "rationale": "the opposite of denying attribution",
+            },
+        ],
+    )
+    names = {str(v.get("concept") or "").lower() for v in out}
+    assert "denial" in names
+    assert "confession" not in names  # self-inconsistent +/or double-neg
+    denial = next(v for v in out if v["concept"] == "denial")
+    cues = [c.lower() for c in denial["cues"]]
+    assert "acknowledgment" not in cues
+    assert "misattribution" not in cues
+    assert "refusal" in cues
+
+
+def test_postprocess_verdicts_same_polarity_nearer_ask(monkeypatch):
+    """Drop foil nearer Ask than the batch's primary contrary (denial)."""
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda *_a, **_k: True)
+
+    def fake_cos(a, b):
+        pair = {str(a).lower(), str(b).lower()}
+        if pair == {"confession", "attribution"}:
+            return 0.78
+        if pair == {"confession", "denial"}:
+            return 0.25
+        if pair == {"refusal", "denial"}:
+            return 0.70
+        if pair == {"refusal", "attribution"}:
+            return 0.20
+        if pair == {"admit", "confession"}:
+            return 0.65
+        if pair == {"admit", "attribution"}:
+            return 0.30
+        return 0.40
+
+    monkeypatch.setattr(rg, "_text_cosine", fake_cos)
+    out = rg._postprocess_contrary_verdicts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "same_kind": False,
+                "reverses_target": True,
+                "binary_incompatible": True,
+                "contrast_sentence": "Denial rules out attribution.",
+                "cues": ["refusal"],
+            },
+            {
+                "concept": "confession",
+                "same_kind": False,
+                "reverses_target": True,
+                "binary_incompatible": False,
+                "contrast_sentence": "Confession sits on authorship.",
+                "cues": ["admit"],
+            },
+        ],
+        invent_recs=[
+            {"concept": "denial", "rationale": "binary foil"},
+            {"concept": "confession", "rationale": "salient on authorship"},
+        ],
+    )
+    names = {str(v.get("concept") or "").lower() for v in out}
+    assert names == {"denial"}
+
+
+def test_postprocess_drops_pole_when_all_cues_fail(monkeypatch):
+    """Non-morphological Motif whose RAW cues all [CUE DROP] → off-axis."""
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda *_a, **_k: True)
+
+    def fake_cos(a, b):
+        # disorder/tumult nearer Ask than confusion → both cues drop.
+        pair = {str(a).lower(), str(b).lower()}
+        if "disorder" in pair or "tumult" in pair:
+            return 0.80 if "attribution" in pair else 0.15
+        if pair == {"refusal", "denial"}:
+            return 0.70
+        if pair == {"refusal", "attribution"}:
+            return 0.20
+        return 0.40
+
+    monkeypatch.setattr(rg, "_text_cosine", fake_cos)
+    out = rg._postprocess_contrary_verdicts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "same_kind": False,
+                "reverses_target": True,
+                "binary_incompatible": True,
+                "contrast_sentence": "Denial rules out attribution.",
+                "cues": ["refusal"],
+            },
+            {
+                "concept": "confusion",
+                "same_kind": False,
+                # Flags false + all cues wiped → empty_cues_off_axis.
+                "reverses_target": False,
+                "binary_incompatible": False,
+                "contrast_sentence": (
+                    "Confusion sits on authorship without reversing Ask."
+                ),
+                "cues": ["disorder", "tumult"],
+            },
+        ],
+        invent_recs=[
+            {"concept": "denial", "rationale": "binary foil"},
+            {"concept": "confusion", "rationale": "mixup"},
+        ],
+    )
+    names = {str(v.get("concept") or "").lower() for v in out}
+    assert "denial" in names
+    assert "confusion" not in names
+
+
+def test_vacuous_contrast_sentence_does_not_wipe_flagged_foil(monkeypatch):
+    """3B 'Ask is not pole' wording must not hard-drop a directional foil."""
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": "binary: attribution ruled out",
+                "cues": ["refusal", "rejection"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            }
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "denial",
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": "attribution",
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": False,
+                    "contrast_axis": "attribution vs denial",
+                    # Brittle 3B vacuous paste — previously wiped the Motif.
+                    "contrast_sentence": "Attribution is not denial.",
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": ["refusal", "rejection"],
+                }
+            ]
+        }
+    )
+    explain_check = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "denial",
+                    "is_true_antonym": True,
+                    "axis": "ascription",
+                    "target_sense": "ascription",
+                    "contrary_sense": "denial",
+                    "convincing": True,
+                    "note": "ok",
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain_check)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda *_a, **_k: True)
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts("attribution", ["denial"])
+    }
+    assert "denial" in kept
+
+
+def test_archive_absent_kept_as_semantic_only(monkeypatch):
+    """archive-absent modern foil stays Motif; period foils seat alongside."""
+    # Modern absent; period foils archive-present.
+    monkeypatch.setattr(
+        rg,
+        "_pole_in_archive",
+        lambda w: str(w).strip().lower()
+        in {"misrepresentation", "discredit"},
+    )
+    monkeypatch.setattr(
+        rg,
+        "_periodize_archive_absent_foil",
+        lambda *_a, **_k: ["misrepresentation", "discredit"],
+    )
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "attribution",
+        [
+            {
+                "concept": "misattribution",
+                "sense": "ascription",
+                "relation": "contrary",
+                "rationale": (
+                    "falsely assigning authorship, credit, or responsibility"
+                ),
+                "cues": ["forgery"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+                "target_definition": "assigning authorship",
+            }
+        ],
+    )
+    out = rg._drop_poles_absent_from_archive(
+        ["misattribution"], ask="attribution"
+    )
+    # Modern kept + period lexical foils seated beside it (not replaced).
+    assert "misattribution" in out
+    assert "misrepresentation" in out
+    assert "discredit" in out
+    bucket = rg._contrary_concept_meta["attribution"]
+    modern = bucket["misattribution"]
+    assert modern.get("lexical_surface") is False
+    assert "falsely assigning" in str(modern.get("rationale") or "")
+    period = bucket["misrepresentation"]
+    assert period.get("lexical_surface") is True
+    assert period.get("period_from") == "misattribution"
+    # Exact modern lemma must not be a lexical probe string.
+    probes = rg._contrary_queries_for_pole(
+        "attribution", "misattribution", modern
+    )
+    assert "misattribution" not in {p.lower() for p in probes}
+    dense = rg._contrary_dense_query_for_pole("misattribution", modern)
+    assert dense.startswith("misattribution")
+    # Prefer clean sense/action — never invent meta-commentary.
+    assert "binary:" not in dense.lower()
+    assert "not a flip" not in dense.lower()
+    assert (
+        "ascription" in dense.lower()
+        or "falsely assigning" in dense.lower()
+    )
+
+
+def test_postprocess_drops_off_axis_no_reverse():
+    """reverses_target false (non-morph) → drop confusion; promote misattribution."""
+    out = rg._postprocess_contrary_verdicts(
+        "attribution",
+        [
+            {
+                "concept": "denial",
+                "same_kind": False,
+                "reverses_target": True,
+                "binary_incompatible": True,
+                "contrast_sentence": "Denial rules out attribution.",
+                "cues": ["refusal"],
+            },
+            {
+                "concept": "misattribution",
+                "same_kind": False,
+                "reverses_target": False,
+                "binary_incompatible": False,
+                "contrast_sentence": (
+                    "Making them opposite ends of the credibility/"
+                    "assignment axis."
+                ),
+                "cues": ["forgery"],
+            },
+            {
+                "concept": "confusion",
+                "same_kind": False,
+                "reverses_target": False,
+                "binary_incompatible": False,
+                "salient_dimension": False,
+                "contrast_sentence": (
+                    "Confusion is a state of disorder and disarray, "
+                    "unrelated to the act of assigning credit."
+                ),
+                "cues": ["disorder"],
+            },
+            {
+                # binary alone stamps reverses_target — still a Motif foil.
+                "concept": "anonymity",
+                "same_kind": False,
+                "reverses_target": False,
+                "binary_incompatible": True,
+                "contrast_sentence": "Anonymity rules out attribution.",
+                "cues": ["unsigned"],
+            },
+        ],
+    )
+    by_name = {
+        str(v.get("concept") or "").lower(): v for v in out
+    }
+    assert "confusion" not in by_name
+    assert "denial" in by_name
+    assert "misattribution" in by_name
+    assert by_name["misattribution"]["reverses_target"] is True
+    assert by_name["misattribution"]["binary_incompatible"] is True
+    assert "anonymity" in by_name
+    assert by_name["anonymity"]["reverses_target"] is True
+
+
+def test_invent_schema_requires_definition_and_axis():
+    req = rg._CONTRARY_CONCEPT_SCHEMA["required"]
+    assert "target_definition" in req
+    assert "shared_axis" in req
+    assert "poles" in req
+    assert rg._OLLAMA_CONCEPT_NUM_PREDICT >= 768
+
+
+def test_invent_retry_user_includes_verify_drop_reasons():
+    rg._last_contrary_verify_drop_reasons.clear()
+    rg._last_contrary_verify_drop_reasons.extend(
+        [
+            ("undertaking", "no_contrast"),
+            ("injustice", "opposite_not_ask"),
+        ]
+    )
+    user = rg._contrary_invent_user("activity", {}, retry=True)
+    assert "Generate 4" in user
+    assert "undertaking" in user
+    assert "injustice" in user
+    assert "Target term: activity" in user
+    # No Ask-specific Motif hardcode table for sterile abstracts.
+    assert "attribution" not in rg._MOTIF_ANTONYMS

@@ -81,9 +81,11 @@ Sense (MiniLM) and Sound stay separate. Join at the **path** (hop labels), never
 
 ### Ablation (ELI5 + plan)
 
-**ELI5:** bake ranking with all parts; bake again leaving one part out each time. If nothing changes, that part was decoration. If it collapses, that part earned keep.
+**ELI5:** bake ranking with all parts; bake again leaving one part out each time. If nothing changes, that part was decoration. If it collapses, that part earned keep. Standard IR/ML term is **ablation** (informal “peel” is avoided in project docs).
 
-**Configs to run (when gold + channels exist):**
+**Sense Motif IR ablations (summary draft for edit pass):** RAG pipeline cuts (synonym invent · period pull · conceptual poles · window gen), subphase awareness, leave-one-out IR protocol — [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md). Markers only while Contraries are marked; full-desk Asks ~4–5 min with Ollama.
+
+**Configs to run (when gold + Sound channels exist):**
 
 1. Sense-only (cosine / claim baseline)  
 2. + Sound-line only  

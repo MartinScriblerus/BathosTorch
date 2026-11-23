@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 const LAST_LATENCY_KEY = "scribler:search_latency:last";
 const HISTORY_KEY = "scribler:search_latency:history";
@@ -45,6 +45,8 @@ function kindLabel(kind: string): string {
             return "DNB";
         case "period_fork":
             return "Period";
+        case "contrary":
+            return "Contrary";
         default:
             return kind || "Retrieve";
     }
@@ -62,6 +64,8 @@ function kindClass(kind: string): string {
             return "is-dnb";
         case "period_fork":
             return "is-period";
+        case "contrary":
+            return "is-contrary";
         default:
             return "is-other";
     }
@@ -94,13 +98,37 @@ function snapKey(snap: SearchLatencySnapshot): string {
     return `${snap.ask || ""}|${snap.relation || ""}|${snap.at || ""}|${snap.total_ms || 0}`;
 }
 
+/** One bar per Ask×relation — live + saved must not twin (ignore at/ms drift). */
+function snapAskIdentity(snap: SearchLatencySnapshot): string {
+    return `${(snap.ask || "").trim().toLowerCase()}|${
+        (snap.relation || "similar").trim().toLowerCase()
+    }`;
+}
+
+/** Collapse stored twins from older keys that included at/total_ms. */
+function dedupeLatencyHistory(
+    snaps: SearchLatencySnapshot[]
+): SearchLatencySnapshot[] {
+    const seen = new Set<string>();
+    const out: SearchLatencySnapshot[] = [];
+    for (const h of snaps) {
+        const id = snapAskIdentity(h);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push(h);
+    }
+    return out;
+}
+
 function pushLatencyHistory(snap: SearchLatencySnapshot) {
     if (typeof window === "undefined") return;
     try {
         const at = snap.at || new Date().toISOString();
         const entry: SearchLatencySnapshot = { ...snap, at };
-        const key = snapKey(entry);
-        const prev = loadLatencyHistory().filter((h) => snapKey(h) !== key);
+        const id = snapAskIdentity(entry);
+        const prev = dedupeLatencyHistory(loadLatencyHistory()).filter(
+            (h) => snapAskIdentity(h) !== id
+        );
         const next = [entry, ...prev].slice(0, HISTORY_MAX);
         localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
     } catch {
@@ -127,26 +155,67 @@ function fmtSec(ms: unknown): string {
     return `${(ms / 1000).toFixed(2)}s`;
 }
 
+/** Map a mark name → retrieve kind (backend stamps search.done, not retrieve.done). */
+function kindFromMarkName(name: string): string | null {
+    switch (name) {
+        case "search.done":
+        case "search.corpus.done":
+            return "ask";
+        case "period_fork.retrieve.done":
+            return "period_fork";
+        case "contrary.probe.done":
+            return "contrary";
+        case "motif.synonym.done":
+        case "motif_synonym.done":
+            return "motif";
+        case "dnb.alias.done":
+        case "dnb_alias.done":
+            return "dnb_alias";
+        case "retrieve.done":
+            return "retrieve";
+        default:
+            return null;
+    }
+}
+
 /** Per-term retrieves for one Ask — no synthetic “rest of Ask” pad. */
 function retrievesOf(snap: SearchLatencySnapshot): LatencyRetrieve[] {
     if (Array.isArray(snap.retrieves) && snap.retrieves.length) {
-        return snap.retrieves.map((r) => ({
-            term: String(r.term || ""),
-            kind: String(r.kind || "retrieve"),
-            dt_ms: Number(r.dt_ms) || 0,
-            n: Number(r.n) || 0,
-            pool:
-                r.pool != null && r.pool !== undefined
-                    ? Number(r.pool) || 0
-                    : undefined,
-            loop: Number(r.loop) || 0,
-        }));
+        return snap.retrieves
+            .map((r) => ({
+                term: String(r.term || ""),
+                kind: String(r.kind || "retrieve"),
+                dt_ms: Number(r.dt_ms) || 0,
+                n: Number(r.n) || 0,
+                pool:
+                    r.pool != null && r.pool !== undefined
+                        ? Number(r.pool) || 0
+                        : undefined,
+                loop: Number(r.loop) || 0,
+            }))
+            .filter((r) => r.term);
     }
-    return (snap.marks || [])
-        .filter((m) => m.name === "retrieve.done")
-        .map((m) => ({
-            term: String(m.q || m.term || ""),
-            kind: String(m.kind || "retrieve"),
+    const marks = snap.marks || [];
+    const hasCorpusAsk = marks.some(
+        (m) =>
+            m.name === "search.corpus.done" &&
+            String(m.q || "").trim()
+    );
+    const out: LatencyRetrieve[] = [];
+    for (const m of marks) {
+        const name = String(m.name || "");
+        if (name === "search.done" && hasCorpusAsk) continue;
+        const fromName = kindFromMarkName(name);
+        if (!fromName) continue;
+        const kind =
+            fromName === "retrieve"
+                ? String(m.kind || "retrieve")
+                : fromName;
+        const term = String(m.q || m.fork || m.concept || m.term || "");
+        if (!term) continue;
+        out.push({
+            term,
+            kind,
             dt_ms: Number(m.dt_ms) || 0,
             n: Number(m.n) || 0,
             pool:
@@ -154,8 +223,9 @@ function retrievesOf(snap: SearchLatencySnapshot): LatencyRetrieve[] {
                     ? Number(m.pool) || 0
                     : undefined,
             loop: Number(m.loop) || 0,
-        }))
-        .filter((r) => r.term);
+        });
+    }
+    return out;
 }
 
 function pasteBlock(snap: SearchLatencySnapshot): string {
@@ -203,38 +273,46 @@ export default function SearchLatencyFigure({
 }: {
     live?: SearchLatencySnapshot | null;
 }) {
-    const [history, setHistory] = useState<SearchLatencySnapshot[]>([]);
     const [focusKey, setFocusKey] = useState<string | null>(null);
     const [termIdx, setTermIdx] = useState<number | null>(null);
     const [showMarks, setShowMarks] = useState(false);
     const [copied, setCopied] = useState(false);
+    const [liveSigPrev, setLiveSigPrev] = useState("");
 
-    useEffect(() => {
-        let next = loadLatencyHistory();
+    const history = useMemo(() => {
+        let next = dedupeLatencyHistory(loadLatencyHistory());
         if (live && (live.marks?.length || live.retrieves?.length || live.total_ms)) {
             const stamped = {
                 ...live,
                 at: live.at || new Date().toISOString(),
             };
-            const key = snapKey(stamped);
-            next = [stamped, ...next.filter((h) => snapKey(h) !== key)].slice(
-                0,
-                HISTORY_MAX
-            );
-            setFocusKey(key);
-        } else if (!focusKey && next.length) {
-            setFocusKey(snapKey(next[0]));
+            const id = snapAskIdentity(stamped);
+            next = dedupeLatencyHistory([
+                stamped,
+                ...next.filter((h) => snapAskIdentity(h) !== id),
+            ]).slice(0, HISTORY_MAX);
         } else if (!next.length) {
             const last = loadLastSearchLatency();
-            if (last) {
-                next = [last];
-                setFocusKey(snapKey(last));
-            }
+            if (last) next = [last];
         }
-        setHistory(next);
+        return next;
+    }, [live]);
+
+    const liveSig = `${live?.ask || ""}|${live?.total_ms ?? ""}|${live?.marks?.length ?? 0}|${live?.retrieves?.length ?? 0}`;
+    if (liveSig !== liveSigPrev) {
+        setLiveSigPrev(liveSig);
+        if (live && (live.marks?.length || live.retrieves?.length || live.total_ms)) {
+            const stamped = {
+                ...live,
+                at: live.at || new Date().toISOString(),
+            };
+            setFocusKey(snapKey(stamped));
+        } else if (!focusKey && history.length) {
+            setFocusKey(snapKey(history[0]));
+        }
         setTermIdx(null);
         setShowMarks(false);
-    }, [live, live?.ask, live?.total_ms, live?.marks?.length, live?.retrieves?.length]);
+    }
 
     const focus = useMemo(() => {
         if (!history.length) return null;
@@ -291,7 +369,6 @@ export default function SearchLatencyFigure({
                         <button
                             key={`${key}-${i}`}
                             type="button"
-                            role="listitem"
                             className={`search-latency-row is-ask-compare${
                                 active ? " is-active is-ask-term" : ""
                             }`}
@@ -371,7 +448,6 @@ export default function SearchLatencyFigure({
                                 <button
                                     key={`${r.kind}-${r.term}-${i}`}
                                     type="button"
-                                    role="listitem"
                                     className={`search-latency-row ${kindClass(r.kind)}${
                                         isAskTerm ? " is-ask-term" : ""
                                     }${active ? " is-active" : ""}`}

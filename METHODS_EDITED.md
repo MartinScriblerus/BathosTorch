@@ -267,7 +267,7 @@ Pad eval never reads the hand lists. A high Sense@k score means the embedder ran
 | **Probe invention order** | (1) The hand list `_MOTIF_ANTONYMS`, if the Ask Motif is mapped. Deterministic. (2) Otherwise Ollama invents antithesis poles, minus embedder cousins (butterfly → moth is blocked). (3) Each pole is then probed with a Similar search (`inject_lexical=True`). If the pole string contains the Ask, the pole's cues that do not contain the Ask are searched instead. Claim verse, or one prose or play sentence that holds the evidence, by the retain rules below. A paragraph is not a hold. Poles are taken round-robin so that land and thrift cannot drown substance couplets. |
 | **Smallness** | Matches stay embedder + Postgres. Ollama runs a **quantized local 3B** (`qwen2.5:3b`) only as a **narrow probe inventor** when step (1) has no answer. It is not a generative search engine, not gold, not chat, and not an unquantized weight dump. |
 
-Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are not Sense pad answers. Unexpected Asks rely on Ollama, or stay empty, or fall back to the geometric hold, rather than an ever-growing hardcode table.
+Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are not Sense pad answers. Unexpected Asks rely on Ollama, or stay empty, or fall back to the embedding-only hold, rather than an ever-growing hardcode table.
 
 **Ollama workflow.** `./run_api.sh` starts `ollama serve` if needed (one resident model, one request at a time), pulls `qwen2.5:3b` once, and unloads any other resident model. It never loads weights itself. Override with `OLLAMA_MODEL` on a machine with more memory. Day-to-day Ask does not require `eval_contrary_poles`. That CLI is optional lab sampling. Gates: `training/test_contrary_poles.py`.
 
@@ -309,16 +309,16 @@ If the kind check itself fails, only poles that pass the other two gates are kep
 |---|---|
 | **strong** | The concept's own word, or a close inflection, used in the contrary sense. Adverbial "still" is not "stillness". |
 | **semantic** | The neighborhood reading kept the line (`contrary_read`), even if the opposing word is absent. |
-| **geometric** | Ask cosine at or below −0.14, with no evidence for any concept. Still claimable, and labelled unvalidated. |
+| **dense** | Embedding-only Ask cosine at or below −0.14, with no evidence for any concept. Still claimable, and labelled unvalidated. |
 | **association** | Everything weaker: near the concept by cosine, or containing only cue words, or containing only the target's own word ("time flies"). |
 
-Rank: strong, then semantic, then geometric, then association.
+Rank: strong, then semantic, then dense (embedding-only), then association.
 
 The desk's `Ask` score (cosine to the Ask) is adjustable in the UI. The cosine to the concept is shown separately as `concept`.
 
 There used to be a fifth tier, "plausible" (two or more model-suggested cue words, with no concept word and no kept reading). It was dropped. Counting cue words rewards long passages, treats near-synonymous cues as independent evidence, and weighs a precise cue the same as a vague one.
 
-**[PROPOSED, not yet in code] Cue-only lines go through the reading.** Lines that contain cue words but not the concept's own word are now sent to `contrary_read`. A line the reading keeps becomes semantic. A line it does not keep stays association. Without this, removing "plausible" would drop good cue-only lines into association, below geometric holds that have no concept evidence at all.
+**[PROPOSED, not yet in code] Cue-only lines go through the reading.** Lines that contain cue words but not the concept's own word are now sent to `contrary_read`. A line the reading keeps becomes semantic. A line it does not keep stays association. Without this, removing "plausible" would drop good cue-only lines into association, below embedding-only holds that have no concept evidence at all.
 
 **When the pole contains the Ask.** Stemming misses this case (`chromatic` → `chromat`, `monochromatic` → `monochr`), so `_pole_repeats_ask` is a plain substring check on any Ask word of five or more letters. Three rules apply, and they share one retain path.
 
@@ -475,7 +475,7 @@ The embedder is not fine-tuned on desk JSONL. The Sound ranker is not a joint Se
 - **Similar claim.** A Match needs an exact lexical claim or an Ask cosine of at least `RESEARCH_MIN_SIM` (0.56). The range floor is lower, so weak neighbors can feed asides and Not followed.
 - **Tune popout** (in the search row, closed until opened).
   - Similar bar: 0.25 to 0.70, default 0.56. The bar is a floor. A line at 0.99 still clears 0.56 or 0.70. The slider's upper end (0.70) is the highest floor a reader can require. It does not hide lines above that cosine. Exact wording still counts below the floor.
-  - Contrary bar: 0.00 to 0.40, shown as how far below zero a line must sit. Default 0.14 (sent as cosine −0.14). It moves only the geometric holds. A contrary line kept by the reading, or by a sense-checked word or cue words, stays kept.
+  - Contrary bar: 0.00 to 0.40, shown as how far below zero a line must sit. Default 0.14 (sent as cosine −0.14). It moves only the embedding-only holds. A contrary line kept by the reading, or by a sense-checked word or cue words, stays kept.
   - Max results: 4 to 80, default **no max**. No max shows every claim-worthy line in the ranked neighborhood (`UNCAPPED_FETCH` = 80). A set max cuts the list after the claim.
   - Orthogonal ignores both bars. The popout does not retune the embedder and does not rewrite stored vectors. Gates: `training/test_ask_bars.py`.
 - **Name-echo is not Sense.** If Sound's `name_echo_score` is high and the lexical token score is not, park the line as `name_echo_not_motif`. These are live scores, with no word lists. Surface leakage in the embedder must not paint Matches.
@@ -509,7 +509,7 @@ All were set by reading MiniLM results and none has been rechecked under gte-sma
 | Constant / rule | Value | Where it applies |
 |---|---|---|
 | `RESEARCH_MIN_SIM` | 0.56 | Similar claim bar (UI floor 0.25 to 0.70) |
-| `RESEARCH_MAX_SIM_OPPOSITE` | −0.14 | Contrary geometric hold (UI 0.00 to 0.40 below zero) |
+| `RESEARCH_MAX_SIM_OPPOSITE` | −0.14 | Contrary embedding-only hold (UI 0.00 to 0.40 below zero) |
 | `_CONTRARY_UNVERIFIED_POLE_MAX` | 0.44 | Drop a pole too near the Ask after the kind check |
 | Far-pole drop / anchor | < 0.32 / ≥ 0.55 | `_poles_in_ask_sense` |
 | `PERIOD_FORK_WORD_MIN` | 0.32 | Period fork and period spelling word gate |

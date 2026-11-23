@@ -30,7 +30,7 @@ Ranks (1 = best) only after that Ask’s Similar / Contrary sets stabilize. Sati
 | “The **INTELLIGENCER**.” | Exact/title morphology. Same: Exact ok; Motif faculty fit weak. |
 
 **UI:** Similar + Exact allowed; rank after examples finish.  
-**Eval / ablations:** sense glosses (A); soft-exact floors — do not punish Period Motif seats while peeling Exact sense noise.
+**Eval / ablations:** sense glosses (not built); soft-exact floors — do not punish Period Motif seats while filtering Exact sense noise. See [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md).
 
 ### C2 — Period Motif (real) vs invent-fork social Wits (overindex)
 | Passage | Notes |
@@ -64,14 +64,18 @@ Rank Similars (Period Motif vs Exact spy-sense) and Contraries; freeze pad → b
 
 ## Ablation hooks
 
-| Ablation | Challenges |
-|---|---|
-| Sense glosses (A) — not built | C1, C3 |
-| −cue-stripped Ask / −period cap | C2, C4 |
-| −exact_soft / soft-exact floor | C1 (without starving Period Motif) |
-| −Motif inject / Motif-exact-only | C4, C5 |
+Pipeline story + subphases + leave-one-out protocol: **`SENSE_IR_ABLATIONS.md`**. Registry: `training/sense_ablation_markers.py`. Prefer **ablation** over informal “peel.”
 
-Report by Match kind + challenge id.
+| Ablation ID | Challenges |
+|---|---|
+| A3 −synonym invent (Motif forks + verify/archive) | C2, C4, sterile modern Asks |
+| A4 −period pull (ECCO / DNB channels) | C2 period seats; person/title Motif |
+| A5 −conceptual poles (Contrary invent + evidence) | C3; Contrary Motif ≠ low cosine |
+| A6 −window gen (Motif sentence · verse rhyme-unit) | C4 display/score drift; prose vs verse |
+| Sense glosses — not built | C1, C3 |
+| A7 irony — future (Satiric annotate only) | C3 |
+
+Report by Match kind + challenge id. Stage cuts only by default; subphase nesting is optional/sampled — Ollama ~4–5 min/Ask.
 
 ## Preserve
 

@@ -54,8 +54,15 @@ export type SenseOrigin = "shared" | "local";
 export type SenseRank = number;
 
 /**
- * How this passage relates to the Ask (for IR strata / later ablations).
- * Leave unset when unsure — do not invent a mismatch label.
+ * How the Motif is *named* on the passage (exclusive IR stratum).
+ * Pick one. Priority when more than one seems true:
+ *   Exact > Near-word > Figurative.
+ * Satiric is a separate Voice flag — it stacks; it is not a Match kind.
+ *
+ * Period dress (wit for Intelligence, employ for Activity, unite for unify)
+ * is Near-word, not its own kind. Live RAG `period_fork` / ECCO is retrieve
+ * provenance — not a pad label. Legacy `period` rows still parse; prefer
+ * Near-word for new marks.
  */
 export type SenseMatchKind =
     | "exact"
@@ -63,19 +70,33 @@ export type SenseMatchKind =
     | "figurative"
     | "period";
 
+/** Kinds offered for new marks (legacy `period` still displays if already set). */
+export const MATCH_KIND_MARK_OPTIONS: SenseMatchKind[] = [
+    "exact",
+    "near_word",
+    "figurative",
+];
+
 export const MATCH_KIND_LABEL: Record<SenseMatchKind, string> = {
     exact: "Exact",
     near_word: "Near-word",
-    figurative: "Figurative / motif",
-    period: "Period form",
+    figurative: "Figurative",
+    period: "Period (legacy)",
 };
 
 export const MATCH_KIND_HINT: Record<SenseMatchKind, string> = {
-    exact: "The Ask’s own wording (or a clear inflection) is on the line.",
-    near_word: "A synonym or close cousin names the same idea.",
-    figurative: "Same idea without naming it — metaphor, emblem, extended Motif.",
-    period: "An older or period spelling / period word for the Ask is on the line.",
+    exact:
+        "The Ask’s own wording (or a clear inflection) is on the line — even if sense is awkward (spy “Intelligence”).",
+    near_word:
+        "A Motif-naming word other than the Ask is on the line: synonym, period form, or close cousin (employ←Activity, wit←Intelligence, unite←unify). Prefer this over Figurative when such a word seats the Motif.",
+    figurative:
+        "Motif without a Motif-naming word — figure, emblem, or extended sense. Use only when Exact and Near-word do not apply.",
+    period:
+        "Legacy only. Period wording for the Ask is Near-word now (not a separate mark; not set by RAG).",
 };
+
+export const MATCH_KIND_LEGEND =
+    "Match = how the Motif is named (one only: Exact > Near-word > Figurative). Period synonyms count as Near-word. Satiric is Voice — stacks.";
 
 export type SenseGoldRow = {
     record_type: "sense_gold";
@@ -113,6 +134,10 @@ export type SenseGoldRow = {
      * does **not** change live retrieval. Works on Similar *or* Contrary;
      * cool hits; may Rank 1. Feeds eval strata + fine-tune export.
      * `null` clears overlay.
+     *
+     * ABLATION A7_irony (future): pad stratum only until a desk irony channel
+     * exists — SENSE_IR_ABLATIONS.md. Mark Contraries with Satiric where
+     * inverted Motif is the point; retrieve does not honor it yet.
      */
     satiric?: boolean | null;
     /**
@@ -121,6 +146,12 @@ export type SenseGoldRow = {
      * eval strata + fine-tune export. `null` clears overlay.
      */
     persona?: boolean | null;
+    /**
+     * Ask-level case flag: Motif is hard *because* the Ask is polysemous
+     * (multiple Club senses). Annotation only — not Voice, not retrieve.
+     * Stamped on every row for that Ask; `null` clears overlay.
+     */
+    polysemy?: boolean | null;
     created_at: string;
     /** shared = from repo pad; local = marked here / imported as growth */
     origin?: SenseOrigin;
@@ -182,7 +213,7 @@ const AXIS_HINT: Record<SensePadRelation, string> = {
     opposite: "Antithesis / contrary pole",
 };
 
-type AxisFilter = SensePadRelation | "all" | "satiric" | "persona";
+type AxisFilter = SensePadRelation | "all" | "satiric";
 
 function normalizePassage(text: string): string {
     return text.trim().toLowerCase().replace(/\s+/g, " ");
@@ -197,6 +228,7 @@ function annotationRichness(r: SenseGoldRow): number {
     if (r.match_kind) s += 2;
     if (r.satiric) s += 2;
     if (r.persona) s += 2;
+    if (r.polysemy) s += 1;
     if (typeof r.rank === "number") s += 1;
     if ((r.fanout_notes || "").trim()) s += 1;
     if (r.origin === "local") s += 0.5;
@@ -217,7 +249,7 @@ function parseTriBool(value: unknown): boolean | null | undefined {
 
 /**
  * Collapse same Ask + same passage text (local overlay often doubles shared).
- * Prefer richer annotations; merge satiric/persona/match onto the keeper.
+ * Prefer richer annotations; merge satiric/persona/polysemy/match onto the keeper.
  */
 function prunePassageDupes(rows: SenseGoldRow[]): {
     rows: SenseGoldRow[];
@@ -246,6 +278,7 @@ function prunePassageDupes(rows: SenseGoldRow[]): {
         for (const other of ranked.slice(1)) {
             if (other.satiric) keep.satiric = true;
             if (other.persona) keep.persona = true;
+            if (other.polysemy) keep.polysemy = true;
             if (!keep.match_kind && other.match_kind) {
                 keep.match_kind = other.match_kind;
                 keep.figurative = other.match_kind === "figurative";
@@ -522,6 +555,7 @@ function parseJsonl(text: string, defaultOrigin: SenseOrigin): SenseGoldRow[] {
             match_kind: parseMatchKind(obj.match_kind),
             satiric: parseTriBool(obj.satiric),
             persona: parseTriBool(obj.persona),
+            polysemy: parseTriBool(obj.polysemy),
             created_at: String(obj.created_at || new Date().toISOString()),
             origin: (obj.origin as SenseOrigin) || defaultOrigin,
         });
@@ -598,6 +632,10 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
             r,
             "persona"
         );
+        const localHasPolysemy = Object.prototype.hasOwnProperty.call(
+            r,
+            "polysemy"
+        );
         const mergedKind = localHasKind
             ? parseMatchKind(r.match_kind) ?? null
             : prev?.match_kind;
@@ -617,6 +655,9 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
             persona: localHasPersona
                 ? parseTriBool(r.persona) ?? null
                 : prev?.persona,
+            polysemy: localHasPolysemy
+                ? parseTriBool(r.polysemy) ?? null
+                : prev?.polysemy,
         });
     }
     return [...out.values()].sort((a, b) =>
@@ -634,6 +675,7 @@ function jsonlBody(rows: SenseGoldRow[]): string {
                     match_kind,
                     satiric,
                     persona,
+                    polysemy,
                     ...rest
                 } = r;
                 const grade = parseRank(rank);
@@ -649,6 +691,7 @@ function jsonlBody(rows: SenseGoldRow[]): string {
                 }
                 if (satiric === true) row = { ...row, satiric: true };
                 if (persona === true) row = { ...row, persona: true };
+                if (polysemy === true) row = { ...row, polysemy: true };
                 return JSON.stringify(row);
             })
             .join("\n") + (rows.length ? "\n" : "")
@@ -862,19 +905,15 @@ export default function SensePad({ onGoSenseCheck }: Props) {
     );
 
     const visible = useMemo(() => {
-        const filtered =
-            axisFilter === "all"
-                ? padBag
-                : axisFilter === "satiric"
-                  ? padBag.filter((r) => r.satiric === true)
-                  : axisFilter === "persona"
-                    ? padBag.filter((r) => r.persona === true)
-                    : padBag.filter((r) => r.relation === axisFilter);
-        const crossVoice =
-            axisFilter === "satiric" || axisFilter === "persona";
+        let filtered = padBag;
+        if (axisFilter === "satiric") {
+            filtered = padBag.filter((r) => r.satiric === true);
+        } else if (axisFilter !== "all") {
+            filtered = padBag.filter((r) => r.relation === axisFilter);
+        }
         return [...filtered].sort((a, b) =>
             comparePadRows(a, b, {
-                similarsFirst: axisFilter === "all" || crossVoice,
+                similarsFirst: axisFilter === "all" || axisFilter === "satiric",
             })
         );
     }, [padBag, axisFilter]);
@@ -1006,6 +1045,27 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         );
     };
 
+    /** Ask-level polysemy case flag — stamps every passage under that Ask. */
+    const setAskPolysemy = (askNorm: string, on: boolean | undefined) => {
+        const next = bag.map((r) =>
+            normalizeAsk(r.ask) === askNorm
+                ? {
+                      ...r,
+                      polysemy: on === undefined ? null : on,
+                      origin: "local" as const,
+                  }
+                : r
+        );
+        persistLocal(next);
+        const label =
+            bag.find((r) => normalizeAsk(r.ask) === askNorm)?.ask || askNorm;
+        setStatus(
+            on
+                ? `Polysemy on · “${label}” — Ask is hard due to multiple meanings (annotation only). Save baseline to keep.`
+                : `Polysemy cleared · “${label}”.`
+        );
+    };
+
     const pruneDupesNow = () => {
         const pruned = prunePassageDupes(bag);
         if (pruned.removed === 0) {
@@ -1052,6 +1112,9 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         }
         const club = CLUB_SOURCES.find((c) => c.id === clubSource);
         const cited = canonicalClubRef(club?.id, club?.title);
+        const askAlreadyPolysemy = bag.some(
+            (r) => normalizeAsk(r.ask) === normalizeAsk(a) && r.polysemy === true
+        );
         const row: SenseGoldRow = {
             record_type: "sense_gold",
             id: newId(),
@@ -1066,6 +1129,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
             // Iliad poem and preface both cite pope_iliad.
             source: cited.source,
             work_title: cited.work_title,
+            ...(askAlreadyPolysemy ? { polysemy: true as const } : {}),
             created_at: new Date().toISOString(),
             origin: "local",
         };
@@ -1212,11 +1276,12 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 passages and pick the Club work from the list. Rank each card{" "}
                 <strong>1…N</strong> (1 = best Motif fit; leave the rest unranked).
                 Set Match: Exact / Near-word / Figurative / Period. Optional{" "}
-                <strong>Satiric</strong> / <strong>Persona</strong> are
-                disambiguation marks for annotation (either pole; may Rank high;
-                cross filters for strata). They do <strong>not</strong> change
-                live retrieve — they feed eval ablations and later fine-tune
-                export. Cards group by Ask.
+                <strong>Satiric</strong> marks inverted / false-wisdom Motif
+                (either pole; may Rank high; filter for strata). On the Ask
+                header, <strong>Polysemy</strong> flags that the case is hard
+                because the Ask has multiple meanings. Neither changes live
+                retrieve — they feed eval ablations and fine-tune export. Cards
+                group by Ask.
                 Outside-Club text is fine for practice, but it will not join Club
                 retrieve science.
             </p>
@@ -1398,11 +1463,6 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                             "Satiric",
                             padBag.filter((r) => r.satiric === true).length,
                         ],
-                        [
-                            "persona",
-                            "Persona",
-                            padBag.filter((r) => r.persona === true).length,
-                        ],
                     ] as const
                 ).map(([key, label, n]) => {
                     const filter = key as AxisFilter;
@@ -1509,6 +1569,9 @@ export default function SensePad({ onGoSenseCheck }: Props) {
 
             <section className="sense-pad-panel" id="sense-pad-add">
                 <p className="sense-pad-panel-title">Add an example</p>
+                <p className="sense-pad-mark-legend" title={MATCH_KIND_LEGEND}>
+                    {MATCH_KIND_LEGEND}
+                </p>
                 <div className="sense-pad-grid">
                     <label className="sense-pad-field sense-pad-field--wide">
                         <span>Ask — the Search query in Research</span>
@@ -1638,6 +1701,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                     {visibleBlocks.map((block) => {
                         if (block.kind === "ask") {
                             const open = expandedAsks.has(block.askNorm);
+                            const polysemyOn = padBag.some(
+                                (r) =>
+                                    normalizeAsk(r.ask) === block.askNorm &&
+                                    r.polysemy === true
+                            );
                             return (
                                 <li
                                     key={`ask:${block.askNorm}`}
@@ -1647,34 +1715,57 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                             : "sense-pad-ask-group is-folded"
                                     }
                                 >
-                                    <button
-                                        type="button"
-                                        className="sense-pad-ask-heading"
-                                        aria-expanded={open}
-                                        onClick={() =>
-                                            toggleAskFold(block.askNorm)
-                                        }
-                                    >
-                                        <span
-                                            className="sense-pad-ask-chevron"
-                                            aria-hidden
+                                    <div className="sense-pad-ask-row">
+                                        <button
+                                            type="button"
+                                            className="sense-pad-ask-heading"
+                                            aria-expanded={open}
+                                            onClick={() =>
+                                                toggleAskFold(block.askNorm)
+                                            }
                                         >
-                                            {open ? "▾" : "▸"}
-                                        </span>
-                                        <span className="sense-pad-ask-kicker">
-                                            Ask
-                                        </span>
-                                        <span className="sense-pad-ask-word">
-                                            {block.ask}
-                                        </span>
-                                        <span className="sense-pad-ask-count">
-                                            {block.count}{" "}
-                                            {block.count === 1
-                                                ? "passage"
-                                                : "passages"}
-                                            {open ? "" : " · folded"}
-                                        </span>
-                                    </button>
+                                            <span
+                                                className="sense-pad-ask-chevron"
+                                                aria-hidden
+                                            >
+                                                {open ? "▾" : "▸"}
+                                            </span>
+                                            <span className="sense-pad-ask-kicker">
+                                                Ask
+                                            </span>
+                                            <span className="sense-pad-ask-word">
+                                                {block.ask}
+                                            </span>
+                                            <span className="sense-pad-ask-count">
+                                                {block.count}{" "}
+                                                {block.count === 1
+                                                    ? "passage"
+                                                    : "passages"}
+                                                {open ? "" : " · folded"}
+                                            </span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={
+                                                polysemyOn
+                                                    ? "sense-pad-voice-btn is-active is-polysemy"
+                                                    : "sense-pad-voice-btn"
+                                            }
+                                            aria-pressed={polysemyOn}
+                                            title="Polysemy — this Ask is hard because it has multiple meanings (annotation only; no retrieve change)"
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                setAskPolysemy(
+                                                    block.askNorm,
+                                                    polysemyOn
+                                                        ? undefined
+                                                        : true
+                                                );
+                                            }}
+                                        >
+                                            Polysemy
+                                        </button>
+                                    </div>
                                 </li>
                             );
                         }
@@ -1703,9 +1794,10 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                         const suggestedExact =
                             !r.match_kind &&
                             suggestExactMatchKind(r.ask, r.line_text);
-                        const kinds = Object.keys(
-                            MATCH_KIND_LABEL
-                        ) as SenseMatchKind[];
+                        const kinds: SenseMatchKind[] =
+                            r.match_kind === "period"
+                                ? [...MATCH_KIND_MARK_OPTIONS, "period"]
+                                : MATCH_KIND_MARK_OPTIONS;
                         return (
                             <li key={r.id} className="sense-pad-passage-card">
                                 <div className="sense-pad-list-meta">
@@ -1776,6 +1868,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                         className="sense-pad-match-kind"
                                         role="group"
                                         aria-label={`How this passage matches Ask ${r.ask}`}
+                                        title={MATCH_KIND_LEGEND}
                                     >
                                         <span className="sense-pad-rank-label">
                                             Match
@@ -1811,7 +1904,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                     <div
                                         className="sense-pad-voice-flags"
                                         role="group"
-                                        aria-label={`Satiric or persona voice for Ask ${r.ask}`}
+                                        aria-label={`Satiric voice for Ask ${r.ask}`}
                                     >
                                         <span className="sense-pad-rank-label">
                                             Voice
@@ -1836,27 +1929,6 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                             }
                                         >
                                             Satiric
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className={
-                                                r.persona === true
-                                                    ? "sense-pad-voice-btn is-active is-persona"
-                                                    : "sense-pad-voice-btn"
-                                            }
-                                            aria-pressed={r.persona === true}
-                                            title="Persona / title voice — annotation only (no retrieve change); either pole; fine-tune stratum"
-                                            onClick={() =>
-                                                setVoiceFlag(
-                                                    r.id,
-                                                    "persona",
-                                                    r.persona === true
-                                                        ? undefined
-                                                        : true
-                                                )
-                                            }
-                                        >
-                                            Persona
                                         </button>
                                     </div>
                                     <button
@@ -1905,9 +1977,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                         ? "No examples yet. Type an Ask, paste a passage, choose Similar or Contrary, Save."
                         : axisFilter === "satiric"
                           ? "No Satiric marks yet — toggle Voice → Satiric on a cool inverted Motif hit."
-                          : axisFilter === "persona"
-                            ? "No Persona marks yet — toggle Voice → Persona on title/character hits."
-                            : `No ${AXIS_LABEL[axisFilter]} examples yet.`}
+                          : `No ${AXIS_LABEL[axisFilter]} examples yet.`}
                 </p>
             )}
         </div>

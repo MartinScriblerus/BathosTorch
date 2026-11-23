@@ -16,7 +16,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 HTML_SOURCES = ROOT / "html_sources"
 
 _UA = "ScriblerBot/1.0 (local corpus rebuild; +https://www.gutenberg.org/policy/robot_access.html)"

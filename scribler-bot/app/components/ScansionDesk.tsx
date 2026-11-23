@@ -2608,13 +2608,12 @@ function tickStyle(strength:any): any {
   };
 }
 
-const CSS_VARS = `
-  @import url('https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
-`;
+// No fonts.googleapis.com — a blocked Google request was hanging the tab.
+const CSS_VARS = ``;
 
 const styles:any = {
-  wrap: { overflow: "visible", maxWidth: "56rem", width: "100%", margin: "0 auto", boxSizing: "border-box", fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: "#e8ecf4", padding: "12px 0 88px", background: "#0c1220", colorScheme: "dark" },
-  h1: { fontFamily: "'Lora', serif", fontWeight: 600, fontSize: 26, margin: "0 0 4px", color: "#1EB0B9" },
+  wrap: { overflow: "visible", maxWidth: "56rem", width: "100%", margin: "0 auto", boxSizing: "border-box", fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace", fontSize: 14, color: "#e8ecf4", padding: "12px 0 88px", background: "#0c1220", colorScheme: "dark" },
+  h1: { fontFamily: "Georgia, 'Times New Roman', serif", fontWeight: 600, fontSize: 26, margin: "0 0 4px", color: "#1EB0B9" },
   subhead: { color: "rgba(232, 236, 244, 0.72)", fontSize: 13, margin: "0 0 28px", maxWidth: "62ch" },
   panel: { border: "1px solid rgba(30, 176, 185, 0.28)", borderTop: "2px solid #233b74", padding: "18px 20px", marginBottom: 20, background: "rgba(18, 26, 43, 0.72)" },
   panelFixed: {

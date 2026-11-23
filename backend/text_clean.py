@@ -201,6 +201,35 @@ _APPARATUS_LINE = re.compile(
 )
 
 
+# Wikisource / TCP scrape chrome — not Club prose. Matches whole rows or
+# sentence fragments left after a long editorial note was tokenized.
+_SCRAPE_META_LINE = re.compile(
+    r"(?i)"
+    r"https?://\S+"
+    r"|www\.\S+"
+    r"|en\.wikisource\.org"
+    r"|while this work is included within the works of the rev"
+    r"|is not attributed to anyone other than"
+    r"|see the note regarding this poem"
+    r"|benjamin motte to jonathan swift attributing"
+)
+
+
+def is_scrape_metadata_line(text: str | None) -> bool:
+    """True for Wikisource editorial notes, bare URLs, and TCP chrome."""
+    if text is None:
+        return True
+    stripped = str(text).strip()
+    if not stripped:
+        return True
+    if _SCRAPE_META_LINE.search(stripped):
+        return True
+    # A row that is only a URL path / wiki title crumb.
+    if re.fullmatch(r"https?://\S+", stripped):
+        return True
+    return False
+
+
 def is_apparatus_line(text: str | None) -> bool:
     """True for empty rows, printed line numbers, and brace crumbs.
 
@@ -213,6 +242,8 @@ def is_apparatus_line(text: str | None) -> bool:
     if not stripped:
         return True
     if stripped in {"—", "–", "-", "|", "/", "\\"}:
+        return True
+    if is_scrape_metadata_line(stripped):
         return True
     return bool(_APPARATUS_LINE.match(stripped))
 

@@ -1,10 +1,17 @@
 # ScriblerBot
 
-Sound and sense search over a Scriblerus Club corpus. The Next UI lives in `scribler-bot/`.
+Sound and sense search over a Scriblerus Club corpus.
+
+## Repo layout
+
+- `backend/` — FastAPI server (`main.py`), LangGraph research pipeline (`research_graph.py`), Sense/Sound retrieval (`scriblerus_search.py`, `scriblerus_sound.py`), Sense SLM embedder (`ml.py`), prosody analyzer, DB models, and scrapers.
+- `training/` — Evaluation harnesses, Sense/Sound IR metrics, ablation markers, and unit tests (`pyproject.toml` puts `backend/` on `pythonpath`).
+- `scribler-bot/` — Next.js UI (proxies `/api-backend` → `http://127.0.0.1:8000`).
+- `data/` — Shipped offline widen caches (DNB aliases, ECCO period vocab).
 
 ## Scrape & Run
 
- The API talks to Postgres on `localhost:5432`. Credentials in `.env` / `database.py` (`postgres:postgres`) match Docker’s default image, so if you previously ran Postgres in Docker, that corpus lives in a Docker volume and disappears from `localhost:5432` whenever Docker Desktop is stopped. Homebrew `postgresql@15` is a different cluster (same port when Docker is off). This project’s path is local Postgres.
+ The API talks to Postgres on `localhost:5432`. Credentials in `.env` / `backend/database.py` (`postgres:postgres`) match Docker’s default image, so if you previously ran Postgres in Docker, that corpus lives in a Docker volume and disappears from `localhost:5432` whenever Docker Desktop is stopped. Homebrew `postgresql@15` is a different cluster (same port when Docker is off). This project’s path is local Postgres.
 
 ```bash
 # 1. Postgres (Homebrew)
@@ -17,24 +24,24 @@ source venv/bin/activate
 #   python -m venv venv && source venv/bin/activate
 #   pip install -r requirements.txt   # includes langgraph; or the packages already in venv
 #   playwright install chromium
-#   nltk downloads happen automatically in run_scrapers.py
+#   nltk downloads happen automatically in backend/run_scrapers.py
 # Cursor / Pylance: interpreter is venv/bin/python (see .vscode/settings.json).
 # Do not use the leftover .venv — that is why "Import langgraph.graph could not be resolved".
 
 # 3. Create typed tables (needed once; restore also creates them)
-python db.py
+python backend/db.py
 
 # 4. Preferred: restore the canonical snapshot instead of re-scraping
 pg_restore --clean --if-exists -h localhost -U postgres -d postgres \
   backups/scriblerus-20260822.dump
 
 # 4b. Or scrape (fetches/caches HTML, parses, inserts + prosody + Sense SLM (gte-small))
-python run_scrapers.py
-# subset: python run_scrapers.py memoirs_scriblerus gulliver
+python backend/run_scrapers.py
+# subset: python backend/run_scrapers.py memoirs_scriblerus gulliver
 # one source failing does not abort the rest; bad output is not written
 
 # 5. Optional: re-embed only (safe; skips rows that already have a vector)
-python backfill_embeddings.py
+python backend/backfill_embeddings.py
 
 # 6. Day-to-day: one command (Ollama + API). Widen caches ship in git.
 ./run_api.sh
@@ -293,10 +300,10 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 ### Test
 
 ```bash
-python3 -m py_compile research_graph.py
-python3 -c "from research_graph import status, new_state; print(status()['pipeline']); print(new_state({'question':'fairyland'})['phase'])"
+python3 -m py_compile backend/research_graph.py
+PYTHONPATH=backend:. python3 -c "from research_graph import status, new_state; print(status()['pipeline']); print(new_state({'question':'fairyland'})['phase'])"
 
-python3 - << 'PY'
+PYTHONPATH=backend:. python3 - << 'PY'
 from research_graph import step_research, _threads
 _threads.clear()
 d = step_research(None, {"question": "fairyland", "limit": 8})
@@ -311,6 +318,17 @@ curl -s -X POST http://127.0.0.1:8000/scriblerus/ask \
 ```
 
 A healthy research Ask returns `phase: guide` or `need_focus`, `awaiting_user: true`, and **citations**. `stats.loop` counts widen passes only.
+
+### Contrary search pipeline (current approach)
+
+Contrary retrieval lives strictly in its own branch of `backend/research_graph.py` (never alters the Similar path):
+
+1. **Invent & vet (Questions & Angles):** Curated `_MOTIF_ANTONYMS` first; otherwise local `qwen2.5:3b` invents opposing concepts (`invent/generic`, optional cached-anchor `invent/retry`, and `invent/period` only when the Motif floor of 3 poles is not yet met).
+2. **Filter & archive gate:** Ask-morphology invent junk is dropped before verify — `mis-/dis-` + Ask Motif (`misattributing` for attribution) and modern invent gerunds (`discrediting`, `equivocating`). Archive-absent poles are hard-dropped; attested Motif nouns stay on the desk (shorter surfaces like `passive` for `passivity` attach as retrieve cues only). Empty Contrary copy only says “measured / Tried” for Motif-probed concepts — filter rejects read as rejected invent, not searched foils.
+3. **Structured verify (`_verify_contrary_concepts`):** Requires Mohammad/Cruse contrast (`binary_incompatible` or `salient_dimension`) and enforces `opposite_of` as a required JSON schema field so `qwen2.5:3b` cannot omit it and trip `opposite_not_ask`. Verify timeouts fail closed without blacklisting poles as same-kind cousins.
+4. **Bounded Ollama budget:** At most `_CONTRARY_REINVENT_MAX = 3` reinvents and `_CONTRARY_BARREN_MAX = 1` barren retry round; `period refill` skips after a timeout or 0-pole pass; retry rounds retain rejected-cousin history instead of looping blind.
+5. **Motif-only probing & fair desk sift:** Contrary probes run with `motif_only=True` (no 80s full-corpus fallback scans). Early approval in `_search` and final sifting in `_reassess` both enforce `_CONTRARY_CONCEPT_DESK_CAP = 3` per pole so a single Motif cannot flood Matches. Cached polysemy checks (`_soft_contrary_motif_sense_ok`) drop false-friend senses (e.g. remainder `rest`, adverb `still`, geographic `level`). Bare embedding-only (`dense`, Ask cosine ≤ −0.14) lines only serve as fallback when no concept-validated Contrary poles landed.
+6. **Memory & streaming hygiene:** Each fresh Ask clears per-process search memos (`reset_search_caches()`); transient probe caches are dropped after search/turn; `_threads` is a bounded LRU (`_MAX_THREADS = 16`); the Contrary MiniLM cross-encoder reranker defaults on (`CONTRARY_CE=1`; set `CONTRARY_CE=0` on tight 8 GB Macs) and skips blind `search/early-approve` while CE will sift. SSE emits JSON-safe payloads (`_json_safe`) with 5s proxy heartbeats and 8s Ollama wait pulses.
 
 ### Ollama (research sidecar — expected for desk use)
 
@@ -377,7 +395,24 @@ Sense pad does **not** change live gte-small (Sense SLM) ranking, claim bars, or
 | `python -m training.eval_pipeline --mode retrieval\|full` | Corpus / Research vs pad gold | `training/out/pipeline_eval/<run>/` + **`training/out/sense_ir/<run>/figures.html`** |
 | `python -m training.eval_sense_pad` | Hermetic pad-pool Sense SLM cliff | **`training/out/sense_ir/hermetic_sense_pad/figures.html`** |
 
-Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10 blocked** until Motif-fit ranks 1–5 are on the pad. Sound IR (`training/eval_sound.py`) is a separate instrument — do not overwrite its metrics or figures. Ablation peels are next; not in this pass.
+Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10** unlocks once Motif-fit ranks (1 = best) are on the pad. Report Similar and Contrary separately; break out Match kind and Satiric when tagged. Sound IR (`training/eval_sound.py`) is a separate instrument — do not overwrite its metrics or figures.
+
+**Ablations (planned, not wired).** Standard IR term is **ablation**. Informal “peel” is avoided. Story = Research RAG pipeline: synonym invent → period pull (ECCO/DNB channels) → conceptual poles → window generation (sentence · verse unit) → claim. Primary metrics: **leave-one-out** of each stage vs full desk; narrative order follows the pipeline (cut order does not change leave-one-out numbers). Subphases (verify, archive-sense, evidence tiers, rhyme-cell quirks) are named complexity — not a second Ollama matrix. Draft: **`SENSE_IR_ABLATIONS.md`**. Registry: `training/sense_ablation_markers.py`. Full-desk ~4–5 min/Ask with Ollama — prefer `retrieval` / pad-pool; sample for `full`. Do **not** wire the leave-one-out runner until Contraries marking/ranking stabilize and the pad is frozen. **A1 honesty:** `--mode retrieval` defaults to Similar; `retrieval` + `opposite` is Ask-corpus opposition, not live Motif-only Contrary — use `--mode full --relations opposite` for desk Contraries.
+
+**Fine-tuning (after ablations — plan only).** Sense pad gold does not fine-tune live gte-small today. When labels, freeze, baselines, and ablations are done:
+
+| Step | Plan |
+|---|---|
+| **Order** | Mark → freeze pad → baselines → wire ablations → **then** fine-tune → re-eval held-out Asks |
+| **Primary target** | Contrastive **gte-small** (Sentence Transformers / PyTorch): Similar (Ask, passage) positives; Contrary as hard negatives; corpus neighbors as easy negatives |
+| **Splits** | Train / val / test **by Ask** (same Ask must not leak across splits) |
+| **Export** | Keep strata in the pair dump (`match_kind`, Satiric, ranks, Motif-rich vs sterile) |
+| **Done means** | Held-out Ask MRR / MAP / nDCG (when ranks exist) move vs stock under identical retrieve settings — train-Ask gains alone do not count |
+| **Optional next** | Small cross-encoder reranker if embedding FT plateaus |
+| **Defer** | Qwen / Ollama invent fine-tune until ablations show invent quality is the bottleneck |
+| **Out of scope** | Sound / prosody; desk routing such as “pole repeats Ask” cue search (RAG policy, not an embedding learnable) |
+
+Checkpoint FT weights beside stock; do not overwrite the live default until held-out eval says so. Full checklist: **`SENSE_IR_TODO.md`** (Fine-tuning). Pipeline vs FT boundary: **`SENSE_IR_ABLATIONS.md`** §7.
 
 Running methods (hops, tape, Sense ranking proposal, quality gates): **`TOOL_METHODS.md`**.  
 Sense IR labeling → baselines → ablations → fine-tune: **`SENSE_IR_TODO.md`**.  

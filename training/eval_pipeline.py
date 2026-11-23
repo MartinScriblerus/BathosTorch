@@ -12,8 +12,10 @@ Metrics (per query, then mean + Ask-bootstrap 95% ranges):
   nDCG@5 / nDCG@10 — only when Motif-fit ranks 1–5 exist on the pad; else blocked
 
 Modes:
-  retrieval  search_literature only (Sense SLM + Motif lexical). Fast; Similar default.
-  full       LangGraph Matches the reader sees — real Contrary test.
+  retrieval  search_literature only (Sense SLM + Motif lexical). Fast.
+             Defaults to Similar. For opposite this is Ask-corpus opposition —
+             NOT the live Motif-only Contrary path (invent→probe→evidence).
+  full       LangGraph Matches the reader sees — real Contrary / A5 test.
 
 Outputs:
   training/out/pipeline_eval/<run>/   per_query.jsonl, summary.json, report.html
@@ -23,6 +25,9 @@ Commands:
   python -m training.eval_pipeline --mode retrieval
   python -m training.eval_pipeline --mode full --relations opposite --sample 40
   python -m training.eval_pipeline --report training/out/pipeline_eval/<run>
+
+Ablation honesty: SENSE_IR_ABLATIONS.md §2 (A1 ≠ live Contrary); markers in
+training/sense_ablation_markers.py. Do not wire leave-one-out A3–A6 until pad freeze.
 """
 
 from __future__ import annotations
@@ -549,6 +554,7 @@ good passages per Ask are marked.</small></p>
 
 
 def run_retrieval(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
+    """A1 baseline: Ask corpus scan only — not live Motif Contrary probes."""
     from database import SessionLocal
     import scriblerus_search
 
@@ -562,6 +568,7 @@ def run_retrieval(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any
 
 
 def run_full(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
+    """A2 baseline: full desk (Contrary = invent→Motif probe→evidence)."""
     import research_graph
 
     research_graph.reset_search_caches()
@@ -649,6 +656,11 @@ def write_outputs(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # ABLATION: baselines A1_retrieval / A2_full live here today.
+    # Planned stage cuts A3–A6 (synonym invent · period pull · concept poles ·
+    # window gen) + subphase notes: training.sense_ablation_markers /
+    # SENSE_IR_ABLATIONS.md. Leave-one-out vs A2 when wired; do not add flags
+    # that change desk behavior until the pad is frozen and Asks are sampled.
     ap = argparse.ArgumentParser(description="Pipeline eval against the Sense pad")
     ap.add_argument("--pad", default=str(DEFAULT_PAD))
     ap.add_argument("--mode", choices=["retrieval", "full"], default="retrieval")
@@ -677,6 +689,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "opposite": ["opposite"],
         "both": ["similar", "opposite"],
     }[args.relations or ("similar" if args.mode == "retrieval" else "both")]
+    if args.mode == "retrieval" and "opposite" in rels:
+        print(
+            "NOTE: --mode retrieval + opposite scores Ask-corpus "
+            "search_literature, not live Motif-only Contrary "
+            "(invent→probe→evidence). Use --mode full --relations opposite "
+            "for desk Contraries. See SENSE_IR_ABLATIONS.md §2.",
+            file=sys.stderr,
+            flush=True,
+        )
     pad_rows = load_sense_pad(args.pad)
     ndcg_ready = motif_fit_grades_ready(pad_rows)
     groups = build_groups(pad_rows)
@@ -694,6 +715,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     out_path = run_dir / "per_query.jsonl"
     done = {(r["ask"], r["relation"]) for r in load_results(out_path)}
+    contrary_candidate_set = (
+        "ask_corpus_search_literature"
+        if args.mode == "retrieval"
+        else "live_motif_contrary_desk"
+    )
     meta = {
         "mode": args.mode,
         "run": name,
@@ -703,6 +729,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "limit": args.limit,
         "embedder": "gte-small (Sense SLM)",
         "ndcg_ready": ndcg_ready,
+        "relations": list(rels),
+        "contrary_candidate_set": contrary_candidate_set,
+        "ablation_note": (
+            "A1 retrieval opposite ≠ Motif Contrary; A2 full = live A5 path. "
+            "Leave-one-out A3–A6 unwired until pad freeze."
+        ),
     }
     run = run_retrieval if args.mode == "retrieval" else run_full
     with out_path.open("a", encoding="utf-8") as fh:

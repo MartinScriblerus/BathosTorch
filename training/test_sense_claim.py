@@ -126,6 +126,21 @@ def test_motif_pos_and_spelling_bridges():
         "vegetative",
         {"text": "See life dissolving vegetate again:"},
     )
+    # Generic -ute ↔ -ution Motif bridge (no Ask-specific table): noun Ask
+    # Motif-injects verb/print forms so sterile period invent does not run.
+    forms = _english_inflection_variants("attribution")
+    assert "attribute" in forms
+    assert "attributing" in forms
+    assert "attributed" in forms
+    assert "attribution" in _english_inflection_variants("attribute")
+    assert _exact_claim_hit(
+        "attribution",
+        {"text": "False attribution of the piece to another hand."},
+    )
+    assert _exact_claim_hit(
+        "attribution",
+        {"text": "attributing the piece to another hand."},
+    )
 
     forms = _english_inflection_variants("pedantry")
     assert "pedant" in forms
@@ -201,6 +216,27 @@ def test_ibility_ible_claim_intelligibility():
         )
         < 0.5
     )
+
+
+def test_ening_deverbal_bridges_awake_without_overpeel():
+    """-ening Motif-locks -en verb and silent-e base (awakening↔awake)."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    forms = _english_inflection_variants("awakening")
+    assert "awaken" in forms and "awake" in forms and "awakes" in forms
+    # Cluster / short-root peels stay out.
+    assert "frighte" not in _english_inflection_variants("frightening")
+    assert "ope" not in _english_inflection_variants("opening")
+    iliad = (
+        "The slumbering chief, and in these words awakes: "
+        '"Rise, son of Tydeus! to the brave and strong '
+        'Rest seems inglorious, and the night too long."'
+    )
+    eom = "Awake, my St. John! leave all meaner things"
+    assert lexical_match_score("awakening", iliad) >= 0.5
+    assert lexical_match_score("awakening", eom) >= 0.5
+    assert _exact_claim_hit("awakening", {"text": iliad})
+    assert _exact_claim_hit("awakening", {"text": eom})
 
 
 def test_ism_family_bridges_without_overpeel():
@@ -1605,6 +1641,51 @@ def test_motif_held_skips_ask_family_curated_widen(monkeypatch):
         assert nxt.lower() != "disposd"
 
 
+def test_motif_held_skips_period_fork_invent(monkeypatch):
+    """Ask-strong Motif on Matches must not invent crediting/attributing forks."""
+    import research_graph as rg
+
+    called = {"n": 0}
+
+    def _boom(*_a, **_k):
+        called["n"] += 1
+        return ["crediting", "attributing"]
+
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", _boom)
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_dnb_alias_queries", lambda *_a, **_k: [])
+    state = {
+        "relation": "similar",
+        "research_interest": "attribution",
+        "tried_queries": ["attribution"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [
+            {
+                "approved": True,
+                "exact_match": True,
+                "similarity": 0.41,
+                "table": "poem_annotation_nodes",
+                "id": 1,
+                "text": "pieces attributed to this author",
+            },
+            {
+                "approved": True,
+                "exact_match": True,
+                "similarity": 0.34,
+                "table": "general_nodes",
+                "id": 2,
+                "text": "were attributed to a Lady of Quality",
+            },
+        ],
+    }
+    nxt = rg._next_sense_query(state)
+    assert nxt == ""
+    assert called["n"] == 0
+    assert not state.get("_widen_pick_relation")
+
+
 def test_next_query_prefers_period_spelling_over_modern_cousins():
     import research_graph as rg
     from training import period_vocab
@@ -1940,7 +2021,7 @@ def test_scary_contrary_motif_pole_claims_without_deep_ask_negation():
     assert 0.03 < RESEARCH_ANTITHESIS_ASK_MAX
     assert not _hit_contrary_claim_worthy(pole)
     assert _hit_contrary_claim_worthy(paired)
-    # Same line without Motif stamp — geometric noise, not contrary
+    # Same line without Motif stamp — embedding-only noise, not contrary
     assert not _hit_contrary_claim_worthy(
         {"similarity": -0.08, "text": pole["text"]}
     )

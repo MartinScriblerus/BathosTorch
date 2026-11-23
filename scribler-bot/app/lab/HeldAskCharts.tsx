@@ -9,8 +9,36 @@ import type { SearchGlance, SearchHit } from "../constants";
 import { lumpTitleForHit } from "../literaryWorks";
 import ChartFrame from "./ChartFrame";
 
-function shownScore(hit: { similarity?: number; concept_similarity?: number }): number {
-    return Math.max(Number(hit.similarity) || 0, Number(hit.concept_similarity) || 0);
+/** Ask cosine only — same number the Match card shows as ``Ask 0.xx``. */
+function askScore(hit: { similarity?: number }): number {
+    return Number(hit.similarity) || 0;
+}
+
+/** Sentence / concept score — same number the card shows as ``sentence 0.xx``. */
+function sentenceScore(hit: {
+    concept_similarity?: number;
+    sentence_similarity?: number;
+}): number | null {
+    if (typeof hit.concept_similarity === "number") return hit.concept_similarity;
+    if (typeof hit.sentence_similarity === "number") return hit.sentence_similarity;
+    return null;
+}
+
+function binScores(
+    scores: number[],
+    edges: number[],
+    labels: string[]
+): { label: string; n: number }[] {
+    const counts = labels.map((label) => ({ label, n: 0 }));
+    for (const s of scores) {
+        for (let i = 0; i < edges.length - 1; i++) {
+            if (s >= edges[i] && s < edges[i + 1]) {
+                counts[i].n += 1;
+                break;
+            }
+        }
+    }
+    return counts;
 }
 
 const ink = "#e8ecf4";
@@ -145,7 +173,8 @@ function FloorStrip({
     const floorY = yOf(floor);
     return (
         <svg
-            width="100%"
+            width={width}
+            height={height}
             viewBox={`0 0 ${width} ${height}`}
             role="img"
             aria-label={
@@ -413,7 +442,11 @@ export default function HeldAskCharts({
             .slice(0, 8);
     }, [hits]);
 
-    const { bins, histCaption, histAxis } = useMemo(() => {
+    const { bins, histCaption, histAxis, sentenceBins, sentenceCaption } = useMemo(() => {
+        const askScores = hits.map(askScore);
+        const sentScores = hits
+            .map(sentenceScore)
+            .filter((s): s is number => s != null && Number.isFinite(s));
         if (relation === "opposite") {
             const edges = [-1.01, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 1.01];
             const labels = [
@@ -425,25 +458,17 @@ export default function HeldAskCharts({
                 ".1–.2",
                 ">.2",
             ];
-            const counts = labels.map((label) => ({ label, n: 0 }));
-            for (const h of hits) {
-                const s = shownScore(h);
-                for (let i = 0; i < edges.length - 1; i++) {
-                    if (s >= edges[i] && s < edges[i + 1]) {
-                        counts[i].n += 1;
-                        break;
-                    }
-                }
-            }
             const ceiling =
                 typeof claimSim === "number" && Number.isFinite(claimSim)
                     ? claimSim
                     : -0.14;
             const ceilingLabel = ceiling.toFixed(2);
             return {
-                bins: counts,
-                histCaption: `Ask cosine for Matches — contrary keeps ≤ ${ceilingLabel}; lower is stronger opposition. Not followed lists lines from an opposing path that did not clear the hold.`,
+                bins: binScores(askScores, edges, labels),
+                histCaption: `Ask cosine for Matches — contrary keeps ≤ ${ceilingLabel}; lower is stronger opposition.`,
                 histAxis: "Ask cosine (contrary: lower is better)",
+                sentenceBins: null as { label: string; n: number }[] | null,
+                sentenceCaption: "",
             };
         }
         if (relation === "orthogonal") {
@@ -457,44 +482,31 @@ export default function HeldAskCharts({
                 ".1–.2",
                 ">.2",
             ];
-            const counts = labels.map((label) => ({ label, n: 0 }));
-            for (const h of hits) {
-                const s = shownScore(h);
-                for (let i = 0; i < edges.length - 1; i++) {
-                    if (s >= edges[i] && s < edges[i + 1]) {
-                        counts[i].n += 1;
-                        break;
-                    }
-                }
-            }
             return {
-                bins: counts,
+                bins: binScores(askScores, edges, labels),
                 histCaption:
                     "Ask cosine for Matches — neither aims near zero (not Similar, not Contrary).",
                 histAxis: "Ask cosine (neither: near zero)",
+                sentenceBins: null as { label: string; n: number }[] | null,
+                sentenceCaption: "",
             };
         }
         const edges = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01];
         const labels = [".2–.3", ".3–.4", ".4–.5", ".5–.6", ".6–.7", ".7–.8", ".8+"];
-        const counts = labels.map((label) => ({ label, n: 0 }));
-        for (const h of hits) {
-            const s = shownScore(h);
-            for (let i = 0; i < edges.length - 1; i++) {
-                if (s >= edges[i] && s < edges[i + 1]) {
-                    counts[i].n += 1;
-                    break;
-                }
-            }
-        }
         const floor =
             typeof claimSim === "number" && Number.isFinite(claimSim) ? claimSim : 0.4;
-        const sentence = hits.some((h) => typeof h.concept_similarity === "number");
         return {
-            bins: counts,
-            histCaption: sentence
-                ? `Matches. A held sentence uses its sentence score. This search keeps a line at ${floor.toFixed(2)} or higher.`
-                : `Ask cosine for Matches. This search keeps a line at ${floor.toFixed(2)} or higher.`,
+            bins: binScores(askScores, edges, labels),
+            histCaption: `Ask — same Ask score as each card. Floor ${floor.toFixed(2)}.`,
             histAxis: "Ask cosine (similar: higher is better)",
+            sentenceBins:
+                sentScores.length >= 2
+                    ? binScores(sentScores, edges, labels)
+                    : null,
+            sentenceCaption:
+                sentScores.length >= 2
+                    ? `Sentence — fuller Motif span (${sentScores.length} of ${hits.length} Matches). Not the Ask floor.`
+                    : "",
         };
     }, [hits, relation, claimSim]);
 
@@ -508,19 +520,19 @@ export default function HeldAskCharts({
                   ? 0.4
                   : -0.14;
         const scores = [...hits, ...unfollowed]
-            .map((h) => shownScore(h))
+            .map((h) => askScore(h))
             .filter((s) => Number.isFinite(s));
         scores.sort((a, b) => (higherIsBetter ? b - a : a - b));
         const top = scores.slice(0, TOP_K);
         if (top.length < 2) return null;
         const caption = higherIsBetter
-            ? `Highest ${top.length} Ask cosines, Matches and Not followed. Teal clears the floor ${floor.toFixed(2)}.`
-            : `Strongest ${top.length} contrary scores, Matches and Not followed. Teal sits at or below ${floor.toFixed(2)}.`;
+            ? `Top ${top.length} Ask · teal ≥ ${floor.toFixed(2)}`
+            : `Top ${top.length} contrary Ask · teal ≤ ${floor.toFixed(2)}`;
         return { scores: top, floor, higherIsBetter, caption };
     }, [hits, unfollowed, relation, claimSim]);
 
     const floorStrip = ranked ? (
-        <div className="ask-desk-hist">
+        <div className="ask-desk-floor">
             <FloorStrip
                 scores={ranked.scores}
                 floor={ranked.floor}
@@ -545,15 +557,13 @@ export default function HeldAskCharts({
                 <p className="research-ui-label" style={{ marginBottom: "0.25rem" }}>
                     Matches vs Not followed
                 </p>
-                {/* <p
-                    className="research-aside-hint"
-                    style={{ margin: "0 0 0.35rem", fontSize: "0.68rem", opacity: 0.7 }}
+                <div
+                    className={
+                        sentenceBins
+                            ? "ask-desk-charts-grid ask-desk-charts-grid--triple"
+                            : "ask-desk-charts-grid"
+                    }
                 >
-                    Left: lines kept on the Matches list. Right: scored but parked in Not
-                    followed. Histogram: score bands for the Matches only — a useful Ask
-                    spikes high (.6+); a weak one piles up near the floor (.3–.5).
-                </p> */}
-                <div className="ask-desk-charts-grid">
                     <ChartFrame height={112}>
                         {({ width, height }) => (
                             <FollowedSplit
@@ -578,6 +588,22 @@ export default function HeldAskCharts({
                         </ChartFrame>
                         <p className="ask-desk-hist-caption">{histCaption}</p>
                     </div>
+                    {sentenceBins ? (
+                        <div className="ask-desk-hist">
+                            <ChartFrame height={112}>
+                                {({ width, height }) => (
+                                    <SenseHist
+                                        width={width}
+                                        height={height}
+                                        bins={sentenceBins}
+                                        showAxisLabel={false}
+                                        axisLabel="Sentence cosine"
+                                    />
+                                )}
+                            </ChartFrame>
+                            <p className="ask-desk-hist-caption">{sentenceCaption}</p>
+                        </div>
+                    ) : null}
                 </div>
                 {floorStrip}
             </div>
@@ -592,15 +618,20 @@ export default function HeldAskCharts({
                 {query ? ` · Ask “${query}”` : ""}
             </p>
             <p className="lab-panel-body" style={{ marginTop: 0, opacity: 0.7, fontSize: "0.78rem" }}>
-                Left: Matches vs Not followed. Right: Ask cosine for Matches only
+                Ask cosine is the Match unit; Sentence is the fuller Motif span when scored.
                 {relation === "opposite"
-                    ? " (contrary: lower is better)."
+                    ? " Contrary: lower Ask is better."
                     : relation === "orthogonal"
-                      ? " (neither: near zero)."
-                      : " (similar: higher is better)."}{" "}
+                      ? " Neither: Ask near zero."
+                      : " Similar: higher Ask is better."}{" "}
                 Below: Matches per work (count, not quality).
             </p>
-            <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <div
+                className="grid gap-3"
+                style={{
+                    gridTemplateColumns: sentenceBins ? "1fr 1fr 1fr" : "1fr 1fr",
+                }}
+            >
                 <ChartFrame height={160}>
                     {({ width, height }) => (
                         <FollowedSplit
@@ -624,6 +655,21 @@ export default function HeldAskCharts({
                     </ChartFrame>
                     <p className="ask-desk-hist-caption">{histCaption}</p>
                 </div>
+                {sentenceBins ? (
+                    <div className="ask-desk-hist">
+                        <ChartFrame height={160}>
+                            {({ width, height }) => (
+                                <SenseHist
+                                    width={width}
+                                    height={height}
+                                    bins={sentenceBins}
+                                    axisLabel="Sentence cosine"
+                                />
+                            )}
+                        </ChartFrame>
+                        <p className="ask-desk-hist-caption">{sentenceCaption}</p>
+                    </div>
+                ) : null}
             </div>
             {floorStrip}
             {works.length > 0 ? (

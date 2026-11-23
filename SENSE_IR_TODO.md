@@ -21,13 +21,16 @@ This is a **RAG** system: retrieve passages from Postgres/pgvector with **gte-sm
 
 | Control | Meaning |
 |---|---|
-| **Rank (1 = best)** | Order Motif fit among *this Ask’s* Similar *or* Contrary marks. Satiric/persona tags widen the ceiling across both poles. Leave extras **unranked**. |
-| **Exact** | Ask’s own words (or clear inflection) on the line. |
-| **Near-word** | Synonym / close cousin names the same idea. |
-| **Figurative / motif** | Same idea without naming it. |
-| **Period form** | Older / period wording for the Ask on the line. |
-| **Satiric** | Inverted / false-wisdom Motif — cool hit; may Rank 1 on either pole. **Annotation only** — does not change live retrieve. Eval stratum + fine-tune export. |
-| **Persona** | Title / character voice for the Ask. Either pole. Same: annotation / training label, not a retrieval gate. |
+| **Rank (1 = best)** | Order Motif fit among *this Ask’s* Similar *or* Contrary marks. Satiric may Rank 1. Leave extras **unranked**. |
+| **Match (one only)** | How the Motif is **named**. Priority if several seem true: **Exact > Near-word > Figurative**. |
+| **Exact** | Ask’s own wording (or clear inflection) on the line — even awkward sense (spy “Intelligence”). |
+| **Near-word** | A Motif-naming word **other than the Ask**: synonym, **period form**, or close cousin (`employ`←Activity, `wit`←Intelligence, `unite`←unify). Period dress is Near-word — not a separate mark. |
+| **Figurative** | Motif **without** a Motif-naming word. Use only when Exact and Near-word do not apply. |
+| **Period form** | **Retired as a pad choice.** Live RAG `period_fork` / ECCO is retrieve provenance, not gold. Old `period` rows still load; re-mark as Near-word when you touch them. |
+| **Satiric** | Voice flag — **stacks** with any Match kind. Inverted / false-wisdom Motif; may Rank 1. Annotation / eval / fine-tune only. |
+| **Persona** | Legacy field (UI retired). Prefer Satiric for inverted Motif. |
+
+**Example.** Ask `Activity` · “Present to grasp… / The whole **employ** of body and of mind.” → **Near-word** (`employ` names the Motif). Literarily figurative, but IR strata follow the naming word. Mark Figurative only if no such word seats the Motif.
 
 Do **not** mark “mismatch” or “sterile hit.” Sterile Asks (modern Motif thin in the archive) show up in inventory later — not as a stamp on a gold line. Text dupes (local overlay × shared): Sense pad **Prune text dupes** (also runs on load).
 
@@ -35,8 +38,8 @@ Do **not** mark “mismatch” or “sterile hit.” Sterile Asks (modern Motif 
 
 | Command | Role |
 |---|---|
-| `python -m training.eval_pipeline --mode full` | **Baseline** — live RAG Matches (Ollama when inventing poles). |
-| `python -m training.eval_pipeline --mode retrieval` | Corpus retrieve without dig. |
+| `python -m training.eval_pipeline --mode full` | **Baseline** — live RAG Matches (Ollama when inventing poles). Real Contrary / A5 path. |
+| `python -m training.eval_pipeline --mode retrieval` | Corpus retrieve without dig (defaults Similar). `opposite` here ≠ Motif Contrary. |
 | `python -m training.eval_sense_pad` | Embedding-only cliff on the gold pad pool (no live dig / no Ollama). |
 
 Figures: `training/out/sense_ir/<run>/figures.html`.  
@@ -59,21 +62,30 @@ These curb period-cue flood and wrong-sense exacts **without** Motif word lists.
 
 ## Ablations (later — pin now, build after labels)
 
-Coarse peels already: pad-only embeddings / retrieval / full RAG.  
-Next peels (after frozen pad): −Motif inject · −anti-fan gates · Motif-exact-only desk · optional −unswamp · optional −cue-stripped Ask.  
-Report by Match kind + Motif-rich vs thin Asks — not one mean that hides figurative failure.
+**Term:** use **ablation** (standard IR/ML). Informal “peel” is retired in docs.
+
+**Story:** Motif Similar/Contrary ≠ bare Ask-cosine. Research RAG pipeline chapters (narrative order): synonym invent (A3) · period pull ECCO/DNB (A4) · conceptual poles (A5) · window generation sentence/verse (A6) · irony future (A7). Sift/orthography under pull — not the thesis. **Metrics:** leave-one-out vs full desk (cut *order* does not change those numbers); report in pipeline order. Subphases (verify, archive-sense, evidence tiers, rhyme-cell / note quirks) documented in **`SENSE_IR_ABLATIONS.md` §3** — acknowledge complexity; do not multiply into a second Ollama matrix by default.
+
+**Already runnable baselines:** pad-pool · `eval_pipeline --mode retrieval` · `eval_pipeline --mode full` (sample; ~4–5 min/Ask).  
+**Marked, not wired:** `training/sense_ablation_markers.py` (A3–A7).
+
+Report by Match kind + Motif-rich vs thin Asks + Similar/Contrary — not one mean that hides figurative failure.
 
 ## Fine-tuning (after ablations — do not skip ahead)
 
-**Order:** finish labels + ranks → freeze pad → lock **train / val / test by Ask** (same Ask must not leak across splits) → baselines → ablations → then fine-tune → re-run the same evals on held-out Asks.
+**Order:** finish labels + ranks → freeze pad → lock **train / val / test by Ask** (same Ask must not leak across splits) → baselines → **wire** leave-one-out ablations (markers only until then) → fine-tune → re-run the same evals on held-out Asks.
+
+**Do not code the ablation runner before Contraries marking/ranking stabilize** — new facets will emerge; keep [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) markers. Wire after freeze.
 
 **What to train (~1,500 labels — stay realistic):**
 
 | Target | Role |
 |---|---|
-| **gte-small (primary)** | Contrastive training in **PyTorch** (Sentence Transformers): Similar (Ask, passage) positives; Contrary as hard negatives; non-gold neighbors as easy negatives. Improves Ask↔passage ranking (figurative / period seats especially). |
+| **gte-small (primary)** | Contrastive training in **PyTorch** (Sentence Transformers): Similar (Ask, passage) positives; Contrary as hard negatives; non-gold neighbors as easy negatives. Improves Ask↔passage ranking (figurative / period seats especially; cousins-vs-antonyms band). |
 | **Small reranker (optional)** | Cross-encoder on the same pairs if embedding fine-tune plateaus. |
-| **Qwen / Ollama (not first)** | Chat fine-tune on this label size is unlikely to pay off; revisit later only for invent/verify preference data. |
+| **Qwen / Ollama (not first)** | Chat fine-tune on this label size is unlikely to pay off; revisit later only for invent/verify preference data — after ablations show invent quality is the bottleneck. |
+
+**Desk routing vs fine-tune.** Cases like Ask `chromatic` → pole `monochromatic` (“pole repeats Ask”: search cues `white`/`black`, not the pole string) stay **RAG policy** (A5 subphase). Fine-tune can help Contrary passages rank; it does not replace cue-routing. See `SENSE_IR_ABLATIONS.md` §3.3 / §7.
 
 **Done means:** held-out **Ask** metrics move (MRR / MAP / nDCG when ranks exist). Train-Ask gains alone do not count. Always report stock gte-small vs fine-tuned under identical retrieval settings.
 

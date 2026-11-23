@@ -1,6 +1,11 @@
 import datetime
-
 import json
+from pathlib import Path
+import sys
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
 from typing import Optional
@@ -458,8 +463,26 @@ def line_context(req: ContextRequest):
     return payload
 
 
+def _json_safe(value):
+    """Replace NaN/Inf so SSE payloads stay JSON.parse-able in the browser.
+
+    Python json.dumps(allow_nan=True) emits bare NaN tokens; that kills the
+    Ask stream mid-partial and the desk shows “Search stream cut” with 0 Matches
+    even when the graph finished with held lines.
+    """
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):  # NaN / Inf
+            return None
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _sse(obj: dict) -> str:
-    return f"data: {json.dumps(obj, default=str)}\n\n"
+    return f"data: {json.dumps(_json_safe(obj), default=str, allow_nan=False)}\n\n"
 
 
 class EchoLensRequest(BaseModel):
@@ -807,7 +830,7 @@ async def sense_pad_eval(
     rows: list = []
     if use_baseline or file is None or not (file.filename or "").strip():
         public = (
-            Path(__file__).resolve().parent
+            Path(__file__).resolve().parents[1]
             / "scribler-bot"
             / "public"
             / "sense_pad.jsonl"

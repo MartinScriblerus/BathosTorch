@@ -12,6 +12,9 @@ export default function SourcesArea(props: SourcesAreaProps) {
         selectedWorks,
         updateAvailableSources,
         updateSelectedWorks,
+        sourcesLoadState = "ok",
+        sourcesLoadError = null,
+        onRetrySources,
     } = props;
     const [panelOpen, setPanelOpen] = useState(false);
     const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -70,11 +73,37 @@ export default function SourcesArea(props: SourcesAreaProps) {
                 onClick={() => setPanelOpen((o) => !o)}
             >
                 <span className="sources-panel-title">Works to search</span>
-                <span className="sources-panel-summary">{scopeSummary}</span>
+                <span className="sources-panel-summary">
+                    {sourcesLoadState === "loading"
+                        ? "Loading corpus…"
+                        : sourcesLoadState === "error"
+                          ? "API offline · built-in list"
+                          : scopeSummary}
+                </span>
                 <span className="sources-panel-chevron" aria-hidden>
                     {panelOpen ? "▴" : "▾"}
                 </span>
             </button>
+
+            {sourcesLoadState === "error" ? (
+                <div className="sources-load-banner" role="status">
+                    <p className="sources-load-banner-text">
+                        Live works inventory failed
+                        {sourcesLoadError ? ` (${sourcesLoadError})` : ""}.
+                        Built-in Club collections still work for scoping; Search needs the
+                        API up.
+                    </p>
+                    {onRetrySources ? (
+                        <button
+                            type="button"
+                            className="sources-load-retry"
+                            onClick={onRetrySources}
+                        >
+                            Retry
+                        </button>
+                    ) : null}
+                </div>
+            ) : null}
 
             {panelOpen ? (
                 <div className="sources-panel-body">

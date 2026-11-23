@@ -138,18 +138,20 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   fi
 fi
 
+export PYTHONPATH="${PWD}/backend:${PWD}:${PYTHONPATH:-}"
+# Sense embedder lives in ./.hf_cache — never phone the Hub on Ask (proxy 403
+# / retry storms made Motif inject + corpus sit for minutes).
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
+
 if [[ "${UV_ARGS[0]:-}" == "--no-reload" ]]; then
   echo "Starting http://127.0.0.1:$PORT (no reload; first import can take ~10s)…"
-  exec ./venv/bin/uvicorn main:app --host 127.0.0.1 --port "$PORT"
+  exec ./venv/bin/uvicorn main:app --app-dir backend --host 127.0.0.1 --port "$PORT"
 fi
 
-echo "Starting http://127.0.0.1:$PORT (reload; watching *.py only)…"
-exec ./venv/bin/uvicorn main:app --host 127.0.0.1 --port "$PORT" --reload \
-  --reload-dir . \
+echo "Starting http://127.0.0.1:$PORT (reload; watching backend/ and training/ *.py)…"
+exec ./venv/bin/uvicorn main:app --app-dir backend --host 127.0.0.1 --port "$PORT" --reload \
+  --reload-dir backend \
+  --reload-dir training \
   --reload-include '*.py' \
-  --reload-exclude 'venv' \
-  --reload-exclude '.venv' \
-  --reload-exclude 'scribler-bot' \
-  --reload-exclude 'html_sources' \
-  --reload-exclude '.git' \
   --reload-exclude '__pycache__'

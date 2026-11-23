@@ -61,7 +61,7 @@ from text_clean import (
     strip_annotator_attribution,
 )
 
-_HTML_SOURCES = Path(__file__).resolve().parent / "html_sources"
+_HTML_SOURCES = Path(__file__).resolve().parents[1] / "html_sources"
 
 _executor = ThreadPoolExecutor()
 
@@ -1526,14 +1526,17 @@ async def scraper_peri_bathous(divs, sent_tokenize):
     for idx, p_tag in enumerate(divs):
         content_text = await p_tag.inner_text()
         content_text = re.sub(r'\s+', ' ', content_text).strip()
+        # Wikisource editorial banner (authorship note + Motte letter). Strip
+        # before sentence-tokenize — otherwise fragments land as Sense rows.
         content_text = re.sub(
-            r'While this work is included within The Works of the Rev. Jonathan Swift and is not attributed '
-            r'to anyone other than Jonathan Swift, it may have been written by another member of the '
-            r'Scriblerus Club. The club, which was founded in 1714, included Jonathan Swift, Alexander Pope, '
-            r'John Gay, John Arbuthnot, Henry St John, and Thomas Parnell. See the note regarding this poem '
-            r'in a letter from Benjamin Motte to Jonathan Swift attributing this poem to Alexander Pope.',
-            '', content_text,
+            r'While this work is included within The Works of the Rev\.? Jonathan Swift.*?'
+            r'attributing this poem to Alexander Pope\.?',
+            '',
+            content_text,
+            flags=re.IGNORECASE | re.DOTALL,
         )
+        content_text = re.sub(r'https?://\S+', '', content_text)
+        content_text = re.sub(r'\s+', ' ', content_text).strip()
 
         if len(content_text) < 10:
             continue
@@ -1545,16 +1548,19 @@ async def scraper_peri_bathous(divs, sent_tokenize):
             continue
         
         # Tokenize and store sentences
-        from text_clean import strip_note_markers
+        from text_clean import strip_note_markers, is_scrape_metadata_line, is_title_or_contents_line
 
         sentences = sent_tokenize(strip_note_markers(content_text), "english")
         for sent in sentences:
             sent = sent.strip()
-            if len(sent) > 5:
-                results.append(nodes.ShortGeneralNode(
-                    title=current_chapter,
-                    text=sent
-                ))
+            if len(sent) <= 5:
+                continue
+            if is_scrape_metadata_line(sent) or is_title_or_contents_line(sent):
+                continue
+            results.append(nodes.ShortGeneralNode(
+                title=current_chapter,
+                text=sent
+            ))
     
     print(f"Elapsed time in Art of Sinking: {time.time() - start:.4f}s")
     return {'peri_bathous': results}

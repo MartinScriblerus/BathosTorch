@@ -470,9 +470,14 @@ def test_reset_search_caches_clears_ask_state():
     rg._concept_retrieval_cache["x"] = [{"id": 1}]
     rg._probe_sentence_cache["x"] = {"order": [], "meta": {}}
     rg._last_contrary_tried.append("x")
+    rg._contrary_concept_meta["ask"] = {"pole": {"concept": "pole"}}
+    rg._contrary_contrast_log.append({"ask": "x"})
+    rg._ask_cousin_checked["ask"] = {"tok"}
     rg.reset_search_caches()
     assert not (rg._period_fork_cache or rg._concept_retrieval_cache
-                or rg._probe_sentence_cache or rg._last_contrary_tried)
+                or rg._probe_sentence_cache or rg._last_contrary_tried
+                or rg._contrary_concept_meta or rg._contrary_contrast_log
+                or rg._ask_cousin_checked)
 
 
 def test_stamp_similar_rank_matches_score():

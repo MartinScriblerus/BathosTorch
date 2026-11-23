@@ -89,7 +89,9 @@ export async function POST(req: Request) {
     const nodeStream = upstream.stream;
     // Keep the browser↔proxy pipe alive during long quiet corpus/Ollama stretches.
     // SSE comments are ignored by the client parser; they do not invent a result.
-    const HEARTBEAT_MS = 12_000;
+    // Quiet Ollama invent/verify stretches regularly exceed 15s; ping often
+    // so browser/proxy idle cuts do not kill the Ask before type=done.
+    const HEARTBEAT_MS = 5_000;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
     const stream = new ReadableStream<Uint8Array>({
         start(controller) {

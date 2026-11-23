@@ -50,6 +50,7 @@ export default function InputArea(props: InputAreaProps) {
         hopStack,
         hopIndex,
         onHopSelect,
+        askStallHint = null,
     } = props;
 
     const textRef = useRef<HTMLInputElement>(null);
@@ -136,15 +137,16 @@ export default function InputArea(props: InputAreaProps) {
         currentAskText ||
         "";
 
-    useEffect(() => {
+    const [showSpinnerPrev, setShowSpinnerPrev] = useState(showSpinner);
+    if (showSpinner !== showSpinnerPrev) {
+        setShowSpinnerPrev(showSpinner);
         if (showSpinner) setSoundActivity(null);
-    }, [showSpinner]);
-
-    useEffect(() => {
-        if (liveSearching) {
-            setAboutOpen(false);
-        }
-    }, [liveSearching]);
+    }
+    const [liveSearchingPrev, setLiveSearchingPrev] = useState(liveSearching);
+    if (liveSearching !== liveSearchingPrev) {
+        setLiveSearchingPrev(liveSearching);
+        if (liveSearching) setAboutOpen(false);
+    }
 
     useEffect(() => {
         textRef.current?.focus();
@@ -167,6 +169,9 @@ export default function InputArea(props: InputAreaProps) {
                 selectedWorks={selectedWorks}
                 updateAvailableSources={updateAvailableSources}
                 updateSelectedWorks={updateSelectedWorks}
+                sourcesLoadState={props.sourcesLoadState}
+                sourcesLoadError={props.sourcesLoadError}
+                onRetrySources={props.onRetrySources}
             />
         </div>
     );
@@ -188,15 +193,20 @@ export default function InputArea(props: InputAreaProps) {
 
     const testNoDoubleAsk = useRef(false);
 
-    const runAsk = () => {
-        const question = currentAskText.trim();
+    const runAsk = (overrideQuestion?: string, overrideRelation?: RelationMode) => {
+        // Do not pass runAsk directly to onClick — React would send the event
+        // as overrideQuestion (.trim is not a function).
+        const raw =
+            typeof overrideQuestion === "string" ? overrideQuestion : currentAskText;
+        const question = String(raw ?? "").trim();
         if (!question) return;
-        setPendingAsk({ text: question, relation });
+        const rel = overrideRelation ?? relation;
+        setPendingAsk({ text: question, relation: rel });
         handleAskText("");
         const data: AskQuery = {
             question,
             sense_query: question,
-            relation,
+            relation: rel,
             similar_min: similarMin,
             contrary_max: contraryMax === 0 ? 0 : -contraryMax,
             result_limit: resultLimit > 0 ? resultLimit : null,
@@ -214,6 +224,25 @@ export default function InputArea(props: InputAreaProps) {
             console.log("NOT getting by ask");
         }
         requestAnimationFrame(focusTextarea);
+    };
+
+    /** Banner Re-run — restore cleared Ask box from pending / last result. */
+    const retryAsk = () => {
+        const question = (
+            pendingAsk?.text ||
+            askResult?.research_interest ||
+            askResult?.sense_query ||
+            currentAskText
+        )?.toString().trim();
+        if (!question) return;
+        const rel =
+            pendingAsk?.relation ||
+            (askResult?.relation === "opposite" ||
+            askResult?.relation === "orthogonal"
+                ? askResult.relation
+                : "similar");
+        setRelation(rel);
+        runAsk(question, rel);
     };
 
     const sendEmail = () => {
@@ -455,7 +484,7 @@ export default function InputArea(props: InputAreaProps) {
                                 type="button"
                                 className="research-ask-btn px-4 min-h-[34px] shrink-0"
                                 disabled={showSpinner && !currentAskText.trim()}
-                                onClick={runAsk}
+                                onClick={() => runAsk()}
                             >
                                 {askButton}
                             </button>
@@ -496,6 +525,9 @@ export default function InputArea(props: InputAreaProps) {
                             hopStack={hopStack}
                             hopIndex={hopIndex}
                             onHopSelect={onHopSelect}
+                            stallHint={askStallHint}
+                            onRetryAsk={retryAsk}
+                            deskRelation={pendingAsk?.relation || relation}
                         />
                     ) : null}
                 </div>

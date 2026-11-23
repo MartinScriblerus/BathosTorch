@@ -1,0 +1,196 @@
+"""Sense IR ablation registry — markers only (no live desk behavior).
+
+Summary draft: ``SENSE_IR_ABLATIONS.md`` (pipeline + subphases §3).
+Cuts follow invent → pull → sift → window → claim. Primary metric protocol:
+leave-one-out of each *stage* vs full desk (A2). Subphases are documented
+complexity — optional nested diagnostics later, not default matrix rows.
+
+Ollama full-desk Asks cost ~4–5 minutes each. Prefer A0/A1 day-to-day;
+sample Asks for A2+; do not explode the matrix.
+"""
+
+from __future__ import annotations
+
+from typing import Any, TypedDict
+
+
+class AblationSpec(TypedDict):
+    id: str
+    title: str
+    kind: str  # baseline | ablation | future
+    needs_ollama: bool
+    pipeline_stage: str
+    story_chapter: str
+    hypothesis: str
+    subphases: str  # named complexity inside the stage (not separate cuts)
+    hook: str  # where to cut later (human pointer, not a flag yet)
+
+
+# Planned matrix — keep small. IDs are stable for docs/comments.
+SENSE_ABLATIONS: list[AblationSpec] = [
+    {
+        "id": "A0_pad_pool",
+        "title": "Pad-pool embedding cliff",
+        "kind": "baseline",
+        "needs_ollama": False,
+        "pipeline_stage": "embedding_only",
+        "story_chapter": "Bare Ask-cosine is not Motif IR",
+        "hypothesis": "Gold Ask↔passage nearness without corpus dig.",
+        "subphases": "n/a",
+        "hook": "training.eval_sense_pad",
+    },
+    {
+        "id": "A1_retrieval",
+        "title": "Corpus retrieve (no dig)",
+        "kind": "baseline",
+        "needs_ollama": False,
+        "pipeline_stage": "pull_without_invent",
+        "story_chapter": "Bare Ask-cosine is not Motif IR",
+        "hypothesis": (
+            "gte-small corpus Matches vs gold without invent/widen dig. "
+            "Default relations=similar. If --relations opposite: still "
+            "search_literature Ask-corpus — NOT live Motif-only Contrary "
+            "(contrary_probe_only). Use A2_full for real Contrary Hit/MRR."
+        ),
+        "subphases": "n/a",
+        "hook": "training.eval_pipeline --mode retrieval  # defaults similar",
+    },
+    {
+        "id": "A2_full",
+        "title": "Full Research desk",
+        "kind": "baseline",
+        "needs_ollama": True,
+        "pipeline_stage": "full_pipeline",
+        "story_chapter": "Full Motif machinery under freeze",
+        "hypothesis": (
+            "Live LangGraph desk (invent + pull + window + claim) vs gold. "
+            "Contrary = Motif invent→probe→evidence (A5 path), not A1 opposite."
+        ),
+        "subphases": "full pipeline — see SENSE_IR_ABLATIONS.md §3",
+        "hook": "training.eval_pipeline --mode full  # sample Asks",
+    },
+    {
+        "id": "A3_no_synonym_invent",
+        "title": "− Same-side synonym / Motif-fork invent",
+        "kind": "ablation",
+        "needs_ollama": True,
+        "pipeline_stage": "same_side_invent",
+        "story_chapter": "Synonym invent seats sterile modern Asks",
+        "hypothesis": (
+            "Without Motif-fork invent (and its verify/archive chain), sterile "
+            "modern Asks lose period Motif seats (e.g. unify→unite/union)."
+        ),
+        "subphases": (
+            "invent → ECCO correct → same_meaning verify → archive-sense → "
+            "refill → shape/fan → probe retrieve → cue-strip/cap"
+        ),
+        "hook": "research_graph._similar_period_forks_verified / _llm_period_forks",
+    },
+    {
+        "id": "A4_no_period_pull",
+        "title": "− Period material pull (ECCO / DNB channels)",
+        "kind": "ablation",
+        "needs_ollama": False,
+        "pipeline_stage": "period_pull",
+        "story_chapter": "Period pull channels feed the sift stack",
+        "hypothesis": (
+            "Without ECCO period_vocab and/or DNB alias widen, period/entity "
+            "material never enters pull→sift. ECCO vs DNB = strata/sub-cuts."
+        ),
+        "subphases": (
+            "ECCO: bank load → period_vocab neighbors → sift → retrieve; "
+            "DNB: resolve aliases → widen_ok → dnb_alias_hold"
+        ),
+        "hook": (
+            "research_graph._hf_word_bank (ECCO) / _dnb_alias_queries; "
+            "optional sub-cuts A4_ecco / A4_dnb when wiring"
+        ),
+    },
+    {
+        "id": "A5_no_concept_poles",
+        "title": "− Conceptual poles (Contrary invent + evidence)",
+        "kind": "ablation",
+        "needs_ollama": True,
+        "pipeline_stage": "opposite_side_invent",
+        "story_chapter": "Conceptual reckoning makes Contrary Motif IR",
+        "hypothesis": (
+            "Without concept invent+verify+evidence tiers, Contrary collapses "
+            "toward embedding-only/Ask-only opposition (not Motif poles)."
+        ),
+        "subphases": (
+            "hand map → Ask synonym → senses/direct antonym → characteristic "
+            "poles → parse → cousin filter → kind verify → Motif-only probe "
+            "(cue-not-query; archive_probe) → evidence tiers → soft garbage / "
+            "remainder regex → CE shortlist → reinvent. "
+            "Do NOT promote each subphase to a full-desk matrix row."
+        ),
+        "hook": (
+            "research_graph._llm_contrary_concepts / _verify_contrary_concepts / "
+            "_retrieve_contrary_concept_hits / _evaluate_contrary_hit / "
+            "_hit_contrary_claim_worthy; eval: --mode full --relations opposite"
+        ),
+    },
+    {
+        "id": "A6_no_window_gen",
+        "title": "− Window generation (sentence · verse unit)",
+        "kind": "ablation",
+        "needs_ollama": False,
+        "pipeline_stage": "window_generation",
+        "story_chapter": "Window defines the scored Motif unit",
+        "hypothesis": (
+            "Without Motif-sentence lock (prose/note) and verse rhyme-unit / "
+            "couplet expansion, swamp heads or seed lines outrank the Motif unit."
+        ),
+        "subphases": (
+            "verse: rhyme cell + strong-stop + crumb coalesce; "
+            "prose: Motif sentence + mid-sentence heal + unswamp; "
+            "notes: display ±neighbor / score Motif sentence only"
+        ),
+        "hook": (
+            "scriblerus_search.score_window_for_ask / unswamp_ask_cosine / "
+            "expand_verse_rhyme_unit; research_graph._focus_hit_display_to_motif"
+        ),
+    },
+    {
+        "id": "A7_irony",
+        "title": "Irony / Satiric retrieve (future)",
+        "kind": "future",
+        "needs_ollama": False,
+        "pipeline_stage": "irony_channel",
+        "story_chapter": "Irony — annotation exists; retrieve not built",
+        "hypothesis": "Pad Satiric stratum only until a desk irony path exists.",
+        "subphases": "annotation stratum only",
+        "hook": "Sense pad satiric flag; no live retrieve gate yet",
+    },
+]
+
+
+# Legacy id aliases from the first marker pass (docs / comments may still cite).
+_LEGACY_IDS: dict[str, str] = {
+    "A3_no_period_fork": "A3_no_synonym_invent",
+    "A4_no_dnb": "A4_no_period_pull",
+    "A5_no_motif_window": "A6_no_window_gen",
+    "A6_no_neighbor_filters": "A4_no_period_pull",  # sift hygiene under period pull
+}
+
+
+def ablation_by_id(ablation_id: str) -> AblationSpec | None:
+    key = _LEGACY_IDS.get(ablation_id, ablation_id)
+    for spec in SENSE_ABLATIONS:
+        if spec["id"] == key:
+            return spec
+    return None
+
+
+def list_runnable_now() -> list[AblationSpec]:
+    """Baselines that already have runners — ablations are markers only."""
+    return [s for s in SENSE_ABLATIONS if s["kind"] == "baseline"]
+
+
+def narrative_order() -> list[AblationSpec]:
+    """Story order for a single research thesis (not computation order)."""
+    return list(SENSE_ABLATIONS)
+
+
+def describe_matrix() -> list[dict[str, Any]]:
+    return [dict(s) for s in SENSE_ABLATIONS]

@@ -387,19 +387,13 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
     return `${title}${fitness}${cue}${locus}`;
 }
 
-function vocabChip(hit: SearchHit): string | null {
-    if (hit.vocab_lane !== "period") return null;
-    const probe = (hit.widen_probe || "").trim();
-    return probe ? `Period · ${probe}` : "Period";
-}
-
 /** Why a Contrary Match is held — opposing concept + quoted evidence, or the honest fallback. */
 function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
     const tier = hit.contrary_tier;
     console.log("CHECK TIER: ", tier);
     if (!tier) return null;
-    if (tier === "geometric") {
-        return { text: "Ask-cosine only — no opposing-concept evidence in the line" };
+    if (tier === "dense" || tier === "geometric") {
+        return { text: "Embedding-only — no opposing-concept evidence in the line" };
     }
     const concept = (hit.contrary_concept || "").trim();
     if (!concept) return null;
@@ -544,27 +538,6 @@ function hopMatchesAxes(
     return true;
 }
 
-/** Short hop chip for Sense cards — Echo / Irony / Bridge / Muted. */
-function isWarburtonNotesHit(hit: SearchHit): boolean {
-    const category = (hit.category || "").toLowerCase();
-    return category.startsWith("warburton_") && !category.includes("elwin_intro");
-}
-
-function hopChip(role?: string): { short: string; className: string } | null {
-    switch (role) {
-        case "echo_fit":
-            return { short: "Echo", className: "is-similar" };
-        case "echo_contrary":
-            return { short: "Irony", className: "is-contrary" };
-        case "bridge_out":
-            return { short: "Bridge", className: "is-contradictory" };
-        case "sense_only":
-            return { short: "Muted", className: "is-muted" };
-        default:
-            return null;
-    }
-}
-
 function HitCard({
     hit,
     query,
@@ -572,11 +545,11 @@ function HitCard({
     onToggleVariants,
     soundScope,
     onTuneAsk,
-    onDismiss,
+    onDismiss: _onDismiss,
     onSoundEchoes,
     onBridgeSense,
     onSoundActivity,
-    compact = false,
+    compact: _compact = false,
     preferOrthogonalEcho = false,
 }: {
     hit: SearchHit;
@@ -596,6 +569,8 @@ function HitCard({
     compact?: boolean;
     preferOrthogonalEcho?: boolean;
 }) {
+    void _onDismiss;
+    void _compact;
     const variants = hit.variants ?? [];
     const context =
         "context" in hit && hit.context ? hit.context.trim() : "";
@@ -606,7 +581,6 @@ function HitCard({
     );
     const [soundOpen, setSoundOpen] = useState(false);
     const [loadingSound, setLoadingSound] = useState(false);
-    const [soundPhase, setSoundPhase] = useState("");
     const [soundError, setSoundError] = useState("");
     const [soundBlendNote, setSoundBlendNote] = useState("");
     const [mixNote, setMixNote] = useState("");
@@ -699,7 +673,6 @@ function HitCard({
         setSoundOpen(true);
         setSoundError("");
         setEchoHops([]);
-        setSoundPhase("Listening for cadence neighbors…");
         onSoundActivity?.({
             phase: "start",
             message: "Sound · listening for cadence neighbors…",
@@ -722,11 +695,6 @@ function HitCard({
             setSoundOpen(true);
             if (rows.length) {
                 onSoundEchoes?.(hit, rows);
-                const top = Number(rows[0]?.sound_score ?? rows[0]?.similarity) || 0;
-                setSoundPhase(
-                    `Ranked ${rows.length} Sound neighbor${rows.length === 1 ? "" : "s"}` +
-                    (top ? ` · #1 @ ${top.toFixed(2)}` : "")
-                );
                 onSoundActivity?.({
                     phase: "done",
                     message: `Sound · ${rows.length} ranked neighbor${rows.length === 1 ? "" : "s"}`,
@@ -741,7 +709,6 @@ function HitCard({
                     })),
                 });
             } else {
-                setSoundPhase("No distinct Sound neighbors for this line.");
                 setSoundError("No distinct Sound neighbors for this line.");
                 onSoundActivity?.({
                     phase: "done",
@@ -789,7 +756,6 @@ function HitCard({
             }
         } catch {
             setSoundError("Sound search failed.");
-            setSoundPhase("Sound search failed.");
             onSoundActivity?.({
                 phase: "error",
                 message: "Sound · failed",
@@ -802,28 +768,14 @@ function HitCard({
     };
 
     const contrary = contraryNote(hit);
-    // const lane = vocabChip(hit);
-    const bindLabel =
-        hit.sound_bind === "triplet"
-            ? "Triplet"
-            : hit.sound_bind === "couplet"
-                ? "Couplet"
-                : null;
 
-    console.log("CONTRARY: ", contrary);
-
-    const highlightHit: any = highlightHitText(hit);
+    const highlightHit: ReactNode = highlightHitText(hit);
     
 
     return (
         <div className={`hit-card rounded border px-3 py-2 ${echo || strongEcho ? "border-sky-500/70" : "border-zinc-700/50"}`}>
             <div className="hit-card-top">
                 <div className="hit-card-body min-w-0 flex-1">
-                    {bindLabel ? (
-                        <div className="hit-hop-row">
-                            <span className="hit-hop-bind">{bindLabel}</span>
-                        </div>
-                    ) : null}
                     {context ? (
                         <p className="hit-verse hit-verse--variant mb-2 opacity-90">{context}</p>
                     ) : null}
@@ -1299,7 +1251,6 @@ function MatchWorksStrip({
                                     ? "match-works-bar-row is-active"
                                     : "match-works-bar-row"
                             }
-                            role="listitem"
                             aria-pressed={isActive}
                             title={
                                 isActive
@@ -1386,7 +1337,7 @@ function statusWithoutAsk(preview: string, sense: string): string {
     // console.log("sense??? ", sense);
     const folded = foldAsk(sense);
     // Strip trailing · "query" / for 'query' echoes from backend previews
-    let cleaned = p
+    const cleaned = p
         .replace(new RegExp(`[·•]\\s*[“"']?${folded.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[”"']?\\s*$`, "i"), "")
         .replace(new RegExp(`\\s+for\\s+[“"']${folded.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[”"']\\.?$`, "i"), "")
         .trim();
@@ -1403,15 +1354,27 @@ type FeedRow = SearchGlance & { key: string };
 export function MotifHud({
     ask,
     glances,
-    onTuneAsk,
+    onTuneAsk: _onTuneAsk,
 }: {
     ask: string;
     glances: SearchGlance[];
     onTuneAsk?: (text: string) => void;
 }) {
+    void _onTuneAsk;
     const [motifs, setMotifs] = useState<string[]>([]);
     const [available, setAvailable] = useState<boolean | null>(null);
-    const [enabled, setEnabled] = useState(false);
+    const [enabled] = useState(() => {
+        try {
+            const raw = localStorage.getItem("scribler:train:prefs");
+            if (!raw) return false;
+            const prefs = JSON.parse(raw);
+            return typeof prefs.ollamaMotifHud === "boolean"
+                ? prefs.ollamaMotifHud
+                : false;
+        } catch {
+            return false;
+        }
+    });
     const lastKey = useRef("");
     const glancesKey = useMemo(
         () =>
@@ -1424,23 +1387,7 @@ export function MotifHud({
     );
 
     useEffect(() => {
-        try {
-            const raw = localStorage.getItem("scribler:train:prefs");
-            if (!raw) return;
-            const prefs = JSON.parse(raw);
-            if (typeof prefs.ollamaMotifHud === "boolean") {
-                setEnabled(prefs.ollamaMotifHud);
-            }
-        } catch {
-            /* ignore */
-        }
-    }, []);
-
-    useEffect(() => {
-        if (!enabled) {
-            setMotifs([]);
-            return;
-        }
+        if (!enabled) return;
         const texts = glancesKey ? glancesKey.split("¦") : [];
         const key = `${ask}|${glancesKey}`;
         if (!texts.length || key === lastKey.current) return;
@@ -1535,10 +1482,13 @@ export function NotFollowedFeed({
     /** One full rotation then pause until the aside set changes — stops the
      * same Not Followed lines spinning forever during a long reassess. */
     const [cyclePaused, setCyclePaused] = useState(false);
-    useEffect(() => {
+    const asideSig = `${unique.length}|${unique[0]?.key || ""}`;
+    const [asideSigPrev, setAsideSigPrev] = useState(asideSig);
+    if (asideSig !== asideSigPrev) {
+        setAsideSigPrev(asideSig);
         setCursor(0);
         setCyclePaused(false);
-    }, [unique.length, unique[0]?.key]);
+    }
 
     useEffect(() => {
         if (!live || cyclePaused || unique.length <= windowSize) return;
@@ -1582,24 +1532,6 @@ export function NotFollowedFeed({
             : mode === "sound"
                 ? "Sound listening"
                 : "Not followed";
-    const hint =
-        mode === "scoring"
-            ? rows.length
-                ? "scoring · not dropped yet"
-                : live
-                    ? "Sense scanning…"
-                    : ""
-            : mode === "sound"
-                ? rows.length
-                    ? "cadence neighbors · click → Ask"
-                    : live
-                        ? "listening…"
-                        : ""
-                : rows.length
-                    ? "dropped · click → Ask"
-                    : live
-                        ? "waiting for reassess…"
-                        : "";
 
     const reasonLabel = (r?: string) => {
         if (!r || r === "scoring") return "";
@@ -1708,7 +1640,7 @@ export function ResearchLiveDesk({
     askResult = null,
     live = false,
     compact = false,
-    onOpenFigures,
+    onOpenFigures: _onOpenFigures,
     onDismissHit,
     onSoundEchoes,
     onBridgeSense,
@@ -1716,6 +1648,9 @@ export function ResearchLiveDesk({
     hopStack,
     hopIndex,
     onHopSelect,
+    stallHint = null,
+    onRetryAsk,
+    deskRelation,
 }: {
     progress: SearchProgress | null | undefined;
     preview: string;
@@ -1738,7 +1673,13 @@ export function ResearchLiveDesk({
     hopStack?: import("../constants").HopFrame[];
     hopIndex?: number;
     onHopSelect?: (index: number) => void;
+    /** Soft stall while live — same banner band as stream-cut errors. */
+    stallHint?: string | null;
+    onRetryAsk?: () => void;
+    /** Sense relation from the desk select (updates before Ask finishes). */
+    deskRelation?: "similar" | "opposite" | "orthogonal";
 }) {
+    void _onOpenFigures;
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
     const [workFilter, setWorkFilter] = useState<string | null>(null);
     /** Desk paging for a Matches glut — not a retrieval top-k. */
@@ -1746,6 +1687,9 @@ export function ResearchLiveDesk({
     const [matchListExpanded, setMatchListExpanded] = useState(false);
     /** Strip never retreats within one Ask — widen/bear-down re-enter Sense at verse. */
     const [stripHigh, setStripHigh] = useState(0);
+    const [resultsSigPrev, setResultsSigPrev] = useState("");
+    const [workFilterPrev, setWorkFilterPrev] = useState<string | null>(null);
+    const [sensePrev, setSensePrev] = useState("");
     const askLabel =
         progress?.research_interest ||
         askResult?.research_interest ||
@@ -1762,45 +1706,44 @@ export function ResearchLiveDesk({
             : "";
     const sense = askLabel;
     const resultsSig = `${sense}|${results.length}|${results[0]?.id ?? ""}|${results[results.length - 1]?.id ?? ""}`;
-    useEffect(() => {
+    // Reset desk filters when the Ask/results signature changes (render-time).
+    if (resultsSig !== resultsSigPrev) {
+        setResultsSigPrev(resultsSig);
         setWorkFilter(null);
         setMatchPage(0);
         setMatchListExpanded(false);
-    }, [resultsSig]);
-    useEffect(() => {
+    }
+    if (workFilter !== workFilterPrev) {
+        setWorkFilterPrev(workFilter);
         setMatchPage(0);
         setMatchListExpanded(false);
-    }, [workFilter]);
+    }
     const livePhase = phaseIndex(progress?.phase);
-    useEffect(() => {
+    if (sense !== sensePrev) {
+        setSensePrev(sense);
         setStripHigh(0);
-    }, [sense]);
-    useEffect(() => {
-        if (!live) {
-            setStripHigh(0);
-            return;
-        }
-        setStripHigh((h) => Math.max(h, livePhase));
-    }, [live, livePhase]);
+    }
+    const stripHighLive = live ? Math.max(stripHigh, livePhase) : 0;
+    if (live && stripHighLive !== stripHigh) {
+        setStripHigh(stripHighLive);
+    }
+    if (!live && stripHigh !== 0) {
+        setStripHigh(0);
+    }
     const visibleResults = workFilter
         ? results.filter((h) => hitWorkTitle(h) === workFilter)
         : results;
-    const visibleWorkResults = visibleResults.filter((hit) => !isWarburtonNotesHit(hit));
-    const visibleWarburtonResults = visibleResults.filter(isWarburtonNotesHit);
-    // Works then Warburton — same order as the unpaged desk list.
-    const orderedVisible = [...visibleWorkResults, ...visibleWarburtonResults];
-    const matchTotal = orderedVisible.length;
+    // Keep Sense rank order — do not bucket Works / Warburton / Couplets.
+    const matchTotal = visibleResults.length;
     const needsMatchBatch = matchTotal > DESK_MATCH_BATCH;
     const matchPageCount = Math.max(1, Math.ceil(matchTotal / DESK_MATCH_BATCH));
     const safeMatchPage = Math.min(matchPage, matchPageCount - 1);
     const pagedVisible = matchListExpanded
-        ? orderedVisible
-        : orderedVisible.slice(
+        ? visibleResults
+        : visibleResults.slice(
               safeMatchPage * DESK_MATCH_BATCH,
               (safeMatchPage + 1) * DESK_MATCH_BATCH
           );
-    const pageWorkResults = pagedVisible.filter((hit) => !isWarburtonNotesHit(hit));
-    const pageWarburtonResults = pagedVisible.filter(isWarburtonNotesHit);
     const batchFrom = matchListExpanded
         ? 1
         : matchTotal === 0
@@ -1812,7 +1755,6 @@ export function ResearchLiveDesk({
 
     const renderLiveHit = (hit: SearchHit) => {
         const key = `${hit.table ?? "hit"}-${hit.id}`;
-        console.log("* HIT 1: ", hit);
         return (
             <HitCard
                 key={key}
@@ -1860,34 +1802,17 @@ export function ResearchLiveDesk({
             return k === a || k === b;
         });
     });
-    const log = progress?.log || [];
-    const logLines = (() => {
-        const out: { preview: string; key: string }[] = [];
-        for (const entry of [...log].reverse().slice(0, 16)) {
-            const raw = (entry.preview || "").trim();
-            if (!raw) continue;
-            const line = statusWithoutAsk(raw, sense);
-            if (isSameAsk(raw, sense) || isSameAsk(line, sense)) continue;
-            if (out.length && out[out.length - 1].preview === line) continue;
-            out.push({ preview: line, key: `${entry.step ?? raw}-${out.length}` });
-            if (out.length >= 8) break;
-        }
-        return out;
-    })();
     const statusLine = live ? statusWithoutAsk(preview, sense) : "";
-    const motiveUseful =
-        live &&
-        progress?.motive &&
-        !isSameAsk(progress.motive, sense) &&
-        foldAsk(progress.motive).indexOf(foldAsk(sense)) < 0;
-    const maxLook = Math.max(1, ...lookingAt.map((w) => w.n));
     const phaseKey = (() => {
         const raw = (progress?.phase || "").trim();
         return PHASE_STRIP_ALIAS[raw] || raw;
     })();
     const phaseLabel = PHASE_LABELS[phaseKey] || progress?.phase || "Working";
     const relation =
-        progress?.relation || askResult?.relation || "similar";
+        deskRelation ||
+        progress?.relation ||
+        askResult?.relation ||
+        "similar";
     const greimasLabel =
         relation === "opposite"
             ? "contrary"
@@ -1947,9 +1872,18 @@ export function ResearchLiveDesk({
                                         {typeof progress?.approved_n === "number" && progress.approved_n > 0
                                             ? ` · ${progress.approved_n} matches`
                                             : ""}
-                                        {progress?.retrieval?.floor != null
+                                        {relation === "similar" &&
+                                        progress?.retrieval?.floor != null
                                             ? ` · floor ${progress.retrieval.floor.toFixed(2)}`
                                             : ""}
+                                        {relation === "opposite" &&
+                                        progress?.retrieval?.claim_sim != null
+                                            ? ` · contrary ≤ ${Number(
+                                                  progress.retrieval.claim_sim,
+                                              ).toFixed(2)}`
+                                            : relation === "opposite"
+                                              ? " · contrary"
+                                              : ""}
                                         {progress?.retrieval?.mean_sim != null &&
                                             (progress?.retrieval?.held_n || 0) > 0
                                             ? ` · mean Ask ${progress.retrieval.mean_sim.toFixed(2)}`
@@ -2122,10 +2056,27 @@ export function ResearchLiveDesk({
 
             </div>
 
+            {askResult?.error || (live && stallHint) ? (
+                <div
+                    className="ask-status-banner"
+                    role={askResult?.error ? "alert" : "status"}
+                >
+                    <p className="ask-status-banner-text">
+                        {askResult?.error || stallHint}
+                    </p>
+                    {onRetryAsk ? (
+                        <button
+                            type="button"
+                            className="ask-status-retry"
+                            onClick={onRetryAsk}
+                        >
+                            Re-run
+                        </button>
+                    ) : null}
+                </div>
+            ) : null}
+
             <div className="px-3 py-2 space-y-2">
-                {askResult?.error ? (
-                    <p className="text-sm text-red-400">{askResult.error}</p>
-                ) : null}
                 {!live && askResult?.answer && results.length === 0 ? (
                     <div className="rounded border border-teal-800/60 px-3 py-2 space-y-2">
                         <p className="text-sm leading-relaxed whitespace-pre-wrap">{askResult.answer}</p>
@@ -2299,22 +2250,7 @@ export function ResearchLiveDesk({
                                 </div>
                             ) : null}
                         </div>
-                        {pageWarburtonResults.length > 0 &&
-                        pageWorkResults.length > 0 ? (
-                            <h3 className="research-ui-label">Works</h3>
-                        ) : null}
-                        {pageWorkResults.map(renderLiveHit)}
-                        {pageWarburtonResults.length > 0 ? (
-                            <section
-                                className="space-y-2"
-                                aria-label="Warburton notes by William Warburton"
-                            >
-                                <h3 className="research-ui-label">
-                                    Warburton's notes · William Warburton
-                                </h3>
-                                {pageWarburtonResults.map(renderLiveHit)}
-                            </section>
-                        ) : null}
+                        {pagedVisible.map(renderLiveHit)}
                         {needsMatchBatch && !matchListExpanded ? (
                             <div
                                 className="desk-match-batch desk-match-batch--foot"
@@ -2371,7 +2307,7 @@ export function ResearchLiveDesk({
 }
 
 export default function SimilarsArea(props: SimilarsProps) {
-    const { results, query, showSpinner, searchPreview, searchProgress, askResult, soundScope, onTuneAsk } = props;
+    const { results, query, showSpinner, askResult, soundScope, onTuneAsk } = props;
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
     const unfollowed = askResult?.unfollowed || [];
     const relation = askResult?.relation || "similar";
@@ -2397,8 +2333,6 @@ export default function SimilarsArea(props: SimilarsProps) {
 
     const groupedCount = results.reduce((count, hit) => count + (hit.variants?.length ?? 0), 0);
     const totalLines = results.length + groupedCount;
-    const workResults = results.filter((hit) => !isWarburtonNotesHit(hit));
-    const warburtonResults = results.filter(isWarburtonNotesHit);
 
     const toggleVariants = (key: string) => {
         setExpandedKeys((prev) => {
@@ -2429,7 +2363,9 @@ export default function SimilarsArea(props: SimilarsProps) {
             </div>
             <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-3">
                 {askResult?.error ? (
-                    <p className="text-sm text-red-400">{askResult.error}</p>
+                    <div className="ask-status-banner" role="alert">
+                        <p className="ask-status-banner-text">{askResult.error}</p>
+                    </div>
                 ) : null}
                 {showDirect && !results.length ? (
                     <div className="rounded border border-teal-800/60 px-3 py-2">
@@ -2437,12 +2373,8 @@ export default function SimilarsArea(props: SimilarsProps) {
                     </div>
                 ) : null}
 
-                {warburtonResults.length > 0 && workResults.length > 0 ? (
-                    <h3 className="research-ui-label">Works</h3>
-                ) : null}
-                {workResults.map((hit) => {
+                {results.map((hit) => {
                     const key = `${hit.table ?? "hit"}-${hit.id}`;
-                    console.log("* HIT 2: ", hit);
                     return (
                         <HitCard
                             key={key}
@@ -2456,32 +2388,6 @@ export default function SimilarsArea(props: SimilarsProps) {
                         />
                     );
                 })}
-                {warburtonResults.length > 0 ? (
-                    <section
-                        className="space-y-3"
-                        aria-label="Warburton notes by William Warburton"
-                    >
-                        <h3 className="research-ui-label">
-                            Warburton's notes · William Warburton
-                        </h3>
-                        {warburtonResults.map((hit) => {
-                            const key = `${hit.table ?? "hit"}-${hit.id}`;
-                            console.log("* HIT 2: ", hit);
-                            return (
-                                <HitCard
-                                    key={key}
-                                    hit={hit}
-                                    query={query}
-                                    expanded={expandedKeys.has(key)}
-                                    onToggleVariants={() => toggleVariants(key)}
-                                    soundScope={soundScope}
-                                    onTuneAsk={onTuneAsk}
-                                    preferOrthogonalEcho={preferOrtho}
-                                />
-                            );
-                        })}
-                    </section>
-                ) : null}
             </div>
         </div>
     );

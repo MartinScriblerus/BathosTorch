@@ -48,7 +48,7 @@ async def download_page(browser, name: str, url: str, output_dir: Path):
 
 
 async def main():
-    output_dir = Path(__file__).parent / 'html_sources'
+    output_dir = Path(__file__).resolve().parents[1] / 'html_sources'
     output_dir.mkdir(exist_ok=True)
     
     async with async_playwright() as p:
