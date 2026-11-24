@@ -1228,6 +1228,160 @@ def test_shared_heap_keeps_a_poem_when_prose_ties_it():
     assert any(row[1]["id"] == 99 for row in kept)
 
 
+def test_shared_heap_motif_prose_beats_dense_verse():
+    """Dense poem flood must not evict Motif-naming Swift / Peri / Essay prose."""
+    record = {
+        "concept": "stability",
+        "archive_probe": "stable",
+        "cues": ["stable", "durability"],
+        "lexical_surface": False,
+    }
+    dense_verse = [
+        (
+            0.9,
+            {
+                "id": i,
+                "table": "poem_nodes",
+                "text": "Still in the right to stay:",
+            },
+            "stability",
+            record,
+        )
+        for i in range(40)
+    ]
+    motif_prose = [
+        (
+            0.5,
+            {
+                "id": 900,
+                "table": "general_nodes",
+                "source": "essay_on_man_1751",
+                "text": (
+                    "Though, as sole judge of truth, he is now fixed and stable;"
+                ),
+                "probe_query": "stable",
+            },
+            "stability",
+            record,
+        ),
+        (
+            0.5,
+            {
+                "id": 901,
+                "table": "short_general_nodes",
+                "source": "peri_bathous",
+                "text": (
+                    "all, and every individual of the bathos, do enter into "
+                    "a firm alliance"
+                ),
+                "probe_query": "firm",
+            },
+            "stability",
+            {**record, "cues": ["firm", "stable"], "archive_probe": "firm"},
+        ),
+    ]
+    kept = rg._trim_contrary_heap(dense_verse + motif_prose, 20)
+    ids = {row[1]["id"] for row in kept}
+    assert 900 in ids
+    assert 901 in ids
+    # Half the seats stay verse — Motif prose must not wipe poetry.
+    verse_n = sum(1 for row in kept if row[1].get("table") == "poem_nodes")
+    assert verse_n >= 8
+
+
+def test_shared_heap_balances_motif_prose_and_verse():
+    """Motif prose and Motif verse share the heap — neither stratum owns it."""
+    record = {
+        "concept": "stability",
+        "archive_probe": "stable",
+        "cues": ["stable"],
+        "lexical_surface": False,
+    }
+    motif_prose = [
+        (
+            0.95,
+            {
+                "id": 1000 + i,
+                "table": "short_general_nodes",
+                "text": f"A fixed and stable order {i}.",
+                "probe_query": "stable",
+            },
+            "stability",
+            record,
+        )
+        for i in range(30)
+    ]
+    motif_verse = [
+        (
+            0.5,
+            {
+                "id": i,
+                "table": "poem_nodes",
+                "text": f"Make stable the trembling line {i}.",
+                "probe_query": "stable",
+            },
+            "stability",
+            record,
+        )
+        for i in range(30)
+    ]
+    kept = rg._trim_contrary_heap(motif_prose + motif_verse, 20)
+    verse_n = sum(1 for row in kept if row[1].get("table") == "poem_nodes")
+    prose_n = sum(1 for row in kept if row[1].get("table") != "poem_nodes")
+    assert verse_n == 10
+    assert prose_n == 10
+
+
+def test_embedding_only_false_when_motif_evidence_on_semantic_only_pole():
+    """Archive-probe surface is lexical Motif evidence, not Embedding-only."""
+    hit = {
+        "table": "general_nodes",
+        "contrary_semantic_only": True,
+        "lexical_surface": False,
+        "contrary_tier": "strong",
+        "contrary_evidence": ["stable"],
+        "contrary_probe_surface": True,
+    }
+    assert not rg._is_embedding_only_contrary_hit(hit)
+    assert rg._contrary_result_band(hit) >= 2
+    dense = {
+        "table": "poem_nodes",
+        "contrary_semantic_only": True,
+        "lexical_surface": False,
+        "contrary_tier": "moderate",
+        "contrary_evidence": [],
+        "contrary_evidence_kind": "dense",
+    }
+    assert rg._is_embedding_only_contrary_hit(dense)
+    assert rg._contrary_result_band(hit) > rg._contrary_result_band(dense)
+
+
+def test_sense_item_keeps_healed_prose_over_mid_clause_match():
+    """Exact Motif scrap in match_text must not amputate a healed sentence start."""
+    seed = (
+        "which is fine by being new, and has this happiness attending it, "
+        "that it is as durable and extensive as the poem itself."
+    )
+    healed = "The Alamode Style, " + seed
+    item = rg._sense_item(
+        {
+            "table": "short_general_nodes",
+            "id": 6525,
+            "source": "peri_bathous",
+            "category": "peri_bathous",
+            "text": healed,
+            "full_text": healed,
+            "match_text": seed,
+            "lexical_hit": True,
+            "exact_match": True,
+        },
+        channel="sense",
+        role="probe",
+    )
+    assert item["text"].startswith("The Alamode Style")
+    assert item["match_text"].startswith("The Alamode Style")
+
+
 def test_shared_heap_drops_the_weakest_when_the_pool_is_full():
     staged = [(0.01 * i, {"id": i}) for i in range(12)]
     kept = rg._trim_contrary_heap(staged, 10)
@@ -1595,6 +1749,10 @@ def test_surface_names_pole_rejects_short_stem_false_friends():
     assert rg._surface_names_pole("sedation", "sedate")
     # still names Motif stillness; discourse vs Motif is a soft sense check.
     assert rg._surface_names_pole("stillness", "still")
+    # -ility ↔ -le is not a shared prefix (stabili- ≠ stable-).
+    assert rg._surface_names_pole("stability", "stable")
+    assert rg._surface_names_pole("stable", "stability")
+    assert rg._surface_names_pole("ability", "able")
     assert not rg._surface_names_pole("passive", "passing")
     assert not rg._surface_names_pole("passive", "passed")
     assert not rg._line_names_concept(
@@ -1603,6 +1761,16 @@ def test_surface_names_pole_rejects_short_stem_false_friends():
     assert rg._line_names_concept(
         "passive", "Not those alone who passive own her laws,"
     )
+
+
+def test_pole_lexical_variants_ility_to_le():
+    """Invent -ility nouns must cue the English -le adjective (not stabile)."""
+    stab = rg._pole_lexical_variants("stability")
+    assert "stable" in stab
+    assert stab.index("stable") < stab.index("stabile") or "stabile" not in stab
+    assert "able" in rg._pole_lexical_variants("ability")
+    assert "noble" in rg._pole_lexical_variants("nobility")
+    assert "permanent" in rg._pole_lexical_variants("permanence")
 
 
 def test_surface_names_pole_rejects_agentive_drift():
@@ -5903,7 +6071,7 @@ def test_dense_query_strips_meta_commentary():
 
 
 def test_semantic_only_dense_hit_not_association_tier():
-    """lexical_surface=False dense hit → dense/moderate with concept, not association."""
+    """lexical_surface=False dense hit → dense/moderate; claims only at Ask≤ceiling."""
     rg._contrary_concept_meta.clear()
     rg._contrary_concept_meta["attribution"] = {
         "misattribution": {
@@ -5931,11 +6099,14 @@ def test_semantic_only_dense_hit_not_association_tier():
     verdict = rg._evaluate_contrary_hit(hit)
     assert verdict["tier"] in {"dense", "moderate"}
     assert verdict["concept"] == "misattribution"
+    # High Ask + no Motif surface → no Interpretive claim.
+    assert rg._hit_contrary_claim_worthy(hit) is False
+    hit["similarity"] = -0.20
     assert rg._hit_contrary_claim_worthy(hit) is True
 
 
 def test_dense_probe_hit_survives_empty_lexical_evidence():
-    """contrary.probe.dense n=32 must not die as FAILED VERDICT TIER association."""
+    """contrary.probe.dense survives association; claims when Ask≤ceiling."""
     rg._contrary_concept_meta.clear()
     rg._contrary_concept_meta["attribution"] = {
         "misattribution": {
@@ -5966,6 +6137,8 @@ def test_dense_probe_hit_survives_empty_lexical_evidence():
     assert verdict["tier"] != "association"
     assert verdict["concept"] == "misattribution"
     assert verdict["tier"] in {"dense", "moderate"}
+    assert rg._hit_contrary_claim_worthy(hit) is False
+    hit["similarity"] = float(rg.contrary_ceiling())
     assert rg._hit_contrary_claim_worthy(hit) is True
 
 
@@ -6688,11 +6861,16 @@ def test_archive_absent_kept_as_semantic_only(monkeypatch):
     period = bucket["misrepresentation"]
     assert period.get("lexical_surface") is True
     assert period.get("period_from") == "misattribution"
-    # Exact modern lemma must not be a lexical probe string.
+    # Period lemma does not inherit modern rationale / verify stamps.
+    assert "falsely assigning" not in str(period.get("rationale") or "")
+    assert period.get("verified") is not True
+    # Modern Motif probes invent cues only — not the period lemma.
     probes = rg._contrary_queries_for_pole(
         "attribution", "misattribution", modern
     )
     assert "misattribution" not in {p.lower() for p in probes}
+    assert "misrepresentation" not in {p.lower() for p in probes}
+    assert "discredit" not in {p.lower() for p in probes}
     dense = rg._contrary_dense_query_for_pole("misattribution", modern)
     assert dense.startswith("misattribution")
     # Prefer clean sense/action — never invent meta-commentary.
@@ -6768,7 +6946,204 @@ def test_invent_schema_requires_definition_and_axis():
     assert "target_definition" in req
     assert "shared_axis" in req
     assert "poles" in req
-    assert rg._OLLAMA_CONCEPT_NUM_PREDICT >= 768
+    # Compact invent + truncated-JSON repair; 1600 often timed out on 3B.
+    assert rg._OLLAMA_CONCEPT_NUM_PREDICT >= 512
+
+
+def test_shared_sense_rubber_stamp_drops_incongruity_for_contrast():
+    """contrast↔incongruity 'opposites in the sense of difference' is same-end."""
+    sent = (
+        "Contrast is not incongruity; they are opposites in the sense of "
+        "discrepancy/difference."
+    )
+    assert rg._contrast_sentence_shared_sense_rubber_stamp(
+        "contrast", "incongruity", sent
+    )
+    ok, *_ = rg._contrary_contrast_explain_ok(
+        "contrast",
+        "incongruity",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": True,
+            "reverses_target": True,
+            "opposite_of": "contrast",
+            "contrast_axis": "contrast vs incongruity",
+            "contrast_sentence": sent,
+        },
+    )
+    assert ok is False
+    # Real foil explain must not trip the rubber-stamp gate.
+    foil = (
+        "Contrast stages difference; concordance is likeness and agreement "
+        "rather than opposition."
+    )
+    assert not rg._contrast_sentence_shared_sense_rubber_stamp(
+        "contrast", "concord", foil
+    )
+
+
+def test_promote_misparked_cues_seats_concord_for_contrast():
+    """Invent synonym pole with true foils in cues → promote cues onto desk."""
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "contrast",
+        [
+            {
+                "concept": "incongruity",
+                "sense": "discrepancy",
+                "pos": "noun",
+                "relation": "contrary",
+                "rationale": "binary: contrast ruled out",
+                "cues": ["concord", "harmony"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            }
+        ],
+    )
+    out = rg._promote_misparked_contrary_cues(
+        "contrast", ["incongruity"]
+    )
+    lows = {p.lower() for p in out}
+    assert "incongruity" in lows
+    assert "concord" in lows or "harmony" in lows
+
+
+def test_soft_verify_fail_not_permanent_reject_ban():
+    """no_contrast soft fails must not permanent-ban foils like conformity."""
+    assert "no_contrast" not in rg._VERIFY_HARD_BAN_REASONS
+    assert "salient_weak" not in rg._VERIFY_HARD_BAN_REASONS
+    assert "shared_sense_synonym" in rg._VERIFY_HARD_BAN_REASONS
+
+
+def test_likeness_axis_thin_neg_keeps_conformity_for_contrast():
+    """'This is not conforming' + axis sameness + opposite_of=Ask must pass."""
+    ok, *_ = rg._contrary_contrast_explain_ok(
+        "contrast",
+        "conformity",
+        {
+            "binary_incompatible": False,
+            "salient_dimension": True,
+            "reverses_target": True,
+            "opposite_of": "contrast",
+            "contrast_axis": "sameness",
+            "contrast_sentence": "This is not conforming.",
+        },
+    )
+    assert ok is True
+
+
+def test_postprocess_drops_same_kind_condifference():
+    out = rg._postprocess_contrary_verdicts(
+        "contrast",
+        [
+            {
+                "concept": "CONdifference",
+                "same_kind": True,
+                "primary": True,
+                "opposes_quality": True,
+                "opposite_of": "contrast",
+                "reverses_target": True,
+                "binary_incompatible": True,
+                "salient_dimension": True,
+                "contrast_axis": "sameness",
+                "contrast_sentence": "This is not different from that.",
+                "cues": ["uniformity"],
+            },
+            {
+                "concept": "conformity",
+                "same_kind": False,
+                "primary": False,
+                "opposes_quality": False,
+                "opposite_of": "contrast",
+                "reverses_target": False,
+                "binary_incompatible": False,
+                "salient_dimension": True,
+                "contrast_axis": "sameness",
+                "contrast_sentence": "This is not conforming.",
+                "cues": [],
+            },
+        ],
+        [],
+    )
+    names = [c["concept"].lower() for c in out]
+    assert "conformity" in names
+    assert "condifference" not in names
+
+
+def test_bind_orphan_verdict_onto_sameness_pole():
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        "contrast",
+        [
+            {
+                "concept": "sameness",
+                "sense": "sameness",
+                "shared_axis": "sameness",
+                "rationale": "binary: contrast ruled out",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            }
+        ],
+    )
+    by = {
+        "condifference": {
+            "concept": "CONdifference",
+            "same_kind": False,
+            "primary": False,
+            "opposes_quality": False,
+            "opposite_of": "contrast",
+            "reverses_target": False,
+            "binary_incompatible": False,
+            "salient_dimension": True,
+            "contrast_axis": "sameness",
+            "contrast_sentence": "Contrast stages difference; sameness agrees.",
+            "cues": [],
+        }
+    }
+    bucket = rg._contrary_concept_meta["contrast"]
+    rg._bind_orphan_contrary_verdicts(
+        "contrast", ["sameness"], by, bucket
+    )
+    assert "sameness" in by
+    assert by["sameness"]["concept"] == "sameness"
+
+
+def test_parse_contrary_recovers_truncated_invent_json():
+    """3B invent often dies mid-rationale with no closing braces → was []."""
+    raw = (
+        '{\n  "target_definition": "covering a wide range of subjects",\n'
+        '  "shared_axis": "coverage",\n'
+        '  "poles": [\n'
+        '    {\n'
+        '      "concept": "partial",\n'
+        '      "pos": "adjective",\n'
+        '      "quality": "coverage",\n'
+        '      "cues": ["incomplete", "scanty"],\n'
+        '      "relation": "contrary",\n'
+        '      "rationale": "binary: comprehensive ruled out by definition of '
+        "comprehensive itself as covering wide range, hence partial is the "
+        "opposite end of the spectrum axis of coverage which is the opposite "
+        "of comprehensive's wide range"
+    )
+    repaired = rg._parse_json(raw)
+    assert repaired.get("poles")
+    assert repaired["poles"][0]["concept"].lower() == "partial"
+    out = rg._parse_contrary_concepts(raw, "comprehensive")
+    names = [c["concept"].lower() for c in out]
+    assert "partial" in names
+    # Second pole named before truncation still recoverable via blob salvage.
+    raw2 = raw + (
+        '"},{"concept":"narrow","pos":"adjective","quality":"coverage",'
+        '"cues":["limited"],"relation":"contrary","rationale":"salient on '
+        "coverage axis of the target and keeps going forever without close"
+    )
+    out2 = rg._parse_contrary_concepts(raw2, "comprehensive")
+    names2 = {c["concept"].lower() for c in out2}
+    assert "partial" in names2
+    assert "narrow" in names2
 
 
 def test_invent_retry_user_includes_verify_drop_reasons():
@@ -6786,3 +7161,717 @@ def test_invent_retry_user_includes_verify_drop_reasons():
     assert "Target term: activity" in user
     # No Ask-specific Motif hardcode table for sterile abstracts.
     assert "attribution" not in rg._MOTIF_ANTONYMS
+
+
+def test_ask_surface_contrastive_keeps_magus_note_not_bare_circe():
+    """Circe Magus note is contrastive-of-A; bare Circe Motif is not."""
+    magus = (
+        "Ver . 528. still keep the human shape .] The Effects of the Magus's "
+        "Cup are just contrary to that of Circe. Hers took away the shape, "
+        "and left the human mind: This takes away the mind, and leaves the "
+        "human shape."
+    )
+    bare = "Circe's guests drank deep of the enchanted cup."
+    assert rg._ask_surface_contrastive_of_a("Circe", magus)
+    assert not rg._ask_surface_contrastive_of_a("Circe", bare)
+    keep = {
+        "table": "poem_annotation_nodes",
+        "id": 528,
+        "text": magus,
+        "similarity": 0.71,
+        "contrary_via": "ask_surface_contrast",
+        "contrary_target": "Circe",
+        "contrary_concept": "not Circe",
+        "contrary_concepts": ["not Circe"],
+        "contrary_relation": "contrary",
+        "contrary_tier": "strong",
+        "contrary_read": True,
+        "contrary_evidence": ["Circe"],
+        "contrary_evidence_kind": "ask_contrast",
+        "contrary_one_word_ok": True,
+        "probe_query": "Circe",
+        "probe_similarity": 0.71,
+    }
+    drop = {
+        **keep,
+        "id": 1,
+        "text": bare,
+        "contrary_evidence": [],
+    }
+    assert rg._hit_contrary_claim_worthy(keep)
+    assert not rg._hit_contrary_claim_worthy(drop)
+
+
+def test_ask_surface_contrastive_drops_careful_caution_junk():
+    """watchful caution under Ask careful is bare Ask Motif — fail closed."""
+    caution = "With watchful caution he surveyed the plain."
+    assert not rg._ask_surface_contrastive_of_a("careful", caution)
+    hit = {
+        "table": "poem_nodes",
+        "id": 9,
+        "text": caution,
+        "similarity": 0.68,
+        "contrary_via": "ask_surface_contrast",
+        "contrary_target": "careful",
+        "contrary_concept": "not careful",
+        "contrary_concepts": ["not careful"],
+        "contrary_relation": "contrary",
+        "contrary_tier": "strong",
+        "contrary_read": True,
+        "contrary_evidence": ["careful"],
+        "contrary_evidence_kind": "ask_contrast",
+        "contrary_one_word_ok": True,
+        "probe_query": "careful",
+        "probe_similarity": 0.68,
+    }
+    assert not rg._hit_contrary_claim_worthy(hit)
+    # Explicit local negation of Ask still passes.
+    denied = {
+        **hit,
+        "id": 10,
+        "text": "He was not careful of his fame.",
+    }
+    assert rg._ask_surface_contrastive_of_a("careful", denied["text"])
+    assert rg._hit_contrary_claim_worthy(denied)
+
+
+def test_retrieve_ask_surface_contrary_filters_strict(monkeypatch):
+    """Motif-inject Ask keeps only contrastive readings — bare Ask Motif dumped."""
+    magus = (
+        "The Effects of the Magus's Cup are just contrary to that of Circe. "
+        "Hers took away the shape, and left the human mind."
+    )
+    bare = "Circe wanders the isle with her wand."
+    caution = "modest caution kept him from the brink."
+
+    def fake_search(db, *, query, **k):
+        assert k.get("inject_lexical") is True
+        assert k.get("motif_only") is True
+        assert k.get("lexical_strict") is True
+        q = str(query or "").lower()
+        if "circe" in q:
+            return [
+                {
+                    "table": "poem_annotation_nodes",
+                    "id": 1,
+                    "text": magus,
+                    "similarity": 0.8,
+                },
+                {
+                    "table": "poem_nodes",
+                    "id": 2,
+                    "text": bare,
+                    "similarity": 0.75,
+                },
+            ]
+        return [
+            {
+                "table": "poem_nodes",
+                "id": 3,
+                "text": caution,
+                "similarity": 0.7,
+            }
+        ]
+
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", fake_search)
+    monkeypatch.setattr(
+        rg.scriblerus_search,
+        "enrich_results_with_sentence_context",
+        lambda db, hits, **k: hits,
+    )
+    monkeypatch.setattr(
+        rg.scriblerus_search, "query_is_lexical_anchor", lambda q: True
+    )
+    state: dict = {"sources": None, "works": None}
+    known_keys: set = set()
+    known_texts: set = set()
+    circe = rg._retrieve_ask_surface_contrary_hits(
+        object(),
+        state,
+        ask="Circe",
+        raw_limit=24,
+        known_keys=known_keys,
+        known_texts=known_texts,
+        existing=[],
+    )
+    assert len(circe) == 1
+    assert "contrary to that of Circe" in circe[0]["text"]
+    assert circe[0]["contrary_via"] == "ask_surface_contrast"
+    assert rg._hit_contrary_claim_worthy(circe[0])
+
+    careful = rg._retrieve_ask_surface_contrary_hits(
+        object(),
+        state,
+        ask="careful",
+        raw_limit=24,
+        known_keys=known_keys,
+        known_texts=known_texts,
+        existing=[],
+    )
+    assert careful == []
+
+
+def test_pole_contrary_prefix_il_not_illuminate():
+    """il- is productive (illegal); illuminate-class stems are not."""
+    assert rg._pole_has_contrary_prefix("illegal")
+    assert rg._pole_has_contrary_prefix("illicit")
+    assert rg._pole_has_contrary_prefix("illogical")
+    assert not rg._pole_has_contrary_prefix("illumination")
+    assert not rg._pole_has_contrary_prefix("illusion")
+    assert not rg._pole_has_contrary_prefix("illustrate")
+    assert not rg._pole_has_contrary_prefix("undertaking")
+
+
+def test_chaos_chaotic_engage_and_thin_neg_explain_ok():
+    """Noun Motif + adj surface in 'Ask is not X' still engages — they are contraries."""
+    sent = (
+        "A clockwork is not chaotic in operation, as it operates based on "
+        "precise and predictable principles."
+    )
+    assert rg._contrast_explain_engages_pair("clockwork", "chaos", sent)
+    ok, kind, axis, _ = rg._contrary_contrast_explain_ok(
+        "clockwork",
+        "chaos",
+        {
+            "binary_incompatible": True,
+            "salient_dimension": False,
+            "reverses_target": True,
+            "contrast_axis": "clockwork vs chaos",
+            "contrast_sentence": sent,
+            "opposite_of": "clockwork",
+        },
+    )
+    assert ok is True
+    assert kind == "binary"
+    assert axis == "clockwork vs chaos"
+
+
+def test_semantic_inefficiency_high_ask_no_surface_not_claim_worthy():
+    """Clockwork via inefficiency: Burlington-style Sense near-miss must not claim."""
+    rg._contrary_concept_meta.clear()
+    rg._contrary_concept_meta["clockwork"] = {
+        "inefficiency": {
+            "concept": "inefficiency",
+            "lexical_surface": False,
+            "cues": ["failure"],
+            "sense": "functionality/operation",
+            "verified": True,
+            "via": "characteristic",
+        }
+    }
+    junk = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": (
+            "Something there is more needful than expense, "
+            "And something previous even to taste—'tis sense."
+        ),
+        "similarity": 0.16,
+        "probe_similarity": 0.48,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "clockwork",
+        "contrary_concept": "inefficiency",
+        "contrary_concepts": ["inefficiency"],
+        "contrary_semantic_only": True,
+        "lexical_surface": False,
+        "channel": "sense",
+        "probe_query": "inefficiency",
+    }
+    assert rg._hit_contrary_claim_worthy(junk) is False
+    # Strong lexical Motif (chaos/chaotic) still claims at mid Ask.
+    chaos = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "From order into chaos the whole frame was hurled.",
+        "similarity": 0.22,
+        "probe_similarity": 0.71,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "clockwork",
+        "contrary_concept": "chaos",
+        "contrary_concepts": ["chaos"],
+        "contrary_one_word_ok": True,
+        "contrary_relation": "contrary",
+        "probe_query": "chaos",
+    }
+    assert rg._evaluate_contrary_hit(chaos)["tier"] == "strong"
+    assert rg._hit_contrary_claim_worthy(chaos) is True
+
+
+def test_invent_rationale_claims_contrary_binary_and_salient():
+    assert rg._invent_rationale_claims_contrary(
+        "collapse",
+        "stability",
+        "binary: collapse rules out stability",
+    )
+    assert rg._invent_rationale_claims_contrary(
+        "collapse",
+        "permanence",
+        "salient on duration: collapse is opposite of permanence",
+    )
+    assert not rg._invent_rationale_claims_contrary(
+        "collapse", "vapid", ""
+    )
+    assert not rg._invent_rationale_claims_contrary(
+        "collapse", "flux", "near the idea of motion"
+    )
+
+
+def test_verify_collapse_keeps_stability_and_permanence(monkeypatch):
+    """Incomplete verify batch must not wipe invent binary/salient foils."""
+    ask = "collapse"
+    rg._remember_contrary_concepts(
+        ask,
+        [
+            {
+                "concept": "stability",
+                "sense": "function/operation",
+                "relation": "contrary",
+                "rationale": "binary: collapse rules out stability",
+                "cues": ["durability"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "permanence",
+                "sense": "duration",
+                "relation": "contrary",
+                "rationale": (
+                    "salient on duration: collapse is opposite of permanence"
+                ),
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": "vapid",
+                "sense": "duration",
+                "relation": "contrary",
+                "rationale": "",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "periodize",
+                "period_from": "permanence",
+                "verified": False,
+            },
+        ],
+    )
+    # Model returns Ask-echo + flag-false permanence; omits stability.
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": ask,
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": True,
+                    "opposite_of": ask,
+                    "reverses_target": True,
+                    "binary_incompatible": True,
+                    "salient_dimension": True,
+                    "contrast_axis": f"{ask} vs permanence",
+                    "contrast_sentence": (
+                        "A system that is not collapsing is permanent."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+                {
+                    "concept": "permanence",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": ask,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": f"{ask} vs permanence",
+                    "contrast_sentence": (
+                        "A system that is not permanent is not collapsing."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+                {
+                    "concept": "vapid",
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": ask,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": f"{ask} vs vapid",
+                    "contrast_sentence": (
+                        "A system that is not vapid is not collapsing."
+                    ),
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    # Explain check would reject / miss — invent-rationale poles skip it.
+    explain = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": "stability",
+                    "convincing": False,
+                    "is_true_antonym": False,
+                    "note": "not an antonym on the shared axis",
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.25)
+    # Lemma absent; -le base present → Motif stays semantic-only but probes stable.
+    def _arch(term: str) -> bool:
+        return term.strip().lower() in {"stable", "durability"}
+
+    monkeypatch.setattr(rg, "_pole_in_archive", _arch)
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            ask, ["stability", "permanence", "vapid"]
+        )
+    }
+    assert "stability" in kept
+    assert "permanence" in kept
+    assert "vapid" not in kept
+    assert ask not in kept
+    stab = rg._contrary_concept_record(ask, "stability")
+    assert stab.get("invent_rationale_keep") is True
+    assert stab.get("archive_probe") == "stable"
+    assert "stable" in [str(c).lower() for c in (stab.get("cues") or [])]
+    # Semantic-only Motif still Motif-probes the archive surface (not lemma-only dense).
+    terms = rg._contrary_queries_for_pole(ask, "stability", stab)
+    assert "stable" in [t.lower() for t in terms]
+    assert "stability" not in [t.lower() for t in terms]
+
+
+def test_refresh_archive_surface_restores_lexical_when_lemma_present(monkeypatch):
+    """Exact archive hit after invent-rationale keep → Motif-probe the lemma."""
+    ask = "collapse"
+    pole = "firmness"
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        ask,
+        [
+            {
+                "concept": pole,
+                "sense": "duration/stability",
+                "relation": "contrary",
+                "rationale": "binary: collapse rules out firmness",
+                "cues": [],
+                "via": "direct",
+                "origin": "ollama",
+                "verified": True,
+                "lexical_surface": False,
+                "contrary_semantic_only": True,
+                "invent_rationale_keep": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda t: t.strip().lower() == pole)
+    rg._refresh_contrary_archive_surface(ask, pole)
+    rec = rg._contrary_concept_record(ask, pole)
+    assert rec.get("lexical_surface") is True
+    assert "contrary_semantic_only" not in rec or not rec.get("contrary_semantic_only")
+    terms = rg._contrary_queries_for_pole(ask, pole, rec)
+    assert pole in [t.lower() for t in terms]
+
+
+def test_period_from_bungler_no_thin_neg_soft_seat(monkeypatch):
+    """inefficiency→bungler must not soft-seat on 'clockwork is not a bungler'."""
+    ask = "clockwork"
+    modern = "inefficiency"
+    period = "bungler"
+    rg._contrary_concept_meta.clear()
+    rg._remember_contrary_concepts(
+        ask,
+        [
+            {
+                "concept": modern,
+                "sense": "functionality/operation",
+                "relation": "contrary",
+                "rationale": "salient: efficiency vs inefficiency",
+                "cues": ["failure"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    rg._rewrite_contrary_modern_to_period(ask, modern, period)
+    rec = rg._contrary_concept_meta[ask][period]
+    assert rec.get("period_from") == modern
+    assert "efficiency" not in str(rec.get("rationale") or "").lower()
+    sent = (
+        "A clockwork is not a bungler in operation, as it operates based "
+        "on precise and predictable principles."
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": period,
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": ask,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": True,
+                    "contrast_axis": f"{ask} vs {period}",
+                    "contrast_sentence": sent,
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.30)
+    kept = {k.lower() for k in rg._verify_contrary_concepts(ask, [period])}
+    assert period not in kept
+
+
+def test_period_from_seats_do_not_meet_retry_floor(monkeypatch):
+    """One period_from lemma must not block further period invent for chaos."""
+    ask = "clockwork"
+    rg._contrary_concept_meta.clear()
+    rg._contrary_concept_meta[ask] = {
+        "inefficiency": {
+            "concept": "inefficiency",
+            "lexical_surface": False,
+            "verified": True,
+        },
+        "bungler": {
+            "concept": "bungler",
+            "period_from": "inefficiency",
+            "lexical_surface": True,
+            "verified": True,
+        },
+    }
+    called = {"n": 0}
+
+    def fake_forks(*_a, **_k):
+        called["n"] += 1
+        return ["chaos", "disorder"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake_forks)
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(
+        rg, "_vet_invented_poles", lambda _a, named: list(named)
+    )
+    state: dict = {}
+    out = rg._discover_period_contrary_poles(
+        ask, state, ["inefficiency", "bungler"]
+    )
+    assert called["n"] == 1
+    assert "chaos" in {x.lower() for x in out}
+
+
+def test_verify_thin_ask_neg_salvages_salient_weak(monkeypatch):
+    """Salient + 'Ask is not X' must not die as salient_weak when pair engages."""
+    ask = "clockwork"
+    pole = "inefficiency"
+    rg._remember_contrary_concepts(
+        ask,
+        [
+            {
+                "concept": pole,
+                "sense": "functionality/operation",
+                "relation": "contrary",
+                "rationale": "salient: efficiency vs inefficiency",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    sent = (
+        "A clockwork is not inefficient in operation, as it operates based "
+        "on precise and predictable principles."
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": pole,
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": ask,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": True,
+                    "contrast_axis": f"{ask} vs {pole}",
+                    "contrast_sentence": sent,
+                    "later_sense": False,
+                    "period_term": "",
+                    "cues": [],
+                }
+            ]
+        }
+    )
+    explain = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": pole,
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "efficiency vs inefficiency",
+                }
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.30)
+    kept = {k.lower() for k in rg._verify_contrary_concepts(ask, [pole])}
+    assert pole in kept
+
+
+def test_verify_ask_linked_bare_opposite_seats_when_explain_passes(monkeypatch):
+    """Flags-false antonym with opposite_of=Ask must reach explain — not no_contrast.
+
+    Synonym paste and Ask-echo die; no Ask/pole hardcodes in the gate.
+    """
+    ask = "clarity"
+    antonym = "obfuscation"
+    synonym = "illumination"
+    rg._remember_contrary_concepts(
+        ask,
+        [
+            {
+                "concept": antonym,
+                "sense": ask,
+                "relation": "contrary",
+                "rationale": "binary",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": synonym,
+                "sense": ask,
+                "relation": "contrary",
+                "rationale": "salient",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+            {
+                "concept": ask,
+                "sense": ask,
+                "relation": "contrary",
+                "rationale": "echo",
+                "cues": [],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": False,
+            },
+        ],
+    )
+    verdict = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": ask,
+                    "same_kind": False,
+                    "primary": True,
+                    "opposes_quality": False,
+                    "opposite_of": antonym,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": f"{ask} vs {antonym}",
+                    "contrast_sentence": (
+                        f"{ask.capitalize()} is the opposite of {antonym}."
+                    ),
+                    "later_sense": False,
+                    "period_term": ask,
+                    "cues": [],
+                },
+                {
+                    "concept": antonym,
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": ask,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": f"{ask} vs {antonym}",
+                    "contrast_sentence": (
+                        f"{antonym.capitalize()} is the opposite of {ask}, "
+                        f"which is the clearness or distinctness of thought."
+                    ),
+                    "later_sense": False,
+                    "period_term": antonym,
+                    "cues": [],
+                },
+                {
+                    "concept": synonym,
+                    "same_kind": False,
+                    "primary": False,
+                    "opposes_quality": False,
+                    "opposite_of": ask,
+                    "reverses_target": False,
+                    "binary_incompatible": False,
+                    "salient_dimension": False,
+                    "contrast_axis": f"{ask} vs {synonym}",
+                    "contrast_sentence": (
+                        f"{synonym.capitalize()} is the opposite of {ask}, "
+                        f"which is the clearness or distinctness of thought."
+                    ),
+                    "later_sense": False,
+                    "period_term": synonym,
+                    "cues": [],
+                },
+            ]
+        }
+    )
+    explain = _qwen(
+        {
+            "verdicts": [
+                {
+                    "concept": antonym,
+                    "convincing": True,
+                    "is_true_antonym": True,
+                    "note": "true antonym",
+                },
+                {
+                    "concept": synonym,
+                    "convincing": False,
+                    "is_true_antonym": False,
+                    "note": "same polarity as ask",
+                },
+            ]
+        }
+    )
+    _stub_chat(monkeypatch, verdict, explain)
+    monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.35)
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(ask, [ask, antonym, synonym])
+    }
+    assert antonym in kept
+    assert synonym not in kept
+    assert ask not in kept

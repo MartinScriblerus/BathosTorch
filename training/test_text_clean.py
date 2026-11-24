@@ -508,6 +508,38 @@ def test_focus_prose_does_not_open_mid_sentence_after_exclamation():
     assert not focused.startswith("that a prince")
 
 
+def test_peri_bathous_mid_clause_heals_with_blank_category():
+    """Sense items often pass category=''; — still back-expand to sentence start."""
+    import pytest
+
+    try:
+        from db import SessionLocal
+        from scriblerus_search import expand_to_period
+    except Exception as exc:
+        pytest.skip(f"search stack unavailable: {exc}")
+    seed = (
+        "which is fine by being new, and has this happiness attending it, "
+        "that it is as durable and extensive as the poem itself."
+    )
+    db = SessionLocal()
+    try:
+        out = expand_to_period(
+            db,
+            "short_general_nodes",
+            6525,
+            "peri_bathous",
+            "",
+            seed,
+            max_extra_lines=4,
+        )
+    finally:
+        db.close()
+    assert out[:1].isupper()
+    assert out.startswith("The Alamode Style")
+    assert "durable and extensive" in out
+    assert not out.startswith("which is fine")
+
+
 def test_verse_display_does_not_attach_next_line_to_closed_seed():
     from unittest.mock import patch
 

@@ -442,19 +442,41 @@ def expand_to_period(
     }
 
     parts = [seed]
-    if prose_join and seed[:1].islower():
-        before_params: Dict[str, Any] = {
+    # Empty string from Sense items must not filter as category='' — that
+    # misses peri_bathous rows (category=source) and leaves mid-clause scrapes.
+    cat = str(category or "").strip() or None
+    if cat is None and prose_join:
+        try:
+            looked = db.execute(
+                text(
+                    f"SELECT category FROM {table} "
+                    "WHERE id = :id AND source = :source LIMIT 1"
+                ),
+                {"id": row_id, "source": source},
+            ).fetchone()
+            if looked is not None and looked[0] is not None:
+                cat = str(looked[0]).strip() or None
+        except Exception:
+            cat = None
+
+    def _neighbor_filters(direction: str) -> tuple[list[str], Dict[str, Any]]:
+        params: Dict[str, Any] = {
             "source": source,
             "id": row_id,
-            "lim": max(1, max_extra_lines),
+            "lim": max(1, max_extra_lines) if direction == "before" else max_extra_lines,
         }
-        before_filters = [
+        filters = [
             "source = :source",
-            "id < :id",
+            "id < :id" if direction == "before" else "id > :id",
             f"{text_field} IS NOT NULL",
-            "category IS NOT DISTINCT FROM :category",
         ]
-        before_params["category"] = category
+        if cat is not None:
+            filters.append("category IS NOT DISTINCT FROM :category")
+            params["category"] = cat
+        return filters, params
+
+    if prose_join and seed[:1].islower():
+        before_filters, before_params = _neighbor_filters("before")
         try:
             previous_rows = db.execute(
                 text(
@@ -480,18 +502,7 @@ def expand_to_period(
             re.sub(r"\s+", " ", part).strip() if prose_join else part for part in parts
         )
 
-    params: Dict[str, Any] = {
-        "source": source,
-        "id": row_id,
-        "lim": max_extra_lines,
-    }
-    filters = [
-        "source = :source",
-        "id > :id",
-        f"{text_field} IS NOT NULL",
-        "category IS NOT DISTINCT FROM :category",
-    ]
-    params["category"] = category
+    filters, params = _neighbor_filters("after")
 
     sql = f"""
         SELECT id, {text_field} AS text
@@ -918,12 +929,19 @@ def _cosine_against_query(
         import ml
 
         tv = embed_text(t)
+        if tv is None:
+            return None
         if motif_vecs is not None and getattr(motif_vecs, "numel", lambda: 0)() > 0:
             if getattr(motif_vecs, "shape", (0,))[0] > 1:
-                return float(max_motif_cosine(motif_vecs, tv.unsqueeze(0))[0])
+                scored = max_motif_cosine(motif_vecs, tv.unsqueeze(0))
+                if scored is None:
+                    return None
+                return float(scored[0])
             qv = motif_vecs[0]
             return float(ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0])
         qv = query_embedding if query_embedding is not None else embed_text(q)
+        if qv is None:
+            return None
         return float(ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0])
     except Exception:
         return None
@@ -1848,6 +1866,10 @@ def expand_play_speech_unit(
     if not text_field or not seed:
         return seed, empty_meta
 
+    # Local alias — module ``text`` is often shadowed by display-span locals
+    # elsewhere; keep SQLAlchemy ``text()`` bound for pyright.
+    from sqlalchemy import text as sql_text
+
     params: Dict[str, Any] = {"source": source, "id": row_id}
     filters = ["source = :source", "id = :id"]
     if category is not None:
@@ -1856,7 +1878,7 @@ def expand_play_speech_unit(
 
     try:
         seed_row = db.execute(
-            text(
+            sql_text(
                 f"SELECT id, {text_field} AS text, speaker, act_number, scene_number "
                 f"FROM {table} WHERE {' AND '.join(filters)}"
             ),
@@ -1890,7 +1912,7 @@ def expand_play_speech_unit(
 
     try:
         rows = db.execute(
-            text(
+            sql_text(
                 f"SELECT id, {text_field} AS text, speaker, act_number, scene_number "
                 f"FROM {table} WHERE {' AND '.join(fwd_filters)} "
                 f"ORDER BY id ASC LIMIT :lim"
@@ -2297,13 +2319,23 @@ def enrich_results_with_sentence_context(
             item["display_unit"] = meta
             # Systemic: when the focused unit carries the Motif lock, that unit
             # is match_text — never leave the swamp head as the scored span.
+            prior_mt = str(item.get("match_text") or seed or "").strip()
+            healed_start = bool(
+                expanded
+                and prior_mt[:1].islower()
+                and str(expanded)[:1].isupper()
+            )
             if (
                 contain
                 and expanded
                 and lexical_match_score(contain, expanded) >= 0.5
             ):
                 item["match_text"] = expanded
-            elif not (item.get("match_text") or "").strip():
+            elif healed_start:
+                # Peri Bathous &c.: Motif lock was "durable" while contain was
+                # invent lemma "stability" — still promote the sentence start.
+                item["match_text"] = expanded
+            elif not prior_mt:
                 item["match_text"] = expanded
             if meta.get("speaker"):
                 item["speaker"] = meta["speaker"]
@@ -4543,6 +4575,8 @@ def search_literature(
                 if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
                     similarities = max_motif_cosine(motif_vecs, row_embeddings)
                 else:
+                    similarities = None
+                if similarities is None:
                     import ml
 
                     similarities = ml.cosine_similarity(
