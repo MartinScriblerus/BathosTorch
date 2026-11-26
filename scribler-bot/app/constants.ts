@@ -39,12 +39,15 @@ export type SoundDeskActivity = {
 export type RetrievalStats = {
     floor?: number | null;
     on_target?: number;
-    claim_sim?: number;
+    claim_sim?: number | null;
+    /** Contrary Motif-foil target for this Ask. */
+    pole_min?: number;
     mean_sim?: number;
     best_sim?: number;
     held_n?: number;
     above_floor_n?: number;
     above_floor_share?: number | null;
+    score_note?: string;
 };
 
 export type SearchWorkCount = {
@@ -440,8 +443,10 @@ export type AskQuery = {
     limit?: number;
     /** Similar claim bar. Default 0.40 when omitted. */
     similar_min?: number;
-    /** Embedding-only contrary ceiling. Default −0.14 when omitted. */
+    /** Embedding-only contrary ceiling. Default −0.14 when omitted. Rarely the Motif claim path. */
     contrary_max?: number;
+    /** Motif foils Contrary aims to seat. Default 3 (`_CONTRARY_POLE_MIN`). */
+    contrary_pole_min?: number;
     /** Cap on Matches. Omit for no cap. */
     result_limit?: number | null;
     /** Session Contrary Ignore bag. Applied only to this user's next Contrary run. */

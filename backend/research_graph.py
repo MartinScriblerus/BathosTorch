@@ -520,6 +520,14 @@ _VERIFY_HARD_BAN_REASONS = frozenset(
         "same_polarity_nearer_ask",
         "shared_sense_synonym",
         "synonym_cues_are_foils",
+        "dual_negation_same_polarity",
+        "same_polarity_ask_content",
+        "definition_process_restatement",
+        "wrong_axis_stock_foil",
+        "multi_hop_head_foil",
+        "weak_anti_paraphrase",
+        "wn_taxonomic_cousin",
+        "axis_label_concept",
         "off_axis_no_reverse",
         "empty_cues_off_axis",
     }
@@ -591,7 +599,12 @@ def _contrary_rejected_poles_set(
 def _contrary_verified_desk_poles(
     ask: str, state: "ResearchState | None" = None
 ) -> list[str]:
-    """Motif foils that already survived verify this Ask (desk roster)."""
+    """Motif foils that already survived verify this Ask (desk roster).
+
+    CONTRAST CHECK failures must not count: verify stamps ``verified`` before
+    the explain pass, and a failed check used to leave cat/owl/moon as
+    "verified Motifs" so retry invent bailed on an empty desk.
+    """
     key = _interest_label(ask).strip().lower()
     out: list[str] = []
     seen: set[str] = set()
@@ -605,11 +618,17 @@ def _contrary_verified_desk_poles(
             or rec.get("via") == "direct"
         ):
             continue
+        # Failed / pending CONTRAST CHECK is not a Motif seat.
+        if rec.get("contrast_check_ok") is False:
+            continue
         name = str(rec.get("concept") or low).strip()
         if not name or name.lower() in seen:
             continue
         # Never count verify-rejected resurrects.
         if _is_contrary_rejected_name(name):
+            continue
+        # Distant / associative junk must not satisfy Motif floor / retry skip.
+        if not _contrary_pole_counts_toward_motif_floor(key, name):
             continue
         seen.add(name.lower())
         out.append(name)
@@ -622,10 +641,14 @@ def _contrary_verified_desk_poles(
                 or rec.get("via") == "direct"
             ):
                 continue
+            if rec.get("contrast_check_ok") is False:
+                continue
             name = str(rec.get("concept") or "").strip()
             if not name or name.lower() in seen:
                 continue
             if _is_contrary_rejected_name(name):
+                continue
+            if not _contrary_pole_counts_toward_motif_floor(key, name):
                 continue
             seen.add(name.lower())
             out.append(name)
@@ -929,8 +952,8 @@ def _chat(
             secs = int(pulses * _OLLAMA_PROGRESS_PULSE_S)
             try:
                 prev = str(progress.get("preview") or "").strip()
-                base = prev.split(" · still working")[0].strip() or "Ollama"
-                progress["preview"] = f"{base} · still working ({secs}s)…"
+                base = prev.split(" ~ ")[0].strip() or "Ollama"
+                progress["preview"] = f"{base} ~ {secs}s…" # was 'still working'
                 _emit_custom_progress(
                     progress, step="ollama-wait", partial=False
                 )
@@ -1008,6 +1031,1100 @@ def _is_act_pass_reversal(ask: str, pole: str) -> bool:
 def _is_morphological_contrary(ask: str, pole: str) -> bool:
     """Prefix negation or activ↔passiv/inactiv — keep without model flags."""
     return _is_prefix_negation(ask, pole) or _is_act_pass_reversal(ask, pole)
+
+
+def _stem_attested_fail_closed(stem: str) -> bool:
+    """True when peeled affirmative stem is a real lemma — fails CLOSED.
+
+    ``_pole_in_archive`` fails open (no DB → True), which would mis-read
+    ``interest`` as ``in``+``terest``. Prefer known-True archive cache, then
+    HF/period vocab, then a live lexical probe that returns False on error.
+    """
+    s = " ".join((stem or "").lower().split())
+    if len(s) < 4:
+        return False
+    cached = _pole_archive_cache.get(s)
+    if cached is True:
+        return True
+    if cached is False:
+        return False
+    try:
+        words, _vecs = _hf_word_bank()
+        if words is not None and s in {w.lower() for w in words}:
+            return True
+    except Exception:
+        pass
+    try:
+        from training import period_vocab
+
+        period_vocab.ensure_cached(download=False)
+        if period_vocab.attested(s):
+            return True
+    except Exception:
+        pass
+    try:
+        from database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            found = bool(
+                scriblerus_search.fetch_lexical_hits(db, s, limit_per_table=1)
+            )
+        finally:
+            db.close()
+        _pole_archive_cache[s] = found
+        return found
+    except Exception:
+        return False
+
+
+def _affirmative_stem_of_negated_lemma(word: str) -> str | None:
+    """If word is a productive un-/dis-/in-… negation, return the affirmative.
+
+    ``disinterest`` → ``interest``. Requires the peeled stem to be an
+    attested free lemma so ``interest`` is not mis-read as ``in``+``terest``.
+    """
+    w = _interest_label(word).strip().lower()
+    if not w:
+        return None
+    for pre in sorted(_NEG_PREFIXES, key=len, reverse=True):
+        if not w.startswith(pre) or len(w) <= len(pre) + 3:
+            continue
+        rest = w[len(pre) :]
+        # Peeling always makes ``_is_prefix_negation(rest, w)`` true by
+        # construction (w == pre+rest). Attestation is the real gate.
+        if not _stem_attested_fail_closed(rest):
+            continue
+        return rest
+    return None
+
+
+def _contrary_dual_negation_same_polarity(ask: str, pole: str) -> bool:
+    """True when Ask and pole are both productive negations (synonym band).
+
+    GENERAL: the foil of an already-negated Ask (disinterest, inactive) is
+    the affirmative Motif or a positive engagement lemma — not another
+    absence-word (indifference, unmoving). Morphological Ask flips
+    (interest↔disinterest) stay via ``_is_morphological_contrary``.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    if not _affirmative_stem_of_negated_lemma(ask):
+        return False
+    if not _affirmative_stem_of_negated_lemma(pole):
+        return False
+    return True
+
+
+# Invent few-shot / period prompts teach chaos for order and stillness for
+# activity. 3B dumps those onto feeling Asks (Emotions→chaos/stillness).
+_STOCK_ORDER_FOILS = frozenset(
+    {"chaos", "confusion", "anarchy", "tumult", "discord"}
+)
+_STOCK_MOTION_FOILS = frozenset({"stillness", "rest"})
+# Bare epistemic absences — Motif foils of knowledge/certainty, not of
+# foresight/prescience/foreknowledge (those need hindsight / surprise / chance).
+_STOCK_EPISTEMIC_FOILS = frozenset({"ignorance", "doubt", "uncertainty"})
+# Physical / procedural preventers — Motif foils of progress/passage, not of
+# counsel Asks (guidance→obstruction parks Iliad \"obstruct Achilles\" junk).
+_STOCK_PREVENTER_FOILS = frozenset(
+    {
+        "obstruction",
+        "obstructions",
+        "obstacle",
+        "obstacles",
+        "blockage",
+        "blockages",
+        "impediment",
+        "impediments",
+        "barrier",
+        "barriers",
+        "hindrance",
+        "hindrances",
+        "obstruct",
+        "impede",
+        "hinder",
+    }
+)
+_PREVENTER_AXIS_ANCHORS = (
+    "progress",
+    "advance",
+    "motion",
+    "travel",
+    "freedom",
+)
+_TEMPORAL_KNOWING_ANCHORS = (
+    "foresight",
+    "prescience",
+    "foreknowledge",
+    "prediction",
+    "prophecy",
+)
+# Abstract Motif nouns that take productive mis-/dis- flips (misguidance).
+_MORPH_FOIL_ASK_SUFFIXES = (
+    "ance",
+    "ence",
+    "ment",
+    "tion",
+    "sion",
+    "ity",
+    "ness",
+    "orship",
+    "hood",
+    "ship",
+)
+
+
+def _ask_temporal_knowing_score(ask: str) -> float:
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return 0.0
+    return max(
+        (_text_cosine(ask0, t) or 0.0) for t in _TEMPORAL_KNOWING_ANCHORS
+    )
+
+
+def _contrary_pole_is_axis_label(rec: dict[str, Any] | str, ask: str = "") -> bool:
+    """True when invent parked the shared_axis / quality string as the concept.
+
+    GENERAL: geometry invent sets shared_axis=\"mathematical discipline\" and
+    emits that same string as the pole — a field label, not a Motif foil.
+    """
+    if isinstance(rec, str):
+        name = " ".join(rec.split()).strip().lower()
+        if not name or not ask:
+            return False
+        stored = (_contrary_concept_meta.get(_interest_label(ask).strip().lower()) or {}).get(
+            name
+        )
+        if not isinstance(stored, dict):
+            return False
+        rec = stored
+    if not isinstance(rec, dict):
+        return False
+    name = " ".join(str(rec.get("concept") or "").split()).strip().lower()
+    if not name:
+        return False
+    for key in ("shared_axis", "sense", "quality"):
+        lab = " ".join(str(rec.get(key) or "").split()).strip().lower()
+        if not lab:
+            continue
+        if name == lab:
+            return True
+        # shared_axis \"order/arrangement\" vs concept \"order\"
+        parts = [p.strip() for p in re.split(r"[/,|;]+", lab) if p.strip()]
+        if name in parts and len(name) >= 4:
+            return True
+    return False
+
+
+def _contrary_multi_hop_motif_head_foil(ask: str, pole: str) -> bool:
+    """True when pole is a Motif antonym of Ask's morphological head only.
+
+    GENERAL: invent defines foreknowledge via knowledge then seats
+    ``ignorance`` — opposite of the head, not of the Motif. Direct Motif-map
+    Asks (knowledge→ignorance) keep.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl:
+        return False
+    ask_l = re.sub(r"[^a-z]", "", ask0.lower())
+    for head, ants in _MOTIF_ANTONYMS.items():
+        if pl not in {a.lower() for a in ants}:
+            continue
+        h = re.sub(r"[^a-z]", "", str(head).lower())
+        if not h or ask_l == h:
+            continue
+        # Proper prefixed/compound head (foreknowledge, self-knowledge).
+        if ask_l.endswith(h) and len(ask_l) >= len(h) + 3:
+            return True
+    return False
+
+
+
+# Ask sense must sit near a WN antonym hub of the pole to treat that foil as
+# direct. Below this → distant multi-hop (horticulture seating despair via
+# hope/waste). Hub cosine is vs invent target_definition when present — bare
+# Ask↔hub (initiation↔admit) false-keeps denial under initiation.
+_FOREIGN_ANTONYM_HUB_ASK_FLOOR = 0.28
+# Near-zero Ask↔pole cosine: orthogonal invent junk, not a Motif foil.
+# Keep low — attribution→disavowal (~0.09) is a real Motif foil; oblivion
+# under initiation is caught by weak anti-paraphrase instead.
+_DISTANT_ORTHOGONAL_ASK_POLE = 0.05
+# Foreign WN hub alone is not enough (neglect↔diligent while Ask=horticulture).
+# Multi-hop flood needs Ask↔pole weak too (despair under horticulture ~0).
+_DISTANT_FOREIGN_HUB_ASK_POLE = 0.12
+
+
+def _contrary_ask_sense_anchor(ask: str) -> str:
+    """Invent target_definition, else Ask lemma + all WN noun glosses.
+
+    Stale sessions may seat denial without invent ``target_definition``.
+    First-sense-only (initiation→office entry) falsely aligns admit/allow;
+    joining every noun gloss dilutes that hub noise with the start/act senses.
+    """
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return ""
+    bucket = _contrary_concept_meta.get(ask0.lower()) or {}
+    for rec in bucket.values():
+        if not isinstance(rec, dict):
+            continue
+        bit = str(rec.get("target_definition") or "").strip()
+        if bit:
+            return bit
+    try:
+        from nltk.corpus import wordnet as wn
+
+        glosses: list[str] = []
+        for syn in wn.synsets(ask0.lower(), pos=wn.NOUN) or []:
+            g = " ".join(str(syn.definition() or "").split())
+            if g and g not in glosses:
+                glosses.append(g)
+        if glosses:
+            return f"{ask0}. " + " ".join(glosses)
+    except Exception:
+        pass
+    return ask0
+
+
+def _contrary_pole_hub_ask_alignment(ask: str, pole: str) -> float:
+    """Best cosine of pole's WN antonym hubs vs Ask invent sense.
+
+    Prefer invent ``target_definition`` when present so bare Ask↔hub noise
+    (initiation↔admit) cannot keep denial as an on-axis Motif foil. Fall back
+    to the Ask lemma only when invent has not stamped a sense yet.
+    """
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl:
+        return 0.0
+    hubs = _contrary_pole_wn_antonym_hubs(pl)
+    if not hubs:
+        return 0.0
+    probe = _contrary_ask_sense_anchor(ask0) or ask0
+    best = 0.0
+    for h in hubs:
+        try:
+            sim = _text_cosine(probe, h)
+        except Exception:
+            sim = None
+        if sim is not None and float(sim) > best:
+            best = float(sim)
+    return best
+
+
+def _contrary_pole_wn_antonym_hubs(pole: str) -> set[str]:
+    """Lemmas that WordNet lists as antonyms of the pole (hope for despair)."""
+    pl = " ".join(str(pole or "").lower().split())
+    if not pl or " " in pl:
+        return set()
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return set()
+    hubs: set[str] = set()
+    forms = {pl}
+    try:
+        forms |= _wn_pole_lemma_family(pl)
+    except Exception:
+        pass
+    for form in forms:
+        try:
+            synsets = wn.synsets(form)
+        except Exception:
+            continue
+        for syn in synsets or []:
+            if syn is None:
+                continue
+            for lemma in syn.lemmas():
+                try:
+                    ants = lemma.antonyms()
+                except Exception:
+                    ants = []
+                for ant in ants or []:
+                    hubs.add(_wn_normalize_lemma(ant.name()))
+    hubs.discard(pl)
+    return {h for h in hubs if h}
+
+
+def _contrary_pole_is_distant_multi_hop(ask: str, pole: str) -> bool:
+    """True when pole is a multi-hop / foreign-hub Motif — keep as distant only.
+
+    GENERAL: invent chains horticulture → waste → despair. ``despair`` is the
+    WN/Motif foil of *hope*, not of horticulture. Direct Asks (hope→despair)
+    and Motif-mapped Asks stay first-class. Distant poles must not dominate
+    primary pick or Motif-name Matches without CE validation — they stay on
+    the roster as a last option.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl or " " in pl:
+        return False
+    ask_l = ask0.lower()
+    # Motif map for *this* Ask lists the pole → direct, not distant.
+    mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
+        ask_l.rstrip("s")
+    )
+    if mapped and pl in {a.lower() for a in mapped}:
+        return False
+    # Prefixed head multi-hop (foreknowledge→ignorance) is hard-dropped
+    # elsewhere; still mark distant if it somehow survives.
+    if _contrary_multi_hop_motif_head_foil(ask0, pl):
+        return True
+    try:
+        sim_ap = _text_cosine(ask0, pl)
+    except Exception:
+        sim_ap = None
+    hubs = _contrary_pole_wn_antonym_hubs(pl)
+    if hubs:
+        ask_stem = _stem_bucket(ask_l)
+        for h in hubs:
+            if ask_l == h or ask_stem == _stem_bucket(h):
+                return False
+        # Align hubs to Ask *sense* (invent definition), not bare Ask lemma —
+        # initiation↔admit (~0.37) must not keep denial as an on-axis foil.
+        best = _contrary_pole_hub_ask_alignment(ask0, pl)
+        # Foreign hub + weak Ask↔pole = multi-hop (despair via hope under
+        # horticulture). Domain foils with moderate Ask cosine (neglect)
+        # stay first-class even when their WN antonym hub is off-Ask.
+        if (
+            best < _FOREIGN_ANTONYM_HUB_ASK_FLOOR
+            and sim_ap is not None
+            and sim_ap < _DISTANT_FOREIGN_HUB_ASK_POLE
+        ):
+            return True
+    # Orthogonal invent: no shared Sense axis with Ask.
+    if sim_ap is not None and sim_ap < _DISTANT_ORTHOGONAL_ASK_POLE:
+        return True
+    return False
+
+
+def _contrary_hit_is_distant_multi_hop(hit: dict[str, Any]) -> bool:
+    """Hit-level distant flag from Motif meta or Ask↔pole hub test."""
+    if not isinstance(hit, dict):
+        return False
+    if hit.get("contrary_distant") is True:
+        return True
+    ask0 = str(hit.get("contrary_target") or "").strip()
+    pole = (
+        _contrary_hit_motif_lemma(hit)
+        or _concept_of_hit(hit)
+        or str(hit.get("probe_query") or "")
+    ).strip()
+    if not ask0 or not pole:
+        return False
+    meta = (_contrary_concept_meta.get(ask0.lower()) or {}).get(pole.lower())
+    if isinstance(meta, dict) and meta.get("contrary_distant") is True:
+        return True
+    return _contrary_pole_is_distant_multi_hop(ask0, pole)
+
+
+
+
+# Sense SLM: pole must read as opposite/absence of Ask — associative cousins
+# (horticulture→fermentation) score low on these paraphrases.
+_ANTI_PARAPHRASE_FLOOR = 0.22
+
+
+def _contrary_pole_anti_paraphrase_score(ask: str, pole: str) -> float:
+    """Max Sense cosine of pole vs opposite/absence paraphrases of Ask."""
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip()
+    if not ask0 or not pl:
+        return 0.0
+    best = 0.0
+    for phr in (
+        f"opposite of {ask0}",
+        f"not {ask0}",
+        f"absence of {ask0}",
+        f"lack of {ask0}",
+        f"without {ask0}",
+    ):
+        try:
+            sim = _text_cosine(pl, phr)
+        except Exception:
+            sim = None
+        if sim is not None and sim > best:
+            best = float(sim)
+    return best
+
+
+def _contrary_pole_weak_anti_paraphrase(ask: str, pole: str) -> bool:
+    """True when pole does not reverse Ask on Sense paraphrases (associative junk).
+
+    GENERAL: invent seats ``fermentation`` under horticulture — figurative /
+    organic association, not a Motif foil. Real absences (neglect, barrenness)
+    and Motif-mapped / morphological / WN antonyms keep. Fail-open when
+    embeddings are unavailable (score stays 0 only if every cosine fails —
+    still drop unless exempt).
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl or " " in pl:
+        return False
+    ask_l = ask0.lower()
+    mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
+        ask_l.rstrip("s")
+    )
+    if mapped and pl in {a.lower() for a in mapped}:
+        return False
+    # WN antonym of an Ask content word → real foil.
+    try:
+        pole_forms = _wn_pole_lemma_family(pl)
+    except Exception:
+        pole_forms = {pl}
+    for w in _content_words(ask0) or [ask_l]:
+        wl = str(w).lower()
+        if len(wl) < 3:
+            continue
+        try:
+            _band, ants = _wn_ask_content_synonym_band(wl)
+        except Exception:
+            continue
+        if pole_forms & ants:
+            return False
+    # Ask *sense* sits on a WN antonym hub of the pole (hope↔despair) → on-axis.
+    # Bare Ask↔hub cosine false-exempted denial under initiation via admit.
+    if (
+        _contrary_pole_hub_ask_alignment(ask0, pl)
+        >= _FOREIGN_ANTONYM_HUB_ASK_FLOOR
+    ):
+        return False
+    score = _contrary_pole_anti_paraphrase_score(ask0, pl)
+    hubs = _contrary_pole_wn_antonym_hubs(pl)
+    # No WN antonym hub + mediocre paraphrase (reversion under initiation) —
+    # not a Motif foil. Real hubless foils (materialism, misrepresentation)
+    # score well above the floor.
+    if not hubs and score < 0.30:
+        return True
+    return score < _ANTI_PARAPHRASE_FLOOR
+
+
+def _contrary_pole_foreign_antonym_axis(ask: str, pole: str) -> bool:
+    """True when pole's WN antonym hubs sit off Ask invent sense.
+
+    GENERAL: denial's hubs (admit/allow) are not on initiation's start/end
+    axis — invent still rubber-stamps them. Keep real absence foils whose
+    best paraphrase is absence/lack/without (neglect under horticulture).
+    Uses invent def or WN Ask gloss (never bare Ask↔hub lemma alone).
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl or " " in pl:
+        return False
+    ask_l = ask0.lower()
+    mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
+        ask_l.rstrip("s")
+    )
+    if mapped and pl in {a.lower() for a in mapped}:
+        return False
+    hubs = _contrary_pole_wn_antonym_hubs(pl)
+    if not hubs:
+        return False
+    align = _contrary_pole_hub_ask_alignment(ask0, pl)
+    if align >= _FOREIGN_ANTONYM_HUB_ASK_FLOOR:
+        return False
+    scored: dict[str, float] = {}
+    for key, phr in (
+        ("opposite", f"opposite of {ask0}"),
+        ("not", f"not {ask0}"),
+        ("absence", f"absence of {ask0}"),
+        ("lack", f"lack of {ask0}"),
+        ("without", f"without {ask0}"),
+    ):
+        try:
+            scored[key] = float(_text_cosine(pl, phr) or 0.0)
+        except Exception:
+            scored[key] = 0.0
+    best_key = max(scored, key=lambda k: scored[k])
+    # Real absence Motif (neglect) — keep even when hub is off-Ask.
+    if best_key in {"absence", "lack", "without"} and scored[best_key] >= 0.28:
+        return False
+    # Foreign hub + negation/opposite rubber stamp (denial under initiation).
+    # Do not let a secondary ``lack of`` score (~0.30) rescue ``not Ask`` junk.
+    if best_key in {"not", "opposite"}:
+        return True
+    return False
+
+
+def _contrary_pole_too_general(ask: str, pole: str) -> bool:
+    """True when Motif lemma is a broad polysemous hypernym-like label.
+
+    GENERAL: conclusion under initiation Motif-names every argumentative
+    ``conclusion`` in the corpus. Focused foils (cessation, completion)
+    have few noun senses. Morph / Motif-map / WN antonyms of Ask keep.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl or " " in pl:
+        return False
+    ask_l = ask0.lower()
+    mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
+        ask_l.rstrip("s")
+    )
+    if mapped and pl in {a.lower() for a in mapped}:
+        return False
+    # Direct WN antonym of Ask → keep (rare for these generics).
+    try:
+        if ask_l in _contrary_pole_wn_antonym_hubs(pl):
+            return False
+        if pl in _contrary_pole_wn_antonym_hubs(ask_l):
+            return False
+    except Exception:
+        pass
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return False
+    try:
+        nouns = [s for s in (wn.synsets(pl) or []) if s is not None and s.pos() == "n"]
+    except Exception:
+        return False
+    if len(nouns) < 8:
+        return False
+    lex = {s.lexname() for s in nouns if s.lexname()}
+    return len(lex) >= 4
+
+
+def _contrary_pole_is_probeable(ask: str, pole: str) -> bool:
+    """True when Motif can issue at least one lexical corpus probe.
+
+    Semantic-only poles with scrubbed/empty cues never Motif-name lines —
+    counting them toward retry/period floor leaves a thin 2-result desk.
+    Dense Sense alone is not Motif evidence for the floor. Archive-absent
+    morph ghosts (misinitiation) are never Motif-probeable.
+    """
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip()
+    if not ask0 or not pl:
+        return False
+    bucket = _contrary_concept_meta.get(ask0.lower()) or {}
+    rec = bucket.get(pl.lower())
+    if not isinstance(rec, dict):
+        # Unknown desk name — lemma still Motif-probeable if printed.
+        try:
+            return bool(_pole_in_archive(pl))
+        except Exception:
+            return True
+    if str(rec.get("archive_probe") or "").strip():
+        return True
+    if rec.get("lexical_surface") is False:
+        return bool(_contrary_queries_for_pole(ask0, pl, rec))
+    try:
+        if not _pole_in_archive(pl):
+            return bool(_contrary_queries_for_pole(ask0, pl, rec))
+    except Exception:
+        pass
+    return True
+
+
+def _contrary_pole_counts_toward_motif_floor(ask: str, pole: str) -> bool:
+    """Distant / associative invent junk must not satisfy the Motif floor of 3."""
+    pl = " ".join(str(pole or "").split()).strip()
+    if not pl:
+        return False
+    if _contrary_pole_is_distant_multi_hop(ask, pl):
+        return False
+    if _contrary_pole_weak_anti_paraphrase(ask, pl):
+        return False
+    if _contrary_pole_foreign_antonym_axis(ask, pl):
+        return False
+    if _contrary_pole_too_general(ask, pl):
+        return False
+    if _contrary_pole_wn_taxonomic_cousin(ask, pl):
+        return False
+    # Semantic-only + empty cues: do not skip period/retry invent.
+    if not _contrary_pole_is_probeable(ask, pl):
+        return False
+    return True
+
+
+
+def _wn_lemma_synsets(word: str):
+    """Noun then adj synsets for taxonomic walks."""
+    w = " ".join(str(word or "").lower().split())
+    if not w:
+        return []
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return []
+    out = []
+    seen = set()
+    for pos in (wn.NOUN, wn.ADJ, wn.ADJ_SAT):
+        try:
+            syns = wn.synsets(w, pos=pos) or []
+        except Exception:
+            syns = []
+        for s in syns:
+            if s is None or s in seen:
+                continue
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _wn_synset_lemma_names(syn) -> set[str]:
+    try:
+        return {_wn_normalize_lemma(l.name()) for l in syn.lemmas()}
+    except Exception:
+        return set()
+
+
+def _wn_is_hypernym_lemma(parent: str, child: str, *, max_hops: int = 3) -> bool:
+    """True when ``parent`` appears as a hypernym lemma of ``child`` within hops."""
+    pl = " ".join(str(parent or "").lower().split())
+    cl = " ".join(str(child or "").lower().split())
+    if not pl or not cl or pl == cl:
+        return False
+    frontier = list(_wn_lemma_synsets(cl))
+    seen = set()
+    for _ in range(max(1, int(max_hops))):
+        nxt = []
+        for syn in frontier:
+            if syn in seen:
+                continue
+            seen.add(syn)
+            try:
+                hypers = syn.hypernyms()
+            except Exception:
+                hypers = []
+            for h in hypers or []:
+                if pl in _wn_synset_lemma_names(h):
+                    return True
+                nxt.append(h)
+        frontier = nxt
+        if not frontier:
+            break
+    return False
+
+
+def _contrary_pole_wn_taxonomic_cousin(ask: str, pole: str) -> bool:
+    """True when pole is a WN hypernym/hyponym or same-synset of Ask — not a foil.
+
+    GENERAL: agriculture is a hypernym of horticulture (parent/child), and
+    gardening shares horticulture's synset — same-kind, not Motif opposition.
+    Co-hyponyms under a shared parent are NOT dropped here: idealism and
+    materialism both sit under doctrine yet are Motif foils; sibling taxonomy
+    alone cannot decide contrariety. Morph / Motif-map / WN antonyms keep.
+    No Ask/pole hardcode table.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not ask0 or not pl or " " in pl:
+        return False
+    ask_l = ask0.lower()
+    if ask_l == pl:
+        return False
+    mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
+        ask_l.rstrip("s")
+    )
+    if mapped and pl in {a.lower() for a in mapped}:
+        return False
+    # WN antonym of Ask (or of pole naming Ask) → real foil, not cousin.
+    try:
+        pole_forms = _wn_pole_lemma_family(pl)
+        ask_forms = _wn_pole_lemma_family(ask_l)
+    except Exception:
+        pole_forms, ask_forms = {pl}, {ask_l}
+    try:
+        hubs_p = _contrary_pole_wn_antonym_hubs(pl)
+        hubs_a = _contrary_pole_wn_antonym_hubs(ask_l)
+    except Exception:
+        hubs_p, hubs_a = set(), set()
+    if hubs_p & ask_forms or hubs_a & pole_forms:
+        return False
+    # Same synset (horticulture ≡ gardening) — synonym, not foil.
+    ask_syns = set(_wn_lemma_synsets(ask_l))
+    pole_syns = set(_wn_lemma_synsets(pl))
+    if ask_syns and pole_syns and (ask_syns & pole_syns):
+        return True
+    # Parent/child only — not siblings under doctrine/insect/etc.
+    if _wn_is_hypernym_lemma(pl, ask_l) or _wn_is_hypernym_lemma(ask_l, pl):
+        return True
+    return False
+
+
+def _contrary_wrong_axis_stock_foil(ask: str, pole: str) -> bool:
+    """True when a high-frequency invent stock foil is off-axis for this Ask.
+
+    GENERAL: feeling/emotion/passion Asks must not seat order-stock ``chaos``
+    or motion-stock ``stillness``/``rest``. Order Asks still get chaos;
+    activity Asks still get stillness. Calm/apathy/reason are not stock here.
+
+    Epistemic stock (ignorance / doubt / uncertainty) seats only on
+    knowledge/certainty/belief axes — not on temporal-knowing Motifs
+    (foreknowledge, foresight, prescience) that invent reduces to \"knowledge\".
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not pl:
+        return False
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return False
+    ask_l = ask0.lower()
+    # Motif-map Ask that lists this foil → on-axis, keep.
+    mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
+        ask_l.rstrip("s")
+    )
+    if mapped and pl in {a.lower() for a in mapped}:
+        return False
+    if pl in _STOCK_EPISTEMIC_FOILS:
+        temp = _ask_temporal_knowing_score(ask0)
+        if pl == "ignorance":
+            hub = _text_cosine(ask0, "knowledge") or 0.0
+        else:
+            hub = max(
+                (_text_cosine(ask0, h) or 0.0)
+                for h in (
+                    "certainty",
+                    "belief",
+                    "faith",
+                    "skepticism",
+                    "doubt",
+                )
+            )
+        return temp > hub + 0.02
+    # Order / motion stock: keep only when Ask is on that hub (Motif map
+    # already kept above). Feeling Asks were the first dump site; invent also
+    # parks chaos on foreknowledge / other off-axis Asks.
+    if pl in _STOCK_ORDER_FOILS:
+        sim_order = _text_cosine(ask0, "order") or 0.0
+        return sim_order < 0.32
+    if pl in _STOCK_MOTION_FOILS:
+        sim_activity = _text_cosine(ask0, "activity") or 0.0
+        return sim_activity < 0.32
+    # Preventer stock: keep only when Ask is on progress/advance/motion.
+    # Counsel/direction Asks (guidance) must not seat obstruction — that is
+    # \"what blocks the activity\", not the Motif foil (misguidance / error).
+    if pl in _STOCK_PREVENTER_FOILS or _stem_bucket(pl) in {
+        _stem_bucket(x) for x in _STOCK_PREVENTER_FOILS
+    }:
+        sim_prev = max(
+            (_text_cosine(ask0, h) or 0.0) for h in _PREVENTER_AXIS_ANCHORS
+        )
+        return sim_prev < 0.32
+    return False
+
+
+def _wn_normalize_lemma(name: str) -> str:
+    return (name or "").replace("_", " ").lower().strip()
+
+
+def _wn_pole_lemma_family(pole: str) -> set[str]:
+    """Pole surface + morphy base + derivational forms of those lemmas.
+
+    Past participles (``obscured``) often have no direct WN synset — without
+    morphy → base lemma the same-polarity gate misses Ask synonym-band
+    membership (base ∈ colemma-core). Avoids co-lemma bleed
+    (travel↔go↔travel) by only walking lemmas that *are* the pole / its base.
+    """
+    pl = " ".join(str(pole or "").lower().split())
+    if not pl or " " in pl:
+        return {pl} if pl else set()
+    forms: set[str] = {pl}
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return forms
+    # Morphy bases: past participle / gerund / comparative → citation form.
+    try:
+        for pos in (None, wn.VERB, wn.ADJ, wn.NOUN, wn.ADV):
+            try:
+                base = wn.morphy(pl) if pos is None else wn.morphy(pl, pos)
+            except Exception:
+                base = None
+            if base:
+                forms.add(_wn_normalize_lemma(base))
+    except Exception:
+        pass
+    seeds = list(forms)
+    for seed in seeds:
+        try:
+            synsets = wn.synsets(seed)
+        except Exception:
+            continue
+        for syn in synsets or []:
+            if syn is None:
+                continue
+            for lemma in syn.lemmas():
+                ln = _wn_normalize_lemma(lemma.name())
+                if ln != seed and ln.replace(" ", "") != seed.replace(" ", ""):
+                    continue
+                try:
+                    related = lemma.derivationally_related_forms()
+                except Exception:
+                    related = []
+                for rel in related or []:
+                    forms.add(_wn_normalize_lemma(rel.name()))
+    return forms
+
+def _wn_ask_content_synonym_band(word: str) -> tuple[set[str], set[str]]:
+    """Adj/noun synonym + similar_tos band (and one-hop from co-lemmas).
+
+    Returns (same_polarity_lemmas, antonym_lemmas). Verb senses are skipped
+    so fix/cook noise does not pollute ``fixed``.
+    """
+    w = " ".join(str(word or "").lower().split())
+    if len(w) < 3:
+        return set(), set()
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return set(), set()
+    out: set[str] = set()
+    ants: set[str] = set()
+    seeds: set[str] = set()
+    adj_noun = {wn.ADJ, wn.ADJ_SAT, wn.NOUN}
+
+    def _add_lemma(lemma) -> None:
+        out.add(_wn_normalize_lemma(lemma.name()))
+        try:
+            related = lemma.derivationally_related_forms()
+        except Exception:
+            related = []
+        for rel in related or []:
+            out.add(_wn_normalize_lemma(rel.name()))
+
+    try:
+        synsets = wn.synsets(w)
+    except Exception:
+        return set(), set()
+    for syn in synsets or []:
+        if syn is None:
+            continue
+        if syn.pos() not in adj_noun:
+            continue
+        for lemma in syn.lemmas():
+            seeds.add(_wn_normalize_lemma(lemma.name()))
+            _add_lemma(lemma)
+            try:
+                antonyms = lemma.antonyms()
+            except Exception:
+                antonyms = []
+            for ant in antonyms or []:
+                ants.add(_wn_normalize_lemma(ant.name()))
+                try:
+                    related = ant.derivationally_related_forms()
+                except Exception:
+                    related = []
+                for rel in related or []:
+                    ants.add(_wn_normalize_lemma(rel.name()))
+        try:
+            similar = syn.similar_tos()
+        except Exception:
+            similar = []
+        for sim in similar or []:
+            if sim is None:
+                continue
+            for lemma in sim.lemmas():
+                seeds.add(_wn_normalize_lemma(lemma.name()))
+                _add_lemma(lemma)
+    # One hop through co-lemmas (fixed→rigid→inflexible/stiffness).
+    for seed in list(seeds):
+        if seed == w:
+            continue
+        try:
+            seed_syns = wn.synsets(seed)
+        except Exception:
+            continue
+        for syn in seed_syns or []:
+            if syn is None:
+                continue
+            if syn.pos() not in (wn.ADJ, wn.ADJ_SAT):
+                continue
+            for lemma in syn.lemmas():
+                _add_lemma(lemma)
+            try:
+                similar = syn.similar_tos()
+            except Exception:
+                similar = []
+            for sim in similar or []:
+                if sim is None:
+                    continue
+                for lemma in sim.lemmas():
+                    _add_lemma(lemma)
+    out.discard(w)
+    ants -= out
+    return out, ants
+
+
+def _wn_ask_colemma_core(word: str) -> set[str]:
+    """Ask synset co-lemmas + co-lemmas from other adj synsets of those seeds.
+
+    No ``similar_tos`` hop on the second tier — that pulled ``smooth`` into
+    fixed's band and false-dropped fluidity via fluent.s.01.
+    """
+    w = " ".join(str(word or "").lower().split())
+    if len(w) < 3:
+        return set()
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return set()
+    core: set[str] = set()
+    seeds: set[str] = set()
+    adj_noun = {wn.ADJ, wn.ADJ_SAT, wn.NOUN}
+
+    def _add(lemma) -> None:
+        core.add(_wn_normalize_lemma(lemma.name()))
+        try:
+            related = lemma.derivationally_related_forms()
+        except Exception:
+            related = []
+        for rel in related or []:
+            core.add(_wn_normalize_lemma(rel.name()))
+
+    try:
+        synsets = wn.synsets(w)
+    except Exception:
+        return set()
+    for syn in synsets or []:
+        if syn is None:
+            continue
+        if syn.pos() not in adj_noun:
+            continue
+        for lemma in syn.lemmas():
+            seeds.add(_wn_normalize_lemma(lemma.name()))
+            _add(lemma)
+        try:
+            similar = syn.similar_tos()
+        except Exception:
+            similar = []
+        for sim in similar or []:
+            if sim is None:
+                continue
+            for lemma in sim.lemmas():
+                seeds.add(_wn_normalize_lemma(lemma.name()))
+                _add(lemma)
+    # One hop: other adj synsets of seeds → co-lemmas only (sober→somber).
+    for seed in list(seeds):
+        if seed == w:
+            continue
+        try:
+            seed_syns = wn.synsets(seed)
+        except Exception:
+            continue
+        for syn in seed_syns or []:
+            if syn is None:
+                continue
+            if syn.pos() not in (wn.ADJ, wn.ADJ_SAT):
+                continue
+            for lemma in syn.lemmas():
+                _add(lemma)
+    core.discard(w)
+    return core
+
+
+def _wn_pole_shares_synset_with_band(pole_forms: set[str], band: set[str]) -> bool:
+    """True when pole is a co-lemma of some band member on an adj/noun synset.
+
+    GENERAL: grave colemma-core includes ``somber``; melancholy co-lemmas with
+    somber — same polarity, not a Motif foil. Direct band intersection misses
+    that seat. Band must be colemma-core (not full similar expand).
+    """
+    if not pole_forms or not band:
+        return False
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return False
+    adj_noun = {wn.ADJ, wn.ADJ_SAT, wn.NOUN}
+    for form in pole_forms:
+        if not form or " " in form:
+            continue
+        try:
+            synsets = wn.synsets(form)
+        except Exception:
+            continue
+        for syn in synsets or []:
+            if syn is None:
+                continue
+            if syn.pos() not in adj_noun:
+                continue
+            lemmas = {_wn_normalize_lemma(l.name()) for l in syn.lemmas()}
+            if lemmas & band:
+                return True
+    return False
+
+
+def _contrary_pole_same_polarity_ask_content(ask: str, pole: str) -> bool:
+    """True when pole is a WordNet synonym/intensifier of an Ask content word.
+
+    GENERAL: invent seats ``rigidity`` (synonym of *fixed*) as a foil of
+    \"fixed embodiment\" — same end as the modifier, not a Motif foil.
+    Also drops same-end cousins that co-lemma with an Ask colemma-core member
+    (melancholy↔somber under grave). Flexibility / mirth stay. Morphological
+    Ask flips keep. Fail-open when WordNet is unavailable.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip()
+    if not ask0 or not pl or " " in pl.lower():
+        return False
+    words = [
+        t.lower()
+        for t in _content_words(ask0)
+        if len(t) >= 3 and t.lower() != pl.lower()
+    ]
+    # Single-word Ask: still judge vs that lemma (grave→melancholy).
+    if not words:
+        words = [
+            t.lower()
+            for t in _content_words(ask0)
+            if len(t) >= 3
+        ]
+    if not words:
+        return False
+    try:
+        pole_forms = _wn_pole_lemma_family(pl)
+    except Exception:
+        return False
+    if not pole_forms:
+        return False
+    # Stem fallback when morphy misses: obscured↔obscure share stem.
+    pole_stems = {
+        _stem_bucket(f) for f in pole_forms if f and len(_stem_bucket(f)) >= 5
+    }
+    for w in words:
+        try:
+            band, ants = _wn_ask_content_synonym_band(w)
+            core = _wn_ask_colemma_core(w)
+        except Exception:
+            continue
+        if pole_forms & ants:
+            return False
+        if pole_forms & band:
+            return True
+        if pole_forms & core:
+            return True
+        if _wn_pole_shares_synset_with_band(pole_forms, core):
+            return True
+        if pole_stems and any(
+            _stem_bucket(b) in pole_stems
+            for b in (band | core)
+            if b and len(_stem_bucket(b)) >= 5
+        ):
+            return True
+    return False
+
 
 def _contrary_invent_fail_note(ask: str, status: str) -> str:
     """Honest copy when Motif invent did not produce usable poles."""
@@ -1247,14 +2364,28 @@ def _contrary_close_note(ask: str, state: "ResearchState | None") -> str:
         for c in ((state or {}).get("_contrary_concepts") or [])
         if str(c.get("concept") or "").strip()
     ]
+    invent_named = [
+        " ".join(str(p).split()).strip()
+        for p in ((state or {}).get("_contrary_invent_named") or [])
+        if str(p).strip()
+    ]
     if exhausted:
         lead = f"Reinvented after {', '.join(exhausted[:6])} held no passage."
         return f"No contrary hold for “{a}”. {lead}"
-    # Only poles Motif-probed this Ask — never filter/archive rejects in Tried.
-    if (state or {}).get("_contrary_roster_probed") and concepts:
+    # Seated Motif foils (searched or ready to search) — never call them
+    # invent rejects just because roster_probed is unset.
+    if concepts:
         lead = (
-            f"Every opposing path was measured against this Ask. "
-            f"Tried: {', '.join(concepts[:6])}."
+            f"Motif foils were probed ({', '.join(concepts[:6])}) "
+            f"but none cleared Motif-sense / contrast — empty desk, not filler."
+            if (state or {}).get("_contrary_roster_probed")
+            else f"Tried: {', '.join(concepts[:6])}."
+        )
+        return f"No contrary hold for “{a}”. {lead}"
+    if invent_named and invent in {"ok", "cached", "curated", "session"}:
+        lead = (
+            f"Motif foils were named ({', '.join(invent_named[:6])}) "
+            f"but none remained searchable — empty desk, not filler."
         )
         return f"No contrary hold for “{a}”. {lead}"
     if names:
@@ -1466,10 +2597,17 @@ SIMILAR_BAR_LO = 0.25
 SIMILAR_BAR_HI = 0.70
 CONTRARY_BAR_LO = -0.40
 CONTRARY_BAR_HI = 0.0
+# Contrary Motif-foil target (tune popout). Same default as `_CONTRARY_POLE_MIN`.
+CONTRARY_POLE_MIN_LO = 2
+CONTRARY_POLE_MIN_HI = 6
 # Ranked neighborhood when the reader sets no result cap.
 UNCAPPED_FETCH = 80
 
-_bar_override: dict[str, float | None] = {"similar": None, "contrary": None}
+_bar_override: dict[str, float | int | None] = {
+    "similar": None,
+    "contrary": None,
+    "pole_min": None,
+}
 
 
 def claim_sim() -> float:
@@ -1489,6 +2627,22 @@ def contrary_ceiling() -> float:
     return RESEARCH_MAX_SIM_OPPOSITE if value is None else float(value)
 
 
+def contrary_pole_min() -> int:
+    """How many Motif foils Contrary aims to seat (3 unless tune popout)."""
+    value = _bar_override.get("pole_min")
+    default = 3  # `_CONTRARY_POLE_MIN` — resolved at call time below when loaded
+    try:
+        default = int(globals().get("_CONTRARY_POLE_MIN", 3))
+    except (TypeError, ValueError):
+        default = 3
+    if value is None:
+        return default
+    try:
+        return max(CONTRARY_POLE_MIN_LO, min(CONTRARY_POLE_MIN_HI, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _clamp_bar(value: Any, lo: float, hi: float) -> float | None:
     if value is None or value == "":
         return None
@@ -1499,6 +2653,16 @@ def _clamp_bar(value: Any, lo: float, hi: float) -> float | None:
     if number != number:
         return None
     return max(lo, min(hi, number))
+
+
+def _clamp_pole_min(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(CONTRARY_POLE_MIN_LO, min(CONTRARY_POLE_MIN_HI, number))
 
 
 def result_cap_of(value: Any) -> int | None:
@@ -1514,20 +2678,38 @@ def result_cap_of(value: Any) -> int | None:
     return max(1, min(UNCAPPED_FETCH, number))
 
 
-def bind_ask_bars(payload: dict[str, Any]) -> tuple[float | None, float | None]:
+def bind_ask_bars(
+    payload: dict[str, Any],
+) -> tuple[float | None, float | None, int | None]:
     """Apply this Ask's tune popout for the rest of the request."""
-    previous = (_bar_override["similar"], _bar_override["contrary"])
+    previous = (
+        _bar_override["similar"],
+        _bar_override["contrary"],
+        _bar_override.get("pole_min"),
+    )
     similar = _clamp_bar(payload.get("similar_min"), SIMILAR_BAR_LO, SIMILAR_BAR_HI)
     contrary = _clamp_bar(payload.get("contrary_max"), CONTRARY_BAR_LO, CONTRARY_BAR_HI)
+    pole_min = _clamp_pole_min(payload.get("contrary_pole_min"))
     if similar is not None:
         _bar_override["similar"] = similar
     if contrary is not None:
         _bar_override["contrary"] = contrary
+    if pole_min is not None:
+        _bar_override["pole_min"] = pole_min
     return previous
 
 
-def release_ask_bars(previous: tuple[float | None, float | None]) -> None:
-    _bar_override["similar"], _bar_override["contrary"] = previous
+def release_ask_bars(
+    previous: tuple[float | None, float | None, int | None]
+    | tuple[float | None, float | None],
+) -> None:
+    if len(previous) >= 3:
+        _bar_override["similar"] = previous[0]
+        _bar_override["contrary"] = previous[1]
+        _bar_override["pole_min"] = previous[2]
+    else:
+        _bar_override["similar"], _bar_override["contrary"] = previous[0], previous[1]
+        _bar_override["pole_min"] = None
 
 
 # Motif-pole claim (Sense-SLM-only probes — no lexical land@1.0 flood):
@@ -2149,6 +3331,28 @@ _CONTRARY_POLE_FORK_PROMPT = (
     "harmony / concord / uniformity — NEVER another difference-word "
     "(incongruity, discord, anomaly) parked as the pole with the true foil "
     "hidden in cues. "
+    "If the TARGET is already a productive negation (dis-/un-/in-/non-…), "
+    "the foil is the affirmative Motif or a positive engagement lemma — "
+    "NEVER another absence/negation word (indifference for disinterest; "
+    "unmoving for inactive). "
+    "Hyphenated or multi-word TARGETS are ONE Motif as writers use the "
+    "whole phrase (not a substring headword). Invent foils of that Motif "
+    "sense — never animals/objects named only by a head token, and NEVER "
+    "a synonym/intensifier of one content word (rigidity for fixed in "
+    "fixed embodiment; invent flexibility / flux / metamorphosis instead). "
+    "NEVER invent the effect, symptom, or accompaniment of the TARGET as "
+    "its foil (darkness for an obscuring/darkening event; heat for fire; "
+    "rain for storm). Invent what reverses the Motif action or state "
+    "(light / revelation / appearance — not darkness itself). "
+    "Do NOT dump stock foils from the shape example onto the wrong Ask: "
+    "chaos/confusion only when the TARGET is order/arrangement; "
+    "stillness/rest only when the TARGET is motion/activity — never for "
+    "feeling/emotion/passion Asks (prefer reason, indifference, apathy, "
+    "composure). "
+    "ignorance/doubt/uncertainty only when the TARGET is bare knowledge/"
+    "certainty/belief — NEVER when the TARGET's primary axis is timing of "
+    "knowing / foresight (do not reduce that Motif to knowledge and invent "
+    "the opposite of knowledge). "
 
     + _CONTRARY_CONTRAST_RULE
     + _CONTRARY_AXIS_RULE
@@ -2483,13 +3687,13 @@ _CONTRARY_UNVERIFIED_POLE_MAX = 0.44
 
 # Ask spinner — only when we are about to call Ollama (not curated / cache hits).
 _OLLAMA_WAIT_POLES = (
-    "Ollama inventing motif poles — expect a short wait…"
+    "Ollama inventing motif poles…"
 )
 _OLLAMA_WAIT_FORK = (
-    "Ollama suggesting period motifs — expect a short wait…"
+    "Ollama suggesting period motifs…"
 )
 _OLLAMA_WAIT_COMPRESS = (
-    "Long Ask · Ollama compressing motif — expect a short wait…"
+    "Long Ask · Ollama compressing motif…"
 )
 
 
@@ -2921,8 +4125,65 @@ def _remember_contrary_concepts(ask: str, concepts: list[dict[str, Any]]) -> Non
     if not key:
         return
     bucket = _contrary_concept_meta.setdefault(key, {})
+    preserve = (
+        "verified",
+        "contrast_check_ok",
+        "via",
+        "one_word_ok",
+        "reverses_target",
+        "binary_incompatible",
+        "salient_dimension",
+        "contrast_sentence",
+        "contrast_axis",
+        "contrast_kind",
+    )
     for c in concepts:
-        bucket[str(c.get("concept") or "").lower()] = dict(c)
+        low = str(c.get("concept") or "").lower()
+        if not low:
+            continue
+        row = dict(c)
+        prior = bucket.get(low)
+        # Period invent must not wipe a Motif that already survived verify
+        # (geometry: period re-feed cleared verified on disarray → soft-ban).
+        if (
+            isinstance(prior, dict)
+            and prior.get("verified")
+            and prior.get("contrast_check_ok") is not False
+        ):
+            row["verified"] = True
+            for k in preserve:
+                if prior.get(k) is not None and not row.get(k):
+                    row[k] = prior[k]
+        # Stamp multi-hop / foreign-hub poles early — demote, do not hard-drop.
+        if _contrary_pole_is_distant_multi_hop(ask, low):
+            row["contrary_distant"] = True
+        else:
+            row.pop("contrary_distant", None)
+        # (1) Spot polysemy early — profile intended vs rival WN senses.
+        try:
+            profile = _contrary_polysemy_profile(ask, low, row)
+        except Exception:
+            profile = {"polysemous": False}
+        if profile.get("polysemous"):
+            row["contrary_polysemous"] = True
+            row["contrary_polysemy_intended"] = list(
+                profile.get("intended") or []
+            )[:4]
+            row["contrary_polysemy_rivals"] = list(
+                profile.get("rivals") or []
+            )[:6]
+            print(
+                ORANGE,
+                f"[POLYSEMY] Motif {low!r} under {ask!r} — "
+                f"soft off-sense checks armed "
+                f"(rivals={len(row['contrary_polysemy_rivals'])})",
+                RESET,
+            )
+        else:
+            row.pop("contrary_polysemous", None)
+            row.pop("contrary_polysemy_intended", None)
+            row.pop("contrary_polysemy_rivals", None)
+        bucket[low] = row
 
 
 def _contrary_concept_record(ask: str, concept: str) -> dict[str, Any]:
@@ -3238,7 +4499,7 @@ def _contrary_invent_user(
                 "attested lemmas over modern -ness/-ity abstracts: "
                 + ", ".join(batch)
             )
-        elif have and len(have) >= _CONTRARY_POLE_MIN:
+        elif have and len(have) >= contrary_pole_min():
             parts.append(
                 f"Soft expand: desk already has {len(have)} Motif foil(s). "
                 f"Keep them. Add up to {_CONTRARY_PERIOD_EXPAND_MAX} NEW "
@@ -3253,11 +4514,11 @@ def _contrary_invent_user(
                 "Judge each foil ONLY against the target — never against "
                 "another candidate."
             )
-        if have and len(have) < _CONTRARY_POLE_MIN:
+        if have and len(have) < contrary_pole_min():
             parts.append(
                 f"Critical: only {len(have)} searchable pole(s) so far. "
                 f"Return enough NEW period lemmas to reach at least "
-                f"{_CONTRARY_POLE_MIN} distinct Motif foils total."
+                f"{contrary_pole_min()} distinct Motif foils total."
             )
     # Sense-Similar `_contrary_uses` lines are never appended: Motif passages
     # (Pope acknowledgments/privileges for Ask=attribution) became invent cue
@@ -3297,7 +4558,12 @@ _INVENT_RELATED_RATIONALE_RE = re.compile(
     r"aligns?\s+with|"
     r"similar\s+to\s+the\s+(?:idea|concept|target)|"
     r"near[- ]synonym|"
-    r"same\s+(?:kind|polarity|sense)\s+as"
+    r"same\s+(?:kind|polarity|sense)\s+as|"
+    r"effect\s+of\s+the\s+(?:target|ask|idea)|"
+    r"result\s+of\s+the\s+(?:target|ask|idea)|"
+    r"consequence\s+of|"
+    r"symptom\s+of|"
+    r"accompan(?:ies|y|iment)\s+(?:of\s+)?(?:the\s+)?(?:target|ask|idea)"
     r")\b"
 )
 def _invent_rationale_claims_contrary(
@@ -3383,6 +4649,49 @@ def _invent_rationale_pole_mixup(ask: str, concept: str, rationale: str) -> bool
     return False
 
 
+def _pole_restates_definitional_process(
+    ask: str, pole: str, target_def: str
+) -> bool:
+    """True when pole restates the Ask's definitional *process*, not its object.
+
+    GENERAL: invent defines eclipse as \"a darkening of light\" then seats
+    ``darkness`` — same-end effect, not a foil. ``light`` appears in that
+    definition as the object of darkening and must NOT be dropped here.
+    Only process-like def tokens (-ing / -tion / -ness / …) that share a
+    derivational family with the pole count.
+    """
+    if _is_morphological_contrary(ask, pole):
+        return False
+    td = " ".join(str(target_def or "").split())
+    name = " ".join(str(pole or "").split()).strip()
+    if not td or not name:
+        return False
+    pole_stems = {
+        _stem_bucket(t) for t in _evidence_tokens(name) if len(t) >= 3
+    }
+    pole_stems.discard("")
+    if not pole_stems:
+        return False
+    process_hits: list[str] = []
+    for tok in _evidence_tokens(td):
+        if len(tok) < 4:
+            continue
+        ts = _stem_bucket(tok)
+        if not any(_stems_derivational_family(ps, ts) for ps in pole_stems):
+            continue
+        if tok.endswith(
+            ("ing", "tion", "sion", "ment", "ness", "ance", "ence")
+        ):
+            process_hits.append(tok)
+    if not process_hits:
+        return False
+    # Process-token family match is enough (darkness←darkening; obscurity←
+    # obscuring). Do not also demand Ask↔pole cosine — obscurity embeds far
+    # from eclipse yet still restates the definitional process. Object words
+    # like light never enter process_hits.
+    return True
+
+
 def _drop_related_invent_concepts(
     ask: str, concepts: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -3398,6 +4707,9 @@ def _drop_related_invent_concepts(
     for c in concepts:
         rat = str(c.get("rationale") or "")
         name = str(c.get("concept") or "").strip()
+        target_def = str(
+            c.get("target_definition") or c.get("sense") or ""
+        )
         if name and _INVENT_RELATED_RATIONALE_RE.search(rat):
             print(
                 BRIGHT_RED,
@@ -3410,6 +4722,64 @@ def _drop_related_invent_concepts(
             print(
                 BRIGHT_RED,
                 f"[POLE DROP] invent rationale pole_mixup (not vs Ask): {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        if name and _pole_restates_definitional_process(ask, name, target_def):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] definitional process restatement: {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        if name and _contrary_pole_same_polarity_ask_content(ask, name):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] same-polarity Ask content: {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        if name and _contrary_multi_hop_motif_head_foil(ask, name):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] multi-hop Motif head foil: {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        if name and _contrary_wrong_axis_stock_foil(ask, name):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] wrong-axis stock foil: {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        if name and _contrary_pole_weak_anti_paraphrase(ask, name):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] weak anti-paraphrase: {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        if name and _contrary_pole_wn_taxonomic_cousin(ask, name):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] WN taxonomic cousin: {name!r}",
+                RESET,
+            )
+            _remember_contrary_tried([name])
+            continue
+        # Invent parked the axis/quality label as the concept
+        # (geometry → \"mathematical discipline\").
+        if name and _contrary_pole_is_axis_label(c):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] axis-label as concept: {name!r}",
                 RESET,
             )
             _remember_contrary_tried([name])
@@ -3840,8 +5210,8 @@ def _contrary_queries_for_pole(ask: str, pole: str, record: dict[str, Any]) -> l
     prefix = _is_prefix_negation(ask, pole_l)
     _add(pole_l, allow_ask_embed=prefix)
     _add(record.get("archive_probe"), allow_ask_embed=prefix)
-    # One Motif-safe lexical surface (inactive for inactivity) — Motif-locked
-    # exact lookup, not a full Sense corpus scan / invent-cue flood.
+    # One Motif-safe lexical surface (inactive for inactivity; ascetic for
+    # asceticism) — Motif-locked exact lookup, not invent-cue flood.
     if not record.get("archive_probe"):
         ban = _contrary_discourse_adverb_ban()
         for variant in _pole_lexical_variants(pole_l):
@@ -3853,6 +5223,25 @@ def _contrary_queries_for_pole(ask: str, pole: str, record: dict[str, Any]) -> l
                     break
             except Exception:
                 break
+    # One archive-present invent cue when it is a Motif surface of the pole
+    # (ascetic ⊂ asceticism) — still Motif-locked, not a Sense flood.
+    if len(terms) < 2:
+        ban = _contrary_discourse_adverb_ban()
+        for raw in record.get("cues") or []:
+            term = " ".join(str(raw or "").split()).strip()
+            if not term or term.lower() in ban:
+                continue
+            if not _surface_names_pole(pole_l.split()[0], term.split()[0]):
+                # Cue must share Motif stem/surface with the pole head.
+                if _stem_bucket(term) != _stem_bucket(pole_l.split()[0]):
+                    continue
+            try:
+                if not _pole_in_archive(term):
+                    continue
+            except Exception:
+                continue
+            _add(term, allow_ask_embed=prefix)
+            break
     return terms
 
 
@@ -3963,6 +5352,90 @@ def _filter_contrary_poles(
         if _is_prefix_negation(q, t):
             seen.add(low)
             out.append(t)
+            continue
+        # Ask already negated → another absence-lemma is same polarity
+        # (disinterest↔indifference), not a Motif foil.
+        if _contrary_dual_negation_same_polarity(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] dual-negation same polarity: {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # Invent stock foils on the wrong axis (Emotions→chaos/stillness;
+        # foreknowledge→ignorance/doubt).
+        if _contrary_wrong_axis_stock_foil(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] wrong-axis stock foil: {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # Associative invent junk that does not reverse Ask (fermentation
+        # under horticulture) — not a Motif foil.
+        if _contrary_pole_weak_anti_paraphrase(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] weak anti-paraphrase (not a Motif foil): {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # Off-axis WN antonym hubs (denial under initiation via admit/allow).
+        if _contrary_pole_foreign_antonym_axis(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] foreign antonym axis (not a Motif foil): {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # Broad polysemous Motif (conclusion) Motif-names half the corpus.
+        if _contrary_pole_too_general(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] too-general Motif lemma: {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # WN hypernym / co-hyponym (horticulture↔agriculture) — same kind.
+        if _contrary_pole_wn_taxonomic_cousin(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] WN taxonomic cousin (not a Motif foil): {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # Opposite of Ask's morphological head only (foreknowledge→ignorance).
+        if _contrary_multi_hop_motif_head_foil(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] multi-hop Motif head foil: {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        # Synonym/intensifier of an Ask content word (rigidity≈fixed in
+        # \"fixed embodiment\") — same polarity, not a Motif foil.
+        if _contrary_pole_same_polarity_ask_content(q, t):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] same-polarity Ask content: {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
+            continue
+        if _contrary_pole_is_axis_label(t, q):
+            print(
+                BRIGHT_RED,
+                f"[POLE DROP] axis-label as concept: {t!r}",
+                RESET,
+            )
+            _remember_contrary_tried([t])
             continue
         # mis-/dis- + Ask Motif (misattributing for attribution) is invent junk.
         if _pole_is_ask_morphology_junk(q, t):
@@ -4613,6 +6086,9 @@ def _contrary_contrast_explain_ok(
         sent_l,
     ):
         return False, kind, axis, sentence
+    # Schema paste is not Motif contrast.
+    if re.search(r"invent\s+synonym|\(or its invent", sent_l):
+        return False, kind, axis, sentence
     # Shared-sense rubber stamp (contrast↔incongruity "in the sense of
     # difference") is same-direction — never pass CONTRAST CHECK.
     if _contrast_sentence_shared_sense_rubber_stamp(ask, pole, sentence):
@@ -4950,9 +6426,9 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
 
     verdicts = _ask_verifier(recs)
     print(BRIGHT_MAGENTA, "COULD THIS BE VERDICTS??? ", verdicts, RESET)
-    # Fail closed: parse/empty/timeout must not seat unsupervised invent poles,
-    # and must not poison `_last_contrary_tried` as "same-kind cousins" when
-    # the verifier simply timed out or failed to parse.
+    # Fail closed: parse/empty/timeout must not seat unsupervised invent poles.
+    # Still remember the names so invent-spin bans them and proposes a fresh
+    # batch (geometry kept re-emitting the same truncated-verify dump).
     if verdicts is None:
         print(
             BRIGHT_RED,
@@ -4960,6 +6436,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             poles,
             RESET,
         )
+        _remember_contrary_tried(poles)
         return []
     # Deterministic Python scrub — do not rely on 3B prompt obedience.
     verdicts = _postprocess_contrary_verdicts(key, verdicts, recs)
@@ -5015,6 +6492,66 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             )
         ):
             _drop_reason(p, "ask_echo")
+            continue
+        # Negated Ask + another absence-lemma (disinterest↔indifference).
+        if _contrary_dual_negation_same_polarity(key, p):
+            _drop_reason(p, "dual_negation_same_polarity")
+            _remember_contrary_tried([p])
+            continue
+        # Effect / process restatement from invent definition
+        # (eclipse→darkness from \"darkening of light\").
+        target_def = str(
+            rec.get("target_definition")
+            or rec.get("sense")
+            or ""
+        )
+        if _pole_restates_definitional_process(key, p, target_def):
+            _drop_reason(p, "definition_process_restatement")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_wrong_axis_stock_foil(key, p):
+            _drop_reason(p, "wrong_axis_stock_foil")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_pole_weak_anti_paraphrase(key, p):
+            _drop_reason(p, "weak_anti_paraphrase")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_pole_foreign_antonym_axis(key, p):
+            _drop_reason(p, "foreign_antonym_axis")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_pole_too_general(key, p):
+            _drop_reason(p, "too_general_motif")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_pole_wn_taxonomic_cousin(key, p):
+            _drop_reason(p, "wn_taxonomic_cousin")
+            _remember_contrary_tried([p])
+            continue
+        # Prefer specific Motif over its WN hypernym sibling in the same batch
+        # (completion vs conclusion) — the parent Motif-names every corpus hit.
+        if any(
+            _wn_is_hypernym_lemma(p, other)
+            for other in poles
+            if str(other or "").strip()
+            and str(other).strip().lower() != p_lower
+        ):
+            _drop_reason(p, "wn_hypernym_of_sibling_pole")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_multi_hop_motif_head_foil(key, p):
+            _drop_reason(p, "multi_hop_head_foil")
+            _remember_contrary_tried([p])
+            continue
+        # Synonym of an Ask content word (rigidity for fixed embodiment).
+        if _contrary_pole_same_polarity_ask_content(key, p):
+            _drop_reason(p, "same_polarity_ask_content")
+            _remember_contrary_tried([p])
+            continue
+        if _contrary_pole_is_axis_label(rec if isinstance(rec, dict) else p, key):
+            _drop_reason(p, "axis_label_concept")
+            _remember_contrary_tried([p])
             continue
 
         # Morphological reversal is a fact, not a 3B judgment call.
@@ -5636,11 +7173,22 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                 p,
             )
         rec["verified"] = True
+        # Distant multi-hop stays on roster but stamped — never primary flood.
+        if _contrary_pole_is_distant_multi_hop(key, p):
+            rec["contrary_distant"] = True
+            print(
+                ORANGE,
+                f"[DISTANT] {p!r} foreign-hub / orthogonal under {key!r} "
+                f"— demoted; needs CE validation to claim",
+                RESET,
+            )
+        else:
+            rec.pop("contrary_distant", None)
         if v.get("primary") is True and v.get("opposes_quality") is True:
             # Verdict states a primary quality the pole reverses; embedding
             # nearness to the Ask is then not evidence of a cousin.
             rec["reverses_target"] = True
-        replacement = _period_replacement(p, v, ask_stems)
+        replacement = _period_replacement(p, v, ask_stems, ask=key)
         if replacement is None:
             rec["period_blocked"] = True
             _drop_reason(p, "period_blocked", period_term=v.get("period_term"), later_sense=v.get("later_sense"))
@@ -5721,6 +7269,13 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                     s.get("note") or "",
                     RESET,
                 )
+                # Clear the pre-check ``verified`` stamp so empty-desk retry
+                # invent is not skipped (dog-star→cat/owl/moon ghost seats).
+                if rec is not None:
+                    rec["verified"] = False
+                    rec["contrast_check_ok"] = False
+                    rec.pop("verifier_soft_keep", None)
+                drop_reasons.append((c, "explain_rejected"))
         pending_names = {
             str(r.get("concept") or "").strip().lower() for r in pending_explains
         }
@@ -5741,7 +7296,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
     # Motif floor soft-keep when the desk is empty. Prefer salient_weak poles
     # that already carried Mohammad/Cruse flags; also seat invent likeness
     # foils that got no_verdict when 3B garbled the concept key.
-    if soft_rejects and len(out) < _CONTRARY_POLE_MIN:
+    if soft_rejects and len(out) < contrary_pole_min():
         for name, why in soft_rejects:
             low = name.strip().lower()
             soft_rec = bucket.get(low) if low else None
@@ -5811,7 +7366,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             print(
                 ORANGE,
                 f"[VERIFY SOFT-KEEP] {name}: {why} — Motif floor "
-                f"{len(out)}/{_CONTRARY_POLE_MIN} (empty desk; contrast flags)",
+                f"{len(out)}/{contrary_pole_min()} (empty desk; contrast flags)",
                 RESET,
             )
     # Hard-ban only decisive verify fails (pole_mixup / same_kind / …).
@@ -5843,6 +7398,25 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                 hard_reasons.append((p, why))
             else:
                 # Soft — remember as tried, allow invent retry / period expand.
+                # Period re-vet often omits an already-verified on-desk Motif
+                # (no_verdict); do not soft-ban that seat away.
+                prior_rec = bucket.get(low) if low else None
+                if (
+                    why == "no_verdict"
+                    and isinstance(prior_rec, dict)
+                    and prior_rec.get("verified")
+                    and prior_rec.get("contrast_check_ok") is not False
+                ):
+                    print(
+                        TEAL,
+                        f"[VERIFY KEEP] {p}: on-desk verified; "
+                        f"ignore period no_verdict soft-ban",
+                        RESET,
+                    )
+                    if low not in seen_kept:
+                        seen_kept.add(low)
+                        out.append(str(prior_rec.get("concept") or p))
+                    continue
                 _remember_contrary_tried([p])
                 print(
                     ORANGE,
@@ -5858,23 +7432,31 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
 
 
 def _order_contrary_poles_motif_first(ask: str, poles: list[str]) -> list[str]:
-    """Contrary-only: non-prefix Motif foils before morphological Ask flips.
+    """Contrary-only: direct Motif foils, then morph flips, then distant multi-hop.
 
     ``passive`` stays a Motif foil (searched first); ``inactive`` is the
-    prefix flip and sorts after.
+    prefix flip and sorts after. Distant foreign-hub poles (horticulture→
+    despair via hope) sort last — present, but must not dominate probes.
     """
     foils: list[str] = []
+    distant: list[str] = []
     flips: list[str] = []
     for p in poles:
         if _is_prefix_negation(ask, p):
             flips.append(p)
+        elif _contrary_pole_is_distant_multi_hop(ask, p):
+            distant.append(p)
         else:
             foils.append(p)
-    return foils + flips
+    return foils + flips + distant
 
 
 def _period_replacement(
-    pole: str, verdict: dict[str, Any], ask_stems: set[str]
+    pole: str,
+    verdict: dict[str, Any],
+    ask_stems: set[str],
+    *,
+    ask: str = "",
 ) -> str | None:
     """Empty string keeps the pole. None drops a later sense. A word converts it.
 
@@ -5904,6 +7486,34 @@ def _period_replacement(
         return ""
     if term.lower() in ask_stems or _stem_bucket(term) in ask_stems:
         return None
+    # Refuse converting a foil into the invent axis/field label
+    # (disorder → \"mathematical discipline\" for geometry).
+    ask0 = _interest_label(ask).strip()
+    if ask0:
+        fake = {
+            "concept": term,
+            "shared_axis": term,
+            "sense": term,
+        }
+        # Also match any invent shared_axis already stored for this Ask.
+        bucket = _contrary_concept_meta.get(ask0.lower()) or {}
+        axes = {
+            " ".join(str(r.get("shared_axis") or "").split()).strip().lower()
+            for r in bucket.values()
+            if isinstance(r, dict)
+        }
+        axes |= {
+            " ".join(str(r.get("sense") or "").split()).strip().lower()
+            for r in bucket.values()
+            if isinstance(r, dict)
+        }
+        if term.lower() in axes or _contrary_pole_is_axis_label(fake, ask0):
+            print(
+                BRIGHT_RED,
+                f"period_term {term!r} is axis/field label — drop {pole!r}",
+                RESET,
+            )
+            return None
     return term
 
 
@@ -6183,6 +7793,19 @@ def _pole_in_archive(pole: str) -> bool:
     return found
 
 
+# Suffixes whose peel often truncates a verb/adj stem needing silent-e
+# (disproving→disprov→disprove). Never -ism/-ship: realism↛reale floods
+# Latin "esse reale" as a Motif hit for realism.
+_POLE_SILENT_E_PEEL_SUFFIXES = frozenset(
+    {"ing", "ed", "ion", "ation", "ition", "ment", "ity"}
+)
+# -ship: never peel to a short root. -ism: peel only when the root is long
+# enough to be a distinctive English lemma (materialism→material; never
+# realism→real/reale or idealism→ideal/ideale — Latin/English false friends).
+_POLE_NO_ROOT_PEEL_SUFFIXES = frozenset({"ship"})
+_POLE_ISM_ROOT_MIN = 6
+
+
 def _pole_lexical_variants(pole: str) -> list[str]:
     """Shorter attested surfaces for abstract invent nouns (passivity→passive)."""
     p = " ".join((pole or "").lower().split())
@@ -6204,9 +7827,17 @@ def _pole_lexical_variants(pole: str) -> list[str]:
     ):
         if not p.endswith(suf) or len(p) <= len(suf) + 3:
             continue
+        if suf in _POLE_NO_ROOT_PEEL_SUFFIXES:
+            continue
         base = p[: -len(suf)]
+        # -ism: long roots only (materialism→material). Never silent-e
+        # (materiale/reale) and never short roots (real/ideal).
+        if suf == "ism":
+            if len(base) >= _POLE_ISM_ROOT_MIN:
+                out.append(base)
+            continue
         # Prefer silent-e lemmas (disprove) before the bare peel (disprov).
-        if not base.endswith("e"):
+        if suf in _POLE_SILENT_E_PEEL_SUFFIXES and not base.endswith("e"):
             out.append(base + "e")
         out.append(base)
         if base.endswith("i") and len(base) >= 4:
@@ -6228,7 +7859,35 @@ def _pole_lexical_variants(pole: str) -> list[str]:
             out.append(form)
     except Exception:
         pass
-    return list(dict.fromkeys(v for v in out if v))
+    # -ism doctrines: always offer -ist/-istic (inflection sometimes only
+    # peels to the bare root, which we drop below).
+    if p.endswith("ism") and len(p) > 5:
+        root = p[: -len("ism")]
+        for suf in ("ist", "ists", "istic", "istics"):
+            out.append(root + suf)
+    # Drop false peels (realism↛reale/real) even when inflection emits them.
+    # Only Motif→surface naming counts — reverse stem hits (material↔materialism)
+    # would re-admit bare roots that flood unrelated Latin/English lemmas.
+    ism_root = p[: -len("ism")] if p.endswith("ism") and len(p) > 5 else ""
+    kept: list[str] = []
+    for v in out:
+        if not v:
+            continue
+        if v == p or _surface_names_pole(p, v):
+            kept.append(v)
+            continue
+        # Longer inflection of the Motif lemma (realisms).
+        if len(v) > len(p) and v.startswith(p):
+            kept.append(v)
+            continue
+        # -ism Motifs: keep realist/realistic/realists — not bare real/reale.
+        if ism_root and v.startswith(ism_root) and len(v) >= len(ism_root) + 3:
+            if v.endswith(
+                ("ist", "ists", "istic", "istics", "isms")
+            ):
+                kept.append(v)
+                continue
+    return list(dict.fromkeys(kept))
 
 
 def _archive_surface_is_safe_rewrite(invented: str, surface: str) -> bool:
@@ -6480,8 +8139,13 @@ def _cue_aligns_with_concept(cue: str, ask: str, concept: str) -> bool:
 def _filter_cues_for_concept(
     cues: list[str], ask: str, concept: str
 ) -> list[str]:
-    """Keep concept-side, archive-present cues only."""
+    """Keep concept-side, archive-present cues only.
+
+    Drop WN hypernyms of the Motif lemma (completion→conclusion/end): Motif
+    probe of those generics floods Matches with every corpus ``conclusion``.
+    """
     out: list[str] = []
+    conc = str(concept or "").strip()
     for raw in cues:
         c = str(raw or "").strip()
         if not c:
@@ -6490,6 +8154,37 @@ def _filter_cues_for_concept(
             print(
                 BRIGHT_RED,
                 f"[CUE DROP] {concept!r}: {c!r} Ask-side / weak vs concept",
+                RESET,
+            )
+            continue
+        try:
+            from nltk.corpus import wordnet as wn
+
+            n_cue = len(wn.synsets(c.lower()) or [])
+            n_conc = len(wn.synsets(conc.lower()) or []) if conc else 0
+        except Exception:
+            n_cue, n_conc = 0, 0
+        # Hypernym cue that is at least as broad as the Motif (conclusion:9
+        # vs completion:2). Keep near-synonym hypernyms (rejection↔denial).
+        if (
+            conc
+            and _wn_is_hypernym_lemma(c, conc)
+            and (n_cue >= max(6, n_conc) if n_conc else n_cue >= 6)
+        ):
+            print(
+                BRIGHT_RED,
+                f"[CUE DROP] {concept!r}: {c!r} WN hypernym of Motif "
+                f"(too general to Motif-probe)",
+                RESET,
+            )
+            continue
+        # Extreme polysemy vs a focused Motif (end:18 vs completion:2) —
+        # Motif-probing the generic floods Matches.
+        if n_cue >= 12 and n_conc and n_cue >= max(8, n_conc * 4):
+            print(
+                BRIGHT_RED,
+                f"[CUE DROP] {concept!r}: {c!r} too general "
+                f"({n_cue} WN senses vs Motif {n_conc})",
                 RESET,
             )
             continue
@@ -6523,10 +8218,12 @@ def _pick_primary_contrary_verdict(
 ) -> dict[str, Any] | None:
     """Best Motif foil with reverse/binary/salient — the batch's primary contrary.
 
-    Prefer binary incompatibility, then reverse, then salient. Among equals,
-    prefer the pole *farther* from Ask so a synonym that rubber-stamped
-    salient does not become the anchor and starve a real antonym via
-    same_polarity_nearer_ask.
+    Prefer binary incompatibility, then reverse, then salient. Distant
+    multi-hop / foreign-hub poles never win primary while a direct foil
+    exists — otherwise orthogonal invent (despair under horticulture) steals
+    the anchor and starves real foils via same_polarity_nearer_ask. Among
+    equals, prefer the pole *farther* from Ask so a synonym that rubber-
+    stamped salient does not become the anchor.
     """
     ask_l = _interest_label(ask).strip().lower()
     best: dict[str, Any] | None = None
@@ -6541,9 +8238,14 @@ def _pick_primary_contrary_verdict(
         ):
             continue
         concept = _short_field(v.get("concept"), 40)
+        distant = bool(
+            concept and ask_l and _contrary_pole_is_distant_multi_hop(ask_l, concept)
+        )
         sim = _text_cosine(concept, ask_l) if ask_l and concept else None
-        # Higher is better; negate ask-sim so farther antonyms win ties.
+        # Higher is better; non-distant first; negate ask-sim so farther
+        # *direct* antonyms win ties.
         key = (
+            0 if distant else 1,
             1 if _contrary_flag_true(v, "binary_incompatible") else 0,
             1 if _contrary_flag_true(v, "reverses_target") else 0,
             1 if _contrary_flag_true(v, "salient_dimension") else 0,
@@ -6690,13 +8392,19 @@ def _postprocess_contrary_verdicts(
         )
         # Single thin Ask-neg that engages the foil ("not collapsing is
         # permanent") — not double-neg mush ("not X is not collapsing").
+        # Never promote schema paste: "A cat is not a dog-star (or its
+        # invent synonym)" — that rubber-stamps animal foils for compounds.
         not_n = len(re.findall(r"\b(?:is|are|was|were)\s+not\b", sent_l))
+        invent_synonym_paste = bool(
+            re.search(r"invent\s+synonym|\(or its invent", sent_l)
+        )
         thin_neg_opposed = (
             not_n == 1
             and bool(
                 re.search(r"\b(?:is|are|was|were)\s+not\b", sent_l)
             )
             and "opposite of" not in sent_l
+            and not invent_synonym_paste
             and _contrary_opposite_links_ask(
                 ask_l, "", _short_field(v.get("opposite_of"), 40)
             )
@@ -6910,6 +8618,9 @@ def _clean_contrary_concept_action(raw: str, concept: str = "") -> str:
             break
         t = nxt
     t = _DENSE_META_COMMENTARY_RE.sub("", t).strip(" .,;:\"'")
+    # Morph seating stamp — never embed as a Sense query.
+    if re.search(r"(?i)productive\s+morphological\s+ask\s+flip", t):
+        return ""
     # Drop a trailing clause that only restates the concept name.
     conc = " ".join((concept or "").split()).strip().lower()
     if conc and t.lower() in {conc, f"the {conc}", f"a {conc}"}:
@@ -6947,6 +8658,57 @@ def _contrary_dense_query_for_pole(
                 return f"{name} ({right})"
         return f"{name} ({axis})"
     return name
+
+
+def _contrary_opposition_embed_query(
+    ask: str, concept: str, record: dict[str, Any]
+) -> str:
+    """Embeddable opposition description — not the Ask / Motif source lemma.
+
+    Prefer verify ``contrast_sentence``, else sense/rationale framed as
+    opposite of Ask. Used as the primary Sense retrieve string so Contrary
+    is not nearest-neighbor Motif-word search.
+
+    Morph / semantic-only Motifs that never print: Sense-oppose Ask alone
+    (no nonce Motif lemma in the query). Sentence opposition is tested
+    without requiring the Motif surface on the line.
+    """
+    ask0 = _interest_label(ask).strip()
+    name = " ".join((concept or "").split()).strip()
+    morph_ghost = bool(
+        name
+        and ask0
+        and _is_morphological_contrary(ask0, name)
+        and record.get("lexical_surface") is False
+        and not str(record.get("archive_probe") or "").strip()
+    )
+    if morph_ghost and ask0:
+        return f"opposite of {ask0}"
+    sent = _short_field(record.get("contrast_sentence"), 160)
+    if sent and not re.search(
+        r"(?i)not\s+directly\s+opposed|not\s+the\s+opposite",
+        sent,
+    ):
+        return sent
+    dense = _contrary_dense_query_for_pole(name, record)
+    if dense and dense.lower() != name.lower():
+        if ask0 and ask0.lower() not in dense.lower():
+            return f"{dense}; opposite of {ask0}"
+        return dense
+    action = (
+        _clean_contrary_concept_action(str(record.get("sense") or ""), name)
+        or _clean_contrary_concept_action(
+            str(record.get("rationale") or ""), name
+        )
+    )
+    if name and ask0 and action:
+        return f"{action}; opposite of {ask0}"
+    if ask0 and (not name or record.get("lexical_surface") is False):
+        # Semantic-only / empty action — oppose Ask without Motif nonce.
+        return f"opposite of {ask0}"
+    if name and ask0:
+        return f"{name}: opposite of {ask0}"
+    return dense or name
 
 
 def _attach_archive_probe_cue(ask: str, invented: str, surface: str) -> None:
@@ -7585,10 +9347,13 @@ def _discover_period_contrary_poles(
         if not (
             isinstance(bucket.get(p), dict) and bucket[p].get("period_from")
         )
+        and _contrary_pole_counts_toward_motif_floor(ask, p)
     }
-    soft_cap = len(native_have) >= _CONTRARY_POLE_MIN
+    soft_cap = len(native_have) >= contrary_pole_min()
     # ≥RETRY_FLOOR *native* Motifs → skip period invent/refill entirely
     # (2 poles is enough; do not burn 60s inventing confusion).
+    # Associative junk / distant multi-hop do not count — keep inventing
+    # until real Motif foils fill the floor.
     if len(native_have) >= _CONTRARY_RETRY_FLOOR:
         print(
             TEAL,
@@ -7607,7 +9372,7 @@ def _discover_period_contrary_poles(
         print(
             TEAL,
             f"period invent skipped — Motif floor met ({len(native_have)}"
-            f"≥{_CONTRARY_POLE_MIN} native): {list(native_have)[:6]}",
+            f"≥{contrary_pole_min()} native): {list(native_have)[:6]}",
             RESET,
         )
         _contrary_step_kept(
@@ -7713,7 +9478,7 @@ def _discover_period_contrary_poles(
             extra = extra[:_CONTRARY_PERIOD_EXPAND_MAX]
         elif (
             state is not None
-            and 0 < len(have) + len(extra) < _CONTRARY_POLE_MIN
+            and 0 < len(have) + len(extra) < contrary_pole_min()
             and _last_ollama_status not in _INVENT_ABORT_STATUSES
             and not (state.get("_contrary_period_refill"))
         ):
@@ -7722,7 +9487,7 @@ def _discover_period_contrary_poles(
             print(
                 BRIGHT_MAGENTA,
                 f"period refill — have {len(have)+len(extra)} "
-                f"< {_CONTRARY_POLE_MIN} Motif foils",
+                f"< {contrary_pole_min()} Motif foils",
                 RESET,
             )
             named2, kept2 = _period_batch()
@@ -7741,9 +9506,15 @@ def _discover_period_contrary_poles(
         if soft_cap:
             room = _CONTRARY_PERIOD_EXPAND_MAX - len(extra)
         else:
-            room = max(0, _CONTRARY_POLE_MIN - len(have) - len(extra))
+            room = max(0, contrary_pole_min() - len(have) - len(extra))
             room = min(room, _CONTRARY_PERIOD_EXPAND_MAX)
         extra = _soft_band_fill(extra, room=room)
+        # Scrub hard-banned names that an earlier period batch seated before
+        # refill verify rejected them (disorder survived in extra after
+        # explain_rejected on the refill pass).
+        extra = _filter_contrary_rejected_names(
+            extra, keep_on_desk=have_l, step="A14 extra-scrub"
+        )
         # Ensure ≥1 period-kept Motif when period/band produced anything new.
         if not extra and period_held and soft_cap:
             # Period only reaffirmed on-desk Motifs — still a period keep signal.
@@ -7778,97 +9549,273 @@ def _discover_generic_contrary_poles(
 ) -> list[str]:
     """Find antithesis poles without a Motif hardcode (LLM − Sense SLM (gte-small) cousins).
 
-    One sharper retry when the first invent is empty after the cousin filter —
-    small models often emit moth/bird first for insect Asks.
-    Reassess sets ``_contrary_force_retry`` so the close path reinvent
-    uses the retry prompt, not a first invent.
+    Spins invent→vet up to ``_CONTRARY_INVENT_SPIN_MAX`` times. Rejected /
+    verify-empty batches stay in the tried bag so the retry prompt bans them
+    and invent proposes something else — no Ask-specific foil list.
+    Reassess ``_contrary_force_retry`` starts on the retry prompt.
     Cousin-only invent is not searched as antithesis.
     """
-    if (state or {}).get("_contrary_force_retry"):
+    force = bool((state or {}).get("_contrary_force_retry"))
+    if force:
         print(BRIGHT_MAGENTA, "TEST STATE", (state or {}).get("phase"), RESET)
-        second = _llm_contrary_pole_forks(ask, state=state, retry=True)
-        second_status = _last_ollama_status
-        if state is not None and second:
-            prior = list(state.get("_contrary_invent_named") or [])
-            state["_contrary_invent_named"] = list(
-                dict.fromkeys(
-                    [*prior, *[str(p).strip() for p in second if str(p).strip()]]
+    all_named: list[str] = []
+    last_status = "empty"
+    for spin in range(_CONTRARY_INVENT_SPIN_MAX):
+        use_retry = force or spin > 0
+        if spin > 0:
+            print(
+                TEAL,
+                f"invent spin {spin + 1}/{_CONTRARY_INVENT_SPIN_MAX} "
+                f"— prior vet empty; retry with rejects banned",
+                RESET,
+            )
+            if state is not None:
+                state["preview"] = (
+                    f"Retrying motif poles "
+                    f"({spin + 1}/{_CONTRARY_INVENT_SPIN_MAX})…"
                 )
-            )
-
-        kept2 = _vet_invented_poles(ask, second)
-        print(BRIGHT_RED, "KEPT 2 in DISCOVER CONTRARY POLES: ", kept2, RESET)
-        if kept2:
-            print(BRIGHT_MAGENTA, "IN KEPT 2!!! IN DISCOVER GENERIC CONTRARY POLES: ", RESET)
-            _note_unsearched_neighbors(state, second, kept2)
+                _emit_custom_progress(
+                    state, step="contrary-invent-spin", partial=False
+                )
+        named = _llm_contrary_pole_forks(
+            ask, state=state, retry=use_retry
+        )
+        last_status = _last_ollama_status
+        clean = [str(p).strip() for p in named if str(p).strip()]
+        if clean:
+            all_named.extend(clean)
+            if state is not None:
+                prior = list(state.get("_contrary_invent_named") or [])
+                state["_contrary_invent_named"] = list(
+                    dict.fromkeys([*prior, *clean])
+                )
+        # Hard abort (Metal / down / …) with nothing to filter — WN antonyms
+        # still Motif-probe (gravity→levity) without Ollama.
+        if not clean and last_status in _INVENT_HARD_ABORT_STATUSES:
+            wn = _wordnet_antonym_contrary_poles(ask, state)
+            if wn:
+                return wn
+            _set_contrary_invent_status(state, last_status)
+            return []
+        if not clean and last_status in _INVENT_ABORT_STATUSES:
+            # Soft abort (timeout/empty): keep spinning unless last spin.
+            if spin + 1 >= _CONTRARY_INVENT_SPIN_MAX:
+                wn = _wordnet_antonym_contrary_poles(ask, state)
+                if wn:
+                    return wn
+                _set_contrary_invent_status(state, last_status)
+                return []
+            if last_status == "timeout":
+                print(
+                    ORANGE,
+                    "invent timeout — spin again (no hand-map poles)",
+                    RESET,
+                )
+            continue
+        kept = _vet_invented_poles(ask, clean)
+        if kept:
+            _note_unsearched_neighbors(state, all_named or clean, kept)
             _set_contrary_invent_status(state, "ok")
-            return kept2
-        if second_status in _INVENT_ABORT_STATUSES and not second:
-            _set_contrary_invent_status(state, second_status)
-            print(BRIGHT_CYAN, "111 RETURNING EMPTY ARRAY FROM DISCOVER CONTRARY POLES!!!!!!!!!!! ", RESET)
-            return []
-        if _reject_cousin_only_poles(ask, state, second):
-            print(BRIGHT_CYAN, "222 RETURNING EMPTY ARRAY FROM DISCOVER CONTRARY POLES!!!!!!!!!!! ", RESET)
-            return []
-        _set_contrary_invent_status(
-            state, "malformed" if second_status == "malformed" else (second_status or "empty")
-        )
-        print(BRIGHT_CYAN, "333 RETURNING EMPTY ARRAY FROM DISCOVER CONTRARY POLES!!!!!!!!!!! ", RESET)
+            if spin > 0:
+                print(
+                    BRIGHT_MAGENTA,
+                    f"invent spin kept after {spin + 1} rounds: {kept[:6]}",
+                    RESET,
+                )
+            return kept
+        # Vet empty — names already remembered as tried; next spin bans them.
+    if _reject_cousin_only_poles(ask, state, all_named):
+        # Cousin-only invent — still try lexicographic antonyms (not HF cousins).
+        wn = _wordnet_antonym_contrary_poles(ask, state)
+        if wn:
+            return wn
         return []
-    first = _llm_contrary_pole_forks(ask, state=state)
-    first_status = _last_ollama_status
-    if state is not None and first:
-        # Period invent periodizes this whole batch, not only survivors.
-        prior = list(state.get("_contrary_invent_named") or [])
-        state["_contrary_invent_named"] = list(
-            dict.fromkeys([*prior, *[str(p).strip() for p in first if str(p).strip()]])
-        )
-    kept = _vet_invented_poles(ask, first)
-    if kept:
-        _note_unsearched_neighbors(state, first, kept)
-        _set_contrary_invent_status(state, "ok")
-        return kept
-    # Hard abort (Metal / down / …) with nothing to filter — stop.
-    # Timeout alone still gets one sharper retry: first load often finishes
-    # mid-call; a second invent (no curated hardcode) is how sterile Asks
-    # recover. Cousin-only forks also get that retry.
-    if not first and first_status in _INVENT_HARD_ABORT_STATUSES:
-        _set_contrary_invent_status(state, first_status)
-        return []
-    if not first and first_status == "timeout":
-        print(
-            ORANGE,
-            "invent timeout — one sharper retry (no hand-map poles)",
-            RESET,
-        )
-    second = _llm_contrary_pole_forks(ask, state=state, retry=True)
-    second_status = _last_ollama_status
-    if state is not None and second:
-        prior = list(state.get("_contrary_invent_named") or [])
-        state["_contrary_invent_named"] = list(
-            dict.fromkeys(
-                [*prior, *[str(p).strip() for p in second if str(p).strip()]]
-            )
-        )
-    kept2 = _vet_invented_poles(ask, second)
-    if kept2:
-        _note_unsearched_neighbors(state, list(first) + list(second), kept2)
-        _set_contrary_invent_status(state, "ok")
-        print(BRIGHT_RED, "FAIL IN KEPT 2: ",  kept2, RESET)
-        return kept2
-    if second_status in _INVENT_ABORT_STATUSES and not second:
-        _set_contrary_invent_status(state, second_status)
-        print(BRIGHT_RED, "FAIL IN SECOND STATUS: ", RESET)
-        return []
-    if _reject_cousin_only_poles(ask, state, list(second or first)):
-        print(BRIGHT_RED, "FAIL IN COUSIN ONLY POLES: ", RESET)
-        return []
-    if "malformed" in {first_status, second_status}:
+    wn = _wordnet_antonym_contrary_poles(ask, state)
+    if wn:
+        return wn
+    if last_status == "malformed":
         print(BRIGHT_RED, "FAIL IN MALFORMED", RESET)
         _set_contrary_invent_status(state, "malformed")
     else:
-        _set_contrary_invent_status(state, first_status or "empty")
+        _set_contrary_invent_status(state, last_status or "empty")
     return []
+
+
+def _wn_antonym_foil_poles(ask: str) -> list[str]:
+    """WordNet lemma antonyms of Ask content words — general invent seed.
+
+    Not a Club Motif hardcode: when WN records the pair (gravity↔levity,
+    hot↔cold, peace↔war) we can Motif-probe without Ollama. Empty when
+    WordNet is unavailable or the Ask has no antonym lemmas.
+    """
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return []
+    words = [t.lower() for t in _content_words(ask0) if len(t) >= 3]
+    if not words and " " not in ask0.lower() and len(ask0) >= 3:
+        words = [ask0.lower()]
+    out: list[str] = []
+    seen: set[str] = set()
+    ask_l = ask0.lower()
+    for w in words:
+        try:
+            _band, ants = _wn_ask_content_synonym_band(w)
+        except Exception:
+            continue
+        for ant in ants or []:
+            a = " ".join(str(ant or "").split()).strip()
+            if not a:
+                continue
+            low = a.lower()
+            # Prefer Motif lemmas (one token). Multiword WN glosses are cues.
+            if " " in low or low in seen or low == ask_l:
+                continue
+            seen.add(low)
+            out.append(a)
+    return out
+
+
+def _wordnet_antonym_contrary_poles(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """Seat WN antonym foils when invent left the Motif desk empty."""
+    raw = _wn_antonym_foil_poles(ask)
+    if not raw:
+        return []
+    kept = _filter_contrary_poles(ask, raw)
+    if not kept:
+        return []
+    # Prefer archive-attested Motif surfaces when both exist.
+    present = _drop_poles_absent_from_archive(list(kept), ask=ask)
+    if present:
+        kept = present
+    kept = list(dict.fromkeys(kept))[:8]
+    if not kept:
+        return []
+    _remember_contrary_concepts(
+        ask,
+        [
+            {
+                "concept": p,
+                "relation": "antonym",
+                "rationale": "WordNet antonym of Ask",
+                "cues": [],
+                "one_word_ok": True,
+                "reverses_target": True,
+            }
+            for p in kept
+        ],
+    )
+    _set_contrary_invent_status(state, "wordnet")
+    print(TEAL, f"WordNet antonym foils: {kept[:6]}", RESET)
+    return kept
+
+
+def _morphological_contrary_foil_poles(ask: str) -> list[str]:
+    """Productive Ask flips (misguidance, inactivity) — deterministic Motif seeds.
+
+    Abstract Motif nouns take mis-/dis-/un-/non- without a Club hardcode table.
+    Skips short / multiword Asks so invent nonsense (mislove) stays out.
+    """
+    ask0 = _interest_label(ask).strip().lower()
+    if not ask0 or " " in ask0 or len(ask0) < 5:
+        return []
+    if not any(ask0.endswith(suf) for suf in _MORPH_FOIL_ASK_SUFFIXES):
+        # activ↔passiv / inactive still covered by invent + act/pass reversal.
+        if not ask0.endswith(("ive", "able", "ible")):
+            return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for pre in ("mis", "dis", "un", "non", "anti", "counter"):
+        cand = pre + ask0
+        if cand in seen:
+            continue
+        if not _is_prefix_negation(ask0, cand):
+            continue
+        seen.add(cand)
+        out.append(cand)
+    return out
+
+
+def _morph_flip_printable_surface(pole: str) -> str | None:
+    """Archive-present Motif surface for a morph Ask-flip (fail-closed).
+
+    ``misguidance`` may print as ``misguide`` / ``misguided``; nonce forms
+    like ``misinitiation`` have no Club surface and must not seat.
+    """
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    if not pl:
+        return None
+    candidates: list[str] = [pl]
+    for suf in ("ance", "ence", "ation", "ition", "ment", "ness", "ity"):
+        if pl.endswith(suf) and len(pl) > len(suf) + 3:
+            stem = pl[: -len(suf)]
+            for cand in (stem, stem + "e", stem + "ed", stem + "ing"):
+                if cand not in candidates and len(cand) >= 4:
+                    candidates.append(cand)
+    for variant in _pole_lexical_variants(pl):
+        v = variant.lower()
+        if v and v not in candidates:
+            candidates.append(v)
+    attested = [c for c in candidates if _stem_attested_fail_closed(c)]
+    if not attested:
+        return None
+    # Prefer exact Motif, else longest surface (misguided > misguide > misguid).
+    attested.sort(key=lambda c: (c == pl, len(c)), reverse=True)
+    return attested[0]
+
+
+def _morphological_antonym_contrary_poles(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    """Seat productive Ask flips before invent (guidance→misguidance).
+
+    Only Motif-printable flips. Archive-absent ghosts (misinitiation) used
+    to seat as semantic-only, dense-Sense on ``productive morphological Ask
+    flip``, then wipe the desk via Motif-embeds-Ask overlap — with no retry.
+    """
+    raw = _morphological_contrary_foil_poles(ask)
+    if not raw:
+        return []
+    kept = _filter_contrary_poles(ask, raw)
+    if not kept:
+        return []
+    seated: list[str] = []
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for p in kept:
+        surface = _morph_flip_printable_surface(p)
+        if not surface:
+            continue
+        key = p.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        seated.append(p)
+        rec: dict[str, Any] = {
+            "concept": p,
+            "relation": "antonym",
+            "rationale": "productive morphological Ask flip",
+            "cues": [],
+            "one_word_ok": True,
+            "reverses_target": True,
+            "binary_incompatible": True,
+            "verified": True,
+            "lexical_surface": True,
+        }
+        if surface.lower() != key:
+            rec["archive_probe"] = surface
+            # Motif lemma itself may be absent — probe the printed surface.
+            rec["lexical_surface"] = False
+        records.append(rec)
+        if len(seated) >= 8:
+            break
+    if not seated:
+        return []
+    _remember_contrary_concepts(ask, records)
+    _set_contrary_invent_status(state, "morphology")
+    print(TEAL, f"morphological Ask-flip foils: {seated[:6]}", RESET)
+    return seated
 
 
 def _contrary_ignore_stems(state: "ResearchState | None") -> set[str]:
@@ -7913,6 +9860,10 @@ def _contrary_word_blocked(word: str, state: "ResearchState | None") -> bool:
 
 
 _CONTRARY_REINVENT_MAX = 3
+# Invent→vet rounds inside discover before giving up. Verify parse fails /
+# stock-foil dumps empty the desk; keep proposing with rejects banned until
+# a Motif-safe foil seats (or this budget is spent). No Ask hardcodes.
+_CONTRARY_INVENT_SPIN_MAX = 5
 _CONTRARY_HOLD_MIN = 3
 # Distinct Motif foils (invent poles, not cue probes) before Contrary search
 # is "full." One high-frequency foil (rest for active) flooding three lines
@@ -8136,7 +10087,7 @@ def _contrary_search_satisfied(
         return False
     invent = _contrary_invented_concepts(state)
     if len(invent) >= 2:
-        want = min(_CONTRARY_POLE_MIN, len(invent))
+        want = min(contrary_pole_min(), len(invent))
         return len(_contrary_held_concepts(held)) >= want
     return True
 
@@ -8269,7 +10220,9 @@ def _contrary_pole_queries(
     """Research Contrary poles — small path first, Ollama only when that fails.
 
     1. Curated Club poles (`_MOTIF_ANTONYMS`) when present — deterministic.
-    2. Else Ollama invents antitheses (− Sense SLM (gte-small) cousins) — non-deterministic,
+    2. WordNet lemma antonyms (gravity→levity) — deterministic, no Ollama.
+    3. Productive morphological Ask flips (guidance→misguidance) — deterministic.
+    4. Else Ollama invents antitheses (− Sense SLM cousins) — non-deterministic,
        probe invention only (never Matches / gold).
 
     Keeps the rhetorical + real smallness claim: Sense SLM (gte-small) spine; llama only when
@@ -8312,6 +10265,8 @@ def _contrary_pole_queries(
                     _contrary_concept_record(ask, p) for p in kept
                 ]
             elif not retrying:
+                # First invent empty — clear. Retry empty must not erase a
+                # prior Motif roster (close note then lies \"no Motif-safe foil\").
                 state["_contrary_concepts"] = []
             state["_contrary_dropped"] = [p for p in poles if p not in kept] + list(
                 cousins or []
@@ -8344,6 +10299,14 @@ def _contrary_pole_queries(
             poles, cousins, neighbors = cached, [], []
         if state is not None:
             state["_contrary_neighbor_poles"] = list(neighbors or [])
+        # Re-apply hard Motif gates — cached roster may predate too-general /
+        # foreign-axis drops (initiation→conclusion/denial).
+        poles = _filter_contrary_poles(ask, list(poles))
+        _contrary_pole_cache[cache_key] = (
+            list(poles),
+            list(cousins),
+            list(neighbors or []),
+        )
         return done(list(poles), list(cousins))
     raw_curated = _motif_antonym_queries(ask)
     print(BRIGHT_RED, "contrary poles query -- ask >> ", ask, "raw_curated >> ", raw_curated, RESET)
@@ -8355,10 +10318,54 @@ def _contrary_pole_queries(
         _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
         _set_contrary_invent_status(state, "curated")
         return done(merged, cousins)
+    # Deterministic WN antonyms before invent — otherwise gravity burns
+    # invent spins (minutes) before seating levity that WordNet already knew.
+    wn = _wordnet_antonym_contrary_poles(ask, state)
+    if wn:
+        merged = wn[:8]
+        _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
+        return done(merged, cousins)
+    # Productive Ask flips before invent — guidance→misguidance; invent often
+    # parks preventer stock (obstruction) that Motif-probes as Iliad junk.
+    morph = _morphological_antonym_contrary_poles(ask, state)
+    if morph:
+        merged = morph[:8]
+        _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
+        return done(merged, cousins)
     discovered = _discover_contrary_poles(ask, state=state)
     merged = (discovered or [])[:8]
     print("THESE WILL BE KEPT: ", merged)
     kept_poles = done(merged, cousins)
+    # Discover returned names, then reject-ban wiped the roster — spin invent
+    # again with those rejects banned (geometry: disorder hard-banned mid-merge).
+    spin = 0
+    while (
+        not kept_poles
+        and merged
+        and spin < _CONTRARY_INVENT_SPIN_MAX
+        and state is not None
+        and not (state.get("_contrary_poles"))
+    ):
+        spin += 1
+        print(
+            TEAL,
+            f"roster empty after seating — invent spin {spin}/"
+            f"{_CONTRARY_INVENT_SPIN_MAX}",
+            RESET,
+        )
+        state["preview"] = (
+            f"Retrying motif poles after reject wipe "
+            f"({spin}/{_CONTRARY_INVENT_SPIN_MAX})…"
+        )
+        _emit_custom_progress(state, step="contrary-roster-spin", partial=False)
+        _contrary_pole_cache.pop(cache_key, None)
+        state["_contrary_force_retry"] = True
+        try:
+            discovered = _discover_contrary_poles(ask, state=state)
+        finally:
+            state["_contrary_force_retry"] = False
+        merged = (discovered or [])[:8]
+        kept_poles = done(merged, cousins)
     # Never cache an empty invent — a cold/timeout Ollama would poison the Motif.
     # Cache only poles that survived the exhausted-pole filter.
     if kept_poles:
@@ -10294,7 +12301,7 @@ def _keep_contrary_sentence_hits(
     sentence_searches = 0
     # At most one sentence tour per unheld Motif foil; never more than three
     # in a reassess pass (each is a full archive scan).
-    sentence_budget = max(0, min(3, _CONTRARY_POLE_MIN - len(already_held)))
+    sentence_budget = max(0, min(3, contrary_pole_min() - len(already_held)))
     for record in ordered_records:
         pole = " ".join(str(record.get("concept") or "").split())
         pole_l = pole.lower()
@@ -11914,10 +13921,79 @@ def _hit_contrary_claim_worthy(
     # Soft fill is the nearest-Ask backfill; it never claims a contrary.
     if hit.get("soft_fill"):
         return False
+    # CE fail-closed / threshold drop — never claim Motif-lexical junk.
+    if hit.get("contrary_ce_rejected"):
+        return False
     if hit.get("contrary_relation") == "curated":
         return True
-
     ask0 = str(hit.get("contrary_target") or "").strip()
+    pole0 = (
+        _contrary_hit_motif_lemma(hit)
+        or _concept_of_hit(hit)
+        or str(hit.get("probe_query") or "")
+    ).strip()
+    # Seating can lag a live server / pole-cache: never Motif-claim junk
+    # foils even if invent already stamped them this session.
+    if ask0 and pole0 and " " not in pole0:
+        meta0 = (_contrary_concept_meta.get(ask0.lower()) or {}).get(
+            pole0.lower()
+        )
+        ap0 = (
+            str((meta0 or {}).get("archive_probe") or "").strip().lower()
+            if isinstance(meta0, dict)
+            else ""
+        )
+        pq0 = str(hit.get("probe_query") or "").strip().lower()
+        archive_lock = bool(
+            hit.get("contrary_probe_surface") and ap0 and pq0 == ap0
+        )
+        if (
+            _contrary_pole_weak_anti_paraphrase(ask0, pole0)
+            and not archive_lock
+        ):
+            return False
+        # Hard block — foreign-axis Motif (denial under initiation) must not
+        # Motif-name Self-denial / twenty Denials without CE validation.
+        if _contrary_pole_foreign_antonym_axis(ask0, pole0):
+            return False
+        if _contrary_pole_too_general(ask0, pole0):
+            if _contrary_ce_score_ok(hit) is not True:
+                return False
+    # Distant multi-hop (horticulture→despair via hope): Motif lemma alone
+    # must not flood Matches. CE must validate opposition; else only the
+    # embedding ceiling hold may claim. Archive-probe surfaces of a seated
+    # Motif (discredit→disavowal) are attested Motif evidence — not the
+    # multi-hop Motif-name flood this gate targets.
+    if _contrary_hit_is_distant_multi_hop(hit):
+        if _contrary_ce_score_ok(hit) is not True:
+            meta_d = (
+                (_contrary_concept_meta.get(ask0.lower()) or {}).get(
+                    pole0.lower()
+                )
+                if ask0 and pole0
+                else None
+            )
+            ap_d = (
+                str((meta_d or {}).get("archive_probe") or "").strip().lower()
+                if isinstance(meta_d, dict)
+                else ""
+            )
+            pq_d = str(hit.get("probe_query") or "").strip().lower()
+            archive_surface = bool(
+                hit.get("contrary_probe_surface")
+                and ap_d
+                and pq_d == ap_d
+            )
+            if not archive_surface:
+                ask_sim_d = float(hit.get("similarity") or 0)
+                if ask_sim_d > float(ceiling):
+                    return False
+    # Soft polysemy: clear off-sense Motif lemma (decline=refuse) does not claim.
+    # Fail-open rescue clears the flag before claim.
+    if hit.get("contrary_polysemy_offsense") and not hit.get(
+        "contrary_polysemy_rescued"
+    ):
+        return False
     ask_sim = float(hit.get("similarity") or 0)
     phrase_ask = (
         len(_evidence_tokens(str(hit.get("contrary_target") or ""))) >= 2
@@ -11929,6 +14005,11 @@ def _hit_contrary_claim_worthy(
             hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
         )
         return bool(ask0) and _ask_surface_contrastive_of_a(ask0, body)
+
+    # Motif-probe lines that still name the Ask lemma without contrastive
+    # framing are restatement / same-polarity junk, not Motif foils.
+    if _contrary_ask_lemma_overlap(hit, ask0):
+        return False
 
     # Sentence-boost only for invent-verified Motif poles — never lemma-band
     # Latin/Sense junk (talia/claremont) that skipped verify with empty meta.
@@ -11956,10 +14037,17 @@ def _hit_contrary_claim_worthy(
             verdict = _evaluate_contrary_hit(hit)
             evidence = list(verdict.get("evidence") or [])
             # Ask-linked Motif lemma (one_word_ok), archive-probe surface, or
-            # ≥2 cues / combination.
+            # ≥2 cues / combination. Characteristic naming alone is not a
+            # reading keep (bustle/open incidental) — that lives on the
+            # antithesis compound path for Motif-named characteristic poles.
             stamped = not _keep_needs_two_evidence(hit)
+            # Characteristic invent often leaves one_word_ok false; annotation /
+            # multi-mention Motif naming still reads (Hedonism→virtue Essay).
+            # Single incidental poem lemma (bustle) stays out.
+            concept_named = _contrary_characteristic_motif_named(hit, verdict)
             if verdict["tier"] == "strong" and evidence and (
                 stamped
+                or concept_named
                 or hit.get("contrary_probe_surface")
                 or _hit_names_pole_compound(hit)
                 or (phrase_ask and stamped)
@@ -11990,11 +14078,16 @@ def _hit_contrary_claim_worthy(
                     )
         if reading_keep:
             return True
-        # Failed reading: embedding-only fallback.
-        return ask_sim <= float(ceiling)
+        # Failed reading-keep (bound-to-other / cousins / latched) must NOT
+        # early-exit past the Motif antithesis path. That exit parked Essay on
+        # Man annotation ("resignation to providence" / virtue) as
+        # no_motif_evidence when Motif evidence was on the line.
+        if ask_sim <= float(ceiling):
+            return True
+        # Fall through to antithesis_probe Motif claim below.
 
     # No Motif evidence → embedding-only (dense Ask cosine far from Ask).
-    if ask_sim <= float(ceiling):
+    elif ask_sim <= float(ceiling):
         print(BRIGHT_GREEN, "ask_sim <= float(ceiling) [embedding-only]", RESET)
         return True
 
@@ -12004,6 +14097,15 @@ def _hit_contrary_claim_worthy(
         # CE already rejected this line for the contrast axis (Self-denial).
         ce_ok = _contrary_ce_score_ok(hit)
         if ce_ok is False:
+            return False
+        # Attributive Motif-of-X / cousins / fragments still block here after
+        # reading-keep fallthrough (order of providence under Ask=contrast).
+        if (
+            _contrary_phrase_fragment(hit)
+            or _keep_is_only_ask_cousins(hit)
+            or _keep_latched_other_word(hit)
+            or _pole_bound_to_other_object(hit)
+        ):
             return False
         verdict = _evaluate_contrary_hit(hit)
         semantic_only = (
@@ -12042,11 +14144,15 @@ def _hit_contrary_claim_worthy(
         # Same surface twice (stillness via lemma + cue "still") is one word.
         evidence_n = len({str(e).strip().lower() for e in evidence if str(e).strip()})
         stamped = not _keep_needs_two_evidence(hit)
+        # Direct lemmas need invent one_word_ok. Characteristic poles that
+        # truly name the Motif on annotation / multi-mention lines claim
+        # without the stamp (Hedonism Essay virtue) — not one-word poem junk.
+        concept_named = _contrary_characteristic_motif_named(hit, verdict)
         head_named = (
             verdict["tier"] == "strong"
             and bool(evidence)
             and str(hit.get("contrary_evidence_kind") or "") == "concept"
-            and stamped
+            and (stamped or concept_named)
         )
         # Archive-probe surface on the line (discredit for disavowal) is Motif
         # evidence even when invent did not stamp one_word_ok.
@@ -12166,6 +14272,7 @@ def _surface_names_pole(pole_word: str, surface: str) -> bool:
         "ment",
         "ence",
         "ance",
+        "ism",
     }
     for base, form in ((pole, surf), (surf, pole)):
         if len(base) < 4:
@@ -12192,6 +14299,10 @@ def _surface_names_pole(pole_word: str, surface: str) -> bool:
             and len(base) >= 4
             and (form == pole or base == pole)
         ):
+            # -ism Motif nouns: only long roots (material↔materialism).
+            # Short roots (real↔realism) flood Latin/English false friends.
+            if tail == "ism" and len(base) < _POLE_ISM_ROOT_MIN:
+                continue
             return True
         if base.endswith("e") and form == base[:-1] + "ing":
             return True
@@ -12494,6 +14605,7 @@ def _evaluate_contrary_hit(hit: dict[str, Any]) -> dict[str, Any]:
             # probe_surface (that would bypass one_word_ok in claim_worthy).
             probe_l = probe_q.strip().lower()
             concept_l = concept.strip().lower()
+            cue_only_probe = False
             if (
                 probe_q
                 and probe_l != concept_l
@@ -12504,14 +14616,34 @@ def _evaluate_contrary_hit(hit: dict[str, Any]) -> dict[str, Any]:
                     archive_probe=archive_probe,
                 )
             ):
+                ap_l = archive_probe.strip().lower()
+                cue_only_probe = bool(
+                    probe_l
+                    and probe_l in {
+                        str(x).strip().lower()
+                        for x in (cues or [])
+                        if str(x).strip()
+                    }
+                    and probe_l != ap_l
+                )
                 for s, surface in token_stems:
                     if _surface_names_pole(probe_q, surface):
-                        probe_surface = True
-                        if not head_hit:
-                            head_key = pole_words[0] if pole_words else probe_q
-                            head_hit[head_key] = surface
-                        elif _stem_bucket(probe_q) not in cue_hit:
-                            cue_hit[_stem_bucket(probe_q)] = surface
+                        # Archive surface (discredit→disavowal) may mint Motif
+                        # head + probe_surface. Cue-only probes
+                        # (completion→conclusion) must not — that Motif-named
+                        # every corpus "conclusion" via probe_surface alone.
+                        if cue_only_probe:
+                            if _stem_bucket(probe_q) not in cue_hit:
+                                cue_hit[_stem_bucket(probe_q)] = surface
+                        else:
+                            probe_surface = True
+                            if not head_hit:
+                                head_key = (
+                                    pole_words[0] if pole_words else probe_q
+                                )
+                                head_hit[head_key] = surface
+                            elif _stem_bucket(probe_q) not in cue_hit:
+                                cue_hit[_stem_bucket(probe_q)] = surface
                         break
             if (
                 (head and (len(head_hit) == len(head) or hyphen_phrase))
@@ -12949,6 +15081,23 @@ def _park_as_unfollowed(
         n += 1
     state["_unfollowed"] = _trim_unfollowed(prior, relation=relation)
     return n
+
+
+def _park_contrary_hits_by_aside(
+    state: ResearchState, hits: list[dict[str, Any]]
+) -> int:
+    """Park Contrary leftovers grouped by honest aside reason (one helper)."""
+    if not hits:
+        return 0
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for h in hits:
+        if not isinstance(h, dict):
+            continue
+        grouped.setdefault(_contrary_aside_reason(h), []).append(h)
+    parked = 0
+    for reason, batch in grouped.items():
+        parked += _park_as_unfollowed(state, batch, reason=reason)
+    return parked
 
 
 def _period_only_below_claim(hit: dict[str, Any]) -> bool:
@@ -13490,7 +15639,7 @@ def _shortlist_with_exacts(
             )
             # Cap the desk to the Ask shortlist size — HEAP-sized picks let
             # rest monopolize before the UI ever sees passivity/inactivity.
-            pick_n = max(int(limit), _CONTRARY_POLE_MIN * 2)
+            pick_n = max(int(limit), contrary_pole_min() * 2)
             picked_poles = _pick_antithesis_holds(
                 poles, pick_n, invent_n=max(invent_n, 2)
             )
@@ -13625,8 +15774,8 @@ def _contrary_result_band(h: dict[str, Any]) -> int:
     """Rank band: Motif lexical ≥ CE embedding-only > Motif-less dense > noise.
 
     Confusion exact-word dumps without CE must not drown misattribution
-    Embedding-only lines that cleared the MiniLM threshold. Motif-naming
-    prose must not lose to Motif-less dense when CE is all-NaN (fail-open).
+    Embedding-only lines that cleared the MiniLM threshold. When CE is
+    all-NaN / unavailable the sift fail-closes Motif-lexical (no promote).
     """
     if h.get("contrary_ce_rejected"):
         return 0
@@ -13654,11 +15803,18 @@ def _antithesis_sort_key(h: dict[str, Any]) -> tuple:
     except (TypeError, ValueError):
         ce_v = float("nan")
     has_ce = 1 if math.isfinite(ce_v) else 0
+    # Soft polysemy anti-boost: on-sense before clear off-sense lexical hits.
+    try:
+        poly_pen = float(h.get("contrary_polysemy_penalty") or 0.0)
+    except (TypeError, ValueError):
+        poly_pen = 0.0
     return (
         0 if h.get("contrary_ce_rejected") else 1,
+        0 if h.get("contrary_polysemy_offsense") else 1,
         _contrary_result_band(h),
         has_ce,
         ce_v if has_ce else 0.0,
+        -poly_pen,
         _contrary_tier_rank(h),
         q[0],
         q[1],
@@ -13668,7 +15824,7 @@ def _antithesis_sort_key(h: dict[str, Any]) -> tuple:
 
 
 def _load_contrary_cross_encoder() -> Any | None:
-    """Lazy CPU CrossEncoder for Contrary sift only. Fail-open."""
+    """Lazy CPU CrossEncoder for Contrary sift only."""
     global _contrary_ce_model, _contrary_ce_load_failed
     if not _CONTRARY_CE_ENABLED or _contrary_ce_load_failed:
         return None
@@ -13696,6 +15852,93 @@ def _load_contrary_cross_encoder() -> Any | None:
             RESET,
         )
         return None
+
+
+def _contrary_ce_keep_without_score(hit: dict[str, Any]) -> bool:
+    """When CE is dead, keep Motif-evidenced / sentence holds for stance.
+
+    Thin Motif-less NN without Motif on the line still drops.
+    Distant multi-hop Motifs need a real CE score — Motif lemma alone
+    must not survive fail-closed and flood Matches.
+    """
+    if not isinstance(hit, dict):
+        return False
+    if _contrary_hit_is_distant_multi_hop(hit):
+        return False
+    if hit.get("contrary_relation") == "curated":
+        return True
+    if hit.get("contrary_via") == "ask_surface_contrast":
+        return True
+    if hit.get("concept_hold") and _contrary_sentence_hold(hit):
+        return True
+    verdict = _evaluate_contrary_hit(hit)
+    if verdict.get("tier") == "strong" and bool(verdict.get("evidence")):
+        return True
+    if _contrary_characteristic_motif_named(hit, verdict):
+        return True
+    return False
+
+
+def _contrary_ce_fail_open(
+    hits: list[dict[str, Any]],
+    *,
+    reason: str,
+    labels: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """CE dead / all-NaN → leave unscored; never stamp ``ce_unavailable``.
+
+    An SLM desk must not ditch Motif / dense candidates on a missing CE
+    score. Claim + Motif-stance still gate Matches. ``CONTRARY_CE=0``
+    skips CE entirely (caller returns hits).
+    """
+    for h in hits:
+        if not isinstance(h, dict):
+            continue
+        h.pop("contrary_ce_rejected", None)
+        if h.get("aside_reason") == "ce_unavailable":
+            h.pop("aside_reason", None)
+    _contrary_step_kept(
+        "C7",
+        f"sift/CE {reason} (fail-open) · kept={len(hits)}/{len(hits)}",
+        (labels or [])[:8],
+    )
+    return hits
+
+
+# Back-compat alias — callers / tests may still name fail_closed.
+_contrary_ce_fail_closed = _contrary_ce_fail_open
+
+
+def _contrary_stage_log(
+    stage: str,
+    *,
+    ask: str = "",
+    n: int = 0,
+    note: str = "",
+    hits: list[dict[str, Any]] | None = None,
+) -> None:
+    """Diagnostic: candidate pool size at each Contrary gate (path only)."""
+    glimpse = ""
+    if hits:
+        glimpse = " · " + " | ".join(
+            f"{_concept_of_hit(h) or '?'}:"
+            f"{_clip_trace(h.get('match_text') or h.get('text'), 28)}"
+            for h in hits[:5]
+        )
+    print(
+        TEAL,
+        f"@@CSTAGE {stage} · ask={_clip_trace(ask, 24)!r} · n={n}"
+        f"{(' · ' + note) if note else ''}{glimpse}",
+        RESET,
+    )
+
+
+# Motif-lemma nearest-neighbor with mid Ask cosine is same-topic, not foil
+# (concordia discors / Windsor Forest under variety). Opposition-embed hits
+# and CE-passing rows may keep mid Ask; Motif-word lexical may not.
+_CONTRARY_MOTIF_LEXICAL_ASK_MAX = float(
+    os.environ.get("CONTRARY_MOTIF_LEX_ASK_MAX", "0.08")
+)
 
 
 def _contrary_ce_pair_query(ask: str, pole: str) -> str:
@@ -13802,15 +16045,20 @@ def _contrary_ce_sift_shortlist(
         )
         return hits
 
-    model = _load_contrary_cross_encoder()
-    if model is None:
-        _contrary_step_kept("C7", "sift/CE unavailable", [])
-        return hits
-
     before_labels = [
         f"{_concept_of_hit(h) or '?'}:{_clip_trace(h.get('match_text') or h.get('text'), 36)}"
         for h in shortlist
     ]
+    model = _load_contrary_cross_encoder()
+    if model is None:
+        # CE not loaded — leave unscored; claim + Motif-stance still gate.
+        _contrary_step_kept(
+            "C7",
+            "sift/CE unavailable (fail-open)",
+            before_labels[:8],
+        )
+        return hits
+
     pairs = [
         (
             _contrary_ce_pair_query(ask, _concept_of_hit(h) or str(h.get("probe_query") or "")),
@@ -13827,7 +16075,11 @@ def _contrary_ce_sift_shortlist(
             f"@@C7 CONTRARY · CE predict failed (fail-open): {exc!s}"[:200],
             RESET,
         )
-        _contrary_step_kept("C7", "sift/CE predict-fail", [])
+        _contrary_step_kept(
+            "C7",
+            "sift/CE predict-fail (fail-open)",
+            before_labels[:8],
+        )
         return hits
     dt_ms = int((time.perf_counter() - t0) * 1000)
     if state is not None:
@@ -13852,12 +16104,11 @@ def _contrary_ce_sift_shortlist(
         score_list.append(v if math.isfinite(v) else None)
     finite = [s for s in score_list if s is not None]
     if not finite:
-        _contrary_step_kept(
-            "C7",
-            f"sift/CE all-nan (fail-open) · {dt_ms}ms",
-            before_labels[:8],
+        return _contrary_ce_fail_open(
+            hits,
+            reason=f"all-nan · {dt_ms}ms",
+            labels=before_labels,
         )
-        return hits
     for h, sc in zip(shortlist, score_list):
         if sc is not None:
             h["contrary_ce_score"] = round(sc, 4)
@@ -14118,10 +16369,15 @@ def _contrary_combination_hits(hit: dict[str, Any]) -> int:
 
 
 def _pole_bound_to_other_object(hit: dict[str, Any]) -> bool:
-    """True when the pole word is applied to some other object, not set against the Ask.
+    """True when the pole is only an attributive of something else, not a foil.
 
-    "Conformity to the order of providence" contains an antonym of contrast
-    and uses it for providence. That is not a contrary of contrast.
+    ``order of providence`` / ``conformity of our constitutions`` latch the
+    Motif as a property of another object — not a contrary of the Ask.
+
+    Directed stance ``resignation to providence`` / ``conformity to order``
+    is Motif-as-practice (keep for Hedonism→virtue/resignation). Only
+    attributive ``of`` / ``with`` hard-block. If Motif also appears unbound
+    elsewhere on the line, it is not "only latched".
     """
     concepts = [
         str(c) for c in (hit.get("contrary_concepts") or []) if str(c).strip()
@@ -14134,15 +16390,31 @@ def _pole_bound_to_other_object(hit: dict[str, Any]) -> bool:
         _stem_bucket(t) for t in _evidence_tokens(str(hit.get("contrary_target") or ""))
     }
     body = str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
+    # Attributive latch only — not "Motif to/unto/toward X" (stance/practice).
     match = re.search(
-        rf"\b{re.escape(pole)}\b\s+(?:to|unto|of|with|towards|toward)\b(.+)",
+        rf"\b{re.escape(pole)}\b\s+(?:of|with)\b(.+)",
         body,
         flags=re.I,
     )
     if not match:
         return False
     rest_stems = {_stem_bucket(t) for t in _evidence_tokens(match.group(1))}
-    return not (rest_stems & ask_stems)
+    if rest_stems & ask_stems:
+        return False
+    # Unbound Motif mention elsewhere → not exclusively latched.
+    unbound = re.findall(
+        rf"(?<![a-z0-9]){re.escape(pole)}(?![a-z0-9])",
+        body,
+        flags=re.I,
+    )
+    bound_only = re.findall(
+        rf"(?<![a-z0-9]){re.escape(pole)}\s+(?:of|with)\b",
+        body,
+        flags=re.I,
+    )
+    if len(unbound) > len(bound_only):
+        return False
+    return True
 
 
 # Deterministic remainder sense of Motif ``rest`` — do not wait on Ollama.
@@ -14160,6 +16432,36 @@ _REST_REMAINDER_RE = re.compile(
     r")"
 )
 
+# Discourse ``still`` (= yet / continues) — not Motif stillness / repose.
+_STILL_DISCOURSE_RE = re.compile(
+    r"(?ix)"
+    r"(?:"
+    r"\bstill\s+(?:runs?\s+on|dictates?|obeys?|more|less|another|further|"
+    r"keeps?|going|remains?\s+(?:a|an|the)|"
+    r"I|he|she|we|they|you|it)\b"
+    r"|\b(?:and|but|yet|while|though|for)\s+still\b"
+    r"|\bis\s+still\s+(?:a|an|the|in|on|at|to|my|his|her|their)\b"
+    r"|\bstill\s+(?:&|etc)\b"
+    r"|\bthe\s+poet\s*[—\-,]?\s*still\b"
+    r")"
+)
+# Motif stillness / physical repose cues on the line.
+_STILL_MOTIF_RE = re.compile(
+    r"(?ix)"
+    r"(?:"
+    r"\bstillness\b"
+    r"|\bstill\s+(?:air|night|water|waters|pool|lake|calm|silent|quiet|"
+    r"peace|stream|streams|pond)\b"
+    r"|\b(?:lie|lay|lies|lain|sit|sits|stood|stand|be|been|was|were|"
+    r"grow|grows|grew|remain|remains|remained|rest|rests|rested)\s+still\b"
+    r"|\bstand\s+still\b"
+    r"|\bhold\s+still\b"
+    r"|\bbe\s+still\b"
+    r"|\bmotionless\s+and\s+still\b"
+    r"|\bstill\s+and\s+motionless\b"
+    r")"
+)
+
 
 def _rest_motif_is_remainder(body: str) -> bool:
     """True when ``rest`` on the line is 'the others / remainder', not repose."""
@@ -14167,6 +16469,37 @@ def _rest_motif_is_remainder(body: str) -> bool:
     if not text:
         return False
     return bool(_REST_REMAINDER_RE.search(text))
+
+
+def _still_motif_is_discourse(body: str, evidence: list[Any] | None = None) -> bool:
+    """True when stillness is claimed only via discourse ``still`` (= yet).
+
+    ``Her heart still dictates`` / ``the poet —still runs on`` are not Motif
+    repose. Lines that print ``stillness`` or Motif repose collocations keep.
+    """
+    text = " ".join((body or "").split())
+    if not text:
+        return False
+    if _STILL_MOTIF_RE.search(text):
+        return False
+    ev = [
+        str(e).strip().lower()
+        for e in (evidence or [])
+        if str(e).strip()
+    ]
+    # Explicit stillness lemma on the line / evidence → Motif.
+    if any(e.startswith("stillness") for e in ev):
+        return False
+    if re.search(r"(?i)\bstillness\b", text):
+        return False
+    # Only discourse ``still`` surfaces as evidence (or no evidence list).
+    if ev and not all(e == "still" for e in ev):
+        return False
+    return bool(_STILL_DISCOURSE_RE.search(text)) or (
+        bool(ev)
+        and all(e == "still" for e in ev)
+        and not _STILL_MOTIF_RE.search(text)
+    )
 
 
 def _contrary_hit_motif_lemma(hit: dict[str, Any]) -> str:
@@ -14182,22 +16515,26 @@ def _contrary_hit_motif_lemma(hit: dict[str, Any]) -> str:
     return ""
 
 
-# Motif line sense vs Ask: wrong Motif *sense* on the line — not a second invent
-# verify. Invent/verify already chose the pole; this only drops clear line garbage.
+# Motif line stance vs Ask: does THIS line use the Motif to oppose the Ask?
+# Invent/verify already chose the pole; this only drops clear line garbage.
 _CONTRARY_ASK_COMPAT_PROMPT = (
-    "Contrary Motif line sense check. Be generous. "
+    "Contrary Motif line stance check. "
     "You see Ask, Motif lemma (already invent-verified as a foil), and one line. "
-    "compatible=false when the Motif word on this line is a polysemic false friend "
-    "or unrelated sense that does NOT foil the Ask — e.g. remainder 'the rest' / "
-    "'o'er the rest' (not repose); discourse adverb 'still' ('yet'); geographic "
-    "'level plains' (not bringing low); commercial 'interest'/'credit' when Ask is "
-    "not money; business 'undertaking' when Ask is not action; 'order' as command "
-    "when Ask is structure — or any line where the word has no real relation to "
-    "the Ask's meaning. "
+    "Ask: does this line use the Motif lemma to oppose, deny, or foil the Ask's "
+    "claim — not merely mention the Motif word? "
+    "compatible=false when the Motif word on this line is a polysemic false friend, "
+    "same-polarity neighbor, discourse filler, or unrelated sense that does NOT "
+    "foil the Ask — e.g. remainder 'the rest' / 'o'er the rest' (not repose); "
+    "discourse adverb 'still' ('yet'); geographic 'level plains' (not bringing low); "
+    "commercial 'interest'/'credit' when Ask is not money; business 'undertaking' "
+    "when Ask is not action; 'order' as command when Ask is structure; Motif named "
+    "without opposing the Ask — or any line where the word has no real opposing "
+    "relation to the Ask's meaning. "
     "compatible=true when the Motif lemma (or inflection) on the line genuinely "
-    "reads as a foil to the Ask (including poetic or metaphorical contrast). "
+    "reads as a foil / opposition to the Ask (including poetic or metaphorical "
+    "contrast). "
     "Do NOT re-judge whether the Motif was a good invent pole — judge THIS line's "
-    "sense of the word against the Ask. When unsure, compatible=true. JSON only."
+    "stance of the word against the Ask. When unsure, compatible=true. JSON only."
 )
 _CONTRARY_ASK_COMPAT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -14209,16 +16546,352 @@ _CONTRARY_ASK_COMPAT_SCHEMA: dict[str, Any] = {
 }
 
 
+
+# Soft Motif polysemy: demote / soft-aside wrong-sense lexical hits
+# (decline=refuse under Ask=improvement) without heavy per-line Ollama.
+_POLYSEMY_SYNSET_MIN = 3
+_POLYSEMY_DEF_DISSIM = 0.40  # two WN defs this far apart → rival clusters
+_POLYSEMY_OFFSENSE_MARGIN = 0.05  # rival beats intended → soft-aside
+_POLYSEMY_NEAR_BAND = 0.30  # defs within this of best stay on-sense (not rivals)
+_POLYSEMY_INTENDED_BAND = 0.15  # tight intended WN cluster around invent anchor
+_contrary_polysemy_profile_cache: dict[str, dict[str, Any]] = {}
+
+
+def _contrary_pole_wn_synsets(pole: str):
+    """WN synsets for a Motif lemma (noun+verb), stable order."""
+    pl = " ".join(str(pole or "").lower().split())
+    if not pl or " " in pl:
+        return []
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return []
+    try:
+        return [s for s in (wn.synsets(pl) or []) if s is not None][:16]
+    except Exception:
+        return []
+
+
+def _contrary_pole_wn_definitions(pole: str) -> list[str]:
+    """Short WN glosses for a Motif lemma (noun+verb)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for syn in _contrary_pole_wn_synsets(pole):
+        try:
+            d = " ".join(str(syn.definition() or "").split())
+        except Exception:
+            continue
+        if not d or d.lower() in seen:
+            continue
+        seen.add(d.lower())
+        out.append(d)
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _contrary_pole_surface_forms(pole: str) -> set[str]:
+    """Lemma + light inflections for matching WN examples that name the Motif."""
+    pl = " ".join(str(pole or "").lower().split())
+    if not pl or " " in pl:
+        return set()
+    forms = {pl, pl + "s", pl + "ed", pl + "ing"}
+    if pl.endswith("e"):
+        forms.add(pl + "d")
+        forms.add(pl[:-1] + "ing")
+    elif pl.endswith("y") and len(pl) > 2:
+        forms.add(pl[:-1] + "ies")
+        forms.add(pl[:-1] + "ied")
+    try:
+        from nltk.corpus import wordnet as wn
+    except Exception:
+        return {f for f in forms if f}
+    for pos in (None, "n", "v", "a"):
+        try:
+            base = wn.morphy(pl) if pos is None else wn.morphy(pl, pos)
+        except Exception:
+            base = None
+        if base:
+            forms.add(str(base).lower())
+    return {f for f in forms if f}
+
+
+def _contrary_pole_is_polysemous(pole: str) -> bool:
+    """True when WN lists several dissimilar senses for the Motif lemma."""
+    defs = _contrary_pole_wn_definitions(pole)
+    if len(defs) < _POLYSEMY_SYNSET_MIN:
+        return False
+    # Any pair of glosses far apart → polysemous enough to watch.
+    for i, a in enumerate(defs):
+        for b in defs[i + 1 :]:
+            try:
+                sim = _text_cosine(a, b)
+            except Exception:
+                sim = None
+            if sim is not None and float(sim) < _POLYSEMY_DEF_DISSIM:
+                return True
+    return False
+
+
+def _contrary_polysemy_profile(
+    ask: str, pole: str, rec: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Intended Motif-sense glosses vs rival WN senses for soft demotion.
+
+    GENERAL: invent seats decline under improvement (deteriorate). Rival
+    senses (refuse invitation; sun go down) get an anti-boost on the line
+    when the passage embeds nearer them than the intended foil sense.
+    Keep *farthest* rivals (not the closest-below-threshold six). Include
+    WN examples that surface-name the Motif lemma. Cached per Ask+pole.
+    Fail-open (empty rivals) when WN/embeddings thin.
+    """
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip().lower()
+    cache_key = f"{ask0.lower()}::{pl}"
+    rec = rec if isinstance(rec, dict) else {}
+    # Invent prose present → rebuild (spotting may run before meta was rich).
+    invent_bits = " ".join(
+        str(rec.get(k) or "").strip()
+        for k in ("sense", "shared_axis", "contrast_axis", "contrast_sentence")
+    ).strip()
+    cached = _contrary_polysemy_profile_cache.get(cache_key)
+    if cached is not None and not invent_bits:
+        return cached
+    empty: dict[str, Any] = {
+        "polysemous": False,
+        "intended": [],
+        "rivals": [],
+    }
+    if not ask0 or not pl:
+        _contrary_polysemy_profile_cache[cache_key] = empty
+        return empty
+    if not _contrary_pole_is_polysemous(pl):
+        _contrary_polysemy_profile_cache[cache_key] = empty
+        return empty
+    meta = (_contrary_concept_meta.get(ask0.lower()) or {}).get(pl) or {}
+    if isinstance(meta, dict):
+        for k, v in meta.items():
+            rec.setdefault(k, v)
+    # Anchor = invent Motif foil sense vs Ask (not a full WSD pass).
+    bits = [
+        str(rec.get("sense") or "").strip(),
+        str(rec.get("shared_axis") or "").strip(),
+        str(rec.get("contrast_axis") or "").strip(),
+        str(rec.get("contrast_sentence") or "").strip(),
+        f"opposite of {ask0}",
+        f"{pl} as foil of {ask0}",
+    ]
+    anchor = " ".join(b for b in bits if b)
+    syns = _contrary_pole_wn_synsets(pl)
+    scored: list[tuple[float, Any, str]] = []
+    for syn in syns:
+        try:
+            d = " ".join(str(syn.definition() or "").split())
+        except Exception:
+            continue
+        if not d:
+            continue
+        try:
+            sim = _text_cosine(d, anchor)
+        except Exception:
+            sim = None
+        scored.append((float(sim) if sim is not None else 0.0, syn, d))
+    scored.sort(reverse=True)
+    if not scored:
+        _contrary_polysemy_profile_cache[cache_key] = empty
+        return empty
+    best = scored[0][0]
+    intended = [d for s, _syn, d in scored if s >= best - _POLYSEMY_INTENDED_BAND][
+        :4
+    ]
+    # Near-band stays on-sense (grow worse / falling-off cousins) — not rivals.
+    near_ids = {
+        id(syn)
+        for s, syn, _d in scored
+        if s >= best - _POLYSEMY_NEAR_BAND
+    }
+    # Farthest rivals first — refuse/inflect/motion, not near-foil cousins.
+    rival_rows = sorted(
+        [
+            (s, syn, d)
+            for s, syn, d in scored
+            if id(syn) not in near_ids
+        ],
+        key=lambda row: row[0],
+    )[:8]
+    forms = _contrary_pole_surface_forms(pl)
+    rivals: list[str] = []
+    seen_r: set[str] = set()
+    for _s, syn, d in rival_rows:
+        for gloss in (d,):
+            key = gloss.lower()
+            if key and key not in seen_r:
+                seen_r.add(key)
+                rivals.append(gloss)
+        try:
+            examples = list(syn.examples() or [])
+        except Exception:
+            examples = []
+        for ex in examples:
+            ex0 = " ".join(str(ex or "").split())
+            if not ex0:
+                continue
+            # Only examples that name the Motif surface — skips "He refused…"
+            # synonym paraphrases that false-match on-sense literary lines.
+            el = ex0.lower()
+            if forms and not any(
+                re.search(rf"\b{re.escape(f)}\b", el) for f in forms
+            ):
+                continue
+            key = ex0.lower()
+            if key not in seen_r:
+                seen_r.add(key)
+                rivals.append(ex0)
+    # Always keep invent prose as an intended gloss.
+    for extra in (
+        str(rec.get("contrast_sentence") or "").strip(),
+        str(rec.get("sense") or "").strip(),
+    ):
+        if extra and extra not in intended:
+            intended.insert(0, extra)
+    if not rivals:
+        _contrary_polysemy_profile_cache[cache_key] = empty
+        return empty
+    profile = {
+        "polysemous": True,
+        "intended": intended[:5],
+        "rivals": rivals[:12],
+    }
+    _contrary_polysemy_profile_cache[cache_key] = profile
+    return profile
+
+
+def _contrary_hit_polysemy_penalty(hit: dict[str, Any]) -> float:
+    """Soft anti-boost: how much a rival WN sense beats the intended Motif sense.
+
+    0 = on-sense / not polysemous / unsure. Any positive margin demotes in
+    sort; ≥``_POLYSEMY_OFFSENSE_MARGIN`` also soft-asides. Embedding-only.
+    """
+    if not isinstance(hit, dict):
+        return 0.0
+    cached = hit.get("contrary_polysemy_penalty")
+    if cached is not None:
+        try:
+            return float(cached)
+        except (TypeError, ValueError):
+            pass
+    ask0 = str(hit.get("contrary_target") or "").strip()
+    pole = (
+        _contrary_hit_motif_lemma(hit)
+        or _concept_of_hit(hit)
+        or str(hit.get("probe_query") or "")
+    ).strip()
+    body = " ".join(
+        str(
+            hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+        ).split()
+    )
+    if not ask0 or not pole or not body:
+        return 0.0
+    profile = _contrary_polysemy_profile(ask0, pole)
+    if not profile.get("polysemous"):
+        return 0.0
+    intended = list(profile.get("intended") or [])
+    rivals = list(profile.get("rivals") or [])
+    if not intended or not rivals:
+        return 0.0
+    try:
+        int_best = max(
+            (_text_cosine(body, g) or 0.0) for g in intended if g
+        )
+        riv_best = max(
+            (_text_cosine(body, g) or 0.0) for g in rivals if g
+        )
+    except Exception:
+        return 0.0
+    margin = float(riv_best) - float(int_best)
+    if margin <= 0.0:
+        return 0.0
+    # Cap so sort stays stable. Small margins demote; large → soft-aside.
+    return min(margin, 0.35)
+
+
+def _apply_contrary_polysemy_to_hit(hit: dict[str, Any]) -> None:
+    """(3) Per-line: stamp soft polysemy penalty / clear off-sense flag.
+
+    Never hard-drops here — callers demote in sort and soft-aside only when
+    a rival sense clearly wins; desk fail-opens if that would wipe Matches.
+    """
+    if not isinstance(hit, dict):
+        return
+    pen = _contrary_hit_polysemy_penalty(hit)
+    hit["contrary_polysemy_penalty"] = round(pen, 4)
+    if pen >= _POLYSEMY_OFFSENSE_MARGIN:
+        hit["contrary_polysemy_offsense"] = True
+    else:
+        hit.pop("contrary_polysemy_offsense", None)
+
+
+def _contrary_polysemy_soft_aside_hits(
+    hits: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Park clear off-sense Motif hits — but never wipe the Motif desk.
+
+    Soft aside when ``contrary_polysemy_offsense``. If every survivor would
+    vanish, keep the least-penalized lines (fail-open) so polysemy demotion
+    cannot empty Matches.
+    """
+    kept: list[dict[str, Any]] = []
+    parked: list[dict[str, Any]] = []
+    for h in hits:
+        if not isinstance(h, dict):
+            continue
+        _apply_contrary_polysemy_to_hit(h)
+        if h.get("contrary_polysemy_offsense"):
+            h.setdefault("aside_reason", "polysemy_offsense")
+            parked.append(h)
+            print(
+                ORANGE,
+                f"POLYSEMY · soft-aside · pen={h.get('contrary_polysemy_penalty')} · "
+                f"{_clip_trace(h.get('match_text') or h.get('text'), 64)}",
+                RESET,
+            )
+            continue
+        kept.append(h)
+    if kept:
+        return kept
+    if not parked:
+        return []
+    # Fail-open: demote but do not wipe — least-penalized first.
+    parked.sort(
+        key=lambda x: float(x.get("contrary_polysemy_penalty") or 0.0)
+    )
+    floor = max(1, min(len(parked), contrary_pole_min()))
+    rescued = parked[:floor]
+    for h in rescued:
+        h.pop("aside_reason", None)
+        # Keep penalty for sort demotion; clear hard offsense so claim can fire.
+        h.pop("contrary_polysemy_offsense", None)
+        h["contrary_polysemy_rescued"] = True
+    print(
+        ORANGE,
+        f"POLYSEMY · fail-open rescue {len(rescued)}/{len(parked)} "
+        f"(would have wiped Motif desk)",
+        RESET,
+    )
+    return rescued
+
+
 def _soft_contrary_motif_sense_ok(
     hit: dict[str, Any],
     ask: str = "",
     *,
     force: bool = False,
 ) -> bool:
-    """Contrary Motif-sense gate on the line. Fail-open unless clearly wrong sense.
+    """Contrary Motif-stance gate on the line. Fail-open unless clearly wrong.
 
     Contrary-only. Cached on the hit. Ollama runs only when ``force=True``
-    (shortlist / approve). Does not re-verify invent poles — only line sense.
+    (shortlist / approve). Does not re-verify invent poles — only line stance.
     """
     cached = hit.get("_contrary_sense_ok")
     if cached is not None:
@@ -14234,6 +16907,16 @@ def _soft_contrary_motif_sense_ok(
         or str(hit.get("contrary_target") or "")
         or ""
     ).strip()
+    # Ask-lemma restatement is never Motif stance (except ask-surface lane).
+    if _contrary_ask_lemma_overlap(hit, ask0):
+        hit["_contrary_sense_ok"] = False
+        print(
+            ORANGE,
+            f"ASK-COMPAT · ask-lemma overlap · "
+            f"{_clip_trace(body, 64)}",
+            RESET,
+        )
+        return False
     # Deterministic Motif-sense garbage (rest = remainder) even when deferred.
     if motif == "rest" and _rest_motif_is_remainder(body):
         hit["_contrary_sense_ok"] = False
@@ -14244,6 +16927,18 @@ def _soft_contrary_motif_sense_ok(
             RESET,
         )
         return False
+    # Discourse still (= yet) must not seat Motif stillness.
+    if motif in {"stillness", "still"}:
+        evidence = list(hit.get("contrary_evidence") or [])
+        if _still_motif_is_discourse(body, evidence):
+            hit["_contrary_sense_ok"] = False
+            print(
+                ORANGE,
+                f"ASK-COMPAT · stillness · discourse still (not repose) · "
+                f"{_clip_trace(body, 64)}",
+                RESET,
+            )
+            return False
     if not force:
         # Defer Ollama until the final shortlist pass.
         return True
@@ -14275,33 +16970,134 @@ def _soft_contrary_motif_sense_ok(
         hit["_contrary_sense_ok"] = True
         return True
     # Block only an explicit false — unsure/true keep (old soft-sense contract).
+    # 3B often returns compatible=false with an empty note (rubber reject).
+    # Prompt says unsure→true; empty note is not a clear stance call.
+    note = str(data.get("note") or "").strip()
     ok = data.get("compatible") is not False
+    if not ok and not note:
+        ok = True
     hit["_contrary_sense_ok"] = ok
     if not ok:
         print(
             ORANGE,
             f"ASK-COMPAT · {motif} · "
-            f"{_short_field(data.get('note'), 80)} · "
+            f"{_short_field(note, 80)} · "
             f"{_clip_trace(body, 64)}",
             RESET,
         )
     return ok
 
 
+def _is_motif_lemma_lexical_hit(hit: dict[str, Any]) -> bool:
+    """True when retrieve was Motif-word nearest neighbor (not opposition embed)."""
+    if hit.get("contrary_opposition_query"):
+        return False
+    if hit.get("contrary_semantic_only") or hit.get("lexical_surface") is False:
+        return False
+    motif = (_concept_of_hit(hit) or "").strip().lower()
+    pq = str(hit.get("probe_query") or "").strip().lower()
+    return bool(motif) and pq == motif
+
+
+def _motif_surface_mention_count(motif: str, body: str) -> int:
+    """How many times the Motif lemma / inflection appears on the line."""
+    m = " ".join(str(motif or "").split()).strip()
+    if not m or " " in m:
+        return 1 if m and _line_names_concept(m, body) else 0
+    tokens = re.findall(r"[A-Za-z]+", str(body or ""))
+    return sum(1 for tok in tokens if _surface_names_pole(m, tok))
+
+
+def _contrary_characteristic_motif_named(
+    hit: dict[str, Any], verdict: dict[str, Any] | None = None
+) -> bool:
+    """Characteristic pole that really names Motif — not one incidental poem word.
+
+    Hedonism Essay annotation names virtue many times / apparatus prose.
+    ``bustle`` once in a couplet stays out.
+    """
+    if str(hit.get("contrary_pole_kind") or "").lower() != "characteristic":
+        return False
+    verdict = verdict or _evaluate_contrary_hit(hit)
+    concept = str(
+        verdict.get("concept") or hit.get("contrary_concept") or ""
+    ).strip()
+    evidence = list(verdict.get("evidence") or hit.get("contrary_evidence") or [])
+    if not _evidence_names_motif_concept(evidence, concept):
+        return False
+    body = str(
+        hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+    )
+    table = str(hit.get("table") or "")
+    if table in {"poem_annotation_nodes", "chapter_prose_nodes"} or (
+        "annotation" in table
+    ):
+        return True
+    if hit.get("contrary_opposition_query") or hit.get("contrary_probe_surface"):
+        return True
+    return _motif_surface_mention_count(concept, body) >= 2
+
+
 def _filter_contrary_soft_sense(
     hits: list[dict[str, Any]], ask: str
 ) -> list[dict[str, Any]]:
-    """Run deferred Motif-sense check on a shortlist; drop clear wrong sense only.
+    """Motif-named shortlist: Ask-overlap + stance + thin Motif-lexical Ask-band.
 
     Reuses cached ``_contrary_sense_ok`` verdicts so reassess does not re-call
-    Ollama on the exact same line across rounds.
+    Ollama on the exact same line across rounds. Empty shortlist → empty desk.
+    Polysemy soft-aside runs last and fail-opens if it would wipe the desk.
     """
+    _contrary_stage_log(
+        "stance/in",
+        ask=ask,
+        n=len(hits),
+        hits=list(hits),
+    )
     kept: list[dict[str, Any]] = []
     for h in hits:
         if not isinstance(h, dict):
             continue
+        if h.get("contrary_ce_rejected"):
+            continue
+        if _contrary_ask_lemma_overlap(h, ask):
+            h["_contrary_sense_ok"] = False
+            h.setdefault("aside_reason", "ask_lemma_overlap")
+            continue
+        ask_sim = float(h.get("similarity") or 0)
+        # Ask-band only for Motif-word NN *without* strong Motif evidence.
+        # Hedonism Essay (virtue named, Ask 0.18) must reach Ollama stance —
+        # not die here. Concordia-discors lines with no Motif lemma still drop.
+        if (
+            _is_motif_lemma_lexical_hit(h)
+            and ask_sim >= _CONTRARY_MOTIF_LEXICAL_ASK_MAX
+            and _contrary_ce_score_ok(h) is not True
+        ):
+            verdict = _evaluate_contrary_hit(h)
+            has_motif = (
+                verdict.get("tier") == "strong"
+                and bool(verdict.get("evidence"))
+            )
+            if not has_motif:
+                h["_contrary_sense_ok"] = False
+                h.setdefault("aside_reason", "ask_band_reject")
+                print(
+                    ORANGE,
+                    f"ASK-BAND · motif-lexical Ask {ask_sim:.2f}≥"
+                    f"{_CONTRARY_MOTIF_LEXICAL_ASK_MAX} · "
+                    f"{_clip_trace(h.get('match_text') or h.get('text'), 64)}",
+                    RESET,
+                )
+                continue
         if _soft_contrary_motif_sense_ok(h, ask, force=True):
             kept.append(h)
+    # (3) Soft polysemy aside — never wipe Motif desk.
+    kept = _contrary_polysemy_soft_aside_hits(kept)
+    _contrary_stage_log(
+        "stance/out",
+        ask=ask,
+        n=len(kept),
+        hits=kept,
+    )
     return kept
 
 
@@ -14318,6 +17114,71 @@ def _keep_needs_two_evidence(hit: dict[str, Any]) -> bool:
     if hit.get("contrary_one_word_ok"):
         return False
     return True
+
+
+def _evidence_names_motif_concept(evidence: list[Any], concept: str) -> bool:
+    """True when Motif evidence includes the concept lemma / inflection.
+
+    GENERAL: invent stamps characteristic poles ``one_word_ok=false``; the
+    compound gate then FAILED COMPOUND on Windsor Forest \"variety\" even
+    though the line names the Motif foil. Naming the concept is Motif evidence.
+    """
+    concept0 = " ".join(str(concept or "").split()).strip().lower()
+    if not concept0 or " " in concept0:
+        return False
+    c_stem = _stem_bucket(concept0)
+    for raw in evidence or []:
+        e = " ".join(str(raw or "").split()).strip().lower()
+        if not e:
+            continue
+        if e == concept0 or e.rstrip("s") == concept0.rstrip("s"):
+            return True
+        if c_stem and _stem_bucket(e) == c_stem:
+            return True
+    return False
+
+
+def _contrary_aside_reason(hit: dict[str, Any]) -> str:
+    """Honest Not-followed reason — do not call Motif lines no_motif_evidence."""
+    if hit.get("contrary_ce_rejected") and (
+        str(hit.get("aside_reason") or "") == "ce_unavailable"
+        or hit.get("contrary_ce_score") is None
+    ):
+        return "ce_unavailable"
+    aside = str(hit.get("aside_reason") or "")
+    if aside in {
+        "ask_lemma_overlap",
+        "ask_band_reject",
+        "polysemy_offsense",
+    }:
+        return aside
+    if hit.get("contrary_polysemy_offsense") and not hit.get(
+        "contrary_polysemy_rescued"
+    ):
+        return "polysemy_offsense"
+    ask0 = str(hit.get("contrary_target") or "").strip()
+    if ask0 and _contrary_ask_lemma_overlap(hit, ask0):
+        return "ask_lemma_overlap"
+    if hit.get("_contrary_sense_ok") is False:
+        return "motif_sense_reject"
+    if _pole_bound_to_other_object(hit):
+        return "pole_bound_other"
+    evidence = list(hit.get("contrary_evidence") or [])
+    tier = str(hit.get("contrary_tier") or "")
+    # Evaluate may have Motif evidence even when stamps were cleared / never
+    # copied onto the hit — do not mislabel those as no_motif_evidence.
+    if not evidence and not tier:
+        if (
+            hit.get("contrary_via") in {"antithesis_probe", "ask_surface_contrast"}
+            or hit.get("contrary_concepts")
+            or hit.get("contrary_concept")
+        ):
+            verdict = _evaluate_contrary_hit(hit)
+            evidence = list(verdict.get("evidence") or [])
+            tier = str(verdict.get("tier") or "")
+    if evidence or tier in {"strong", "moderate", "semantic", "dense"}:
+        return "motif_claim_thin"
+    return "no_motif_evidence"
 
 
 def _hit_names_pole_compound(hit: dict[str, Any]) -> bool:
@@ -14598,6 +17459,10 @@ def _tag_contrary_concept(
         hit["contrary_sense"] = str(record.get("sense") or "")
         hit["contrary_rationale"] = str(record.get("rationale") or "")
         hit["contrary_origin"] = str(record.get("origin") or "")
+        if record.get("contrary_polysemous"):
+            hit["contrary_polysemous"] = True
+        # (3) Per-line soft polysemy stamp as soon as Motif is tagged.
+        _apply_contrary_polysemy_to_hit(hit)
 
 def _staged_row_names_motif(row: tuple) -> bool:
     """True when a staged contrary row prints Motif / archive-probe / cue."""
@@ -14709,6 +17574,100 @@ def _ask_surface_motif_forms(ask: str) -> list[str]:
     return out
 
 
+def _contrary_ask_key_terms(ask: str) -> list[str]:
+    """Ask content key terms for Contrary overlap (stems / inflections).
+
+    Multi-word Asks like ``order in variety`` must still catch lines that
+    only name ``variety`` — full-phrase lexical_match_score is ~0.125 there
+    and silently disabled the old overlap gate.
+    """
+    ask0 = _interest_label(ask).strip()
+    if not ask0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    spans: list[str] = []
+    try:
+        spans = [
+            str(s).strip()
+            for s in (scriblerus_search.content_keyword_spans(ask0) or [])
+            if str(s).strip()
+        ]
+    except Exception:
+        spans = []
+    if not spans:
+        spans = _evidence_tokens(ask0)
+    for span in spans:
+        for tok in _evidence_tokens(span) or [span]:
+            t = str(tok or "").strip().lower()
+            if len(t) < 3 or t in seen:
+                continue
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _line_names_ask_lemma(ask: str, text: str) -> bool:
+    """True when the line names any Ask key term (lemma / inflection).
+
+    Uses ``_line_names_concept`` so ``accident``↔``accidents`` match.
+    Contrary-only overlap — not full-phrase ≥0.5 (that miss for
+    ``order in variety`` + ``Its variety``).
+    """
+    body = str(text or "").strip()
+    if not body:
+        return False
+    for term in _contrary_ask_key_terms(ask):
+        if _line_names_concept(term, body):
+            return True
+    return False
+
+
+def _contrary_ask_lemma_overlap(hit: dict[str, Any], ask: str = "") -> bool:
+    """True when a Motif-probe line names Ask key terms without Motif foil.
+
+    Key terms are content lemmas (``order in variety`` → variety), not
+    full-phrase ≥0.5 — that miss left ``Its variety`` on the desk.
+
+    Ask-surface contrast *requires* Ask lemma — exempt.
+    Motif=Ask (via still the source term) always overlaps.
+    Both poles named (Ask + Motif foil) may be real antithesis — keep for
+    stance; Ask-only under a Motif probe is restatement junk.
+    """
+    if not isinstance(hit, dict):
+        return False
+    if hit.get("contrary_via") == "ask_surface_contrast":
+        return False
+    if hit.get("contrary_relation") == "curated":
+        return False
+    ask0 = _interest_label(ask or str(hit.get("contrary_target") or "")).strip()
+    body = str(
+        hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+    )
+    if not ask0 or not body:
+        return False
+    motif = (
+        _contrary_hit_motif_lemma(hit)
+        or _concept_of_hit(hit)
+        or str(hit.get("probe_query") or "").strip()
+    )
+    # Motif foil is the Ask (retrieval never swapped) — always junk.
+    # Morph antonyms (misinitiation / misattribution) embed Ask by design —
+    # that must not wipe every Sense hit tagged with the Motif; only BODY
+    # Ask-naming without Motif foil is restatement.
+    if motif and _pole_repeats_ask(ask0, motif):
+        if not _is_morphological_contrary(ask0, motif):
+            return True
+    if not _line_names_ask_lemma(ask0, body):
+        return False
+    if _ask_surface_contrastive_of_a(ask0, body):
+        return False
+    # Motif foil lemma also on the line → leave to stance (true antithesis).
+    if motif and _line_names_concept(motif, body):
+        return False
+    return True
+
+
 def _ask_surface_contrastive_of_a(ask: str, text: str) -> bool:
     """True when the line names Ask under an *explicit* contrastive reading.
 
@@ -14753,10 +17712,23 @@ def _ask_surface_contrastive_of_a(ask: str, text: str) -> bool:
         ):
             return True
         # Local negation only — not bare Ask Motif.
+        # Do NOT treat coordinating ``nor`` as Motif negation: Augustan
+        # ``neither Wit nor gravity`` names Ask under parallel pairing, not
+        # "absence of gravity". That false-seated Ask Motif as Contrary.
         if re.search(
-            rf"(?<![a-z0-9])(?:not|never|nor|no)\s+(?:\w+[-\s]+){{0,2}}"
+            rf"(?<![a-z0-9])(?:not|never|no)\s+(?:\w+[-\s]+){{0,2}}"
             rf"{fl}(?![a-z0-9])",
             hay,
+        ):
+            return True
+        # Bare ``nor A`` only when it is not the tail of ``neither … nor A``.
+        if re.search(
+            rf"(?<![a-z0-9])nor\s+(?:\w+[-\s]+){{0,2}}{fl}(?![a-z0-9])",
+            hay,
+        ) and not re.search(
+            rf"neither\b.{{0,120}}?\bnor\s+(?:\w+[-\s]+){{0,2}}{fl}(?![a-z0-9])",
+            hay,
+            flags=re.DOTALL,
         ):
             return True
     return False
@@ -14993,6 +17965,13 @@ def _retrieve_contrary_concept_hits(
                     # the modern pole lemma (which never prints).
                     if not _line_names_concept(probe, body):
                         continue
+                # Ask key-term overlap BEFORE heap / top-k (not after).
+                if (
+                    _line_names_ask_lemma(ask, body)
+                    and not _ask_surface_contrastive_of_a(ask, body)
+                    and not _line_names_concept(concept, body)
+                ):
+                    continue
                 if _is_known_hit(item, known_keys, known_texts):
                     continue
                 # Keep Motif retrieve surface (stable for stability) for
@@ -15057,6 +18036,19 @@ def _retrieve_contrary_concept_hits(
             )
         for hit in probe_hits[probe_key]:
             item = _sense_item(hit, channel="sense", role="probe")
+            body = str(
+                item.get("match_text")
+                or item.get("text")
+                or item.get("full_text")
+                or ""
+            )
+            # Ask key-term overlap before top-k on dense opposition too.
+            if (
+                _line_names_ask_lemma(ask, body)
+                and not _ask_surface_contrastive_of_a(ask, body)
+                and not _line_names_concept(concept, body)
+            ):
+                continue
             if _is_known_hit(item, known_keys, known_texts):
                 continue
             probe_sim = float(item.get("similarity") or 0)
@@ -15068,15 +18060,22 @@ def _retrieve_contrary_concept_hits(
             item["contrary_concept"] = concept
             item["contrary_concepts"] = [concept]
             item["contrary_target"] = ask
-            item["probe_query"] = concept
+            item["probe_query"] = q
             item["widen_probe"] = concept
             item["channel"] = "sense"
+            item["contrary_opposition_query"] = q
             staged.append((probe_sim, item, concept, record))
         named_after = sum(
             1 for _s, _i, c, _r in staged if c.lower() == concept.lower()
         )
         return named_after - named_before
 
+    _contrary_stage_log(
+        "retrieve/start",
+        ask=ask,
+        n=0,
+        note=f"poles={poles[:8]}",
+    )
     for concept in poles:
         record = records.get(concept.lower()) or _contrary_concept_record(ask, concept)
         probes = _contrary_queries_for_pole(ask, concept, record)
@@ -15088,29 +18087,56 @@ def _retrieve_contrary_concept_hits(
                 for p in probes
                 if p.strip().lower() != concept.strip().lower()
             ]
-        named_n = _run_contrary_probes(
-            concept,
-            record,
-            probes,
-            require_concept_name=not semantic_only,
-        )
-        if semantic_only:
-            dense_q = _contrary_dense_query_for_pole(concept, record)
-            if dense_q:
-                named_n += _run_contrary_dense_probe(concept, record, dense_q)
-        # Thin primary → one alternate (other cue or pole lemma). Never re-run
-        # the same probe string.
-        if named_n <= 0:
+        # Motif-lemma / cue lexical FIRST. Dense Sense neighbors must never
+        # skip Motif-surface corpus search or block cue fallback.
+        lex_n = 0
+        if probes:
+            lex_n = _run_contrary_probes(
+                concept,
+                record,
+                probes,
+                require_concept_name=not semantic_only,
+            )
+            _contrary_stage_log(
+                "retrieve/motif-lexical",
+                ask=ask,
+                n=lex_n,
+                note=f"{concept!r} probes={probes[:4]}",
+            )
+        # Cue fallback when the lemma named nothing (asceticism→ascetic).
+        if lex_n <= 0:
             fallback = _contrary_fallback_queries(
                 ask, concept, record, already={p.lower() for p in probes}
             )
             if fallback:
-                _run_contrary_probes(
+                lex_n += _run_contrary_probes(
                     concept,
                     record,
                     fallback,
                     require_concept_name=not semantic_only,
                 )
+                _contrary_stage_log(
+                    "retrieve/motif-fallback",
+                    ask=ask,
+                    n=lex_n,
+                    note=f"{concept!r} fallback={fallback}",
+                )
+        # Opposition dense only when Motif lexical is thin / semantic-only.
+        opp_q = _contrary_opposition_embed_query(ask, concept, record)
+        if opp_q and (semantic_only or lex_n < 2):
+            dense_n = _run_contrary_dense_probe(concept, record, opp_q)
+            _contrary_stage_log(
+                "retrieve/opposition",
+                ask=ask,
+                n=dense_n,
+                note=f"{concept!r} q={opp_q[:72]!r}",
+            )
+    _contrary_stage_log(
+        "retrieve/staged",
+        ask=ask,
+        n=len(staged),
+        note="pre-heap after Ask-overlap drop",
+    )
     new_items: list[dict[str, Any]] = []
     for probe_sim, item, concept, record in _trim_contrary_heap(staged, _CONTRARY_HEAP):
         fp = _text_fingerprint(item)
@@ -16054,6 +19080,30 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             state["_contrary_neighbors"] = []
         def _search_current_poles() -> list[str]:
             ant_q = _contrary_pole_queries(ask_contrary or query, state=state)
+            # Re-scrub cached Motif roster through hard gates so a live
+            # session cannot keep claiming conclusion/denial/oblivion junk.
+            if ant_q:
+                scrubbed = _filter_contrary_poles(ask_contrary or query, ant_q)
+                if scrubbed != ant_q:
+                    dropped = [
+                        p for p in ant_q if p.lower() not in {x.lower() for x in scrubbed}
+                    ]
+                    print(
+                        ORANGE,
+                        f"[ROSTER SCRUB] drop junk Motifs: {dropped}",
+                        RESET,
+                    )
+                    ant_q = scrubbed
+                    ask_key = _interest_label(ask_contrary or query).strip().lower()
+                    if ask_key:
+                        _contrary_pole_cache[
+                            ask_key + _ignore_cache_key(state)
+                        ] = (list(ant_q), [], list(state.get("_contrary_neighbor_poles") or []))
+                    if state is not None:
+                        state["_contrary_concepts"] = [
+                            _contrary_concept_record(ask_contrary or query, p)
+                            for p in ant_q
+                        ]
             _contrary_step_kept("B2", "retrieve/roster", ant_q)
             neighbor_poles = [
                 p
@@ -17829,7 +20879,7 @@ def _search(state: ResearchState) -> ResearchState:
                 # cannot flood `approved_hits` before reassess runs.
                 early = _pick_antithesis_holds(
                     early,
-                    max(_CONTRARY_POLE_MIN * 2, min(len(early), 8)),
+                    max(contrary_pole_min() * 2, min(len(early), 8)),
                 )
                 fresh = _approve_hits(state, early)
                 _contrary_step_kept(
@@ -18545,7 +21595,20 @@ def _reassess(state: ResearchState) -> ResearchState:
         and int(state.get("loop_count") or 0) > 0
     )
     if this_pass and relation in {"opposite", "contrary"}:
+        _contrary_stage_log(
+            "reassess/pool",
+            ask=ask_q,
+            n=len(this_pass),
+            hits=this_pass,
+        )
         strong = [h for h in this_pass if _hit_contrary_claim_worthy(h)]
+        _contrary_stage_log(
+            "reassess/after-overlap+claim",
+            ask=ask_q,
+            n=len(strong),
+            hits=strong,
+            note="Ask key-term overlap applied in claim_worthy",
+        )
         if strong:
             # Prefer Motif poles by probe strength; cap so one pole cannot flood.
             poles = [
@@ -18564,7 +21627,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             poles = _contrary_ce_sift_shortlist(ask_q, poles, state=state)
             poles = _pick_antithesis_holds(
                 poles,
-                max(_CONTRARY_POLE_MIN * 2, min(len(poles), 8)),
+                max(contrary_pole_min() * 2, min(len(poles), 8)),
                 invent_n=invent_n,
             )
             # Motif-sense only on the final shortlist (not every claim_worthy).
@@ -18596,9 +21659,10 @@ def _reassess(state: ResearchState) -> ResearchState:
                 prior_keys.add(_hit_key(h))
                 if ck:
                     concept_counts[ck] = concept_counts.get(ck, 0) + 1
-            # When concept-validated Contrary poles landed, do not append bare
-            # embedding-only noise (zero opposing-concept evidence) beside them.
-            hold = poles if poles else embedding_only
+            # Motif-sense / CE / Ask-lemma gates empty → empty desk.
+            # Never fill Matches with Motif-less embedding-only noise.
+            hold = poles
+            _ = embedding_only  # kept for logs; not promoted as filler
             _contrary_step_kept("C1", "sift/claim-holds", hold)
             # Replace approved_hits with the capped Contrary shortlist so any
             # dropped polysemic or excess early-approved rows leave Matches.
@@ -18607,51 +21671,59 @@ def _reassess(state: ResearchState) -> ResearchState:
                 h for h in (state.get("approved_hits") or [])
                 if _hit_key(h) in hold_keys_set
             ]
-            _approve_hits(state, hold)
+            if hold:
+                _approve_hits(state, hold)
             held_keys = {_hit_key(h) for h in hold}
-            # Park only lines that are not Motif-claimable — READING KEEP
-            # Motif evidence must not be labeled no_motif_evidence.
+            # Park Motif candidates that did not clear stance / CE / overlap.
             rest = [
                 h
                 for h in this_pass
                 if _hit_key(h) not in held_keys
-                and not _clears_contrary_cosine_bar(h)
-                and not _hit_contrary_claim_worthy(h)
             ]
             if rest:
-                print("** BLAM rest: ", rest)
-                _park_as_unfollowed(state, rest, reason="no_motif_evidence")
-            _note(
-                state,
-                "validator",
-                (
-                    f"Contrary claim: held {len(hold)} line(s) "
-                    f"({len(poles)} with opposing-concept evidence · "
-                    f"{len(embedding_only)} embedding-only ≤ "
-                    f"{contrary_ceiling():.2f}, not concept-validated)."
-                ),
-            )
+                print("** BLAM rest: ", len(rest), "lines")
+                _park_contrary_hits_by_aside(state, rest)
+            if hold:
+                _note(
+                    state,
+                    "validator",
+                    (
+                        f"Contrary claim: held {len(hold)} line(s) "
+                        f"with Motif-sense clearance "
+                        f"({len(embedding_only)} embedding-only parked, "
+                        f"not promoted as filler)."
+                    ),
+                )
+            else:
+                _note(
+                    state,
+                    "validator",
+                    (
+                        "Contrary claim: empty desk — Motif candidates failed "
+                        "CE / Ask-lemma / Motif-stance clearance "
+                        "(no embedding-only filler)."
+                    ),
+                )
         else:
-            # No Motif-strong holds this pass: keep embedding-only ceiling
-            # survivors; park the rest as missing Motif evidence — not
-            # "below_claim" (Ask cosine is not the Contrary Motif bar).
-            bar = [h for h in this_pass if _clears_contrary_cosine_bar(h)]
-            if bar:
-                _approve_hits(state, bar)
+            # No Motif-strong holds this pass: empty Matches, park everything.
+            # Embedding-only cosine survivors are not Motif foils — do not
+            # promote them as filler. Honest aside reasons per hit.
             print(
-                "@@ not clearing cosine: ",
+                "@@ not clearing Motif claim: ",
                 [
                     [h.get("match_text", ""), h.get("similarity", "")]
                     for h in this_pass
-                    if not _clears_contrary_cosine_bar(h)
                 ],
             )
-            print(BRIGHT_CYAN, "@@ does clear cosine bar: ", bar, RESET)
-            parked = _park_as_unfollowed(
-                state,
-                [h for h in this_pass if not _clears_contrary_cosine_bar(h)],
-                reason="no_motif_evidence",
-            )
+            parked = _park_contrary_hits_by_aside(state, this_pass)
+            # Drop any prior embedding-only approvals so the desk stays empty.
+            state["approved_hits"] = [
+                h
+                for h in (state.get("approved_hits") or [])
+                if h.get("approved") and _hit_contrary_claim_worthy(h)
+                and _evaluate_contrary_hit(h)["tier"] in _CONTRARY_VALIDATED_TIERS
+                and not _is_embedding_only_contrary_hit(h)
+            ]
             if parked:
                 best = min(float(h.get("similarity") or 0) for h in this_pass)
                 _note(
@@ -18659,8 +21731,8 @@ def _reassess(state: ResearchState) -> ResearchState:
                     "validator",
                     (
                         f"Parked {parked} contrary line(s) without Motif evidence "
-                        f"(embedding-only bar ≤ {contrary_ceiling():.2f}; "
-                        f"best Ask {best:.2f})."
+                        f"(empty desk; best Ask {best:.2f}; "
+                        f"no embedding-only filler)."
                     ),
                 )
     elif this_pass and relation == "orthogonal":
@@ -19012,12 +22084,16 @@ def _reassess(state: ResearchState) -> ResearchState:
         state["sense_forks"] = []
         state["_nearby_queries"] = []
         state["_next_query"] = ""
-        # Preserve bare cosine-bar lines ONLY when no concept-validated Contrary
-        # holds landed yet — once real opposing-concept evidence is on Matches,
-        # do not scoop unrelated embedding-only noise back onto the desk.
+        # Never scoop embedding-only cosine noise onto Matches as Motif filler.
+        # Empty desk (Motif-sense / CE fail-closed) beats low-Ask junk.
+        # Cosine preserve only when invent never named Motif foils to probe.
         preserved = (
             0
-            if _contrary_evidenced_hold(approved)
+            if (
+                _contrary_evidenced_hold(approved)
+                or state.get("_contrary_roster_probed")
+                or _contrary_invented_concepts(state)
+            )
             else _preserve_contrary_cosine_holds(state)
         )
         if preserved:
@@ -20617,7 +23693,8 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
         held = list(st.get("_pass_hits") or st.get("hits") or [])
     sims_all = [float(h.get("similarity") or 0) for h in held]
     if relation in {"opposite", "contrary"}:
-        # Ask-cosine: lower / more negative = more contrary. Do not drop s ≤ 0.
+        # Mean Ask is diagnostic shape — Motif foils claim by naming the pole,
+        # not by clearing the embedding-only ceiling.
         sims = list(sims_all)
         mean = sum(sims) / len(sims) if sims else 0.0
         best = min(sims_all) if sims_all else 0.0  # most contrary
@@ -20627,7 +23704,9 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
         return {
             "floor": None,
             "on_target": on_target,
-            "claim_sim": contrary_ceiling(),
+            # Do not flash embedding ceiling as the Contrary claim bar.
+            "claim_sim": None,
+            "pole_min": contrary_pole_min(),
             "mean_sim": round(mean, 3),
             "best_sim": round(best, 3),
             "held_n": len(held),
@@ -20636,7 +23715,9 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
                 round(claim_ok / len(held), 3) if held else None
             ),
             "score_axis": "ask_cosine",
-            "score_note": "contrary: lower Ask cosine is better",
+            "score_note": (
+                "contrary: mean Ask is diagnostic; Motif foils claim by naming"
+            ),
         }
     if relation == "orthogonal":
         sims = list(sims_all)

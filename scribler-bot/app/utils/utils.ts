@@ -172,12 +172,14 @@ export type AskProgressEvent = {
     retrieval?: {
         floor?: number | null;
         on_target?: number;
-        claim_sim?: number;
+        claim_sim?: number | null;
+        pole_min?: number;
         mean_sim?: number;
         best_sim?: number;
         held_n?: number;
         above_floor_n?: number;
         above_floor_share?: number | null;
+        score_note?: string;
     };
     unfollowed_n?: number;
     citations?: unknown[];

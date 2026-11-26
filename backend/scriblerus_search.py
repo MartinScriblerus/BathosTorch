@@ -493,9 +493,12 @@ def expand_to_period(
             prev = clean_display_text(row._mapping["text"] or "")
             if not prev or not _looks_like_display_line(prev, prose_crumb=True):
                 break
-            if re.search(r"[.!?…][\"'”’)\]]*\s*$", prev) and not ends_with_abbrev_period(prev):
-                break
+            # Absorb the prior chunk first. Stopping *before* insert left Pope
+            # letters mid-clause on the desk: ``…principle!`` / ``which gives…``
+            # — the ``!`` row is the sentence start we need, not a wall.
             parts.insert(0, prev)
+            if parts[0][:1].isupper():
+                break
 
     if ends_with_sentence_punct(seed):
         return (" " if prose_join else "\n").join(
@@ -2815,9 +2818,36 @@ def _english_inflection_variants(token: str) -> List[str]:
         ):
             add(stem)
             add(stem + "e")
-        # Participial period form: disproportion→disproportioned.
-        if len(t) >= 10:
+        # Participial period form: disproportion→disproportioned only.
+        # Never initiation→initiationed / completion→completioned.
+        if t.endswith("ortion") and len(t) >= 12:
             add(t + "ed")
+    # Noun -ation/-ition → verb stem (initiation→initiate; completion→complete).
+    # Parallel to -ution→-ute below. Motif-injects initiated / initiates so
+    # Similar does not miss inflection Motif (Mechanical Operation gold).
+    if (
+        t.endswith(("ation", "ition"))
+        and not t.endswith("ution")
+        and len(t) >= 9
+    ):
+        stem = t[:-3]  # initiation → initiat
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            verb = stem + "e"
+            add(verb)
+            add(stem + "ed")
+            add(stem + "ing")
+            if not verb.endswith("s"):
+                add(verb + "s")
+    # completion / deletion: -etion → -ete (complete / delete).
+    if t.endswith("etion") and len(t) >= 9:
+        stem = t[:-3]  # completion → complet
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            verb = stem + "e"
+            add(verb)
+            add(stem + "ed")
+            add(stem + "ing")
+            if not verb.endswith("s"):
+                add(verb + "s")
     # disproportioned → disproportion (period participle → Motif noun).
     if t.endswith("ioned") and len(t) >= 12:
         add(t[:-2])

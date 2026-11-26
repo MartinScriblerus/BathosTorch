@@ -706,6 +706,7 @@ export default function UIContainer() {
                     max_syllables: data.max_syllables,
                     similar_min: data.similar_min,
                     contrary_max: data.contrary_max,
+                    contrary_pole_min: data.contrary_pole_min,
                     result_limit: data.result_limit ?? null,
                     ...(data.relation === "opposite"
                         ? {

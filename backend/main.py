@@ -347,9 +347,11 @@ class AskRequest(BaseModel):
     min_syllables: int | None = None
     max_syllables: int | None = None
     limit: int | None = None
-    # Tune popout. None keeps 0.40, −0.14, and no result cap.
+    # Tune popout. None keeps 0.40, −0.14, Motif foils 3, and no result cap.
     similar_min: float | None = None
     contrary_max: float | None = None
+    # Contrary Motif-foil target (default `_CONTRARY_POLE_MIN` = 3).
+    contrary_pole_min: int | None = None
     result_limit: int | None = None
     # Session-only Contrary steering. Not stored as gold.
     contrary_ignore: list[str] | None = None

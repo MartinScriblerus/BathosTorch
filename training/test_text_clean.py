@@ -540,6 +540,49 @@ def test_peri_bathous_mid_clause_heals_with_blank_category():
     assert not out.startswith("which is fine")
 
 
+def test_pope_letters_exclamation_mid_clause_heals():
+    """NLTK ``!`` + lowercase ``which`` split — absorb the ``!`` opener, don't wall on it."""
+    import pytest
+
+    try:
+        from db import SessionLocal
+        from scriblerus_search import expand_display_unit, expand_to_period
+    except Exception as exc:
+        pytest.skip(f"search stack unavailable: {exc}")
+    seed = (
+        "which gives us the\nhardiness of speaking well of those whom\n"
+        "envy oppresses ev'n after death."
+    )
+    db = SessionLocal()
+    try:
+        out = expand_to_period(
+            db,
+            "short_general_nodes",
+            893,
+            "pope_letters",
+            "pope_letters",
+            seed,
+            max_extra_lines=4,
+        )
+        shown, _meta = expand_display_unit(
+            db,
+            "short_general_nodes",
+            893,
+            "pope_letters",
+            "pope_letters",
+            seed,
+        )
+    finally:
+        db.close()
+    assert out[:1].isupper()
+    assert "May I" in out or out.startswith("May I")
+    assert "hardiness of speaking" in out
+    assert not out.lstrip().startswith("which gives")
+    assert shown[:1].isupper()
+    assert "hardiness of speaking" in shown
+    assert not shown.lstrip().startswith("which gives")
+
+
 def test_verse_display_does_not_attach_next_line_to_closed_seed():
     from unittest.mock import patch
 

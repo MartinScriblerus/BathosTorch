@@ -141,6 +141,24 @@ def test_motif_pos_and_spelling_bridges():
         "attribution",
         {"text": "attributing the piece to another hand."},
     )
+    # -ation/-ition → verb (initiation→initiated). Never initiationed junk.
+    forms = _english_inflection_variants("initiation")
+    assert "initiate" in forms
+    assert "initiated" in forms
+    assert "initiating" in forms
+    assert "initiationed" not in forms
+    assert _exact_claim_hit(
+        "initiation",
+        {
+            "text": (
+                "having had the honour to be initiated into the mysteries "
+                "of every society"
+            )
+        },
+    )
+    assert "complete" in _english_inflection_variants("completion")
+    assert "completioned" not in _english_inflection_variants("completion")
+    assert "disproportioned" in _english_inflection_variants("disproportion")
 
     forms = _english_inflection_variants("pedantry")
     assert "pedant" in forms
@@ -1488,6 +1506,38 @@ def test_prune_keeps_claim_bar_cosine_when_motif_on_desk():
     assert _prune_below_floor_holds(state) == 0
     ids = {h["id"] for h in state["approved_hits"]}
     assert ids == {99, 11147, 2326}
+
+
+def test_similar_pass_does_not_unlock_floor_neighbors_via_motif_seat():
+    """Motif exact must not promote Motif-less Ask-floor neighbors (enters/begun)."""
+    from research_graph import (
+        _similar_pass_for_matches,
+        claim_sim,
+        unsupported_approve_sim,
+    )
+
+    motif = {
+        "table": "annotation_nodes",
+        "id": 1,
+        "text": "Initiation into the Mysteries was anciently esteemed.",
+        "match_text": "Initiation into the Mysteries was anciently esteemed.",
+        "similarity": 0.48,
+        "exact_match": True,
+        "legible": True,
+        "valid": True,
+    }
+    junk = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "His corslet enters, and his garment rends,",
+        "match_text": "His corslet enters, and his garment rends,",
+        "similarity": max(claim_sim(), 0.42),
+        "legible": True,
+        "valid": True,
+    }
+    assert max(claim_sim(), 0.42) < unsupported_approve_sim()
+    kept = _similar_pass_for_matches([motif, junk], "initiation")
+    assert {h["id"] for h in kept} == {1}
 
 
 def test_next_query_stops_after_period_forks_lexically_tried(monkeypatch):

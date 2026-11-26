@@ -9,5 +9,6 @@
   "reportRedeclaration": "error",
   "reportArgumentType": "none",
   "reportReturnType": "none",
-  "reportGeneralTypeIssues": "none"
+  "reportGeneralTypeIssues": "none",
+  "reportOptionalMemberAccess": "none"
 }

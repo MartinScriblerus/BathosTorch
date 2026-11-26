@@ -458,15 +458,11 @@ export default function HeldAskCharts({
                 ".1–.2",
                 ">.2",
             ];
-            const ceiling =
-                typeof claimSim === "number" && Number.isFinite(claimSim)
-                    ? claimSim
-                    : -0.14;
-            const ceilingLabel = ceiling.toFixed(2);
             return {
                 bins: binScores(askScores, edges, labels),
-                histCaption: `Ask cosine for Matches — contrary keeps ≤ ${ceilingLabel}; lower is stronger opposition.`,
-                histAxis: "Ask cosine (contrary: lower is better)",
+                histCaption:
+                    "Ask cosine for Matches — diagnostic shape (mean Ask). Motif foils claim by naming the pole, not by clearing a cosine ceiling.",
+                histAxis: "Ask cosine (contrary diagnostic)",
                 sentenceBins: null as { label: string; n: number }[] | null,
                 sentenceCaption: "",
             };
@@ -511,24 +507,23 @@ export default function HeldAskCharts({
     }, [hits, relation, claimSim]);
 
     const ranked = useMemo(() => {
-        if (relation === "orthogonal") return null;
-        const higherIsBetter = relation !== "opposite";
+        if (relation === "orthogonal" || relation === "opposite") return null;
         const floor =
             typeof claimSim === "number" && Number.isFinite(claimSim)
                 ? claimSim
-                : higherIsBetter
-                  ? 0.4
-                  : -0.14;
+                : 0.4;
         const scores = [...hits, ...unfollowed]
             .map((h) => askScore(h))
             .filter((s) => Number.isFinite(s));
-        scores.sort((a, b) => (higherIsBetter ? b - a : a - b));
+        scores.sort((a, b) => b - a);
         const top = scores.slice(0, TOP_K);
         if (top.length < 2) return null;
-        const caption = higherIsBetter
-            ? `Top ${top.length} Ask · teal ≥ ${floor.toFixed(2)}`
-            : `Top ${top.length} contrary Ask · teal ≤ ${floor.toFixed(2)}`;
-        return { scores: top, floor, higherIsBetter, caption };
+        return {
+            scores: top,
+            floor,
+            higherIsBetter: true,
+            caption: `Top ${top.length} Ask · teal ≥ ${floor.toFixed(2)}`,
+        };
     }, [hits, unfollowed, relation, claimSim]);
 
     const floorStrip = ranked ? (

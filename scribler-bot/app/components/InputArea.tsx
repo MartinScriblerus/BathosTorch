@@ -13,7 +13,8 @@ import { MotifHud, NotFollowedFeed, ResearchLiveDesk } from "./SimilarsArea";
 type RelationMode = "similar" | "opposite" | "orthogonal";
 
 const SIMILAR_DEFAULT = 0.40;
-const CONTRARY_DEFAULT = 0.14;
+/** Motif foils Contrary aims to seat — matches backend `_CONTRARY_POLE_MIN`. */
+const FOILS_DEFAULT = 3;
 
 const RELATION_LABEL: Record<RelationMode, string> = {
     similar: "Similar",
@@ -56,7 +57,7 @@ export default function InputArea(props: InputAreaProps) {
     const textRef = useRef<HTMLInputElement>(null);
     const [relation, setRelation] = useState<RelationMode>("similar");
     const [similarMin, setSimilarMin] = useState(SIMILAR_DEFAULT);
-    const [contraryMax, setContraryMax] = useState(CONTRARY_DEFAULT);
+    const [foilMin, setFoilMin] = useState(FOILS_DEFAULT);
     const [resultLimit, setResultLimit] = useState(0);
     /** Last submitted Ask. Shown in the empty box until a character replaces it. */
     const [pendingAsk, setPendingAsk] = useState<{
@@ -208,7 +209,7 @@ export default function InputArea(props: InputAreaProps) {
             sense_query: question,
             relation: rel,
             similar_min: similarMin,
-            contrary_max: contraryMax === 0 ? 0 : -contraryMax,
+            contrary_pole_min: foilMin,
             result_limit: resultLimit > 0 ? resultLimit : null,
             sources: scope.sources,
             works: scope.works,
@@ -394,13 +395,13 @@ export default function InputArea(props: InputAreaProps) {
                                         similarMin !== SIMILAR_DEFAULT
                                             ? " ask-tune-summary-set"
                                             : relation === "opposite" &&
-                                                contraryMax !== CONTRARY_DEFAULT
+                                                foilMin !== FOILS_DEFAULT
                                               ? " ask-tune-summary-set"
                                               : "")
                                     }
                                 >
                                     {relation === "opposite"
-                                        ? `Contrary −${contraryMax.toFixed(2)}`
+                                        ? `Foils ${foilMin}`
                                         : relation === "orthogonal"
                                           ? "Tune"
                                           : `Floor ${similarMin.toFixed(2)}`}
@@ -408,37 +409,40 @@ export default function InputArea(props: InputAreaProps) {
                                 <div className="ask-tune-panel">
                                     <p className="ask-tune-note">
                                         {relation === "opposite"
-                                            ? "The number is how far below zero a line must sit. 0.14 means cosine −0.14 or lower. A line kept by its cue words stays."
+                                            ? "How many Motif foils Contrary aims to seat before the desk is full. Default 3. Mean Ask on the status line is diagnostic shape — Motif naming is the claim path."
                                             : relation === "orthogonal"
                                               ? "Orthogonal ignores both bars."
                                               : "This search uses the Similar bar as a floor. A line at 0.99 still clears 0.40 or 0.70. An exact wording still counts."}
                                     </p>
-                                    <label className="ask-tune-row">
-                                        <span>Similar bar</span>
-                                        <input
-                                            type="range"
-                                            min={0.25}
-                                            max={0.7}
-                                            step={0.01}
-                                            value={similarMin}
-                                            aria-label="Similar bar"
-                                            onChange={(e) => setSimilarMin(Number(e.target.value))}
-                                        />
-                                        <span className="ask-tune-value">{similarMin.toFixed(2)}</span>
-                                    </label>
-                                    <label className="ask-tune-row">
-                                        <span>Contrary bar</span>
-                                        <input
-                                            type="range"
-                                            min={0}
-                                            max={0.4}
-                                            step={0.01}
-                                            value={contraryMax}
-                                            aria-label="Contrary bar"
-                                            onChange={(e) => setContraryMax(Number(e.target.value))}
-                                        />
-                                        <span className="ask-tune-value">{contraryMax.toFixed(2)}</span>
-                                    </label>
+                                    {relation === "similar" || relation === "orthogonal" ? (
+                                        <label className="ask-tune-row">
+                                            <span>Similar bar</span>
+                                            <input
+                                                type="range"
+                                                min={0.25}
+                                                max={0.7}
+                                                step={0.01}
+                                                value={similarMin}
+                                                aria-label="Similar bar"
+                                                onChange={(e) => setSimilarMin(Number(e.target.value))}
+                                            />
+                                            <span className="ask-tune-value">{similarMin.toFixed(2)}</span>
+                                        </label>
+                                    ) : (
+                                        <label className="ask-tune-row">
+                                            <span>Motif foils</span>
+                                            <input
+                                                type="range"
+                                                min={2}
+                                                max={6}
+                                                step={1}
+                                                value={foilMin}
+                                                aria-label="Motif foils"
+                                                onChange={(e) => setFoilMin(Number(e.target.value))}
+                                            />
+                                            <span className="ask-tune-value">{foilMin}</span>
+                                        </label>
+                                    )}
                                     <label className="ask-tune-row">
                                         <span>Max results</span>
                                         <input
@@ -465,18 +469,20 @@ export default function InputArea(props: InputAreaProps) {
                                             if (tuneRef.current) tuneRef.current.open = false;
                                         }}
                                     >
-                                        Set floor
+                                        {relation === "opposite" ? "Set foils" : "Set floor"}
                                     </button>
                                     <button
                                         type="button"
                                         className="ask-tune-reset"
                                         onClick={() => {
                                             setSimilarMin(SIMILAR_DEFAULT);
-                                            setContraryMax(CONTRARY_DEFAULT);
+                                            setFoilMin(FOILS_DEFAULT);
                                             setResultLimit(0);
                                         }}
                                     >
-                                        Reset to 0.40, 0.14, no max
+                                        {relation === "opposite"
+                                            ? "Reset to 3 foils, no max"
+                                            : "Reset to 0.40, no max"}
                                     </button>
                                 </div>
                             </details>

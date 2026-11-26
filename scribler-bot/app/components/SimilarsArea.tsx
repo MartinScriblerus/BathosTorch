@@ -1876,14 +1876,11 @@ export function ResearchLiveDesk({
                                         progress?.retrieval?.floor != null
                                             ? ` · floor ${progress.retrieval.floor.toFixed(2)}`
                                             : ""}
-                                        {relation === "opposite" &&
-                                        progress?.retrieval?.claim_sim != null
-                                            ? ` · contrary ≤ ${Number(
-                                                  progress.retrieval.claim_sim,
-                                              ).toFixed(2)}`
-                                            : relation === "opposite"
-                                              ? " · contrary"
-                                              : ""}
+                                        {/* {relation === "opposite"
+                                            ? progress?.retrieval?.pole_min != null
+                                                ? ` · foils ${progress.retrieval.pole_min}`
+                                                : " · contrary"
+                                            : ""} */}
                                         {progress?.retrieval?.mean_sim != null &&
                                             (progress?.retrieval?.held_n || 0) > 0
                                             ? ` · mean Ask ${progress.retrieval.mean_sim.toFixed(2)}`
@@ -1911,14 +1908,11 @@ export function ResearchLiveDesk({
                                                 askResult.retrieval.floor,
                                             ).toFixed(2)}`
                                             : ""}
-                                        {relation === "opposite" &&
-                                            askResult?.retrieval?.claim_sim != null
-                                            ? ` · contrary ≤ ${Number(
-                                                askResult.retrieval.claim_sim,
-                                            ).toFixed(2)}`
-                                            : relation === "opposite"
-                                                ? " · contrary"
-                                                : ""}
+                                        {/* {relation === "opposite"
+                                            ? askResult?.retrieval?.pole_min != null
+                                                ? ` · foils ${askResult.retrieval.pole_min}`
+                                                : " · contrary"
+                                            : ""} */}
                                     </>
                                 )}
                         </p>
