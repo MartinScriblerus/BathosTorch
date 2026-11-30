@@ -81,6 +81,23 @@ def test_al_adjective_ask_claims_related_noun_lemma():
     assert lexical_match_score("demon", "demonstrate the truth") < 0.5
 
 
+def test_ical_adjective_bridges_period_able_not_scrap_stem():
+    """impractical→impracticable (ECCO Motif); never peel scrap ``impractic``."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    forms = _english_inflection_variants("impractical")
+    assert "impracticable" in forms
+    assert "impractic" not in forms
+    assert "impractice" not in forms
+    assert "impractical" in _english_inflection_variants("impracticable")
+    line = "That to expose any errors in it was impracticable."
+    assert lexical_match_score("impractical", line) >= 0.5
+    assert _exact_claim_hit("impractical", {"text": line})
+    # tribal / national peels still work.
+    assert "tribe" in _english_inflection_variants("tribal")
+    assert "nation" in _english_inflection_variants("national")
+
+
 def test_motif_pos_and_spelling_bridges():
     """Cheap POS / spelling bridges: -ion, -ive/-ate, -antry, offense↔offence."""
     from scriblerus_search import _english_inflection_variants, lexical_match_score
@@ -1637,6 +1654,9 @@ def test_orthographic_false_friend_blocks_disposd_not_disparity():
     assert not rg._widen_query_ok("disproportion", "disposd", semantic=True)
     # Hand Motif synonym survives the lookalike guard.
     assert rg._widen_query_ok("disproportion", "disparity", semantic=True)
+    # Period twin shares stem bucket; stub lookalike does not.
+    assert not rg._orthographic_false_friend("impractical", "impracticable")
+    assert rg._stem_bucket("impractical") != rg._stem_bucket("impudence")
 
 
 def test_disproportion_next_query_prefers_curated_over_disposd(monkeypatch):
@@ -1761,6 +1781,67 @@ def test_next_query_prefers_period_spelling_over_modern_cousins():
     assert state.get("_widen_pick_relation") == "period_spelling"
 
 
+def test_next_query_period_spelling_even_when_motif_held():
+    """bolingbroke→bolinbroke must still fan when Motif exact already seats.
+
+    Motif-held STOP skips period_fork invent (slow Ollama), not ECCO spelling.
+    DNB may be empty for a person Ask — that is not a break.
+    """
+    import research_graph as rg
+    from training import period_vocab
+
+    period_vocab.set_freq_dicts({"bolinbroke": 120, "bolingbroke": 40})
+    rg._period_spelling_cache.pop("bolingbroke", None)
+    orig = rg._text_cosine
+    rg._text_cosine = (
+        lambda a, b: 0.55 if str(b).lower() == "bolinbroke" else 0.05
+    )
+    monkey_dnb = getattr(rg, "_dnb_alias_queries")
+    rg._dnb_alias_queries = lambda *_a, **_k: []
+    state = {
+        "relation": "similar",
+        "research_interest": "bolingbroke",
+        "tried_queries": ["bolingbroke"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [
+            {
+                "approved": True,
+                "exact_match": True,
+                "similarity": 0.72,
+                "text": "Bolingbroke",
+                "match_text": "Bolingbroke himself",
+            }
+        ],
+    }
+    try:
+        nxt = rg._next_sense_query(state)
+    finally:
+        rg._text_cosine = orig
+        rg._dnb_alias_queries = monkey_dnb
+        period_vocab.reset_cache()
+        rg._period_spelling_cache.pop("bolingbroke", None)
+    assert nxt == "bolinbroke"
+    assert state.get("_widen_pick_relation") == "period_spelling"
+    # After spelling is tried, Motif-held STOP must skip period_fork invent.
+    state["tried_queries"] = ["bolingbroke", "bolinbroke"]
+    state["_widen_pick_relation"] = ""
+    invent_called = {"n": 0}
+
+    def _boom(*_a, **_k):
+        invent_called["n"] += 1
+        return ["bolingbrokian"]
+
+    orig_forks = rg._similar_period_forks_verified
+    rg._similar_period_forks_verified = _boom
+    try:
+        nxt2 = rg._next_sense_query(state)
+    finally:
+        rg._similar_period_forks_verified = orig_forks
+    assert nxt2 == ""
+    assert invent_called["n"] == 0
+
+
 def test_period_spelling_keeps_near_archive_form():
     """Edit distance finds the period form; cosine drops lookalikes."""
     import research_graph as rg
@@ -1792,6 +1873,27 @@ def test_period_spelling_keeps_near_archive_form():
     assert "convenience" not in got
     assert "consequence" not in got
     assert "converging" not in got
+
+
+def test_period_spelling_sterile_modern_finds_ecco_family_twin():
+    """Modern Ask missing from ECCO → same-family period Motif (impracticable)."""
+    import research_graph as rg
+    from training import period_vocab
+    import scriblerus_search as ss
+
+    period_vocab.set_freq_dicts({"impracticable": 1621, "impartial": 1992})
+    rg._period_spelling_cache.pop("impractical", None)
+    # Pretend inflection peels do not already bridge — isolate lane 1.
+    orig_inf = ss._english_inflection_variants
+    ss._english_inflection_variants = lambda tok: [str(tok or "").lower()]
+    try:
+        got = [w.lower() for w in rg._period_spelling_queries("impractical")]
+    finally:
+        ss._english_inflection_variants = orig_inf
+        period_vocab.reset_cache()
+        rg._period_spelling_cache.pop("impractical", None)
+    assert "impracticable" in got
+    assert "impartial" not in got
 
 
 def test_weak_baseline_desk_is_held_and_bears_down():

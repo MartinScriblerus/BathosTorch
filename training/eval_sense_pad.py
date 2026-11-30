@@ -76,6 +76,13 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
     if not ask or not text:
         return None
     rank = parse_motif_fit_rank(obj.get("rank"))
+    # Ask-level meta for ablation slices / FT export (not live retrieve).
+    # ``polysemous`` is canonical; legacy pad rows may still say ``polysemy``.
+    poly_raw = obj.get("polysemous", obj.get("polysemy"))
+    polysemous = bool(poly_raw) if poly_raw is not None else False
+    ana_raw = obj.get("anachronism")
+    anachronism = bool(ana_raw) if ana_raw is not None else False
+    gloss = "" if obj.get("gloss") is None else str(obj.get("gloss") or "")
     return {
         "id": str(obj.get("id") or fallback_id),
         "ask": ask,
@@ -93,9 +100,12 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
             if obj.get("match_kind")
             else None
         ),
-        # Annotation strata only (not used by live retrieve): satiric / persona.
+        # Annotation strata only (not used by live retrieve / SLM prompts).
         "satiric": bool(obj.get("satiric")) if obj.get("satiric") is not None else False,
         "persona": bool(obj.get("persona")) if obj.get("persona") is not None else False,
+        "polysemous": polysemous,
+        "anachronism": anachronism,
+        "gloss": gloss,
     }
 
 
@@ -162,14 +172,123 @@ def pad_inventory(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     by_rel: dict[str, int] = defaultdict(int)
     by_unit: dict[str, int] = defaultdict(int)
     asks = distinct_asks(rows)
+    n_poly = n_ana = n_sat = n_gloss = 0
+    seen_ask: set[str] = set()
     for r in rows:
         by_rel[str(r.get("relation"))] += 1
         by_unit[str(r.get("unit") or "line")] += 1
+        if r.get("satiric"):
+            n_sat += 1
+        a = str(r.get("ask_norm") or "")
+        if a and a not in seen_ask:
+            seen_ask.add(a)
+            if r.get("polysemous"):
+                n_poly += 1
+            if r.get("anachronism"):
+                n_ana += 1
+            if str(r.get("gloss") or "").strip():
+                n_gloss += 1
     return {
         "n_rows": len(rows),
         "n_asks": len(asks),
         "by_relation": dict(by_rel),
         "by_unit": dict(by_unit),
+        "n_asks_polysemous": n_poly,
+        "n_asks_anachronism": n_ana,
+        "n_asks_with_gloss": n_gloss,
+        "n_passages_satiric": n_sat,
+    }
+
+
+def ask_annotation_meta(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """ask_norm → {polysemous, anachronism, gloss} (OR across rows; gloss = first non-empty)."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        a = str(r.get("ask_norm") or normalize_ask(str(r.get("ask") or "")))
+        if not a:
+            continue
+        meta = out.setdefault(
+            a,
+            {"polysemous": False, "anachronism": False, "gloss": ""},
+        )
+        if r.get("polysemous"):
+            meta["polysemous"] = True
+        if r.get("anachronism"):
+            meta["anachronism"] = True
+        g = str(r.get("gloss") or "").strip()
+        if g and not meta["gloss"]:
+            meta["gloss"] = g
+    return out
+
+
+def score_annotation_slices(
+    rows: Sequence[Mapping[str, Any]],
+    ask_norms: Sequence[str],
+    ask_display: Mapping[str, str],
+    pool: Sequence[Mapping[str, Any]],
+    rank_fn: RankFn,
+    *,
+    relation: str = "similar",
+    ks: Sequence[int] = SENSE_KS,
+    ndcg_ready: bool = False,
+) -> dict[str, Any]:
+    """MRR / MAP / Recall / nDCG on annotation slices (gloss never enters rank_fn)."""
+    meta = ask_annotation_meta(rows)
+    want = set(ask_norms)
+    monosemous = sorted(
+        a
+        for a in want
+        if not meta.get(a, {}).get("polysemous")
+        and not meta.get(a, {}).get("anachronism")
+    )
+    polysemous = sorted(a for a in want if meta.get(a, {}).get("polysemous"))
+    anachronism = sorted(a for a in want if meta.get(a, {}).get("anachronism"))
+
+    def _block(asks: Sequence[str], *, satiric_passages: bool = False) -> dict[str, Any]:
+        if satiric_passages:
+            qrels: dict[str, set[str]] = defaultdict(set)
+            grades_src: dict[str, dict[str, int]] = defaultdict(dict)
+            for r in rows:
+                if r.get("relation") != relation or not r.get("satiric"):
+                    continue
+                a = str(r.get("ask_norm") or "")
+                if a not in want:
+                    continue
+                rid = str(r["id"])
+                qrels[a].add(rid)
+                rank = parse_motif_fit_rank(r.get("rank"))
+                if rank is not None:
+                    grades_src[a][rid] = rank
+            graded = {a: grades_from_ranks(ranks) for a, ranks in grades_src.items()}
+        else:
+            qrels = qrels_for_asks(rows, asks, relation=relation)
+            graded = graded_qrels_for_asks(rows, asks, relation=relation)
+        block = score_qrels(
+            qrels,
+            ask_display,
+            pool,
+            rank_fn,
+            ks=ks,
+            graded_qrels=graded,
+            ndcg_ready=ndcg_ready,
+        )
+        block["n_asks_in_slice"] = len(asks) if not satiric_passages else len(qrels)
+        return block
+
+    return {
+        "note": (
+            "Diagnostic Ask/passage slices. Gloss is pad metadata only — "
+            "never passed to the embedder or rank_fn. "
+            "monosemous = ¬polysemous ∧ ¬anachronism; "
+            "polysemous / anachronism may overlap; "
+            "satiric = passage-level satiric gold only."
+        ),
+        "monosemous": _block(monosemous),
+        "polysemous": _block(polysemous),
+        "anachronism": _block(anachronism),
+        "satiric": _block([], satiric_passages=True),
     }
 
 
@@ -793,6 +912,40 @@ def run_hermetic_sense_k(
     }
     similar_every["ci95"] = {"MRR": similar_every.get("MRR_ci95")}
 
+    # Annotation slices (polysemous / anachronism / satiric) — Similar holdout.
+    # Gloss is never passed into rank_similar (Ask text only).
+    annotation_slices = score_annotation_slices(
+        rows,
+        test_asks,
+        display,
+        pool,
+        rank_similar,
+        relation="similar",
+        ks=ks,
+        ndcg_ready=ndcg_ready,
+    )
+    # FT-ready gold rows: preserve ask/passage meta without feeding gloss to retrieve.
+    ft_export = [
+        {
+            "id": r.get("id"),
+            "ask": r.get("ask"),
+            "ask_norm": r.get("ask_norm"),
+            "relation": r.get("relation"),
+            "line_text": r.get("line_text"),
+            "rank": r.get("rank"),
+            "polysemous": bool(r.get("polysemous")),
+            "anachronism": bool(r.get("anachronism")),
+            "gloss": str(r.get("gloss") or ""),
+            "satiric": bool(r.get("satiric")),
+            "persona": bool(r.get("persona")),
+            "source": r.get("source"),
+            "work_title": r.get("work_title"),
+            "unit": r.get("unit"),
+            "split": r.get("split"),
+        }
+        for r in rows
+    ]
+
     headline_contrary = (
         "axis_separation"
         if axis_sep.get("n_asks_with_both_axes", 0) > 0
@@ -801,6 +954,8 @@ def run_hermetic_sense_k(
 
     report["similar"] = similar_block
     report["similar_all_asks"] = similar_every
+    report["annotation_slices"] = annotation_slices
+    report["ft_export_rows"] = ft_export
     report["contrary"] = {
         "headline_metric": headline_contrary,
         "axis_separation": axis_sep,
@@ -945,6 +1100,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else " nDCG=blocked"
         )
     )
+    slices = report.get("annotation_slices") or {}
+    for name in ("monosemous", "polysemous", "anachronism", "satiric"):
+        block = slices.get(name) or {}
+        m = block.get("metrics") or {}
+        if not m:
+            print(f"  slice {name}: n=0 (no scored Asks)")
+            continue
+        print(
+            f"  slice {name}: n={block.get('n_scored')}/{block.get('n_queries')} "
+            f"MRR={m.get('MRR')} MAP={m.get('MAP')} "
+            f"R@10={m.get('Recall@10')}"
+            + (
+                f" nDCG@10={m.get('nDCG@10')}"
+                if m.get("nDCG@10") is not None
+                else ""
+            )
+        )
     contra = report.get("contrary") or {}
     ax = contra.get("axis_separation") or {}
     pc = contra.get("pair_class_separation") or {}

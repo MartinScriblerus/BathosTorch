@@ -67,7 +67,10 @@ These curb period-cue flood and wrong-sense exacts **without** Motif word lists.
 **Story:** Motif Similar/Contrary ≠ bare Ask-cosine. Research RAG pipeline chapters (narrative order): synonym invent (A3) · period pull ECCO/DNB (A4) · conceptual poles (A5) · window generation sentence/verse (A6) · irony future (A7). Sift/orthography under pull — not the thesis. **Metrics:** leave-one-out vs full desk (cut *order* does not change those numbers); report in pipeline order. Subphases (verify, archive-sense, evidence tiers, rhyme-cell / note quirks) documented in **`SENSE_IR_ABLATIONS.md` §3** — acknowledge complexity; do not multiply into a second Ollama matrix by default.
 
 **Already runnable baselines:** pad-pool · `eval_pipeline --mode retrieval` · `eval_pipeline --mode full` (sample; ~4–5 min/Ask).  
-**Marked, not wired:** `training/sense_ablation_markers.py` (A3–A7).
+**Marked, not wired:** `training/sense_ablation_markers.py` (A3–A7).  
+**Contrary gate diagnostics (light):** `CONTRARY_GATE_ABLATIONS` + env
+`SCRIBLER_CONTRARY_ABLATION=weak_anti|foreign_axis|ask_surface` for sampled
+leave-one-out / unit tests — see `SENSE_IR_ABLATIONS.md` §3.3 nested gates.
 
 Report by Match kind + Motif-rich vs thin Asks + Similar/Contrary — not one mean that hides figurative failure.
 

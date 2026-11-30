@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-10-20 (test review: couplet, bar sweep, Sense@k, Sound@k); 2026-10-15 — Contrary retain when a pole contains the Ask (Chromatic → monochromatic cues). The Essay on Man black-and-white couplet is the hold this path is for. Do not revert it.
+Last updated: 2026-11-26 — Contrary phrase-foil / ask-surface sift protect / period_spelling-with-Motif; A5 gate ablations (`SCRIBLER_CONTRARY_ABLATION`). Prior: 2026-10-20 (test review); 2026-10-15 — Chromatic monochromatic cues.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -303,7 +303,9 @@ Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are 
 
 **Ask wait cue:** when invent / long-Ask compress / period-fork actually calls Ollama (not curated or session-cache), the Ask spinner preview says so — e.g. “Ollama inventing Motif poles — expect a short wait…”. Mapped Motifs stay silent on this path.
 
-**Invent (unmapped Contrary):** still on — hand map first, else Ollama invents poles, cousin-filter, Sense SLM (gte-small) retrieve. No Motif hardcode required for unexpected Asks. Empty invent is not cached; desk copy names the real failure (low memory / timeout / down / **Metal** / server / cousins-only).
+**Invent (unmapped Contrary):** still on — hand map first, else Ollama invents poles (generic + period prompts), cousin-filter, Sense SLM (gte-small) retrieve. No Motif hardcode required for unexpected Asks. Empty invent is not cached; desk copy names the real failure (low memory / timeout / down / **Metal** / server / cousins-only).
+
+**Contrary quality gates (2026-11):** after invent, weak anti-paraphrase drops associative junk (`horticulture`→`fermentation`); foreign WN antonym-axis blocks off-Ask hubs (`denial` under `initiation`); phrase-foil promote rebuilds classical pairs (`leaden age`+`golden`→`golden age`, never `leaden golden`); Ask-surface contrast seats explicit `no/not/without A` lines and protects them (and Motif probes of the same couplet) through soft/CE sift so they are not parked as `motif_claim_thin`. Nested leave-one-out: `SCRIBLER_CONTRARY_ABLATION=weak_anti,foreign_axis,ask_surface` — see `SENSE_IR_ABLATIONS.md` §3.3 / `CONTRARY_GATE_ABLATIONS`.
 
 *Memory preflight.* On Apple Silicon, Metal model buffers are wired memory; a load that pushes wired memory near physical RAM freezes or reboots the Mac (an 8B Q4 needs ~4.9 GB, which an 8 GB machine with ~2.6 GB already wired cannot hold). Before every chat, `_ollama_preflight` reads the pulled model size (`/api/tags`), whether it is already resident (`/api/ps`), and wired memory (`vm_stat`). A cold load is refused with status `low_memory` unless `total − wired − model ≥ OLLAMA_MIN_HEADROOM_GB` (default 2.0). Already-resident models skip the check. The preflight never loads weights; the wait cue only shows when invent will actually run.
 
@@ -462,11 +464,12 @@ gte-small (Sense SLM) is not fine-tuned on desk JSONL. Sound ranker is not a joi
 Priority for the next Sense query (`_next_sense_query` / sterile refresh):
 
 1. **`curated_motif`** — hand `_MOTIF_SYNONYMS` (live probe bait, not pad gold)
-2. **`period_vocab`** — neighbors in the word bank ∩ ECCO attestation (`training/period_vocab.py`), then `_widen_query_ok(..., semantic=True)` + glue blocklist. The bank is the model's whole vocabulary (about 20,000 words) plus every ECCO word the model has no token for, embedded once on the first Ask that needs it. **The vectors are cached on disk** (`_load_word_vecs`, 2 Nov 2026 build) in `.hf_cache/word_bank_<hash>.pt`, about 90 MB and git-ignored. Embedding about 30,000 words on CPU took about 50 seconds, and every server start or `--reload` paid it again on the first search. With the file present the first search loads it in about a second (the probe test went from 62 s to 8 s, and the full `training/` suite from 60+ s to 42 s). The hash covers the model name, `embed_calibration.json` and the word list, so changing the model, recalibrating, or changing the period vocabulary re-embeds on its own and deletes the stale file. A missing or unreadable cache falls back to embedding in memory, so it can only cost time, never change a result. To force a rebuild, delete `.hf_cache/word_bank_*.pt`. It used to be the first 3,500 tokens, which are the most common words, so a rare or period word could never be proposed and the line naming it stayed in Not followed. The model's vocabulary is modern, so the ECCO words are what let a period word be a neighbor of a modern Ask.
-3. **`period_spelling`** — ECCO words within edit distance 3 of a one-word Ask, kept only when the word cosine is ≥ `PERIOD_FORK_WORD_MIN` (0.32). Comes before `period_vocab` and modern cousins. A high-cosine neighbor that merely occurs in ECCO (`limit` for `convergence`) is not the historical spelling and is not a Match: “no laws can limit” is not another sense of convergence, and it is not its contrary.
-4. **`period_fork`** — Ollama period words, same word-cosine gate (empty reply is not cached)
-5. **`semantic_cousin`** — Sense SLM (gte-small) vocab neighbors without period gate
-6. **`aside_motif`** — short motifs mined from Not followed / range-floor hits
+2. **`dnb_alias`** — offline DNB entity/title aliases (`_dnb_alias_queries`). Empty for many person Asks is OK — not a break.
+3. **`period_spelling`** — ECCO words within edit distance 3 of a one-word Ask, kept only when the word cosine is ≥ `PERIOD_FORK_WORD_MIN` (0.32). **Always tried even when Motif exact is already held** (`bolingbroke`→`bolinbroke`). Motif-held STOP skips slow `period_fork` invent afterward — not spelling. A high-cosine neighbor that merely occurs in ECCO (`limit` for `convergence`) is not the historical spelling.
+4. **`period_fork`** — Ollama period words (only when Motif has not claimed Matches; Motif-held STOP avoids minutes of invent). Same word-cosine gate; empty reply is not cached.
+5. **`period_vocab`** — neighbors in the word bank ∩ ECCO attestation (`training/period_vocab.py`), then `_widen_query_ok(..., semantic=True)` + glue blocklist. The bank is the model's whole vocabulary (about 20,000 words) plus every ECCO word the model has no token for, embedded once on the first Ask that needs it. **The vectors are cached on disk** (`_load_word_vecs`) in `.hf_cache/word_bank_<hash>.pt`, about 90 MB and git-ignored.
+6. **`semantic_cousin`** — Sense SLM (gte-small) vocab neighbors without period gate
+7. **`aside_motif`** — short motifs mined from Not followed / range-floor hits
 
 Decision trail / widen notes stamp `relation` and optional `ecco_n`. Spelling is **not** normalized before retrieve (orthography is signal). Live Matches still paint from Club Postgres only.
 

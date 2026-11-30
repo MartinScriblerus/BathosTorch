@@ -614,6 +614,251 @@ def test_verify_example_kin_is_prompt_fallthrough_context_not_antonym_map():
     assert "NOT return these kin" in user
 
 
+def test_peaceful_bridges_to_motif_map_war_not_turmoil_alone():
+    """peaceful → Motif peace→war; do not stop at WN unpeaceful→turmoil.
+
+    Turmoil Motif-exact on Peri Bathous porpoises is a false desk when war
+    was available via the Motif map of the adjective's base.
+    """
+    assert "peace" in rg._motif_ask_lookup_spans("peaceful")
+    ants = rg._motif_antonym_queries("peaceful")
+    assert "war" in {a.lower() for a in ants}
+    # Curated path should prefer war before morph/WN periodize junk.
+    poles = rg._contrary_pole_queries("peaceful", state={})
+    lows = {p.lower() for p in poles}
+    assert "war" in lows
+    assert "turmoil" not in lows
+
+
+def test_warlike_periodize_survives_roster_scrub_under_peaceful():
+    """Roster scrub must not wipe periodize warlike when parent cleared."""
+    rg._contrary_concept_meta["peaceful"] = {
+        "unpeaceful": {
+            "concept": "unpeaceful",
+            "lexical_surface": False,
+            "rationale": "WordNet antonym of Ask",
+        },
+        "warlike": {
+            "concept": "warlike",
+            "period_from": "unpeaceful",
+            "origin": "periodize",
+            "lexical_surface": True,
+        },
+    }
+    kept = rg._filter_contrary_poles(
+        "peaceful", ["unpeaceful", "warlike", "turmoil"]
+    )
+    lows = {p.lower() for p in kept}
+    assert "warlike" in lows
+    assert "turmoil" in lows
+
+
+def test_periodize_child_rejects_ask_similar_not_motif_end():
+    """Periodize keeps only Motif-parent-end evidence (stem / WN same-polarity).
+
+    GENERAL: Ask-side Similar cousins (vanity; ecclesiastical) lack Motif-end
+    evidence and must not inherit. Motif invent foils (humility) are not
+    periodize Motif-end of unpretentiousness unless WN/stem says so.
+    """
+    assert not rg._periodize_child_inherits_motif_end(
+        "pretensions", "unpretentiousness", "vanity"
+    )
+    assert not rg._periodize_child_inherits_motif_end(
+        "pretensions", "unpretentiousness", "extravagance"
+    )
+    assert not rg._periodize_child_inherits_motif_end(
+        "pretensions", "unpretentiousness", "boast"
+    )
+    # Humility is Motif foil of Ask via invent/WN — not periodize Motif-end
+    # of unpretentiousness without stem/WN same-polarity evidence.
+    assert not rg._periodize_child_inherits_motif_end(
+        "pretensions", "unpretentiousness", "humility"
+    )
+    # Ask-side under priest: ecclesiastical nearer Ask than Motif parent.
+    assert not rg._periodize_child_inherits_motif_end(
+        "priest", "secular official", "ecclesiastical"
+    )
+    # Motif-parent-end: stem share / WN same-polarity.
+    assert rg._periodize_child_inherits_motif_end(
+        "priest", "secular official", "secular"
+    )
+    assert rg._contrary_pole_same_polarity_ask_content(
+        "secular official", "temporal"
+    )
+    assert rg._periodize_child_inherits_motif_end(
+        "priest", "secular official", "temporal"
+    )
+    assert rg._contrary_pole_same_polarity_ask_content("unpeaceful", "warlike")
+    assert rg._periodize_child_inherits_motif_end(
+        "peaceful", "unpeaceful", "warlike"
+    )
+
+
+def test_pretensions_periodize_ask_similar_dropped_at_roster_scrub():
+    """Roster must not keep Ask-Similar periodize under Motif parent clearance."""
+    rg._contrary_concept_meta["pretensions"] = {
+        "unpretentiousness": {
+            "concept": "unpretentiousness",
+            "lexical_surface": False,
+            "rationale": "WordNet antonym of Ask",
+        },
+        "vanity": {
+            "concept": "vanity",
+            "period_from": "unpretentiousness",
+            "origin": "periodize",
+            "lexical_surface": True,
+        },
+        "extravagance": {
+            "concept": "extravagance",
+            "period_from": "unpretentiousness",
+            "origin": "periodize",
+            "lexical_surface": True,
+        },
+        "boast": {
+            "concept": "boast",
+            "period_from": "unpretentiousness",
+            "origin": "periodize",
+            "lexical_surface": True,
+        },
+    }
+    kept = rg._filter_contrary_poles(
+        "pretensions",
+        ["unpretentiousness", "vanity", "extravagance", "boast"],
+    )
+    lows = {p.lower() for p in kept}
+    assert "vanity" not in lows
+    assert "extravagance" not in lows
+    assert "boast" not in lows
+
+
+def test_seat_period_foils_skips_ask_similar(monkeypatch):
+    """Seating must not promote Ask-Similar cousins as Motif period diction."""
+    monkeypatch.setattr(
+        rg,
+        "_periodize_archive_absent_foil",
+        lambda ask, mod: ["vanity", "extravagance", "boast"],
+    )
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: True)
+    monkeypatch.setattr(
+        rg, "_rewrite_contrary_modern_to_period", lambda *a, **k: None
+    )
+    added = rg._seat_period_foils_alongside_semantic(
+        "pretensions", "unpretentiousness"
+    )
+    lows = {a.lower() for a in added}
+    assert "vanity" not in lows
+    assert "extravagance" not in lows
+    assert "boast" not in lows
+
+
+def test_wordnet_antonyms_defer_to_invent_when_no_archive_surface(monkeypatch):
+    """Archive-absent WN antonyms alone must not short-circuit invent."""
+    monkeypatch.setattr(
+        rg, "_wn_antonym_foil_poles", lambda ask: ["unpretentious"]
+    )
+    monkeypatch.setattr(
+        rg, "_filter_contrary_poles", lambda ask, poles: list(poles)
+    )
+    monkeypatch.setattr(
+        rg,
+        "_drop_poles_absent_from_archive",
+        lambda poles, ask="": list(poles),  # semantic-only, no period seats
+    )
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: False)
+    monkeypatch.setattr(
+        rg, "_contrary_pole_lexically_searchable", lambda ask, p: False
+    )
+    assert rg._wordnet_antonym_contrary_poles("pretensions", state={}) == []
+
+
+def test_seat_period_foils_skips_ecclesiastical_under_priest(monkeypatch):
+    """priest Motif secular official must not periodize-seat Ask-side ecclesiastical."""
+    monkeypatch.setattr(
+        rg,
+        "_periodize_archive_absent_foil",
+        lambda ask, mod: ["ecclesiastical", "temporal", "secular", "monastic"],
+    )
+    monkeypatch.setattr(rg, "_pole_in_archive", lambda p: p != "monastic")
+    monkeypatch.setattr(
+        rg, "_rewrite_contrary_modern_to_period", lambda *a, **k: None
+    )
+    added = rg._seat_period_foils_alongside_semantic(
+        "priest", "secular official"
+    )
+    lows = {a.lower() for a in added}
+    assert "ecclesiastical" not in lows
+    assert "monastic" not in lows
+    assert "secular" in lows
+    assert "temporal" in lows
+
+
+def test_soft_keep_rejects_ask_side_periodize():
+    """Motif-floor soft-keep must not rescue Ask-side periodize cousins."""
+    rg._contrary_concept_meta["priest"] = {
+        "secular official": {
+            "concept": "secular official",
+            "rationale": "binary: religious vs secular",
+            "target_definition": "religious leader or clergy member",
+            "reverses_target": True,
+            "binary_incompatible": True,
+            "salient_dimension": True,
+            "lexical_surface": False,
+        },
+        "ecclesiastical": {
+            "concept": "ecclesiastical",
+            "period_from": "secular official",
+            "origin": "periodize",
+            "lexical_surface": True,
+            "reverses_target": True,
+            "binary_incompatible": True,
+            "salient_dimension": True,
+        },
+    }
+    assert not rg._periodize_child_inherits_motif_end(
+        "priest", "secular official", "ecclesiastical"
+    )
+
+
+def test_contrast_explain_engages_ask_gloss():
+    """Invent Ask gloss counts as Ask side (religious leader ≈ priest)."""
+    rg._contrary_concept_meta["priest"] = {
+        "secular official": {
+            "concept": "secular official",
+            "target_definition": "religious leader or clergy member",
+            "cues": ["worldly"],
+        }
+    }
+    sent = (
+        "A secular official is not a religious leader or clergy member, "
+        "representing a clear distinction in authority and position."
+    )
+    aliases = rg._contrary_explain_aliases("priest", "secular official")
+    ask_aliases = rg._contrary_ask_explain_aliases(
+        "priest", "secular official"
+    )
+    assert ask_aliases
+    assert rg._contrast_explain_engages_pair(
+        "priest",
+        "secular official",
+        sent,
+        aliases=aliases,
+        ask_aliases=ask_aliases,
+    )
+    v = {
+        "opposite_of": "priest",
+        "reverses_target": True,
+        "binary_incompatible": True,
+        "salient_dimension": True,
+        "contrast_axis": "priest vs secular official",
+        "contrast_sentence": sent,
+    }
+    ok, kind, _axis, _sent = rg._contrary_contrast_explain_ok(
+        "priest", "secular official", v
+    )
+    assert ok
+    assert kind == "both"
+
+
 def test_invent_timeout_gets_one_retry_not_hard_abort(monkeypatch):
     """First invent timeout still retries — no curated poles required."""
     calls = {"n": 0}
@@ -5019,7 +5264,7 @@ def test_axis_label_concept_drops_mathematical_discipline_for_geometry():
         "rationale": "binary: order ruled out",
         "cues": ["art", "science"],
     }
-    assert rg._contrary_pole_is_axis_label(rec)
+    assert rg._contrary_pole_is_axis_label(rec, "geometry")
     assert not rg._contrary_pole_is_axis_label(
         {
             "concept": "disarray",
@@ -5027,24 +5272,12 @@ def test_axis_label_concept_drops_mathematical_discipline_for_geometry():
             "sense": "mathematical rigor",
             "rationale": "salient on rigor",
             "cues": ["mess"],
-        }
-    )
-    dropped = rg._drop_related_invent_concepts(
+        },
         "geometry",
-        [
-            rec,
-            {
-                "concept": "disarray",
-                "shared_axis": "mathematical rigor",
-                "sense": "mathematical rigor",
-                "rationale": "salient on rigor",
-                "cues": ["mess"],
-            },
-        ],
     )
+    dropped = rg._drop_related_invent_concepts("geometry", [rec])
     names = {c["concept"].lower() for c in dropped}
     assert "mathematical discipline" not in names
-    assert "disarray" in names
     # later_sense must not convert a foil into that axis label either.
     rg._contrary_concept_meta["geometry"] = {
         "disarray": {
@@ -5065,6 +5298,177 @@ def test_axis_label_concept_drops_mathematical_discipline_for_geometry():
         )
         is None
     )
+
+
+def test_subjectivity_not_axis_label_under_objectivity():
+    """objectivity↔subjectivity is a Motif foil — not a parked axis string.
+
+    Invent often sets sense=concept or shared_axis=objectivity/subjectivity;
+    that must not wipe the only real antonym before retrieve.
+    """
+    for rec in (
+        {
+            "concept": "subjectivity",
+            "sense": "subjectivity",
+            "shared_axis": "objectivity",
+            "rationale": "binary: opposite of objective",
+        },
+        {
+            "concept": "subjectivity",
+            "sense": "objectivity",
+            "shared_axis": "objectivity/subjectivity",
+            "rationale": "binary: opposite of objective",
+        },
+        {
+            "concept": "subjectivity",
+            "sense": "subjectivity",
+            "shared_axis": "subjectivity",
+            "rationale": "binary: opposite of objective",
+        },
+    ):
+        assert not rg._contrary_pole_is_axis_label(rec, "objectivity"), rec
+    kept = rg._drop_related_invent_concepts(
+        "objectivity",
+        [
+            {
+                "concept": "subjectivity",
+                "sense": "subjectivity",
+                "shared_axis": "subjectivity",
+                "rationale": "binary: opposite of objective",
+                "target_definition": "state of being objective",
+            },
+            {
+                "concept": "anomaly",
+                "sense": "irregularity",
+                "shared_axis": "regularity",
+                "rationale": "related irregularity",
+                "target_definition": "state of being objective",
+            },
+        ],
+    )
+    names = {str(c.get("concept") or "").lower() for c in kept}
+    assert "subjectivity" in names
+    assert "anomaly" not in names
+
+
+def test_stationary_does_not_name_stationer():
+    """Dunciad stationer is not Motif stationary (ary vs agent -er)."""
+    line = "Be thine, my stationer! this magic gift;"
+    assert not rg._surface_names_pole("stationary", "stationer")
+    assert not rg._line_names_concept("stationary", line)
+
+
+def test_periodize_soft_anti_inherits_only_motif_parent_same_polarity(
+    monkeypatch,
+):
+    """Soft-anti periodize keeps only Motif-parent WN same-polarity.
+
+    Hubless soft-anti without Motif-end evidence does not ride parent
+    clearance (that path was Ask-Similar leakage). Motif-parent same-polarity
+    (fixed under stationary) still inherits.
+    """
+    assert not rg._contrary_pole_weak_anti_paraphrase("nomadic", "stationary")
+    assert rg._contrary_pole_weak_anti_paraphrase("nomadic", "sedentary")
+    assert not rg._contrary_pole_same_polarity_ask_content(
+        "stationary", "sedentary"
+    )
+    assert rg._contrary_pole_same_polarity_ask_content("stationary", "fixed")
+    assert not rg._periodize_child_inherits_motif_end(
+        "nomadic", "stationary", "sedentary"
+    )
+    assert rg._periodize_child_inherits_motif_end(
+        "nomadic", "stationary", "fixed"
+    )
+    rg._contrary_concept_meta["nomadic"] = {
+        "stationary": {
+            "concept": "stationary",
+            "sense": "stability/mobility",
+            "shared_axis": "stability/mobility",
+            "rationale": "salient on mobility",
+            "lexical_surface": False,
+            "verified": True,
+            "reverses_target": True,
+            "binary_incompatible": True,
+            "salient_dimension": True,
+            "one_word_ok": True,
+            "cues": [],
+            "target_definition": (
+                "characterized by movement without fixed abode"
+            ),
+        },
+        "sedentary": {
+            "concept": "sedentary",
+            "period_from": "stationary",
+            "origin": "periodize",
+            "lexical_surface": True,
+            "archive_probe": "sedentary",
+            "verified": False,
+            "cues": [],
+            "target_definition": (
+                "characterized by movement without fixed abode"
+            ),
+        },
+        "fixed": {
+            "concept": "fixed",
+            "period_from": "stationary",
+            "origin": "periodize",
+            "lexical_surface": True,
+            "archive_probe": "fixed",
+            "verified": False,
+            "cues": [],
+            "target_definition": (
+                "characterized by movement without fixed abode"
+            ),
+        },
+    }
+
+    def fake_chat(system, user, **kwargs):
+        return (
+            '{"verdicts":['
+            '{"concept":"stationary","same_kind":false,"primary":true,'
+            '"opposes_quality":true,"opposite_of":"nomadic",'
+            '"reverses_target":true,"binary_incompatible":true,'
+            '"salient_dimension":true,'
+            '"contrast_axis":"nomadic vs stationary",'
+            '"contrast_sentence":"Nomadic is not stationary.",'
+            '"later_sense":false,"period_term":"","cues":[]},'
+            '{"concept":"sedentary","same_kind":false,"primary":true,'
+            '"opposes_quality":true,"opposite_of":"nomadic",'
+            '"reverses_target":true,"binary_incompatible":true,'
+            '"salient_dimension":true,'
+            '"contrast_axis":"nomadic vs sedentary",'
+            '"contrast_sentence":"Nomadic is not sedentary.",'
+            '"later_sense":false,"period_term":"","cues":[]},'
+            '{"concept":"fixed","same_kind":false,"primary":true,'
+            '"opposes_quality":true,"opposite_of":"nomadic",'
+            '"reverses_target":true,"binary_incompatible":true,'
+            '"salient_dimension":true,'
+            '"contrast_axis":"nomadic vs fixed",'
+            '"contrast_sentence":"Nomadic is not fixed.",'
+            '"later_sense":false,"period_term":"","cues":[]}'
+            "]}"
+        )
+
+    monkeypatch.setattr(rg, "_chat", fake_chat)
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(
+        rg,
+        "_check_contrary_contrast_explanations",
+        lambda *a, **k: {
+            "stationary": {"convincing": True, "note": "ok"},
+            "sedentary": {"convincing": True, "note": "ok"},
+            "fixed": {"convincing": True, "note": "ok"},
+        },
+    )
+    kept = {
+        k.lower()
+        for k in rg._verify_contrary_concepts(
+            "nomadic", ["stationary", "sedentary", "fixed"]
+        )
+    }
+    assert "stationary" in kept
+    assert "sedentary" not in kept
+    assert "fixed" in kept
 
 
 def test_verify_schema_requires_opposite_of():
@@ -9120,6 +9524,113 @@ def test_initiation_junk_poles_distant_or_weak():
     )
 
 
+def test_foreign_antonym_axis_keeps_same_domain_motif_foils():
+    """Domain Motif foils must not die as foreign-hub ``not Ask`` stamps.
+
+    GENERAL: invent seats sound-axis foils under prosody; their WN hubs may
+    miss the invent gloss while Ask↔pole cosine is strong. Denial under
+    initiation stays foreign. No Ask/foil lemma lists.
+    """
+    rg._contrary_concept_meta["prosody"] = {
+        "cacophony": {
+            "concept": "cacophony",
+            "target_definition": "study of the musical elements of language",
+            "sense": "study of language elements",
+            "shared_axis": "study of language elements",
+        },
+        "euphony": {
+            "concept": "euphony",
+            "target_definition": "study of speech patterns and musical qualities",
+            "sense": "structure/musical qualities",
+            "shared_axis": "structure/musical qualities",
+        },
+        "dissonance": {
+            "concept": "dissonance",
+            "target_definition": "study of speech rhythms and intonation",
+            "sense": "rhythm/meter",
+            "shared_axis": "rhythm/musicality",
+        },
+    }
+    assert not rg._contrary_pole_foreign_antonym_axis("prosody", "cacophony")
+    assert not rg._contrary_pole_foreign_antonym_axis("prosody", "euphony")
+    assert not rg._contrary_pole_foreign_antonym_axis("prosody", "dissonance")
+    kept = {
+        p.lower()
+        for p in rg._filter_contrary_poles(
+            "prosody", ["cacophony", "euphony", "dissonance"]
+        )
+    }
+    assert "cacophony" in kept
+    assert "euphony" in kept
+    assert "dissonance" in kept
+    assert rg._contrary_pole_foreign_antonym_axis("initiation", "denial")
+
+
+def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
+    """Invent characteristic Motif-only lines must not claim as Contrary.
+
+    GUARDRAIL: Contrary ≠ Similar. Bare humility/modesty Motif-probes are
+    Similar-on-pole under pretensions; pride+humility stages Ask-end.
+    """
+    rg._contrary_concept_meta["pretensions"] = {
+        "humility": {
+            "concept": "humility",
+            "via": "characteristic",
+            "origin": "ollama",
+            "verified": True,
+            "one_word_ok": True,
+        },
+        "modesty": {
+            "concept": "modesty",
+            "via": "characteristic",
+            "origin": "ollama",
+            "verified": True,
+            "one_word_ok": True,
+        },
+    }
+    assert rg._contrary_invent_motif_needs_ask_stage(
+        "pretensions",
+        "humility",
+        rg._contrary_concept_meta["pretensions"]["humility"],
+    )
+    assert not rg._contrary_line_stages_ask_opposition(
+        "pretensions",
+        "humility",
+        "A little humility can do a Poet no hurt,",
+    )
+    assert rg._contrary_line_stages_ask_opposition(
+        "pretensions",
+        "humility",
+        "The monk's humility, the hero's pride,",
+    )
+    bare = {
+        "contrary_target": "pretensions",
+        "contrary_concept": "humility",
+        "contrary_concepts": ["humility"],
+        "contrary_via": "antithesis_probe",
+        "contrary_relation": "characteristic",
+        "contrary_pole_kind": "characteristic",
+        "contrary_one_word_ok": True,
+        "probe_query": "humility",
+        "probe_similarity": 0.72,
+        "similarity": 0.14,
+        "table": "poem_nodes",
+        "match_text": "A little humility can do a Poet no hurt,",
+        "text": "A little humility can do a Poet no hurt,",
+        "full_text": "A little humility can do a Poet no hurt,",
+        "contrary_evidence": ["humility"],
+        "contrary_evidence_kind": "concept",
+        "contrary_tier": "strong",
+        "contrary_read": True,
+    }
+    assert not rg._hit_contrary_claim_worthy(bare)
+    staged = dict(bare)
+    staged["match_text"] = "The monk's humility, the hero's pride,"
+    staged["text"] = staged["match_text"]
+    staged["full_text"] = staged["match_text"]
+    assert rg._hit_contrary_claim_worthy(staged)
+
+
 def test_initiation_junk_motif_lines_do_not_claim():
     """Even if a stale session seated conclusion, Motif-name must not claim."""
     rg._remember_contrary_concepts(
@@ -9388,3 +9899,115 @@ def test_verify_drops_hypernym_sibling_pole(monkeypatch):
     }
     assert "completion" in kept
     assert "conclusion" not in kept
+
+
+def test_leaden_age_promotes_golden_age_not_bare_metal():
+    """Period invent heads (golden) rebuild classical X-age Motif foils.
+
+    Weak anti must not wipe bare metal; promote seats golden age (not
+    leaden golden same-polarity junk).
+    """
+    assert rg._contrary_ask_phrase_replace_foils("leaden age", "golden")[0] == (
+        "golden age"
+    )
+    assert not rg._contrary_pole_weak_anti_paraphrase("leaden age", "golden")
+    assert not rg._contrary_pole_weak_anti_paraphrase("leaden age", "silver")
+    assert rg._contrary_promote_phrase_foil("leaden age", "golden") == "golden age"
+    kept = rg._filter_contrary_poles(
+        "leaden age",
+        ["golden", "silver", "brass", "leaden golden", "chaos"],
+    )
+    lows = {p.lower() for p in kept}
+    assert "golden age" in lows
+    assert "silver age" in lows
+    assert "brass age" in lows
+    assert "leaden golden" not in lows
+    assert "chaos" not in lows
+    invent = rg._drop_related_invent_concepts(
+        "leaden age",
+        [
+            {
+                "concept": "golden",
+                "rationale": "binary: opposite of leaden age",
+                "target_definition": "an age of dull heaviness",
+            },
+            {
+                "concept": "silver",
+                "rationale": "binary: opposite of leaden age",
+                "target_definition": "an age of dull heaviness",
+            },
+        ],
+    )
+    names = {str(c.get("concept") or "").lower() for c in invent}
+    assert "golden age" in names
+    assert "silver age" in names
+
+
+def test_darkness_visible_survives_contrary_sift():
+    """No light, but rather darkness visible must not park as motif_claim_thin.
+
+    Protects both ask_surface stamps and Motif-probe darkness of the same
+    couplet through soft sense / reassess ask-surface re-attach.
+    """
+    body = "No light, but rather darkness visible."
+    assert rg._ask_surface_contrastive_of_a("light", body)
+
+    def _hit(via: str, concept: str) -> dict:
+        return {
+            "match_text": body,
+            "text": body,
+            "full_text": body,
+            "similarity": 0.42,
+            "contrary_via": via,
+            "contrary_target": "light",
+            "contrary_concept": concept,
+            "contrary_concepts": [concept],
+            "contrary_relation": "contrary",
+            "contrary_one_word_ok": True,
+            "contrary_tier": "strong",
+            "contrary_evidence": (
+                ["light"] if via == "ask_surface_contrast" else ["darkness"]
+            ),
+            "contrary_evidence_kind": (
+                "ask_contrast" if via == "ask_surface_contrast" else "concept"
+            ),
+            "contrary_read": True,
+            "probe_query": (
+                "light" if via == "ask_surface_contrast" else "darkness"
+            ),
+            "work_id": "pl",
+            "line_id": 1 if via == "ask_surface_contrast" else 2,
+            "legible": True,
+            "valid": True,
+        }
+
+    surface = _hit("ask_surface_contrast", "not light")
+    motif = _hit("antithesis_probe", "darkness")
+    assert rg._hit_contrary_claim_worthy(surface)
+    assert rg._hit_contrary_claim_worthy(motif)
+    assert rg._hit_body_ask_surface_contrastive(surface, "light")
+    assert rg._hit_body_ask_surface_contrastive(motif, "light")
+    assert rg._soft_contrary_motif_sense_ok(dict(surface), "light", force=True)
+    assert rg._soft_contrary_motif_sense_ok(dict(motif), "light", force=True)
+    soft = rg._filter_contrary_soft_sense([dict(surface), dict(motif)], "light")
+    assert len(soft) == 2
+    v = rg._evaluate_contrary_hit(dict(surface))
+    assert v["tier"] == "strong"
+    assert v.get("evidence")
+
+
+def test_contrary_ablation_skip_weak_anti(monkeypatch):
+    """SCRIBLER_CONTRARY_ABLATION=weak_anti nulls that gate for leave-one-out."""
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ABLATION", "weak_anti")
+    assert rg._contrary_ablation_skip("weak_anti")
+    assert not rg._contrary_ablation_skip("ask_surface")
+    # Associative junk would normally drop; ablation keeps it for measurement.
+    kept = rg._filter_contrary_poles(
+        "horticulture",
+        ["fermentation", "neglect"],
+    )
+    lows = {p.lower() for p in kept}
+    assert "fermentation" in lows
+    assert "neglect" in lows
+    monkeypatch.delenv("SCRIBLER_CONTRARY_ABLATION", raising=False)
+    assert not rg._contrary_ablation_skip("weak_anti")

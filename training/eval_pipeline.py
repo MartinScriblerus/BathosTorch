@@ -223,17 +223,30 @@ def build_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "ask": r["ask"],
                 "ask_norm": r["ask_norm"],
                 "relation": r["relation"],
+                # Ask-level pad meta (eval / FT only — never passed to retrieve).
+                "polysemous": False,
+                "anachronism": False,
+                "gloss": "",
                 "gold": [],
                 "gold_ids": [],
                 "gold_motif_fit": [],
+                "gold_satiric": [],
                 "units": [],
                 "sources": [],
                 "other_pole": [],
             },
         )
+        if r.get("polysemous"):
+            g["polysemous"] = True
+        if r.get("anachronism"):
+            g["anachronism"] = True
+        gloss = str(r.get("gloss") or "").strip()
+        if gloss and not g["gloss"]:
+            g["gloss"] = gloss
         g["gold"].append(r["line_text"])
         g["gold_ids"].append(str(r.get("id") or f"{key[0]}:{len(g['gold'])}"))
         g["gold_motif_fit"].append(parse_motif_fit_rank(r.get("rank")))
+        g["gold_satiric"].append(bool(r.get("satiric")))
         g["units"].append(r.get("unit") or "line")
         g["sources"].append(r.get("source") or "")
     for (ask, rel), g in by.items():
@@ -306,12 +319,18 @@ def score_group(
         )
     return {
         "ask": group["ask"],
+        "ask_norm": group.get("ask_norm") or "",
         "relation": group["relation"],
+        # Pad meta for FT / hard-negative mining (gloss never used in retrieve).
+        "polysemous": bool(group.get("polysemous")),
+        "anachronism": bool(group.get("anachronism")),
+        "gloss": str(group.get("gloss") or ""),
         "n_gold": len(gold),
         "n_returned": len(hits),
         "gold_ranks": ranks,
         "gold_ids": gold_ids,
         "gold_motif_fit": motif_fits,
+        "gold_satiric": list(group.get("gold_satiric") or [False] * len(gold)),
         "gold_units": list(group.get("units") or []),
         "gold_sources": list(group.get("sources") or []),
         "gold_best_overlap": best,
@@ -392,6 +411,35 @@ def summarize(
         if rs:
             summary[rel] = _agg(rs)
     summary["errors"] = sum(1 for r in results if r.get("error"))
+    # Annotation slices (diagnostic; may overlap except monosemous).
+    scored = [r for r in results if not r.get("error")]
+    slices: dict[str, Any] = {}
+    mono = [
+        r
+        for r in scored
+        if not r.get("polysemous") and not r.get("anachronism")
+    ]
+    poly = [r for r in scored if r.get("polysemous")]
+    ana = [r for r in scored if r.get("anachronism")]
+    sat = [
+        r
+        for r in scored
+        if any(r.get("gold_satiric") or [])
+    ]
+    for name, subset in (
+        ("monosemous", mono),
+        ("polysemous", poly),
+        ("anachronism", ana),
+        ("satiric", sat),
+    ):
+        slices[name] = _agg(subset) if subset else {"queries": 0, "metrics": {}}
+    summary["annotation_slices"] = slices
+    summary["annotation_slices_note"] = (
+        "monosemous = ¬polysemous ∧ ¬anachronism; "
+        "polysemous / anachronism may overlap; "
+        "satiric = any gold_satiric passage on the Ask. "
+        "Gloss is preserved on per_query rows but never passed to retrieve."
+    )
     return summary
 
 
@@ -604,6 +652,34 @@ def write_outputs(
     summary["ndcg_gate"] = gate
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     (run_dir / "report.html").write_text(render_report(summary, results), encoding="utf-8")
+
+    # FT / hard-negative miner export: pad meta preserved; gloss never used in retrieve.
+    ft_path = run_dir / "ft_gold.jsonl"
+    with ft_path.open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(
+                json.dumps(
+                    {
+                        "id": r.get("id"),
+                        "ask": r.get("ask"),
+                        "ask_norm": r.get("ask_norm"),
+                        "relation": r.get("relation"),
+                        "line_text": r.get("line_text"),
+                        "rank": r.get("rank"),
+                        "polysemous": bool(r.get("polysemous")),
+                        "anachronism": bool(r.get("anachronism")),
+                        "gloss": str(r.get("gloss") or ""),
+                        "satiric": bool(r.get("satiric")),
+                        "persona": bool(r.get("persona")),
+                        "source": r.get("source"),
+                        "work_title": r.get("work_title"),
+                        "unit": r.get("unit"),
+                        "split": r.get("split"),
+                    }
+                )
+                + "\n"
+            )
+    summary["ft_gold"] = str(ft_path)
 
     # NEW Sense IR figures (separate from Sound; separate from legacy report.html).
     blocks = {}

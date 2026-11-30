@@ -2736,11 +2736,12 @@ def _english_inflection_variants(token: str) -> List[str]:
     """Surface forms for Motif lexical lock (plural ±s, light POS bridges).
 
     Whole-token only — not substring stemming (demon must not claim demonstrate).
-    Bridges: -al→noun, -ion↔verb stem, -ive↔-ate, -antry→-ant/-antic,
-    -ability↔-able, -ibility↔-ible, -ency/-ancy↔-ent/-ant (not -ence/-ance),
-    -ism/-ist family (finished residual or silent-e lemma; never a shorter
-    peel of a finished residual), and a small US/UK spelling map
-    (offense↔offence).
+    Bridges: -al→noun (tribal→tribe; never -ical scrap peels),
+    -ical↔period -icable (impractical↔impracticable), -ion↔verb stem,
+    -ive↔-ate, -antry→-ant/-antic, -ability↔-able, -ibility↔-ible,
+    -ency/-ancy↔-ent/-ant (not -ence/-ance), -ism/-ist family (finished
+    residual or silent-e lemma; never a shorter peel of a finished residual),
+    and a small US/UK spelling map (offense↔offence).
     """
     t = (token or "").lower().strip()
     if len(t) < 3 or not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", t):
@@ -2799,11 +2800,22 @@ def _english_inflection_variants(token: str) -> List[str]:
     for alt in _SPELLING_BRIDGES.get(t, ()):
         add(alt)
     # Adjective -al → noun stems (tribal→tribe / trib; national→nation).
+    # Do NOT peel -ical/-cial/-tial/… (impractical↛impractic scrap). Those
+    # keep a period -able twin instead (impractical→impracticable, ECCO Motif).
     if t.endswith("al") and len(t) >= 5:
-        stem = t[:-2]
-        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
-            add(stem)
-            add(stem + "e")
+        if t.endswith(("ical", "cial", "tial", "sial", "nial", "rial", "ual")):
+            if t.endswith("ical") and len(t) >= 10:
+                # impractical → impracticable (drop -al, add -able).
+                add(t[:-2] + "able")
+        else:
+            stem = t[:-2]
+            if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+                add(stem)
+                add(stem + "e")
+    # Period -icable → modern -ical (impracticable→impractical).
+    # Drop -able, then add -al onto the shared stem (impractic + al).
+    if t.endswith("icable") and len(t) >= 10:
+        add(t[:-4] + "al")
     # Noun -ion → verb stem (transgression→transgress). Only peel when the
     # stem looks like a finished verb; bare ``disproport`` from disproportion
     # is scrap. Stem must stay long so passion↛pass, nation↛nat.
@@ -4525,7 +4537,15 @@ def search_literature(
     # Motif-only (Contrary): never fall through to a full corpus scan when the
     # Motif string is rare (passivity) — that path was ~80s and stream timeouts.
     # Similar name_lock still skips corpus only when Motif inject already hit.
-    if motif_only or (will_lock and results):
+    # Also skip Sense corpus when Motif inject already seated lexical Motif —
+    # otherwise sterile modern Asks (impractical→impracticable) burn ~45–300s
+    # on Impudence-class embedding neighbors after Motif is already on the desk.
+    motif_lex_seated = motif_injected_early and any(
+        r.get("lexical_hit") or r.get("exact_match") for r in results
+    )
+    if motif_only or (will_lock and results) or (
+        motif_lex_seated and (relation or "similar").lower() == "similar"
+    ):
         tables = []
     for table, text_col, is_jsonb in tables:
         filters = ["embedding IS NOT NULL"]

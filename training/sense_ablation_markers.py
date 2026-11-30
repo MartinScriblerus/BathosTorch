@@ -122,14 +122,18 @@ SENSE_ABLATIONS: list[AblationSpec] = [
             "poles → parse → cousin filter → kind verify → Motif-only probe "
             "(cue-not-query; archive_probe) → evidence tiers → soft garbage / "
             "remainder regex → CE shortlist → reinvent. "
+            "Nested gate diagnostics (not default matrix rows): see "
+            "CONTRARY_GATE_ABLATIONS / SCRIBLER_CONTRARY_ABLATION. "
             "Do NOT promote each subphase to a full-desk matrix row."
         ),
         "hook": (
             "research_graph._llm_contrary_concepts / _verify_contrary_concepts / "
             "_retrieve_contrary_concept_hits / _evaluate_contrary_hit / "
-            "_hit_contrary_claim_worthy; eval: --mode full --relations opposite"
+            "_hit_contrary_claim_worthy; eval: --mode full --relations opposite; "
+            "gate skip: SCRIBLER_CONTRARY_ABLATION=weak_anti,ask_surface,…"
         ),
     },
+
     {
         "id": "A6_no_window_gen",
         "title": "− Window generation (sentence · verse unit)",
@@ -165,6 +169,55 @@ SENSE_ABLATIONS: list[AblationSpec] = [
 ]
 
 
+# Nested Contrary gate cuts (A5 diagnostics). Set
+# SCRIBLER_CONTRARY_ABLATION=weak_anti[,ask_surface,…] to null that gate on
+# the live desk for a sampled leave-one-out. Unit tests use the same env.
+# Default empty = production behavior. Do not set from the UI.
+CONTRARY_GATE_ABLATIONS: list[dict[str, str]] = [
+    {
+        "id": "weak_anti",
+        "title": "− Weak anti-paraphrase (associative invent junk)",
+        "hook": "research_graph._contrary_pole_weak_anti_paraphrase",
+        "hypothesis": (
+            "Without weak anti, horticulture→fermentation seats; measure how "
+            "often associative invent pollutes Motif foils (leaden→golden age "
+            "must still promote via phrase-foil even with gate on)."
+        ),
+    },
+    {
+        "id": "foreign_axis",
+        "title": "− Foreign WN antonym-axis block",
+        "hook": "research_graph._contrary_pole_foreign_antonym_axis",
+        "hypothesis": (
+            "Without foreign-axis, denial under initiation / off-hub Motifs "
+            "may Motif-name; measure Motif flood vs true foils."
+        ),
+    },
+    {
+        "id": "ask_surface",
+        "title": "− Ask-surface contrast lane + sift protect",
+        "hook": (
+            "research_graph._retrieve_ask_surface_contrary_hits / "
+            "_hit_body_ask_surface_contrastive"
+        ),
+        "hypothesis": (
+            "Without ask-surface protect, 'No light, but rather…' parks as "
+            "motif_claim_thin under soft/CE Motif-lemma sift."
+        ),
+    },
+    {
+        "id": "phrase_foil",
+        "title": "− Phrase-foil promote (doc-only; always on in code)",
+        "hook": "research_graph._contrary_promote_phrase_foil",
+        "hypothesis": (
+            "Bare period heads (golden under leaden age) need head-swap "
+            "rebuild; turning promote off collapses classical X-age desks. "
+            "No env skip yet — unit-test the helper directly."
+        ),
+    },
+]
+
+
 # Legacy id aliases from the first marker pass (docs / comments may still cite).
 _LEGACY_IDS: dict[str, str] = {
     "A3_no_period_fork": "A3_no_synonym_invent",
@@ -194,3 +247,8 @@ def narrative_order() -> list[AblationSpec]:
 
 def describe_matrix() -> list[dict[str, Any]]:
     return [dict(s) for s in SENSE_ABLATIONS]
+
+
+def contrary_gate_ablations() -> list[dict[str, str]]:
+    """A5 nested gate cuts for Contrary tests / sampled leave-one-out."""
+    return [dict(g) for g in CONTRARY_GATE_ABLATIONS]

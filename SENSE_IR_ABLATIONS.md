@@ -214,6 +214,43 @@ separate invent quality from claim policy. Round-robin and cue-substitution
 (including repeats-Ask) are idiosyncrasy handlers *inside* A5, not separate
 matrix rows.
 
+#### A5 nested gate ablations (Contrary tests — wired lightly)
+
+Live desk gates that often decide Motif foils vs junk. **Not** default matrix
+rows. For a sampled leave-one-out or unit test:
+
+```bash
+SCRIBLER_CONTRARY_ABLATION=weak_anti python -m training.eval_pipeline \
+  --mode full --relations opposite --sample …
+# comma-separated: weak_anti,foreign_axis,ask_surface
+```
+
+| Gate id | What it nulls | Typical Ask / failure |
+|---|---|---|
+| `weak_anti` | Associative invent drop (`fermentation` under horticulture) | Invent seats near-topic junk |
+| `foreign_axis` | Off-Ask WN antonym hubs | `denial` under `initiation` |
+| `ask_surface` | Ask-surface contrast retrieve + sift protect | `No light, but rather darkness visible` parks as `motif_claim_thin` |
+| `phrase_foil` | (doc / unit only) bare head → `golden age` | `leaden age` drops `golden` before promote |
+
+Registry: `CONTRARY_GATE_ABLATIONS` in `training/sense_ablation_markers.py`.
+Helper: `research_graph._contrary_ablation_skip`. Default env empty = production.
+
+**Recent process notes (Contrary invent → claim):**
+
+1. **Phrase foils.** Multi-word Ask + bare invent head → head-swap Motif
+   (`leaden age` + `golden` → `golden age`). Prefer replacing the distinctive
+   head, not the short frame (`leaden golden` is same-polarity near-Ask).
+2. **Ask-surface contrast.** Explicit `no/not/without A` lines seat beside
+   Motif-foil probes. Soft/CE Motif-lemma sift must re-attach them (and Motif
+   probes of the same couplet) so they are not parked as `motif_claim_thin`.
+3. **Period invent.** Generic + period contrary prompts still run; empty
+   invent retries ban rejects. Weak anti must not wipe reconstructable phrase
+   foils before promote.
+4. **Similar period pull (do not break).** `_next_sense_query`: curated → DNB →
+   **period_spelling even when Motif held** → Motif-held STOP (skip slow
+   `period_fork` invent). Empty DNB for a person Ask is OK; ECCO spelling
+   (`bolingbroke`→`bolinbroke`) is the orthography channel.
+
 ### 3.4 Window generation (A6) — navigating text idiosyncrasies
 
 Windows define **what is measured**. Idiosyncrasies differ by genre:

@@ -938,9 +938,51 @@ body {
   color: #99f6e4;
 }
 
-.sense-pad-ask-row .sense-pad-voice-btn {
-  flex: 0 0 auto;
+.sense-pad-ask-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
   margin-left: auto;
+  flex: 1 1 14rem;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.sense-pad-ask-meta .sense-pad-voice-btn {
+  flex: 0 0 auto;
+  margin-left: 0;
+}
+
+.sense-pad-ask-gloss {
+  flex: 1 1 10rem;
+  min-width: 8rem;
+  max-width: 18rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  padding: 0.28rem 0.45rem;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.45);
+  color: rgba(226, 232, 240, 0.95);
+}
+
+.sense-pad-ask-gloss::placeholder {
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.sense-pad-ask-gloss:focus {
+  outline: 1px solid rgba(30, 176, 185, 0.55);
+  outline-offset: 1px;
+  border-color: rgba(30, 176, 185, 0.55);
+}
+
+.sense-pad-voice-btn.is-active.is-anachronism {
+  opacity: 1;
+  border-color: rgba(251, 191, 36, 0.8);
+  background: rgba(251, 191, 36, 0.14);
+  color: #fde68a;
 }
 
 .sense-pad-chip--satiric {
