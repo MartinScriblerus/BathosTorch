@@ -71,7 +71,7 @@ export type SearchDecision = {
     why: string;
     sense_query?: string;
     next_query?: string;
-    /** Typed widen edge: curated_motif | period_vocab | semantic_cousin | … */
+    /** Typed widen edge: curated_motif | period_vocab | semantic_neighbor | … */
     relation?: string;
     /** ECCO attestation count when relation is period_vocab. */
     ecco_n?: number;
@@ -253,7 +253,7 @@ export type SearchHit = {
     /** Sentence check against the Ask, including when it stayed below the line. */
     sentence_similarity?: number;
     concept_hold?: boolean;
-    /** Archive spelling of the Ask. A MiniLM cousin is not a lane. */
+    /** Archive spelling of the Ask. A MiniLM neighbor is not a lane. */
     vocab_lane?: "period";
     /** Lexical Motif lock (exact / stem) — may hold below the Ask cosine bar. */
     exact_match?: boolean;
@@ -416,6 +416,21 @@ export type ContraryFanPath = {
     cap: number | null;
     held: number;
     capped: boolean;
+    /** Provenance for review. Read-only; retrieval never consumes these. */
+    origin?: string | null;
+    via?: string | null;
+    period_from?: string | null;
+    contrast_axis?: string | null;
+    contrast_sentence?: string | null;
+    cues?: string[];
+    /** Lines retrieved under this foil (held + not followed). */
+    found?: number;
+    /** Why a foil with no held lines held none. Empty when it has lines. */
+    why?: string;
+    /** The reader Kept this foil, so it skipped the foil-level gates. */
+    user_kept?: boolean;
+    /** A soft reason shown beside a foil that stays on the desk. */
+    flag?: string;
 };
 
 /** Visible receipt of one Contrary rendering. Session-only; not gold. */
@@ -426,6 +441,8 @@ export type ContraryFanReceipt = {
     ignored: string[];
     paths: ContraryFanPath[];
     dropped: string[];
+    /** Why the search rejected each dropped candidate. Blank when not recorded. */
+    dropped_why?: Record<string, string>;
 };
 
 export type AskQuery = {
@@ -451,10 +468,16 @@ export type AskQuery = {
     result_limit?: number | null;
     /** Session Contrary Ignore bag. Applied only to this user's next Contrary run. */
     contrary_ignore?: string[];
+    /** Foils kicked out for this Ask. Whole-phrase hard filter (Contrary only). */
+    contrary_banned?: string[];
+    /** Browser tab id, so live Keep/Drop can reach the running search. */
+    hitl_window?: string;
     /** Max passages to keep from one pole or factor. */
     contrary_caps?: Record<string, number>;
     /** Poles already on this rendering. Searched as-is. */
     contrary_poles?: string[];
+    /** With contrary_poles: also propose replacements for the empty slots. */
+    contrary_fill?: boolean;
 };
 
 export type Story = {

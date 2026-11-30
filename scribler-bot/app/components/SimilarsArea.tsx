@@ -1890,7 +1890,7 @@ export function ResearchLiveDesk({
                                 : (
                                     <>
                                         {results.length} match{results.length === 1 ? "" : "es"}
-                                        {settledUnfollowed.length
+                                        {settledUnfollowed.length && relation !== "opposite"
                                             ? ` · ${settledUnfollowed.length} not followed`
                                             : ""}
                                         {askResult?.retrieval?.mean_sim != null

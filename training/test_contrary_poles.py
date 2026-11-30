@@ -1,7 +1,7 @@
-"""Contrary Motif poles: Ollama discovery + MiniLM cousin filter (test loop).
+"""Contrary Motif poles: Ollama discovery + MiniLM neighbor filter (test loop).
 
 Non-determinism lives in the LLM. Contracts here lock the *gates*:
-cousins out, Ask stems out, curated as filler — not the exact fork strings.
+neighbors out, Ask stems out, curated as filler — not the exact fork strings.
 Live Ollama sample is optional (skip if daemon down).
 """
 
@@ -243,11 +243,11 @@ def test_chat_surfaces_metal_runner_death(monkeypatch):
     assert "--restart-ollama" in note
 
 
-def test_filter_rejects_minilm_cousins_keeps_antithesis():
+def test_filter_rejects_minilm_neighbors_keeps_antithesis():
     kept = _filter_contrary_poles(
         "butterfly",
         ["moth", "bird", "giant", "elephant", "butterfly"],
-        cousin_block={"moth", "bird", "insect", "wings"},
+        neighbor_block={"moth", "bird", "insect", "wings"},
     )
     lows = {k.lower() for k in kept}
     assert "moth" not in lows and "bird" not in lows
@@ -271,16 +271,16 @@ def test_contrary_poles_curated_before_ollama(monkeypatch):
     assert "should-not-appear" not in {p.lower() for p in poles}
 
 
-def _stub_invent_unit_path(monkeypatch, *, drop_cousins: set[str] | None = None):
+def _stub_invent_unit_path(monkeypatch, *, drop_neighbors: set[str] | None = None):
     """Invent contracts only — no live verify / period Ollama.
 
-    ``drop_cousins`` simulates verify same-kind drops (moth for butterfly);
+    ``drop_neighbors`` simulates verify same-kind drops (moth for butterfly);
     invent filter itself no longer auto-blocks HF neighbors.
     """
-    cousins = {c.lower() for c in (drop_cousins or set())}
+    neighbors = {c.lower() for c in (drop_neighbors or set())}
 
     def fake_verify(ask, poles):
-        return [p for p in poles if str(p).strip().lower() not in cousins]
+        return [p for p in poles if str(p).strip().lower() not in neighbors]
 
     monkeypatch.setattr("research_graph._verify_contrary_concepts", fake_verify)
     monkeypatch.setattr(
@@ -293,8 +293,8 @@ def _stub_invent_unit_path(monkeypatch, *, drop_cousins: set[str] | None = None)
 
 
 def test_contrary_poles_ollama_only_when_no_curated(monkeypatch):
-    """Unexpected Ask: no map → Ollama; cousins still filtered at verify."""
-    _stub_invent_unit_path(monkeypatch, drop_cousins={"moth", "bird", "wings"})
+    """Unexpected Ask: no map → Ollama; neighbors still filtered at verify."""
+    _stub_invent_unit_path(monkeypatch, drop_neighbors={"moth", "bird", "wings"})
     monkeypatch.setattr(
         "research_graph._llm_contrary_pole_forks",
         lambda ask, state=None, retry=False: ["giant", "moth", "solidity"],
@@ -343,11 +343,11 @@ def test_empty_invent_not_cached(monkeypatch):
 
 
 def test_neighbor_poles_are_not_searched_when_every_pole_is_near(monkeypatch):
-    """Moth, bird, spider are cousins, not antithesis poles, when nothing else survives."""
+    """Moth, bird, spider are neighbors, not antithesis poles, when nothing else survives."""
     from research_graph import _discover_contrary_poles
 
-    cousins = {"moth", "spider", "bird", "wings"}
-    _stub_invent_unit_path(monkeypatch, drop_cousins=cousins)
+    neighbors = {"moth", "spider", "bird", "wings"}
+    _stub_invent_unit_path(monkeypatch, drop_neighbors=neighbors)
 
     def named(ask: str, state=None, retry=False) -> list[str]:
         if retry:
@@ -357,11 +357,11 @@ def test_neighbor_poles_are_not_searched_when_every_pole_is_near(monkeypatch):
     monkeypatch.setattr("research_graph._llm_contrary_pole_forks", named)
     monkeypatch.setattr(
         "research_graph._hf_nearby_words",
-        lambda *a, **k: list(cousins),
+        lambda *a, **k: list(neighbors),
     )
     state: dict = {}
     assert _discover_contrary_poles("butterfly", state=state) == []
-    assert state.get("_contrary_invent") == "cousins_only"
+    assert state.get("_contrary_invent") == "neighbors_only"
 
 
 def test_session_poles_skip_invent(monkeypatch):
@@ -373,11 +373,11 @@ def test_session_poles_skip_invent(monkeypatch):
     assert _contrary_pole_queries("butterfly", state=state) == ["moth", "spider", "bird"]
 
 
-def test_discover_retries_when_cousins_only(monkeypatch):
+def test_discover_retries_when_neighbors_only(monkeypatch):
     from research_graph import _discover_contrary_poles
 
-    cousins = {"moth", "bird", "wings"}
-    _stub_invent_unit_path(monkeypatch, drop_cousins=cousins)
+    neighbors = {"moth", "bird", "wings"}
+    _stub_invent_unit_path(monkeypatch, drop_neighbors=neighbors)
     calls = {"n": 0}
 
     def flaky(ask: str, state=None, retry=False) -> list[str]:
@@ -389,7 +389,7 @@ def test_discover_retries_when_cousins_only(monkeypatch):
     monkeypatch.setattr("research_graph._llm_contrary_pole_forks", flaky)
     monkeypatch.setattr(
         "research_graph._hf_nearby_words",
-        lambda *a, **k: list(cousins),
+        lambda *a, **k: list(neighbors),
     )
     poles = _discover_contrary_poles("butterfly")
     lows = {p.lower() for p in poles}
@@ -438,7 +438,7 @@ def test_curated_poles_skip_ollama_wait_preview(monkeypatch):
     os.environ.get("SCRIBLER_LIVE_OLLAMA") != "1" or not _ollama_ok(),
     reason="live invent loads weights — opt in with SCRIBLER_LIVE_OLLAMA=1",
 )
-def test_live_ollama_butterfly_poles_not_cousins():
+def test_live_ollama_butterfly_poles_not_neighbors():
     """Live sample: an unmapped Ask still returns poles to search."""
     import research_graph as rg
 

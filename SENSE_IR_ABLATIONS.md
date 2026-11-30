@@ -32,7 +32,7 @@ both the pipeline and the ablation story.
 
 1. Ask names the **Motif**.  
 2. Retrieve on the Ask.  
-3. If thin: invent **synonyms / Motif forks**; widen with **period pull** (ECCO vocab, DNB aliases) and sifted cousins.  
+3. If thin: invent **synonyms / Motif forks**; widen with **period pull** (ECCO vocab, DNB aliases) and sifted neighbors.  
 4. Contraries: Motif → optional synonym → invent **opposing concepts** → verify kind → probe → evidence tiers → claim.  
 5. Only then generate the **window** (sentence or verse unit) and score Ask / Motif fit there.  
 6. Credential Matches: Motif / period / DNB / concept seat (or high unsupported Ask bar) — not “any synonym appeared” and not “any span cleared 0.40.”
@@ -51,7 +51,7 @@ Motif (Ask)
   → invent same-side synonyms / Motif forks          [Similar]
   → invent opposite-side concepts / poles + verify   [Contrary]
   → pull material (Ask retrieve + ECCO + DNB + widen)
-  → sift (cousin / morphology hygiene; Motif seat bar)
+  → sift (neighbor / morphology hygiene; Motif seat bar)
   → generate window (prose sentence · verse rhyme-unit)
   → score + claim Matches
 ```
@@ -130,7 +130,7 @@ archive / refill never run — that is the right primary cut for “does synonym
 invent earn keep?” Optional later diagnostics (sample only): verify-off vs
 archive-filter-off, if the paper needs to separate invent quality from Club
 sense gating. Do **not** confuse A3 with ECCO word-bank pull (A4) or modern
-`semantic_cousin` widen — those are different channels.
+`semantic_neighbor` widen — those are different channels.
 
 ### 3.2 Period material pull (A4) — ECCO and DNB as pipeline channels
 
@@ -142,7 +142,7 @@ Period pull is how **non-Ask strings** enter the widen neighborhood before sift.
 |---|---|
 | Cache load | Offline ECCO freqs into the Sense word bank (`_hf_word_bank`) so period words the modern tokenizer never learned can still be neighbors |
 | Neighbor propose | Ask-near words attested in period counts, typed `period_vocab` |
-| Sift | Widen gates + sterile-cousin / morphology / letter-shape hygiene (junk paths burn budget) |
+| Sift | Widen gates + sterile-neighbor / morphology / letter-shape hygiene (junk paths burn budget) |
 | Retrieve | Surviving probes search Club like any widen query |
 
 **DNB alias channel**
@@ -174,7 +174,7 @@ reckoning** then evidence-gated retrieve. (Detail also in
 | **Sense / direct antonym** | Verb and noun senses both kept when both are real; direct antonym when one POS | Dropping one POS loses Club seats |
 | **Characteristic poles** | If no direct antonym: reverse primary qualities → structured `{concept, quality, cues}` | Incidental trait poles (bustle for collapse) |
 | **Parse + dedupe** | Validate JSON; drop target restatements / non-words | `malformed` invent status |
-| **Cousin filter** | Drop Sense-SLM near neighbors (butterfly→moth) even if labeled antonym | Cousins-only desk |
+| **Neighbor filter** | Drop Sense-SLM near neighbors (butterfly→moth) even if labeled antonym | Neighbors-only desk |
 | **Kind verify** | Batched Ollama: `same_kind` false and `opposes` true; prune cues; period-term for later senses | Same-kind “antonyms”; empty cues |
 | **Query choice** | Ordinary pole searches the pole; if pole *repeats the Ask* (below), search cues that do not (`white`, `black`) | Empty Chromatic-class desks |
 | **Retrieve + round-robin** | Each concept retrieves; poles share the reading window so one pole cannot drown others | Land/thrift drowning substance couplets |
@@ -393,7 +393,7 @@ Ablations measure whether desk **stages** earn keep. Fine-tune improves the
 
 | Follow-up | What it targets | What it does *not* replace |
 |---|---|---|
-| **Contrastive gte-small** on frozen Similar positives + Contrary hard negatives | Ask↔passage ranking: figurative / period seats; cousins-vs-antonyms band (butterfly/moth vs war/peace both ~0.6) | Synonym invent, ECCO/DNB pull, conceptual invent, window generation |
+| **Contrastive gte-small** on frozen Similar positives + Contrary hard negatives | Ask↔passage ranking: figurative / period seats; neighbors-vs-antonyms band (butterfly/moth vs war/peace both ~0.6) | Synonym invent, ECCO/DNB pull, conceptual invent, window generation |
 | **Strata-aware export** | Keep `match_kind`, Satiric, ranks, Motif-rich vs sterile in the pair export so training can up-weight hard Motif cases | Live retrieve gates before freeze |
 | **Held-out Ask splits** | Prove Motif IR gains generalize | Train-Ask-only wins |
 | **Optional reranker** | If embedding fine-tune plateaus on figurative/period | Full RAG redesign |
@@ -401,7 +401,7 @@ Ablations measure whether desk **stages** earn keep. Fine-tune improves the
 
 **Repeats-Ask / Chromatic path → fine-tune?** Only indirectly. Embedding
 fine-tune can help the black-and-white couplet rank nearer the Ask as Contrary
-Motif and can soften affix-cousin confusion. It will **not** learn “search cues
+Motif and can soften affix-neighbor confusion. It will **not** learn “search cues
 instead of `monochromatic`” — that remains desk routing (A5 subphase). Ablate
 A5 to show conceptual reckoning earns keep; fine-tune so stock cosine is less
 blind on the passages that reckoning seats.

@@ -145,8 +145,8 @@ def test_latin_uni_is_not_un_negation():
     assert not rg._negation_shape_probe_junk("unify", "signify")
     # Len-based peel still catches unglamorous→clamoured letter-shape junk.
     assert rg._negation_shape_probe_junk("unglamorous", "clamoured")
-    # Suffix/morphology cousin — not a false friend, not a letter-shape trap.
-    assert rg._suffix_morphology_cousin("unify", "signify")
+    # Suffix/morphology neighbor — not a false friend, not a letter-shape trap.
+    assert rg._suffix_morphology_neighbor("unify", "signify")
     assert not rg._orthographic_false_friend("unify", "signify")
     assert not rg._letter_shape_probe_trap("unify", "signify")
     assert not rg._widen_query_ok("unify", "signify", semantic=True)
@@ -156,7 +156,7 @@ def test_latin_uni_is_not_un_negation():
     assert rg._un_prefix_spelling_poison("union", "unlearned")
     assert not rg._widen_query_ok("unify", "unlearned", semantic=True)
     assert not rg._widen_query_ok("unify", "untie", semantic=True)
-    assert "unlearned" not in rg._filter_sterile_cousins(
+    assert "unlearned" not in rg._filter_sterile_neighbors(
         "unify", ["unlearned", "untie", "horror"]
     )
     # unify↔union share ``uni`` — keep as sense kin.
@@ -166,22 +166,22 @@ def test_latin_uni_is_not_un_negation():
     assert rg._widen_query_ok("unify", "union", semantic=True)
     # Letter-shape probe trap — glamorous↔clamorous (different stems).
     assert rg._letter_shape_probe_trap("glamorous", "clamorous")
-    assert not rg._suffix_morphology_cousin("glamorous", "clamorous")
+    assert not rg._suffix_morphology_neighbor("glamorous", "clamorous")
     assert not rg._widen_query_ok("glamorous", "clamorous", semantic=True)
     # Same-stem kin must still widen.
     assert not rg._letter_shape_probe_trap("clamour", "clamorous")
-    assert not rg._suffix_morphology_cousin("unify", "unified")
-    # Sense cousins without shared suffix/shape still pass the spelling gates.
-    assert not rg._suffix_morphology_cousin("terrifying", "horror")
+    assert not rg._suffix_morphology_neighbor("unify", "unified")
+    # Sense neighbors without shared suffix/shape still pass the spelling gates.
+    assert not rg._suffix_morphology_neighbor("terrifying", "horror")
     assert not rg._letter_shape_probe_trap("terrifying", "horror")
-    assert rg._filter_sterile_cousins(
+    assert rg._filter_sterile_neighbors(
         "unify", ["signify", "horror", "MATTHEW"]
     ) == ["horror"]
     # Period -ifyd past is the same morphology trap as modern -ify.
-    assert rg._suffix_morphology_cousin("unify", "signifyd")
-    assert rg._suffix_morphology_cousin("unify", "ratifyd")
+    assert rg._suffix_morphology_neighbor("unify", "signifyd")
+    assert rg._suffix_morphology_neighbor("unify", "ratifyd")
     assert not rg._widen_query_ok("unify", "signifyd", semantic=True)
-    assert "signifyd" not in rg._filter_sterile_cousins(
+    assert "signifyd" not in rg._filter_sterile_neighbors(
         "unify", ["signifyd", "ratifyd", "unite", "horror"]
     )
     # Motif-less unify: floor neighbors (unheard / united) are not Matches.

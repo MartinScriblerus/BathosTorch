@@ -1,6 +1,6 @@
 """Contrary concepts: structured Ollama parse, evidence tiers, ranking, dedupe.
 
-No live Ollama and no Postgres: `_chat`, MiniLM cousin lookup, and the
+No live Ollama and no Postgres: `_chat`, MiniLM neighbor lookup, and the
 corpus retrieve are stubbed. Contracts lock the gates, not model strings.
 """
 
@@ -15,7 +15,16 @@ import research_graph as rg
 
 
 @pytest.fixture(autouse=True)
-def _clean_caches(monkeypatch):
+def _clean_caches(monkeypatch, request):
+    # Pipeline-contract tests stub Ollama and use throwaway Ask/pole pairs
+    # (butterfly → permanence). The embedding gates below score real gte-small
+    # cosine and would reject those stand-ins at several call sites (invent,
+    # filter, verify), so the test would measure the model, not the contract.
+    # Tests that exercise the gates themselves carry ``@pytest.mark.real_gates``.
+    if request.node.get_closest_marker("real_gates") is None:
+        monkeypatch.setattr(rg, "_contrary_pole_weak_anti_paraphrase", lambda *a, **k: False)
+        monkeypatch.setattr(rg, "_contrary_pole_foreign_antonym_axis", lambda *a, **k: False)
+        monkeypatch.setattr(rg, "_contrary_pole_too_general", lambda *a, **k: False)
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
     rg._contrary_contrast_log.clear()
@@ -23,9 +32,9 @@ def _clean_caches(monkeypatch):
     rg._last_contrary_tried[:] = []
     rg._last_contrary_verify_rejected[:] = []
     rg._last_contrary_verify_drop_reasons[:] = []
-    rg._ask_cousin_stem_cache.clear()
-    rg._ask_cousin_checked.clear()
-    monkeypatch.setattr(rg, "_measure_ask_cousin_stems", lambda *a, **k: set())
+    rg._ask_neighbor_stem_cache.clear()
+    rg._ask_neighbor_checked.clear()
+    monkeypatch.setattr(rg, "_measure_ask_neighbor_stems", lambda *a, **k: set())
     monkeypatch.setattr(rg, "_pole_in_archive", lambda *a, **k: True)
     yield
     rg._contrary_pole_cache.clear()
@@ -35,8 +44,8 @@ def _clean_caches(monkeypatch):
     rg._last_contrary_tried[:] = []
     rg._last_contrary_verify_rejected[:] = []
     rg._last_contrary_verify_drop_reasons[:] = []
-    rg._ask_cousin_stem_cache.clear()
-    rg._ask_cousin_checked.clear()
+    rg._ask_neighbor_stem_cache.clear()
+    rg._ask_neighbor_checked.clear()
 
 
 def _pole(text: str, concept: str, cues: list[str], *, target: str, ask_sim=0.05, probe_sim=0.5):
@@ -334,8 +343,8 @@ def test_related_creature_is_not_a_contrary(monkeypatch):
     assert not rg._hit_contrary_claim_worthy(moth_line)
 
 
-def test_same_kind_cousin_pole_is_dropped_without_cosine(monkeypatch):
-    """Cosine is not a Contrary floor — only verify same_kind drops cousins."""
+def test_same_kind_neighbor_pole_is_dropped_without_cosine(monkeypatch):
+    """Cosine is not a Contrary floor — only verify same_kind drops neighbors."""
     rg._remember_contrary_concepts(
         "butterfly",
         [
@@ -364,11 +373,11 @@ def test_same_kind_cousin_pole_is_dropped_without_cosine(monkeypatch):
     # High Ask↔dragonfly cosine must NOT be what drops it — same_kind does.
     monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.99)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
-    out = rg._prune_unverified_ask_cousin_poles("butterfly", ["dragonfly", "permanence"])
+    out = rg._prune_unverified_ask_neighbor_poles("butterfly", ["dragonfly", "permanence"])
     assert out == ["permanence"]
 
 
-def test_verified_cousin_band_pole_is_still_dropped(monkeypatch):
+def test_verified_neighbor_band_pole_is_still_dropped(monkeypatch):
     """same_kind verified moths still drop — cosine is irrelevant."""
     rg._remember_contrary_concepts(
         "butterfly",
@@ -386,7 +395,7 @@ def test_verified_cousin_band_pole_is_still_dropped(monkeypatch):
         ],
     )
     monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.61)
-    assert rg._prune_unverified_ask_cousin_poles("butterfly", ["moth"]) == []
+    assert rg._prune_unverified_ask_neighbor_poles("butterfly", ["moth"]) == []
 
 
 def test_verified_motif_antonym_survives_high_ask_cosine(monkeypatch):
@@ -411,10 +420,10 @@ def test_verified_motif_antonym_survives_high_ask_cosine(monkeypatch):
         ],
     )
     monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.58)
-    assert rg._prune_unverified_ask_cousin_poles("active", ["passive"]) == ["passive"]
+    assert rg._prune_unverified_ask_neighbor_poles("active", ["passive"]) == ["passive"]
 
 
-def test_minilm_cousin_block_runs_before_kind_check(monkeypatch):
+def test_minilm_neighbor_block_runs_before_kind_check(monkeypatch):
     """butterfly→moth is same-kind at verify — not put back as a search pole.
 
     Sense SLM nearby is no longer a hard pre-filter (antonyms like
@@ -656,7 +665,7 @@ def test_warlike_periodize_survives_roster_scrub_under_peaceful():
 def test_periodize_child_rejects_ask_similar_not_motif_end():
     """Periodize keeps only Motif-parent-end evidence (stem / WN same-polarity).
 
-    GENERAL: Ask-side Similar cousins (vanity; ecclesiastical) lack Motif-end
+    GENERAL: Ask-side Similar neighbors (vanity; ecclesiastical) lack Motif-end
     evidence and must not inherit. Motif invent foils (humility) are not
     periodize Motif-end of unpretentiousness unless WN/stem says so.
     """
@@ -694,6 +703,7 @@ def test_periodize_child_rejects_ask_similar_not_motif_end():
     )
 
 
+@pytest.mark.real_gates
 def test_pretensions_periodize_ask_similar_dropped_at_roster_scrub():
     """Roster must not keep Ask-Similar periodize under Motif parent clearance."""
     rg._contrary_concept_meta["pretensions"] = {
@@ -732,7 +742,7 @@ def test_pretensions_periodize_ask_similar_dropped_at_roster_scrub():
 
 
 def test_seat_period_foils_skips_ask_similar(monkeypatch):
-    """Seating must not promote Ask-Similar cousins as Motif period diction."""
+    """Seating must not promote Ask-Similar neighbors as Motif period diction."""
     monkeypatch.setattr(
         rg,
         "_periodize_archive_absent_foil",
@@ -793,7 +803,7 @@ def test_seat_period_foils_skips_ecclesiastical_under_priest(monkeypatch):
 
 
 def test_soft_keep_rejects_ask_side_periodize():
-    """Motif-floor soft-keep must not rescue Ask-side periodize cousins."""
+    """Motif-floor soft-keep must not rescue Ask-side periodize neighbors."""
     rg._contrary_concept_meta["priest"] = {
         "secular official": {
             "concept": "secular official",
@@ -901,7 +911,7 @@ def test_invent_spins_until_vet_keeps_a_foil(monkeypatch):
 
     monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake_forks)
     monkeypatch.setattr(rg, "_vet_invented_poles", fake_vet)
-    monkeypatch.setattr(rg, "_reject_cousin_only_poles", lambda *a, **k: False)
+    monkeypatch.setattr(rg, "_reject_neighbor_only_poles", lambda *a, **k: False)
     monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
     state: dict = {}
     out = rg._discover_generic_contrary_poles("geometry", state)
@@ -912,7 +922,7 @@ def test_invent_spins_until_vet_keeps_a_foil(monkeypatch):
 
 def test_fail_note_names_what_was_tried():
     rg._remember_contrary_tried(["weight", "permanence"])
-    note = rg._contrary_invent_fail_note("butterfly", "cousins_only")
+    note = rg._contrary_invent_fail_note("butterfly", "neighbors_only")
     assert "Tried: weight, permanence" in note
 
 
@@ -2286,13 +2296,13 @@ def test_same_kind_scale_and_phrase_fragment_are_not_contraries():
         "contrary_target": "coins",
         "probe_similarity": 0.7,
         "contrary_cue_map": {"pound": ["penny", "payment"]},
-        "contrary_ask_cousin_stems": {"penny", "pound"},
+        "contrary_ask_neighbor_stems": {"penny", "pound"},
     }
     assert not rg._hit_contrary_claim_worthy(scale)
     below = dict(scale)
     below["similarity"] = 0.12
     below["contrary_read"] = True
-    assert rg._keep_is_only_ask_cousins(below)
+    assert rg._keep_is_only_ask_neighbors(below)
     assert not rg._hit_contrary_claim_worthy(below)
 
     fragment = _pole(
@@ -2553,12 +2563,12 @@ def test_tag_contrary_respects_one_word_ok_from_record():
     assert hit["contrary_pole_kind"] == "characteristic"
 
 
-def test_active_morph_and_antonym_poles_survive_cousin_filter():
-    """inactive (prefix) and passive (Motif antonym) must not die as cousins."""
+def test_active_morph_and_antonym_poles_survive_neighbor_filter():
+    """inactive (prefix) and passive (Motif antonym) must not die as neighbors."""
     kept = rg._filter_contrary_poles(
         "active",
         ["inactive", "passive", "moth"],
-        cousin_block={"moth"},
+        neighbor_block={"moth"},
     )
     lows = [p.lower() for p in kept]
     assert "inactive" in lows
@@ -2841,7 +2851,7 @@ _CHIMERA = (
 )
 
 
-def test_chimera_is_not_a_hold_on_a_cousin_pole():
+def test_chimera_is_not_a_hold_on_a_neighbor_pole():
     """Iliad chimera under moth is a reading keep with no opposing word — park it."""
     moth = _pole(
         _CHIMERA,
@@ -2858,7 +2868,7 @@ def test_chimera_is_not_a_hold_on_a_cousin_pole():
 
 
 def test_chimera_holds_when_the_pole_is_the_opposing_being():
-    """Monster in the line is the contrary of Butterfly — not a MiniLM insect cousin."""
+    """Monster in the line is the contrary of Butterfly — not a MiniLM insect neighbor."""
     monster = _pole(
         _CHIMERA,
         "monster",
@@ -2875,7 +2885,7 @@ def test_chimera_holds_when_the_pole_is_the_opposing_being():
     assert rg._hit_contrary_claim_worthy(monster)
 
 
-def test_chimera_keep_retargets_from_cousin_retrieve_to_vetted_pole():
+def test_chimera_keep_retargets_from_neighbor_retrieve_to_vetted_pole():
     """A moth retrieve of the chimera still holds once monster is a vetted pole."""
     hit = _pole(
         _CHIMERA,
@@ -2903,7 +2913,7 @@ def test_chimera_keep_retargets_from_cousin_retrieve_to_vetted_pole():
     assert "monster" in {c.lower() for c in hit["contrary_concepts"]}
 
 
-def test_phrase_with_a_cousin_word_is_not_a_pole(monkeypatch):
+def test_phrase_with_a_neighbor_word_is_not_a_pole(monkeypatch):
     """Stem-dedupe collapses stagnate/stagnant; same_kind drops moth/dragonfly."""
     rg._remember_contrary_concepts(
         "butterfly",
@@ -2927,7 +2937,7 @@ def test_phrase_with_a_cousin_word_is_not_a_pole(monkeypatch):
         ],
     )
     monkeypatch.setattr(rg, "_text_cosine", lambda *a, **k: 0.99)
-    kept = rg._prune_unverified_ask_cousin_poles(
+    kept = rg._prune_unverified_ask_neighbor_poles(
         "butterfly", ["stagnant insect", "stagnate", "stagnant", "moth", "dragonfly"]
     )
     # stagnate/stagnant collapse by stem after the phrase; same_kind drops moths.
@@ -3053,7 +3063,7 @@ def test_phrase_antonym_keeps_the_shared_head_word():
     kept = rg._filter_contrary_poles(
         "common interest",
         ["private interest", "self-interest", "interest", "diversity"],
-        cousin_block=set(),
+        neighbor_block=set(),
     )
     lows = [p.lower() for p in kept]
     assert "private interest" in lows
@@ -3062,19 +3072,19 @@ def test_phrase_antonym_keeps_the_shared_head_word():
     assert "interest" not in lows
 
 
-def test_cousins_are_not_the_only_search_poles():
-    """MiniLM cousins are never Contrary search poles, even beside a vetted one."""
+def test_neighbors_are_not_the_only_search_poles():
+    """MiniLM neighbors are never Contrary search poles, even beside a vetted one."""
     assert rg._contrary_search_poles([], ["moth", "dragonfly", "spider"]) == []
     assert rg._contrary_search_poles(["permanence"], ["moth"]) == ["permanence"]
 
 
-def test_close_note_for_cousin_only_invent_does_not_claim_a_search():
+def test_close_note_for_neighbor_only_invent_does_not_claim_a_search():
     rg._remember_contrary_tried(["moth", "dragonfly", "spider"])
     note = rg._contrary_close_note(
         "Butterfly",
-        {"_contrary_invent": "cousins_only", "_contrary_exhausted": [], "_contrary_concepts": []},
+        {"_contrary_invent": "neighbors_only", "_contrary_exhausted": [], "_contrary_concepts": []},
     )
-    assert "same-category cousins" in note
+    assert "same-category neighbors" in note
     assert "held no passage" not in note
     assert "moth" in note
 
@@ -3864,7 +3874,7 @@ def test_verify_overrides_same_kind_on_spectrum_foils(monkeypatch):
                 "concept": "moth",
                 "sense": "activity",
                 "relation": "contrary",
-                "rationale": "cousin",
+                "rationale": "neighbor",
                 "cues": ["wing"],
                 "via": "characteristic",
                 "origin": "ollama",
@@ -4214,7 +4224,7 @@ def test_verify_drops_pole_mixup_privilege_denial_for_attribution(monkeypatch):
 
 
 def test_drop_related_invent_rationale():
-    """Invent 'closely related' poles are cousins — cut before verify."""
+    """Invent 'closely related' poles are neighbors — cut before verify."""
     kept = rg._drop_related_invent_concepts(
         "attribution",
         [
@@ -4890,7 +4900,7 @@ def test_mid_ask_direct_pole_claims_without_embedding_ceiling():
     """war↔peace / active↔inactive sit mid-Ask; pole naming is the proof.
 
     Ask cosine is a poor contrary predictor — Motif-strong holds claim even
-    in Similar-territory Ask space. Cousin-only noise still fails separately.
+    in Similar-territory Ask space. Neighbor-only noise still fails separately.
     """
     hit = _pole(
         "Him thus inactive, with an ardent look",
@@ -5101,7 +5111,7 @@ def test_contrary_cue_sentence_is_dropped_when_the_residue_collapses():
 
 @pytest.mark.skip(reason="blank-verdict drop is disabled by temporary debug edits in _verify_contrary_concepts (1 == 2, commented continue); re-enable when reverted")
 def test_action_antonym_in_same_domain_survives_verify(monkeypatch):
-    """reveal reverses conceal; sharing the garden does not make it a cousin."""
+    """reveal reverses conceal; sharing the garden does not make it a neighbor."""
     concepts = _qwen(
         {
             "poles": [
@@ -5358,6 +5368,7 @@ def test_stationary_does_not_name_stationer():
     assert not rg._line_names_concept("stationary", line)
 
 
+@pytest.mark.real_gates
 def test_periodize_soft_anti_inherits_only_motif_parent_same_polarity(
     monkeypatch,
 ):
@@ -6923,8 +6934,7 @@ def test_ask_lemma_overlap_drops_motif_probe_restatement():
     assert rg._hit_contrary_claim_worthy(acc) is False
 
 
-def test_motif_lexical_ask_band_rejects_mid_ask():
-    """Motif-word NN with mid Ask and *no Motif evidence* leaves the desk."""
+def _mid_ask_motif_lexical_hit():
     hit = _pole(
         "Though all things differ, all agree.",
         "accident",
@@ -6935,8 +6945,23 @@ def test_motif_lexical_ask_band_rejects_mid_ask():
     )
     hit["contrary_one_word_ok"] = True
     assert rg._is_motif_lemma_lexical_hit(hit)
-    # No "accident" on the line → thin Motif-lexical Ask-band.
+    # No "accident" on the line → thin Motif-lexical line at mid Ask cosine.
     assert rg._evaluate_contrary_hit(hit)["tier"] != "strong" or not rg._evaluate_contrary_hit(hit).get("evidence")
+    return hit
+
+
+def test_ask_band_is_off_by_default_so_mid_ask_cosine_never_rejects():
+    """Cosine is not a Contrary cutoff: the Ask-band no longer drops a line by itself."""
+    assert rg._CONTRARY_MOTIF_LEXICAL_ASK_MAX is None
+    hit = _mid_ask_motif_lexical_hit()
+    rg._filter_contrary_soft_sense([hit], "order in variety")
+    assert hit.get("aside_reason") != "ask_band_reject"
+
+
+def test_ask_band_ablation_restores_the_old_cutoff(monkeypatch):
+    """CONTRARY_MOTIF_LEX_ASK_MAX=0.08 re-enables it, for with/without comparison."""
+    monkeypatch.setattr(rg, "_CONTRARY_MOTIF_LEXICAL_ASK_MAX", 0.08)
+    hit = _mid_ask_motif_lexical_hit()
     kept = rg._filter_contrary_soft_sense([hit], "order in variety")
     assert kept == []
     assert hit.get("aside_reason") == "ask_band_reject"
@@ -8221,7 +8246,7 @@ def test_dual_negation_drops_indifference_for_disinterest():
 
 
 def test_same_polarity_ask_content_drops_melancholy_for_grave():
-    """Same-end mood cousin (co-lemma of band member) is not a Motif foil."""
+    """Same-end mood neighbor (co-lemma of band member) is not a Motif foil."""
     assert rg._contrary_pole_same_polarity_ask_content("grave", "melancholy")
     assert rg._contrary_pole_same_polarity_ask_content("grave", "gloomy")
     # Opposite-end foils stay.
@@ -8240,7 +8265,7 @@ def test_same_polarity_ask_content_drops_melancholy_for_grave():
 
 
 
-def test_wn_taxonomic_cousin_drops_hypernym_not_sibling_foils():
+def test_wn_taxonomic_relative_drops_hypernym_not_sibling_foils():
     """WN parent/child or same synset is same-kind — not Motif opposition.
 
     GENERAL (no Ask/pole table): agriculture is a hypernym of horticulture;
@@ -8248,16 +8273,16 @@ def test_wn_taxonomic_cousin_drops_hypernym_not_sibling_foils():
     drop here — idealism↔materialism sit under doctrine yet are Motif foils.
     Sibling same-kind (butterfly↔moth) is verify/same_kind, not this gate.
     """
-    assert rg._contrary_pole_wn_taxonomic_cousin("horticulture", "agriculture")
-    assert rg._contrary_pole_wn_taxonomic_cousin("horticulture", "farming")
-    assert rg._contrary_pole_wn_taxonomic_cousin("horticulture", "gardening")
+    assert rg._contrary_pole_wn_taxonomic_relative("horticulture", "agriculture")
+    assert rg._contrary_pole_wn_taxonomic_relative("horticulture", "farming")
+    assert rg._contrary_pole_wn_taxonomic_relative("horticulture", "gardening")
     # Sibling doctrines / insects: not parent-child — keep for Motif seating.
-    assert not rg._contrary_pole_wn_taxonomic_cousin("idealism", "materialism")
-    assert not rg._contrary_pole_wn_taxonomic_cousin("idealism", "pragmatism")
-    assert not rg._contrary_pole_wn_taxonomic_cousin("butterfly", "moth")
-    assert not rg._contrary_pole_wn_taxonomic_cousin("horticulture", "neglect")
-    assert not rg._contrary_pole_wn_taxonomic_cousin("hope", "despair")
-    assert not rg._contrary_pole_wn_taxonomic_cousin("war", "peace")
+    assert not rg._contrary_pole_wn_taxonomic_relative("idealism", "materialism")
+    assert not rg._contrary_pole_wn_taxonomic_relative("idealism", "pragmatism")
+    assert not rg._contrary_pole_wn_taxonomic_relative("butterfly", "moth")
+    assert not rg._contrary_pole_wn_taxonomic_relative("horticulture", "neglect")
+    assert not rg._contrary_pole_wn_taxonomic_relative("hope", "despair")
+    assert not rg._contrary_pole_wn_taxonomic_relative("war", "peace")
     assert not rg._contrary_pole_counts_toward_motif_floor(
         "horticulture", "agriculture"
     )
@@ -8276,6 +8301,7 @@ def test_wn_taxonomic_cousin_drops_hypernym_not_sibling_foils():
     assert "pragmatism" in lows_id
 
 
+@pytest.mark.real_gates
 def test_weak_anti_paraphrase_drops_associative_not_foil():
     """Associative invent junk must not seat or satisfy Motif floor of 3.
 
@@ -8614,7 +8640,7 @@ def test_wordnet_antonym_foils_gravity_to_levity_without_hardcode():
     foils = rg._wn_antonym_foil_poles("gravity")
     lows = {p.lower() for p in foils}
     assert "levity" in lows
-    # Same-polarity cousins stay out of the antonym seed.
+    # Same-polarity neighbors stay out of the antonym seed.
     assert "grave" not in lows and "solemnity" not in lows
     kept = rg._filter_contrary_poles("gravity", foils)
     assert "levity" in {p.lower() for p in kept}
@@ -8803,6 +8829,7 @@ def test_chaos_chaotic_engage_and_thin_neg_explain_ok():
     assert axis == "clockwork vs chaos"
 
 
+@pytest.mark.real_gates
 def test_semantic_inefficiency_high_ask_no_surface_not_claim_worthy():
     """Clockwork via inefficiency: Burlington-style Sense near-miss must not claim."""
     rg._contrary_concept_meta.clear()
@@ -9472,6 +9499,7 @@ def test_initiation_drops_generic_hypernym_cues():
     assert "end" not in lows  # extreme polysemy vs focused Motif
 
 
+@pytest.mark.real_gates
 def test_initiation_junk_poles_distant_or_weak():
     """oblivion/denial/conclusion/reversion out; termination stays Motif-able."""
     rg._remember_contrary_concepts(
@@ -9502,17 +9530,24 @@ def test_initiation_junk_poles_distant_or_weak():
     assert not rg._contrary_pole_foreign_antonym_axis(
         "initiation", "termination"
     )
-    kept = {
-        p.lower()
-        for p in rg._filter_contrary_poles(
-            "initiation",
-            ["conclusion", "oblivion", "denial", "reversion", "termination"],
-        )
-    }
-    assert kept == {"termination"}
+    names = ["conclusion", "oblivion", "denial", "reversion", "termination"]
+    kept = {p.lower() for p in rg._filter_contrary_poles("initiation", names)}
+    # Foreign antonym axis is a soft flag now: denial stays on the desk for
+    # the reader to judge, but it never counts toward the Motif floor and its
+    # lines do not claim (see test_initiation_denial_motif_lines_do_not_claim).
+    assert kept == {"termination", "denial"}
+    assert not rg._contrary_pole_counts_toward_motif_floor("initiation", "denial")
     assert rg._contrary_pole_counts_toward_motif_floor(
         "initiation", "termination"
     )
+    # CONTRARY_FOREIGN_AXIS_HARD=1 restores the old hard drop.
+    old_hard = rg._FOREIGN_AXIS_HARD
+    rg._FOREIGN_AXIS_HARD = True
+    try:
+        hard = {p.lower() for p in rg._filter_contrary_poles("initiation", names)}
+    finally:
+        rg._FOREIGN_AXIS_HARD = old_hard
+    assert hard == {"termination"}
     # Sense-anchor hub test: admit must not false-align denial to initiation.
     assert (
         rg._contrary_pole_hub_ask_alignment("initiation", "denial")
@@ -9524,6 +9559,7 @@ def test_initiation_junk_poles_distant_or_weak():
     )
 
 
+@pytest.mark.real_gates
 def test_foreign_antonym_axis_keeps_same_domain_motif_foils():
     """Domain Motif foils must not die as foreign-hub ``not Ask`` stamps.
 
@@ -9631,6 +9667,7 @@ def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
     assert rg._hit_contrary_claim_worthy(staged)
 
 
+@pytest.mark.real_gates
 def test_initiation_junk_motif_lines_do_not_claim():
     """Even if a stale session seated conclusion, Motif-name must not claim."""
     rg._remember_contrary_concepts(
@@ -9662,6 +9699,7 @@ def test_initiation_junk_motif_lines_do_not_claim():
     assert not rg._hit_contrary_claim_worthy(hit)
 
 
+@pytest.mark.real_gates
 def test_morph_ghost_initiation_flips_do_not_seat():
     """mis/dis/uninitiation are not Club Motifs — do not seat or fill the floor."""
     rg._contrary_concept_meta.pop("initiation", None)
@@ -9733,6 +9771,7 @@ def test_opposition_query_drops_morph_boilerplate():
     assert "opposite of initiation" in q.lower()
 
 
+@pytest.mark.real_gates
 def test_initiation_denial_motif_lines_do_not_claim():
     """Stale denial Motif must not claim Self-denial / Denials under initiation."""
     # No invent target_definition — cold/stale roster; WN Ask gloss anchors.
@@ -9901,6 +9940,7 @@ def test_verify_drops_hypernym_sibling_pole(monkeypatch):
     assert "conclusion" not in kept
 
 
+@pytest.mark.real_gates
 def test_leaden_age_promotes_golden_age_not_bare_metal():
     """Period invent heads (golden) rebuild classical X-age Motif foils.
 

@@ -24,7 +24,7 @@ This is a **RAG** system: retrieve passages from Postgres/pgvector with **gte-sm
 | **Rank (1 = best)** | Order Motif fit among *this Ask’s* Similar *or* Contrary marks. Satiric may Rank 1. Leave extras **unranked**. |
 | **Match (one only)** | How the Motif is **named**. Priority if several seem true: **Exact > Near-word > Figurative**. |
 | **Exact** | Ask’s own wording (or clear inflection) on the line — even awkward sense (spy “Intelligence”). |
-| **Near-word** | A Motif-naming word **other than the Ask**: synonym, **period form**, or close cousin (`employ`←Activity, `wit`←Intelligence, `unite`←unify). Period dress is Near-word — not a separate mark. |
+| **Near-word** | A Motif-naming word **other than the Ask**: synonym, **period form**, or close neighbor (`employ`←Activity, `wit`←Intelligence, `unite`←unify). Period dress is Near-word — not a separate mark. |
 | **Figurative** | Motif **without** a Motif-naming word. Use only when Exact and Near-word do not apply. |
 | **Period form** | **Retired as a pad choice.** Live RAG `period_fork` / ECCO is retrieve provenance, not gold. Old `period` rows still load; re-mark as Near-word when you touch them. |
 | **Satiric** | Voice flag — **stacks** with any Match kind. Inverted / false-wisdom Motif; may Rank 1. Annotation / eval / fine-tune only. |
@@ -84,7 +84,7 @@ Report by Match kind + Motif-rich vs thin Asks + Similar/Contrary — not one me
 
 | Target | Role |
 |---|---|
-| **gte-small (primary)** | Contrastive training in **PyTorch** (Sentence Transformers): Similar (Ask, passage) positives; Contrary as hard negatives; non-gold neighbors as easy negatives. Improves Ask↔passage ranking (figurative / period seats especially; cousins-vs-antonyms band). |
+| **gte-small (primary)** | Contrastive training in **PyTorch** (Sentence Transformers): Similar (Ask, passage) positives; Contrary as hard negatives; non-gold neighbors as easy negatives. Improves Ask↔passage ranking (figurative / period seats especially; neighbors-vs-antonyms band). |
 | **Small reranker (optional)** | Cross-encoder on the same pairs if embedding fine-tune plateaus. |
 | **Qwen / Ollama (not first)** | Chat fine-tune on this label size is unlikely to pay off; revisit later only for invent/verify preference data — after ablations show invent quality is the bottleneck. |
 

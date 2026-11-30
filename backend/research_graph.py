@@ -33,6 +33,10 @@ load_dotenv()
 
 import scriblerus_search
 import scriblerus_sound
+try:  # live Keep/Drop snapshot (Contrary only)
+    import live_steering
+except ImportError:  # package-style import (tests)
+    from backend import live_steering  # type: ignore
 import literary_works
 
 # Set up logging for structure-term debugging
@@ -436,6 +440,20 @@ class ResearchState(TypedDict, total=False):
     _contrary_invent_named: list[str]
     # Session steering for this Ask only (sent with the request; not gold).
     _contrary_ignore: list[str]
+    # Foils the reader kicked out for this Ask. Whole-phrase match on the pole
+    # name only (see _pole_user_banned). Unlike Ignore, this is a hard filter.
+    _contrary_banned: list[str]
+    # Window + Ask the live Keep/Drop snapshot is filed under (see live_steering).
+    _hitl_window: str
+    # Reader asked for replacements: fill empty slots around pinned foils.
+    _contrary_fill: bool
+    _hitl_ask: str
+    _hitl_replayed: bool
+    # Names this run's own vet/verify rejected (the module list is shared).
+    _contrary_tried_run: list[str]
+    # Created up front so a node's writes survive the graph's state copy.
+    _contrary_why: dict[str, str]
+    _contrary_flags: dict[str, str]
     _contrary_caps: dict[str, int]
     _contrary_uses: list[str]
     _contrary_neighbors: list[str]
@@ -482,13 +500,13 @@ def _ollama_ok() -> bool:
 
 
 # Invent stays on for unmapped Contrary Motifs (on demand only — never at
-# API startup). Short ctx / short keep_alive: enough for a cousin-retry without
+# API startup). Short ctx / short keep_alive: enough for a neighbor-retry without
 # parking the model in Metal all day.
 _OLLAMA_INVENT_TIMEOUT = float(os.environ.get("OLLAMA_INVENT_TIMEOUT", "25"))
 _OLLAMA_INVENT_NUM_PREDICT = int(os.environ.get("OLLAMA_INVENT_NUM_PREDICT", "64"))
 _OLLAMA_INVENT_NUM_CTX = int(os.environ.get("OLLAMA_INVENT_NUM_CTX", "512"))
 _OLLAMA_DEFAULT_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "1024"))
-# Brief residency after an invent so a same-Ask cousin-retry does not cold-load
+# Brief residency after an invent so a same-Ask neighbor-retry does not cold-load
 # twice. Override with OLLAMA_KEEP_ALIVE=0 to unload immediately.
 _OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "5m")
 # Metal buffers are wired (unswappable) on Apple Silicon. A load that pushes
@@ -526,7 +544,7 @@ _VERIFY_HARD_BAN_REASONS = frozenset(
         "wrong_axis_stock_foil",
         "multi_hop_head_foil",
         "weak_anti_paraphrase",
-        "wn_taxonomic_cousin",
+        "wn_taxonomic_relative",
         "axis_label_concept",
         "off_axis_no_reverse",
         "empty_cues_off_axis",
@@ -534,11 +552,150 @@ _VERIFY_HARD_BAN_REASONS = frozenset(
 )
 
 
-def _remember_contrary_tried(names: list[str]) -> None:
+_WHY_PLAIN = {
+    "salient_weak": "The verifier could not state a clear contrast with the Ask",
+    "no_contrast": "No contrast with the Ask was shown",
+    "foreign_antonym_axis": "It is the opposite of a different word, not of the Ask",
+    "too_general_motif": "Too general to name anything specific in the archive",
+    "weak_anti_paraphrase": "A loose paraphrase of the Ask's opposite, not a foil",
+    "same_kind": "The same kind of thing as the Ask, not its opposite",
+    "same_polarity_ask_content": "Says the same thing as the Ask",
+    "same_direction_intensifier": "Strengthens the Ask instead of opposing it",
+    "same_direction_explain": "Its contrast sentence points the same way as the Ask",
+    "opposite_not_ask": "The verifier named a different word as its opposite",
+    "pole_mixup": "Staged against a third word, not the Ask",
+    "ask_echo": "Repeats the Ask",
+    "pasted_target": "Copies the Ask's own words",
+    "wn_taxonomic_relative": "A neighbor of the Ask (parent, child or synonym), not an opposite",
+    "wn_hypernym_of_sibling_pole": "A broader word than another candidate",
+    "sense_is_neighbor": "Opposes only a neighbor of the Ask",
+    "period_blocked": "Only a later sense of the word; no period use",
+    "no_verdict": "The verifier gave no answer for it",
+    "no_record": "No invented record to check",
+    "primary_opposes": "Does not oppose a primary quality of the Ask",
+    "explain_rejected": "Its contrast sentence did not hold up",
+    "wrong_axis_stock_foil": "A stock opposite on a different axis",
+    "multi_hop_head_foil": "Too many steps removed from the Ask",
+    "dual_negation_same_polarity": "A double negative that ends on the Ask's side",
+    "definition_process_restatement": "Restates the Ask's definition",
+    "axis_label_concept": "An axis label, not a word",
+    # Spellings used by the roster-time drop sites (normalised to snake_case).
+    "too_general_motif_lemma": "Too general to name anything specific in the archive",
+    "wn_taxonomic_neighbor": "A neighbor of the Ask (parent, child or synonym), not an opposite",
+    "axis_label_as_concept": "An axis label, not a word",
+    "definitional_process_restatement": "Restates the Ask's definition",
+    "multi_hop_motif_head_foil": "Too many steps removed from the Ask",
+    "ask_morphology_junk": "Built from the Ask's own word",
+    "invent_rationale_related_to_ask": "Its own rationale only says it is related to the Ask",
+    "invent_rationale_pole_mixup": "Staged against a third word, not the Ask",
+}
+
+# Reasons that rest on the small model's own contrast flags / sentence.
+_VERIFIER_SOFT_REASONS = frozenset(
+    {"salient_weak", "no_contrast", "explain_rejected", "opposite_not_ask", "primary_opposes"}
+)
+
+
+def _why_label(code: str) -> str:
+    """Reader-facing reason from an internal drop code."""
+    raw = str(code or "").strip()
+    snake = re.sub(r"[\s\-]+", "_", raw.lower())
+    if snake in _WHY_PLAIN:  # 'weak anti-paraphrase' -> weak_anti_paraphrase
+        return _WHY_PLAIN[snake]
+    head = raw.split(" ", 1)[0].lower()
+    if head in _WHY_PLAIN:
+        return _WHY_PLAIN[head]
+    t = re.sub(r"\s+", " ", raw.replace("_", " ")).strip()
+    return t[:1].upper() + t[1:] if t else ""
+
+
+def _template_echo_names(by_concept: dict[str, dict[str, Any]]) -> set[str]:
+    """Candidates whose contrast sentence is one shared template.
+
+    A small model sometimes writes the same sentence for every candidate with
+    only the word swapped. That sentence says nothing about any one of them.
+    Diagnostic only: it explains a drop; it changes no verdict.
+    """
+    shaped: dict[str, list[str]] = {}
+    for name, v in by_concept.items():
+        sent = str((v or {}).get("contrast_sentence") or "").lower()
+        if not sent or not name:
+            continue
+        shaped.setdefault(re.sub(r"\s+", " ", sent.replace(name.lower(), "§")).strip(), []).append(name)
+    out: set[str] = set()
+    for names in shaped.values():
+        if len(names) >= 3:
+            out.update(n.lower() for n in names)
+    return out
+
+
+def _note_pole_why(name: str, why: str) -> None:
+    """Remember why this run dropped a candidate (first reason wins)."""
+    run = _contrary_run_state.get()
+    t = " ".join(str(name or "").split()).strip().lower()
+    label = _why_label(why)
+    if run is not None and t and label:
+        if str(why).split(" ", 1)[0].lower() in _VERIFIER_SOFT_REASONS and t in (
+            run.get("_contrary_echo") or ()
+        ):
+            label += ". The verifier wrote the same sentence for every candidate"
+        run.setdefault("_contrary_why", {}).setdefault(t, label)
+
+
+# Soft flags: a reason shown beside a foil that STAYS on the desk. The reader
+# (or the line-level claim gates) decides; nothing is dropped on it.
+_FLAG_PLAIN = {
+    "foreign_antonym_axis": (
+        "Its dictionary opposite is a different word; kept for you to judge"
+    ),
+}
+
+# Restores the old behaviour (hard drop) for ablation. Default: soft flag.
+_FOREIGN_AXIS_HARD = os.environ.get("CONTRARY_FOREIGN_AXIS_HARD", "").strip() in {
+    "1",
+    "true",
+    "yes",
+}
+
+
+def _note_pole_flag(name: str, code: str) -> None:
+    run = _contrary_run_state.get()
+    t = " ".join(str(name or "").split()).strip().lower()
+    label = _FLAG_PLAIN.get(code) or _why_label(code)
+    if run is not None and t and label:
+        run.setdefault("_contrary_flags", {}).setdefault(t, label)
+
+
+def _foreign_axis_hard_drop(ask: str, pole: str) -> bool:
+    """Foreign antonym axis as a FOIL-level verdict.
+
+    The gate is a cosine argmax over five phrasings; near-ties decide it
+    (prudence vs humility under pretensions differ by 0.02-0.04). So it no
+    longer drops a foil on its own: it flags the foil and returns False.
+    CONTRARY_FOREIGN_AXIS_HARD=1 restores the hard drop; the ablation id
+    ``foreign_axis`` still skips the gate entirely.
+    """
+    if _contrary_ablation_skip("foreign_axis"):
+        return False
+    if not _contrary_pole_foreign_antonym_axis(ask, pole):
+        return False
+    if _FOREIGN_AXIS_HARD:
+        return True
+    _note_pole_flag(pole, "foreign_antonym_axis")
+    return False
+
+
+def _remember_contrary_tried(names: list[str], why: str | None = None) -> None:
+    run = _contrary_run_state.get()
+    run_list = run.setdefault("_contrary_tried_run", []) if run is not None else None
     for name in names:
         t = " ".join(str(name or "").split()).strip()
+        if why:
+            _note_pole_why(t, why)
         if t and t.lower() not in {x.lower() for x in _last_contrary_tried}:
             _last_contrary_tried.append(t)
+        if t and run_list is not None and t.lower() not in {x.lower() for x in run_list}:
+            run_list.append(t)
 
 
 def _remember_contrary_verify_rejected(
@@ -668,6 +825,85 @@ def _sync_state_rejected_poles(state: "ResearchState | None") -> None:
     state["_contrary_rejected_poles"] = merged
 
 
+def _ban_key(text: Any) -> tuple[str, ...]:
+    """Whole-phrase key for a banned foil. ``secular_official`` → two tokens.
+
+    Each token is stemmed so ``official``/``officials`` agree, but the phrase
+    stays one unit: it is never split into words that ban on their own.
+    """
+    s = re.sub(r"[_\-/]+", " ", str(text or "").lower())
+    toks = re.findall(r"[a-z\u00c0-\u024f']+", s)
+    return tuple(_stem_bucket(t) if len(t) >= 4 else t for t in toks)
+
+
+# State of the Contrary run on this thread. Lets the stateless vet / verify
+# helpers see the reader's live Keep/Drop without threading state through them.
+_contrary_run_state: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "contrary_run_state", default=None
+)
+
+
+def _live_steer(state: "ResearchState | None" = None) -> dict[str, list[str]]:
+    """Reader's Keep/Drop right now for this run's window + Ask (Contrary only)."""
+    st = state if state is not None else _contrary_run_state.get()
+    if not st:
+        return {"banned": [], "locked": []}
+    if (st.get("relation") or "similar").lower() not in {"opposite", "contrary"}:
+        return {"banned": [], "locked": []}
+    wid = str(st.get("_hitl_window") or "")
+    if not wid:
+        return {"banned": [], "locked": []}
+    try:
+        return live_steering.get_steer(
+            wid,
+            str(st.get("_hitl_ask") or ""),
+            str(st.get("research_interest") or ""),
+            str(st.get("sense_query") or ""),
+        )
+    except Exception:
+        return {"banned": [], "locked": []}
+
+
+def _pole_user_banned(name: str, state: "ResearchState | None") -> bool:
+    """True when the reader kicked this exact foil out for this Ask.
+
+    Contrary-only and deterministic. Match rules:
+    - Same token count, each token equal after stemming (phrase = phrase).
+    - A phrase never matches a single word, and a word never matches a phrase:
+      banning ``secular official`` does not ban ``secular`` or ``official``,
+      and banning ``secular`` does not ban ``secular official``.
+    - One word also bans its longer form (``small`` → ``smallness``), the
+      same rule the old Ignore matcher used, for words of four letters or more.
+    Only the pole name is compared, never its sense, cues, or gloss.
+    """
+    st = state if state is not None else _contrary_run_state.get()
+    banned = list((st or {}).get("_contrary_banned") or []) + _live_steer(st)["banned"]
+    if not banned:
+        return False
+    key = _ban_key(name)
+    if not key:
+        return False
+    raw_tokens = re.findall(
+        r"[a-z\u00c0-\u024f']+", re.sub(r"[_\-/]+", " ", str(name or "").lower())
+    )
+    for entry in banned:
+        bkey = _ban_key(entry)
+        if not bkey or len(bkey) != len(key):
+            continue
+        if bkey == key:
+            return True
+        if len(key) == 1:
+            braw = re.findall(
+                r"[a-z\u00c0-\u024f']+",
+                re.sub(r"[_\-/]+", " ", str(entry or "").lower()),
+            )
+            if braw and raw_tokens:
+                short, long = sorted((braw[0], raw_tokens[0]), key=len)
+                if len(short) >= 4 and long.startswith(short):
+                    return True
+    return False
+
+
 def _is_contrary_rejected_name(
     name: str, state: "ResearchState | None" = None
 ) -> bool:
@@ -675,10 +911,13 @@ def _is_contrary_rejected_name(
 
     Blocks period/extra/retry from resurrecting a verify-dropped Motif,
     including lemma twins (undertaking ↔ undertake) and session reject bag.
+    Also true for a foil the reader kicked out for this Ask.
     """
     raw = " ".join(str(name or "").split()).strip()
     if not raw:
         return False
+    if _pole_user_banned(raw, state):
+        return True
     low = raw.lower()
     rejected = _contrary_rejected_poles_set(state)
     if low in rejected:
@@ -1504,7 +1743,7 @@ def _contrary_hit_is_distant_multi_hop(hit: dict[str, Any]) -> bool:
 
 
 
-# Sense SLM: pole must read as opposite/absence of Ask — associative cousins
+# Sense SLM: pole must read as opposite/absence of Ask — associative neighbors
 # (horticulture→fermentation) score low on these paraphrases.
 _ANTI_PARAPHRASE_FLOOR = 0.22
 
@@ -1665,6 +1904,10 @@ def _contrary_pole_weak_anti_paraphrase(
     # replace / verify handle them. Bare heads of phrase Asks expand below.
     if " " in pl:
         return False
+    if _pole_is_hyphen_compound(pl) and not _contrary_ablation_skip(
+        "multiword_hyphen_check"
+    ):
+        return False  # hyphenated phrase: same treatment as the spaced form
     ask_l = ask0.lower()
     mapped = _MOTIF_ANTONYMS.get(ask_l) or _MOTIF_ANTONYMS.get(
         ask_l.rstrip("s")
@@ -1721,7 +1964,7 @@ def _periodize_child_inherits_motif_end(
     """Periodize child keeps only with Motif-parent-end evidence.
 
     Periodize must yield archive diction of the Motif foil — not Ask-side
-    Similar cousins (ecclesiastical under priest via secular official;
+    Similar neighbors (ecclesiastical under priest via secular official;
     vanity under pretensions via unpretentiousness). Evidence: shared content
     stem with the Motif parent, or WordNet same-polarity with the parent.
     No Ask lemma lists; no calibrated anti floors.
@@ -1748,7 +1991,30 @@ def _periodize_child_inherits_motif_end(
     if parent_stems & child_stems:
         return True
     # WN same polarity with Motif parent (temporal / worldly / warlike).
-    return _contrary_pole_same_polarity_ask_content(parent0, child0)
+    if _contrary_pole_same_polarity_ask_content(parent0, child0):
+        return True
+    # WordNet is silent on idioms and polysemes (down to earth ↔ downright).
+    # Relative evidence, no floor: a period child must sit nearer the foil
+    # than nearer the Ask. Ask-side drift (supercilious, vanities, the Ask
+    # itself) always lands nearer the Ask and stays out.
+    if _contrary_ablation_skip("period_child_closer_to_foil"):
+        return False
+    # A parent built on the Ask's own word (unpretentiousness under
+    # pretensions) embeds as the Ask: vanity then sits "nearer the foil"
+    # only because the foil string IS the Ask. Not evidence; WN/stem only.
+    ask_stems = {
+        _stem_bucket(w) for w in _content_words(ask0) if len(str(w)) >= 3
+    }
+    if _is_morphological_contrary(ask0, parent0) or (
+        ask_stems & parent_stems
+    ):
+        return False
+    try:
+        foil_c = float(_text_cosine(child0, parent0) or 0.0)
+        ask_c = float(_text_cosine(child0, ask0) or 0.0)
+    except Exception:
+        return False
+    return foil_c > ask_c
 
 
 def _contrary_pole_foreign_antonym_axis(ask: str, pole: str) -> bool:
@@ -1899,7 +2165,7 @@ def _contrary_pole_counts_toward_motif_floor(ask: str, pole: str) -> bool:
         return False
     if _contrary_pole_too_general(ask, pl):
         return False
-    if _contrary_pole_wn_taxonomic_cousin(ask, pl):
+    if _contrary_pole_wn_taxonomic_relative(ask, pl):
         return False
     # Semantic-only + empty cues: do not skip period/retry invent.
     if not _contrary_pole_is_probeable(ask, pl):
@@ -1967,7 +2233,7 @@ def _wn_is_hypernym_lemma(parent: str, child: str, *, max_hops: int = 3) -> bool
     return False
 
 
-def _contrary_pole_wn_taxonomic_cousin(ask: str, pole: str) -> bool:
+def _contrary_pole_wn_taxonomic_relative(ask: str, pole: str) -> bool:
     """True when pole is a WN hypernym/hyponym or same-synset of Ask — not a foil.
 
     GENERAL: agriculture is a hypernym of horticulture (parent/child), and
@@ -1991,7 +2257,7 @@ def _contrary_pole_wn_taxonomic_cousin(ask: str, pole: str) -> bool:
     )
     if mapped and pl in {a.lower() for a in mapped}:
         return False
-    # WN antonym of Ask (or of pole naming Ask) → real foil, not cousin.
+    # WN antonym of Ask (or of pole naming Ask) → real foil, not neighbor.
     try:
         pole_forms = _wn_pole_lemma_family(pl)
         ask_forms = _wn_pole_lemma_family(ask_l)
@@ -2325,7 +2591,7 @@ def _contrary_pole_same_polarity_ask_content(ask: str, pole: str) -> bool:
 
     GENERAL: invent seats ``rigidity`` (synonym of *fixed*) as a foil of
     \"fixed embodiment\" — same end as the modifier, not a Motif foil.
-    Also drops same-end cousins that co-lemma with an Ask colemma-core member
+    Also drops same-end neighbors that co-lemma with an Ask colemma-core member
     (melancholy↔somber under grave). Flexibility / mirth stay. Morphological
     Ask flips keep. Fail-open when WordNet is unavailable.
     """
@@ -2335,6 +2601,10 @@ def _contrary_pole_same_polarity_ask_content(ask: str, pole: str) -> bool:
     pl = " ".join(str(pole or "").split()).strip()
     if not ask0 or not pl or " " in pl.lower():
         return False
+    if _pole_is_hyphen_compound(pl) and not _contrary_ablation_skip(
+        "multiword_hyphen_check"
+    ):
+        return False  # a hyphenated phrase is multiword, not one WN lemma
     words = [
         t.lower()
         for t in _content_words(ask0)
@@ -2422,11 +2692,11 @@ def _contrary_invent_fail_note(ask: str, status: str) -> str:
             f"(invent did not run). Restart ollama serve and retry."
             + (f" Detail: {detail}" if detail else "")
         )
-    if status == "cousins_only":
+    if status == "neighbors_only":
         tried = ", ".join(_last_contrary_tried[:6])
         return (
             f"No contrary hold for “{a}” — Ollama invent returned only "
-            f"Sense SLM (gte-small) same-category cousins (filtered out)."
+            f"Sense SLM (gte-small) same-category neighbors (filtered out)."
             + (f" Tried: {tried}." if tried else "")
             + " Cross out a tried word in the rendering and run Contrary again."
         )
@@ -2607,8 +2877,8 @@ def _contrary_close_note(ask: str, state: "ResearchState | None") -> str:
     names = _contrary_tried_names(state)
     a = ask or "this Ask"
     invent = str((state or {}).get("_contrary_invent") or "")
-    # Cousins were named and filtered, not searched as antithesis poles.
-    if invent == "cousins_only" and not (state or {}).get("_contrary_exhausted"):
+    # Neighbors were named and filtered, not searched as antithesis poles.
+    if invent == "neighbors_only" and not (state or {}).get("_contrary_exhausted"):
         return _contrary_invent_fail_note(a, invent)
     exhausted = [
         " ".join(str(p).split()).strip()
@@ -3536,7 +3806,7 @@ _SIMILAR_PERIOD_VERIFY_PROMPT = (
     + 'JSON only: {"verdicts":[{"term":"...","same_meaning":true}]}'
 )
 
-# Discover opposing concepts when no hand map — not Sense SLM (gte-small) cousins (moth/bird).
+# Discover opposing concepts when no hand map — not Sense SLM (gte-small) neighbors (moth/bird).
 # Contrast test (Mohammad et al. 2013 / Cruse): a pole is CONTRASTING iff it
 # satisfies at least one of:
 #   (1) binary incompatibility — if the pole, then not the target;
@@ -3627,7 +3897,7 @@ _CONTRARY_POLE_FORK_PROMPT = (
     "emit the opposite of X.\n"
     + _CONTRARY_INVENT_POS_RULE
     +     "A pole is wrong if it is the same kind as the target, a near-synonym, "
-    "a part/habitat, a same-class cousin, a stock satire word that does not "
+    "a part/habitat, a same-class neighbor, a stock satire word that does not "
     "reverse the target, or the opposite of a word the target is not. "
     "If rationale would say 'closely related' or 'aligns with', reject it. "
     "Judge ONLY vs the target. At most ONE morphological un-/in-/dis- flip. "
@@ -3808,13 +4078,13 @@ _CONTRARY_VERIFY_PROMPT = (
     "contrast_axis MUST be exactly '<target> vs <concept>' (copy both "
     "strings). "
     "contrast_sentence MUST stage target↔concept only, opposing "
-    "target_definition — not an associative cousin. "
+    "target_definition — not an associative neighbor. "
     "reverses_target = true only when concept is the ordinary antonym of the "
     "target (or synonym) AND contrast holds. "
     "opposes_quality = true only when concept directly opposes "
-    "target_definition / a primary quality of the target — not a cousin. "
+    "target_definition / a primary quality of the target — not a neighbor. "
     "primary = true only for a primary characteristic of the target. "
-    "same_kind = true ONLY for same-polarity cousins/intensifiers of the "
+    "same_kind = true ONLY for same-polarity neighbors/intensifiers of the "
     "target (drop). same_kind = false for opposite-end foils. "
     "POLE MIXUP (drop): staging concept against a third word. "
     "WRONG-AXIS (drop): real antonym of something else, not this target. "
@@ -3949,8 +4219,8 @@ _OLLAMA_CONCEPT_NUM_PREDICT = max(
 _OLLAMA_CONCEPT_NUM_CTX = int(os.environ.get("OLLAMA_CONCEPT_NUM_CTX", "3072"))
 _OLLAMA_CONCEPT_TIMEOUT = float(os.environ.get("OLLAMA_CONCEPT_TIMEOUT", "60"))
 
-# Sterile Similar semantic_cousin meaning gate (fail-open when Ollama is down).
-_SEMANTIC_COUSIN_VERIFY_PROMPT = (
+# Sterile Similar semantic_neighbor meaning gate (fail-open when Ollama is down).
+_SEMANTIC_NEIGHBOR_VERIFY_PROMPT = (
     "You judge sterile Motif widen probes for an 18th-century English archive. "
     "same_sense is true only when the candidate can stand for the Ask's idea "
     "(near-synonym or same Motif sense). "
@@ -3960,7 +4230,7 @@ _SEMANTIC_COUSIN_VERIFY_PROMPT = (
     "Inflections of the Ask itself are same_sense. "
     "JSON only."
 )
-_SEMANTIC_COUSIN_VERIFY_SCHEMA: dict[str, Any] = {
+_SEMANTIC_NEIGHBOR_VERIFY_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "verdicts": {
@@ -3977,17 +4247,23 @@ _SEMANTIC_COUSIN_VERIFY_SCHEMA: dict[str, Any] = {
     },
     "required": ["verdicts"],
 }
-_OLLAMA_COUSIN_VERIFY_TIMEOUT = float(
-    os.environ.get("OLLAMA_COUSIN_VERIFY_TIMEOUT", "8")
+_OLLAMA_NEIGHBOR_VERIFY_TIMEOUT = float(
+    os.environ.get(
+        "OLLAMA_NEIGHBOR_VERIFY_TIMEOUT",
+        os.environ.get("OLLAMA_COUSIN_VERIFY_TIMEOUT", "8"),  # legacy name
+    )
 )
-_OLLAMA_COUSIN_VERIFY_NUM_PREDICT = int(
-    os.environ.get("OLLAMA_COUSIN_VERIFY_NUM_PREDICT", "120")
+_OLLAMA_NEIGHBOR_VERIFY_NUM_PREDICT = int(
+    os.environ.get(
+        "OLLAMA_NEIGHBOR_VERIFY_NUM_PREDICT",
+        os.environ.get("OLLAMA_COUSIN_VERIFY_NUM_PREDICT", "120"),  # legacy name
+    )
 )
 
-# Sense SLM (gte-small) neighbor of the Ask ⇒ same-category cousin, not an antonym.
-_CONTRARY_COUSIN_MIN_SIM = 0.42
+# Sense SLM (gte-small) neighbor of the Ask ⇒ same-category neighbor, not an antonym.
+_CONTRARY_NEIGHBOR_MIN_SIM = 0.42
 # Invent names (dragonfly) are not always in the HF word bank; unverified
-# poles above this Ask↔pole cosine sit in the same Sense SLM (gte-small) band as cousins.
+# poles above this Ask↔pole cosine sit in the same Sense SLM (gte-small) band as neighbors.
 _CONTRARY_UNVERIFIED_POLE_MAX = 0.44
 
 
@@ -4492,6 +4768,44 @@ def _remember_contrary_concepts(ask: str, concepts: list[dict[str, Any]]) -> Non
         bucket[low] = row
 
 
+def _user_kept_names(state: "ResearchState | None") -> set[str]:
+    """Foils the reader chose: pinned on the request, or Kept in the live desk."""
+    names = {
+        " ".join(str(w).split()).strip().lower()
+        for w in ((state or {}).get("_contrary_poles") or [])
+    }
+    names.update(w.lower() for w in _live_steer(state)["locked"])
+    names.discard("")
+    return names
+
+
+def _stamp_user_kept(
+    rec: dict[str, Any], pole: str, state: "ResearchState | None"
+) -> dict[str, Any]:
+    """A foil the reader Kept is trusted as a foil; its lines still must earn a claim.
+
+    The reader judged the foil, not each line. So the foil-level gates built for
+    unvetted Ollama invents (weak anti-paraphrase, foreign axis, too general,
+    Ask-end staging, two-evidence rule) are not re-applied. Line-level evidence
+    (names the pole, not a bare Ask restatement, CE veto) still is.
+    """
+    if _contrary_ablation_skip("user_kept_trust"):
+        return rec  # ablation: a Kept foil is re-vetted like any invented one
+    if " ".join(str(pole).split()).strip().lower() not in _user_kept_names(state):
+        return rec
+    out = dict(rec)
+    out.update(
+        {
+            "origin": "user",
+            "via": "user",
+            "relation": "user_kept",
+            "one_word_ok": True,
+            "user_kept": True,
+        }
+    )
+    return out
+
+
 def _contrary_concept_record(ask: str, concept: str) -> dict[str, Any]:
     """Stored concept record, or a bare one (curated map / legacy fork)."""
     key = _interest_label(ask).strip().lower()
@@ -4731,6 +5045,16 @@ def _contrary_invent_user(
             "Ignored connotations and poles — do not oppose along these, "
             "and do not return them: " + ", ".join(ignored[:12])
         )
+    kicked = [
+        str(w).strip()
+        for w in ((state or {}).get("_contrary_banned") or [])
+        if str(w).strip()
+    ]
+    if kicked:
+        parts.append(
+            "The reader rejected these foils for this Ask. Do not return them "
+            "or near variants: " + ", ".join(kicked[:12])
+        )
     exhausted = [
         str(w).strip()
         for w in ((state or {}).get("_contrary_exhausted") or [])
@@ -4750,7 +5074,7 @@ def _contrary_invent_user(
     ]
     if rejected:
         parts.append(
-            "Names already rejected as same-kind cousins — do not return them: "
+            "Names already rejected as same-kind neighbors — do not return them: "
             + ", ".join(rejected[:12])
         )
     if period and state is not None:
@@ -5001,7 +5325,7 @@ def _pole_restates_definitional_process(
 def _drop_related_invent_concepts(
     ask: str, concepts: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Drop invent poles that are cousins of the Ask or staged vs a third word.
+    """Drop invent poles that are neighbors of the Ask or staged vs a third word.
 
     CONTRARY-ONLY. Cuts relatedness admissions and invent-time pole-mixup
     (denial↔affirmation while Ask=attribution) before verify burns another
@@ -5022,7 +5346,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] invent rationale related-to-Ask: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='invent rationale related-to-Ask')
             continue
         if name and _invent_rationale_pole_mixup(ask, name, rat):
             print(
@@ -5030,7 +5354,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] invent rationale pole_mixup (not vs Ask): {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='invent rationale pole_mixup')
             continue
         if name and _pole_restates_definitional_process(ask, name, target_def):
             print(
@@ -5038,7 +5362,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] definitional process restatement: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='definitional process restatement')
             continue
         if name and _contrary_pole_same_polarity_ask_content(ask, name):
             print(
@@ -5046,7 +5370,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] same-polarity Ask content: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='same-polarity Ask content')
             continue
         if name and _contrary_multi_hop_motif_head_foil(ask, name):
             print(
@@ -5054,7 +5378,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] multi-hop Motif head foil: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='multi-hop Motif head foil')
             continue
         if name and _contrary_wrong_axis_stock_foil(ask, name):
             print(
@@ -5062,7 +5386,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] wrong-axis stock foil: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='wrong-axis stock foil')
             continue
         # Phrase Ask + bare head (golden under leaden age) → seat golden age
         # before weak anti sees the bare metal as associative junk.
@@ -5085,15 +5409,15 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] weak anti-paraphrase: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='weak anti-paraphrase')
             continue
-        if name and _contrary_pole_wn_taxonomic_cousin(ask, name):
+        if name and _contrary_pole_wn_taxonomic_relative(ask, name):
             print(
                 BRIGHT_RED,
-                f"[POLE DROP] WN taxonomic cousin: {name!r}",
+                f"[POLE DROP] WN taxonomic neighbor: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='WN taxonomic neighbor')
             continue
         # Invent parked the axis/quality label as the concept
         # (geometry → \"mathematical discipline\"). Pass Ask so binary
@@ -5104,7 +5428,7 @@ def _drop_related_invent_concepts(
                 f"[POLE DROP] axis-label as concept: {name!r}",
                 RESET,
             )
-            _remember_contrary_tried([name])
+            _remember_contrary_tried([name], why='axis-label as concept')
             continue
         kept.append(c)
     return kept
@@ -5160,7 +5484,7 @@ def _llm_contrary_concepts(
     nothing validated.
 
     ABLATION A5_no_concept_poles: opposite-side reckoning. Subphases: senses /
-    characteristic poles → cousin filter → kind verify → cue-query when pole
+    characteristic poles → neighbor filter → kind verify → cue-query when pole
     repeats Ask → evidence tiers → reinvent. Primary cut = invent+verify+
     evidence together. SENSE_IR_ABLATIONS.md §3.3.
     """
@@ -5260,7 +5584,7 @@ def _llm_contrary_concepts(
         concepts, anchor_forks + list(_period_fork_cache.get(q.lower(), []))
     )
     concepts = _drop_related_invent_concepts(q, concepts)
-    # Do NOT mark invented concepts as "rejected same-kind cousins" before
+    # Do NOT mark invented concepts as "rejected same-kind neighbors" before
     # verify has even judged them — a verify timeout or drop would otherwise
     # blacklist good poles and force the next retry into morphological junk.
     if concepts and state is not None:
@@ -5639,14 +5963,14 @@ def _filter_contrary_poles(
     ask: str,
     poles: list[str],
     *,
-    cousin_block: set[str] | None = None,
+    neighbor_block: set[str] | None = None,
 ) -> list[str]:
-    """Drop restatements / explicit cousin blocks; keep real antitheses.
+    """Drop restatements / explicit neighbor blocks; keep real antitheses.
 
     Do **not** auto-block Sense SLM nearby words here. Antonyms often sit
     near the Ask in embedding space (active↔passive); butterfly→moth is
     same-kind and is dropped at verify. Auto-HF blocking was emptying
-    invent to ``cousins_only`` on Motif antonyms.
+    invent to ``neighbors_only`` on Motif antonyms.
 
     Morphological Ask flips (active→inactive) bypass widen letter-shape
     traps — those gates are for Similar widen hygiene, not Contrary poles.
@@ -5655,7 +5979,7 @@ def _filter_contrary_poles(
     if not q or not poles:
         return []
     # Explicit block only (tests). Live invent does not seed from HF nearby.
-    block = {c.lower() for c in (cousin_block or set())}
+    block = {c.lower() for c in (neighbor_block or set())}
     ask_l = q.lower()
     ask_stems = {_stem_bucket(t) for t in _contrary_ask_phrase_tokens(q)}
     out: list[str] = []
@@ -5677,10 +6001,10 @@ def _filter_contrary_poles(
         # Debug: ``low`` is the lowercased pole string, not a quality score.
         print(GREEN, "contrary pole candidate: ", low, RESET)
         print(RED, "ask_l: ", ask_l, RESET)
-        print(YELLOW, "cousins (block): ", list(block), RESET)
+        print(YELLOW, "neighbors (block): ", list(block), RESET)
         if low == ask_l or low in seen:
             continue
-        # in-/un- + Ask is a morphological antonym, not a moth-style cousin.
+        # in-/un- + Ask is a morphological antonym, not a moth-style neighbor.
         if _is_prefix_negation(q, t):
             seen.add(low)
             out.append(t)
@@ -5693,7 +6017,7 @@ def _filter_contrary_poles(
                 f"[POLE DROP] dual-negation same polarity: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='dual-negation same polarity')
             continue
         # Invent stock foils on the wrong axis (Emotions→chaos/stillness;
         # foreknowledge→ignorance/doubt).
@@ -5703,7 +6027,7 @@ def _filter_contrary_poles(
                 f"[POLE DROP] wrong-axis stock foil: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='wrong-axis stock foil')
             continue
         # Phrase Ask + bare head (golden under leaden age) → promote to the
         # head-swap phrase Motif (golden age) when it clears anti-paraphrase.
@@ -5744,7 +6068,7 @@ def _filter_contrary_poles(
                     f"[POLE DROP] weak anti-paraphrase (not a Motif foil): {t!r}",
                     RESET,
                 )
-                _remember_contrary_tried([t])
+                _remember_contrary_tried([t], why='weak anti-paraphrase')
                 continue
             print(
                 TEAL,
@@ -5753,16 +6077,13 @@ def _filter_contrary_poles(
                 RESET,
             )
         # Off-axis WN antonym hubs (denial under initiation via admit/allow).
-        if (
-            not _contrary_ablation_skip("foreign_axis")
-            and _contrary_pole_foreign_antonym_axis(q, t)
-        ):
+        if _foreign_axis_hard_drop(q, t):
             print(
                 BRIGHT_RED,
                 f"[POLE DROP] foreign antonym axis (not a Motif foil): {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='foreign antonym axis')
             continue
         # Broad polysemous Motif (conclusion) Motif-names half the corpus.
         if _contrary_pole_too_general(q, t):
@@ -5771,16 +6092,16 @@ def _filter_contrary_poles(
                 f"[POLE DROP] too-general Motif lemma: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='too-general Motif lemma')
             continue
         # WN hypernym / co-hyponym (horticulture↔agriculture) — same kind.
-        if _contrary_pole_wn_taxonomic_cousin(q, t):
+        if _contrary_pole_wn_taxonomic_relative(q, t):
             print(
                 BRIGHT_RED,
-                f"[POLE DROP] WN taxonomic cousin (not a Motif foil): {t!r}",
+                f"[POLE DROP] WN taxonomic neighbor (not a Motif foil): {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='WN taxonomic neighbor')
             continue
         # Opposite of Ask's morphological head only (foreknowledge→ignorance).
         if _contrary_multi_hop_motif_head_foil(q, t):
@@ -5789,7 +6110,7 @@ def _filter_contrary_poles(
                 f"[POLE DROP] multi-hop Motif head foil: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='multi-hop Motif head foil')
             continue
         # Synonym/intensifier of an Ask content word (rigidity≈fixed in
         # \"fixed embodiment\") — same polarity, not a Motif foil.
@@ -5799,7 +6120,7 @@ def _filter_contrary_poles(
                 f"[POLE DROP] same-polarity Ask content: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='same-polarity Ask content')
             continue
         if _contrary_pole_is_axis_label(t, q):
             print(
@@ -5807,7 +6128,7 @@ def _filter_contrary_poles(
                 f"[POLE DROP] axis-label as concept: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='axis-label as concept')
             continue
         # mis-/dis- + Ask Motif (misattributing for attribution) is invent junk.
         if _pole_is_ask_morphology_junk(q, t):
@@ -5816,7 +6137,7 @@ def _filter_contrary_poles(
                 f"[POLE DROP] Ask-morphology junk: {t!r}",
                 RESET,
             )
-            _remember_contrary_tried([t])
+            _remember_contrary_tried([t], why='Ask-morphology junk')
             continue
         if low in block:
             continue
@@ -6074,7 +6395,7 @@ def _contrast_sentence_shared_sense_rubber_stamp(
         if sim_ask is None or sim_ask < 0.25:
             continue
         sim_concept = _text_cosine(part, conc)
-        # Concept also lives on that sense — same-end cousin, not a foil.
+        # Concept also lives on that sense — same-end neighbor, not a foil.
         if sim_concept is not None and sim_concept >= 0.16:
             return True
         # Strong Ask-synonym sense alone is enough when the sentence is the
@@ -6176,7 +6497,7 @@ def _contrary_same_kind_is_opposite_polarity(
 
     CONTRARY-ONLY. Rest/inertia are kindred to *inactivity*, not to activity.
     If contrast flags hold (or the explain stages real Ask↔concept opposition),
-    ``same_kind`` is a model error — keep. Cousins with rubber-stamp
+    ``same_kind`` is a model error — keep. Neighbors with rubber-stamp
     ``X is the opposite of Ask`` (dragonfly↔butterfly) stay dropped.
     """
     if _contrary_verdict_contrasts(verdict):
@@ -6184,7 +6505,7 @@ def _contrary_same_kind_is_opposite_polarity(
     sent = _short_field(verdict.get("contrast_sentence"), 220)
     if not _contrast_explain_engages_pair(ask, concept, sent):
         return False
-    # Cousins rubber-stamp "opposite of Ask" / "rules it out". Only clear
+    # Neighbors rubber-stamp "opposite of Ask" / "rules it out". Only clear
     # same_kind on absence / opposite-ends staging (rest↔activity), not on
     # that paste — structured "rules out" alone kept dragonfly.
     return (
@@ -6224,7 +6545,7 @@ def _contrary_false_intensifier_contrary(
         near = {
             w.lower()
             for w in _hf_nearby_words(
-                ask, k=20, min_sim=_CONTRARY_COUSIN_MIN_SIM
+                ask, k=20, min_sim=_CONTRARY_NEIGHBOR_MIN_SIM
             )
         }
     except Exception:
@@ -6737,10 +7058,10 @@ def _bind_orphan_contrary_verdicts(
 
 
 def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
-    """Contrary-only batched Ollama check: drop cousins; keep real foils.
+    """Contrary-only batched Ollama check: drop neighbors; keep real foils.
 
     GUARDRAIL: never call from Similar. Only ``_vet_invented_poles`` /
-    Contrary discover. Sense SLM cannot separate cousins from antonyms
+    Contrary discover. Sense SLM cannot separate neighbors from antonyms
     (dragonfly↔butterfly vs war↔peace both ~0.6), so kind is a model
     question — but ``same_kind`` means same *polarity* as the Ask
     (vigilance⊂activity), NOT opposite-end foils (rest/inertia ↔ inactivity).
@@ -6793,7 +7114,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                     f"opposite_of must be exactly {key!r} (or invent synonym). "
                     f"contrast_axis must be '{key} vs <concept>'. "
                     "reverses_target / opposes_quality test opposition to "
-                    "target_definition — not an associative cousin."
+                    "target_definition — not an associative neighbor."
                 ),
                 "candidates": [
                     {
@@ -6871,6 +7192,43 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                     f"same_kind={v.get('same_kind')} primary={v.get('primary')} "
                     f"opposes_quality={v.get('opposes_quality')}{RESET}"
                 )
+    # Batch echo: the 3B model sometimes writes ONE template sentence for
+    # every candidate (only the word swapped). That sentence says nothing
+    # about any one of them, so re-ask just those candidates one per call —
+    # with a single candidate there is nothing to copy. Ablation:
+    # ``verify_echo_retry`` skips this (batch-only, variant 1).
+    if not _contrary_ablation_skip("verify_echo_retry"):
+        echoed = _template_echo_names(by_concept)
+        if echoed:
+            print(
+                BRIGHT_YELLOW,
+                f"[VERIFY ECHO] one template sentence for {sorted(echoed)} "
+                "— re-asking one at a time",
+                RESET,
+            )
+        by_rec = {str(r.get("concept") or "").lower(): r for r in recs}
+        for name in sorted(echoed)[:6]:
+            rec1 = by_rec.get(name)
+            if not rec1:
+                continue
+            try:
+                one = _ask_verifier([rec1])
+                if not one:
+                    continue
+                one = _postprocess_contrary_verdicts(key, one, [rec1])
+            except Exception:
+                continue
+            for v1 in one:
+                if (
+                    isinstance(v1, dict)
+                    and isinstance(v1.get("same_kind"), bool)
+                    and _short_field(v1.get("concept"), 40).lower() == name
+                ):
+                    by_concept[name] = v1
+                    break
+    _run = _contrary_run_state.get()
+    if _run is not None:
+        _run["_contrary_echo"] = _template_echo_names(by_concept)
     # 3B often returns garbled concept keys (CONdifference) while invent
     # named sameness/conformity — bind orphan verdicts onto unbound poles.
     _bind_orphan_contrary_verdicts(key, poles, by_concept, bucket)
@@ -6885,6 +7243,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
     def _drop_reason(p: str, why: str, **info: Any) -> None:
         print(BRIGHT_RED, f"[VERIFY DROP] {p}: {why}", info or "", RESET)
         drop_reasons.append((p, why))
+        _note_pole_why(p, why)
 
     kept: list[str] = []
     # Soft rejects may be rescued to hold ``_CONTRARY_POLE_MIN`` Motif foils.
@@ -6934,7 +7293,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             # Period lexical foil of a Motif that already cleared weak anti
             # (sedentary/fixed for stationary under nomadic) — keep; do not
             # double-penalize hubless archive synonyms of a cleared foil.
-            # Drop Ask-side cousins (vanity under pretensions via
+            # Drop Ask-side neighbors (vanity under pretensions via
             # unpretentiousness) that fail the Motif-foil check.
             parent = str(rec.get("period_from") or "").strip()
             parent_ok = bool(
@@ -6953,7 +7312,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                 f"(parent Motif {parent!r} cleared)",
                 RESET,
             )
-        if _contrary_pole_foreign_antonym_axis(key, p):
+        if _foreign_axis_hard_drop(key, p):
             _drop_reason(p, "foreign_antonym_axis")
             _remember_contrary_tried([p])
             continue
@@ -6961,8 +7320,8 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             _drop_reason(p, "too_general_motif")
             _remember_contrary_tried([p])
             continue
-        if _contrary_pole_wn_taxonomic_cousin(key, p):
-            _drop_reason(p, "wn_taxonomic_cousin")
+        if _contrary_pole_wn_taxonomic_relative(key, p):
+            _drop_reason(p, "wn_taxonomic_relative")
             _remember_contrary_tried([p])
             continue
         # Prefer specific Motif over its WN hypernym sibling in the same batch
@@ -7106,8 +7465,8 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
 
 
         # sense_stems = {_stem_bucket(t) for t in _evidence_tokens(str(rec.get("sense") or ""))}
-        # if sense_stems & opp_stems:          # the quality it reverses is itself a cousin of the ask
-        #     _drop_reason(p, "sense_is_cousin", sense=rec.get("sense"))
+        # if sense_stems & opp_stems:          # the quality it reverses is itself a neighbor of the ask
+        #     _drop_reason(p, "sense_is_neighbor", sense=rec.get("sense"))
         #     continue
 
 
@@ -7449,7 +7808,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
         if not abstained and not explain_ok:
             # Stamp verdict flags so Motif-floor soft-keep can see contrast
             # (else invent Motif dies as 'flags false' while Ask-side
-            # periodize cousins get rescued).
+            # periodize neighbors get rescued).
             if v.get("salient_dimension") is True:
                 rec["salient_dimension"] = True
             if v.get("binary_incompatible") is True:
@@ -7538,8 +7897,8 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
         elif rec.get("via") != "direct":
 
             sense_stems = {_stem_bucket(t) for t in _evidence_tokens(str(rec.get("sense") or ""))}
-            if sense_stems & opp_stems:          # the quality it reverses is itself a cousin of the ask
-                _drop_reason(p, "sense_is_cousin", sense=rec.get("sense"))
+            if sense_stems & opp_stems:          # the quality it reverses is itself a neighbor of the ask
+                _drop_reason(p, "sense_is_neighbor", sense=rec.get("sense"))
                 continue
 
 
@@ -7635,7 +7994,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             rec.pop("contrary_distant", None)
         if v.get("primary") is True and v.get("opposes_quality") is True:
             # Verdict states a primary quality the pole reverses; embedding
-            # nearness to the Ask is then not evidence of a cousin.
+            # nearness to the Ask is then not evidence of a neighbor.
             rec["reverses_target"] = True
         replacement = _period_replacement(p, v, ask_stems, ask=key)
         if replacement is None:
@@ -8151,16 +8510,16 @@ def _rewrite_contrary_discourse_adverb_meta(ask: str, invented: str, lemma: str)
     )
 
 
-def _pole_in_ask_cousin_band(ask: str, pole: str) -> bool:
+def _pole_in_ask_neighbor_band(ask: str, pole: str) -> bool:
     """True when the pole, or any word in it, sits with the Ask.
 
     The whole phrase "stagnant insect" can score under 0.44 while "insect"
-    does not. That phrase is still a cousin pole.
+    does not. That phrase is still a neighbor pole.
     """
     ask_stems = {_stem_bucket(t) for t in _content_words(ask)}
     if _pole_replaces_ask_word(ask, pole):
         # The shared head ("interest") is near the Ask by construction.
-        # Only the replacement word can be a cousin.
+        # Only the replacement word can be a neighbor.
         texts = [
             t
             for t in _evidence_tokens(pole)
@@ -8187,12 +8546,12 @@ def _pole_stems_already_seen(stems: set[str], seen: set[str]) -> bool:
     return False
 
 
-def _prune_unverified_ask_cousin_poles(ask: str, poles: list[str]) -> list[str]:
-    """Drop verify-``same_kind`` cousins only — never Ask↔pole cosine.
+def _prune_unverified_ask_neighbor_poles(ask: str, poles: list[str]) -> list[str]:
+    """Drop verify-``same_kind`` neighbors only — never Ask↔pole cosine.
 
     CONTRARY-ONLY. Sense SLM cosine cannot tell Motif antonyms (disavow /
-    passive) from same-kind cousins (moth / dragonfly). A cosine "floor" or
-    cousin band was dumping real foils. ``same_kind`` from verify is the gate;
+    passive) from same-kind neighbors (moth / dragonfly). A cosine "floor" or
+    neighbor band was dumping real foils. ``same_kind`` from verify is the gate;
     stem-dedupe still collapses stagnate/stagnant.
     """
     out: list[str] = []
@@ -8212,7 +8571,7 @@ def _prune_unverified_ask_cousin_poles(ask: str, poles: list[str]) -> list[str]:
             _remember_contrary_tried([p])
             print(
                 BRIGHT_RED,
-                f"[COUSIN DROP] {p}: verify same_kind (no cosine floor)",
+                f"[NEIGHBOR DROP] {p}: verify same_kind (no cosine floor)",
                 RESET,
             )
             continue
@@ -8272,11 +8631,45 @@ _POLE_NO_ROOT_PEEL_SUFFIXES = frozenset({"ship"})
 _POLE_ISM_ROOT_MIN = 6
 
 
+def _pole_is_hyphen_compound(pole: str) -> bool:
+    """True for a hyphenated compound of 2+ alphabetic words (down-to-earth)."""
+    p = (pole or "").strip().lower()
+    if "-" not in p or " " in p:
+        return False
+    parts = p.split("-")
+    return len(parts) >= 2 and all(re.fullmatch(r"[a-z']+", t or "") for t in parts)
+
+
+def _pole_alt_hyphen_surface(pole: str) -> str:
+    """The other spelling of a multiword pole: spaces ↔ hyphens."""
+    p = " ".join((pole or "").lower().split())
+    if not p:
+        return ""
+    if " " in p:
+        parts = p.split(" ")
+        if len(parts) >= 2 and all(re.fullmatch(r"[a-z']+", t or "") for t in parts):
+            return "-".join(parts)
+        return ""
+    if _pole_is_hyphen_compound(p):
+        return p.replace("-", " ")
+    return ""
+
+
 def _pole_lexical_variants(pole: str) -> list[str]:
     """Shorter attested surfaces for abstract invent nouns (passivity→passive)."""
     p = " ".join((pole or "").lower().split())
-    if not p or " " in p:
-        return [p] if p else []
+    if not p:
+        return []
+    if " " in p or _pole_is_hyphen_compound(p):
+        # Multiword foil that fails as written gets a down-check on the other
+        # surface (down to earth ↔ down-to-earth): printed text hyphenates
+        # compounds the model spells with spaces, and vice versa.
+        out_mw = [p]
+        if not _contrary_ablation_skip("multiword_hyphen_check"):
+            alt = _pole_alt_hyphen_surface(p)
+            if alt and alt != p:
+                out_mw.append(alt)
+        return out_mw
     out: list[str] = [p]
     for suf in (
         "ness",
@@ -8401,6 +8794,17 @@ _PERIOD_FOIL_TRANSLATE_PROMPT = (
     "Prefer attested period diction writers actually print. "
     "JSON only."
 )
+# Ask-blind translation: the 3B model, told which Ask to avoid, returns
+# that Ask's synonyms (even the Ask itself). Translate the foil on its own
+# meaning; the Motif-end gate (_periodize_child_inherits_motif_end) is the
+# only place the Ask is consulted. Ablation: period_foil_ask_blind.
+_PERIOD_FOIL_BLIND_PROMPT = (
+    "You translate one modern English word or phrase into common "
+    "18th-century / Augustan English. "
+    "Return 4 single common English words a writer of 1700-1780 would "
+    "print that mean the SAME thing as the modern term. "
+    "Do not repeat the input's words or prefix. JSON only."
+)
 _PERIOD_FOIL_TRANSLATE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -8432,21 +8836,31 @@ def _periodize_archive_absent_foil(ask: str, modern: str) -> list[str]:
             f"Periodizing archive-absent foil: {modern0}…",
             step="contrary-periodize-foil",
         )
+    if _contrary_ablation_skip("period_foil_ask_blind"):
+        sys_prompt = _PERIOD_FOIL_TRANSLATE_PROMPT
+        payload = {
+            "ask": ask0,
+            "modern_foil": modern0,
+            "task": (
+                f"Name 4 common unprefixed Augustan nouns/verbs that "
+                f"mean the same contrary as {modern0!r} (foil of "
+                f"{ask0!r}), not synonyms of {ask0!r}. "
+                f"Do NOT invent words with the same prefix as "
+                f"{modern0!r}."
+            ),
+        }
+    else:
+        sys_prompt = _PERIOD_FOIL_BLIND_PROMPT
+        payload = {
+            "modern_term": modern0,
+            "task": (
+                f"Name 4 common Augustan words meaning the same as "
+                f"{modern0!r}."
+            ),
+        }
     raw = _chat(
-        _PERIOD_FOIL_TRANSLATE_PROMPT,
-        json.dumps(
-            {
-                "ask": ask0,
-                "modern_foil": modern0,
-                "task": (
-                    f"Name 4 common unprefixed Augustan nouns/verbs that "
-                    f"mean the same contrary as {modern0!r} (foil of "
-                    f"{ask0!r}), not synonyms of {ask0!r}. "
-                    f"Do NOT invent words with the same prefix as "
-                    f"{modern0!r}."
-                ),
-            }
-        ),
+        sys_prompt,
+        json.dumps(payload),
         json_mode=True,
         json_schema=_PERIOD_FOIL_TRANSLATE_SCHEMA,
         timeout=min(_OLLAMA_CONCEPT_TIMEOUT, 25.0),
@@ -8824,7 +9238,7 @@ def _postprocess_contrary_verdicts(
                 RESET,
             )
             continue
-        # Same-end cousin sold as foil via "opposites in the sense of
+        # Same-end neighbor sold as foil via "opposites in the sense of
         # difference/discrepancy" (contrast↔incongruity).
         if _contrast_sentence_shared_sense_rubber_stamp(ask_l, concept, sent):
             print(
@@ -9472,7 +9886,7 @@ def _drop_poles_absent_from_archive(
 def _promote_misparked_contrary_cues(ask: str, poles: list[str]) -> list[str]:
     """Seat invent cues that are the real Ask foils when the concept is not.
 
-    Pattern: invent parks ``incongruity`` (same-end cousin of contrast) as the
+    Pattern: invent parks ``incongruity`` (same-end neighbor of contrast) as the
     pole and hides ``concord`` / ``harmony`` in cues — then cue scrub wipes
     them as Ask-side / weak vs concept. When every cue fails concept alignment
     and the concept hugs Ask more than those cues do, promote the cues.
@@ -9585,11 +9999,15 @@ def _vet_invented_poles(ask: str, forks: list[str]) -> list[str]:
         # Synonym pole with true foils hidden in cues (contrast→incongruity
         # cues concord/harmony) — seat the cues before verify burns the batch.
         kept = _promote_misparked_contrary_cues(ask, kept)
-        kept = _verify_contrary_concepts(ask, kept)
+        # A Drop made while the archive pass ran must not reach the slow verify.
+        kept = _filter_contrary_rejected_names(kept, step="A6 live-ban")
+        if kept:
+            kept = _verify_contrary_concepts(ask, kept)
+            kept = _filter_contrary_rejected_names(kept, step="A7 live-ban")
         _contrary_step_kept("A7", "vet/verify", kept)
     if kept:
-        kept = _prune_unverified_ask_cousin_poles(ask, kept)
-        _contrary_step_kept("A8", "vet/prune-cousin", kept)
+        kept = _prune_unverified_ask_neighbor_poles(ask, kept)
+        _contrary_step_kept("A8", "vet/prune-neighbor", kept)
     if kept:
         _scrub_concept_cues(ask, kept)
         kept = _canonicalize_contrary_poles(ask, kept)
@@ -9606,7 +10024,7 @@ def _note_unsearched_neighbors(
     named: list[str],
     kept: list[str],
 ) -> None:
-    """Record Sense SLM (gte-small) cousins so invent can avoid them. They are not search poles.
+    """Record Sense SLM (gte-small) neighbors so invent can avoid them. They are not search poles.
 
     TOOL_METHODS: neighbor words are not offered as follow paths.
     """
@@ -9628,7 +10046,7 @@ def _note_unsearched_neighbors(
 
 
 def _contrary_search_poles(ant_q: list[str], neighbor_poles: list[str]) -> list[str]:
-    """Vetted antitheses only. Sense SLM (gte-small) cousins are not follow paths.
+    """Vetted antitheses only. Sense SLM (gte-small) neighbors are not follow paths.
 
     butterfly→moth is blocked at invent. Searching moth beside a surviving
     pole (bustle) still fills the desk with moth lines tagged as antonyms.
@@ -9637,7 +10055,7 @@ def _contrary_search_poles(ant_q: list[str], neighbor_poles: list[str]) -> list[
     heap is not filled by Gulliver “unaccountable” before injustice is probed.
     Do not treat in-/im-/ir- as morph here (injustice, immortal, irregular).
     """
-    del neighbor_poles  # cousins are never search paths
+    del neighbor_poles  # neighbors are never search paths
     ordered = list(dict.fromkeys(ant_q))
     if not ordered:
         return []
@@ -9672,28 +10090,28 @@ _INVENT_HARD_ABORT_STATUSES = frozenset(
 _INVENT_ABORT_STATUSES = _INVENT_HARD_ABORT_STATUSES | frozenset({"timeout"})
 
 
-def _reject_cousin_only_poles(
+def _reject_neighbor_only_poles(
     ask: str, state: "ResearchState | None", named: list[str]
 ) -> bool:
-    """True when invent named only same-kind cousins — do not search them.
+    """True when invent named only same-kind neighbors — do not search them.
 
     Invent often answers moth/dragonfly/spider for an insect Ask. Searching
     those as the only Contrary paths parks the real holds in Not Followed.
-    Morphological Ask flips (active↔passive / inactive) are never cousins.
+    Morphological Ask flips (active↔passive / inactive) are never neighbors.
     """
     usable = [p for p in named if p and not _pole_period_blocked(p)]
     if not usable:
         return False
     # Do not call Similar Motif invent (_untried_period_forks) here — that
     # Ollama invent+verify is the Similar path only and was stalling Contrary
-    # cousin rejection for minutes on every empty invent.
+    # neighbor rejection for minutes on every empty invent.
     near: set[str] = set()
     try:
         near = {
             str(w).strip().lower()
             for w in (
                 _hf_nearby_words(
-                    ask, k=20, min_sim=_CONTRARY_COUSIN_MIN_SIM
+                    ask, k=20, min_sim=_CONTRARY_NEIGHBOR_MIN_SIM
                 )
                 or []
             )
@@ -9702,7 +10120,7 @@ def _reject_cousin_only_poles(
     except Exception:
         near = set()
     # All invent names are embedding neighbors of Ask (and none are Motif
-    # morphology flips) → cousins_only. Do not HF-block inside the general
+    # morphology flips) → neighbors_only. Do not HF-block inside the general
     # invent filter — Motif antonyms often sit near Ask too.
     if near and all(p.lower() in near for p in usable):
         if not any(
@@ -9710,17 +10128,17 @@ def _reject_cousin_only_poles(
             for p in usable
         ):
             _remember_contrary_tried(usable)
-            _set_contrary_invent_status(state, "cousins_only")
+            _set_contrary_invent_status(state, "neighbors_only")
             print(BRIGHT_GREEN, "RETURNING TRUE!!! ", RESET)
             return True
     survivors = _filter_contrary_poles(ask, usable)
     print(BRIGHT_CYAN, "SURVIVORS! @@@@@@@@@@ ", survivors or "NO SURVIVORS! ", RESET)
-    survivors = _prune_unverified_ask_cousin_poles(ask, survivors)
+    survivors = _prune_unverified_ask_neighbor_poles(ask, survivors)
     if survivors:
         _remember_contrary_tried(usable)
         return False
     _remember_contrary_tried(usable)
-    _set_contrary_invent_status(state, "cousins_only")
+    _set_contrary_invent_status(state, "neighbors_only")
     print(BRIGHT_GREEN, "RETURNING TRUE!!! ", RESET)
     return True
 
@@ -9773,12 +10191,12 @@ def _discover_contrary_poles(
         if invent_status in _INVENT_HARD_ABORT_STATUSES:
             return []
         # Clear soft statuses so period invent can stamp its own — but keep
-        # ``malformed`` / ``cousins_only`` when period also returns nothing
+        # ``malformed`` / ``neighbors_only`` when period also returns nothing
         # so the desk reports the real invent failure (tests + UI).
         if state is not None and invent_status in {
             "timeout",
             "empty",
-            "cousins_only",
+            "neighbors_only",
         }:
             state.pop("_contrary_invent", None)
         period_only = _discover_period_contrary_poles(ask, state, []) or []
@@ -9792,7 +10210,7 @@ def _discover_contrary_poles(
         elif (
             not out
             and state is not None
-            and invent_status in {"malformed", "cousins_only"}
+            and invent_status in {"malformed", "neighbors_only"}
             and not state.get("_contrary_invent")
         ):
             _set_contrary_invent_status(state, invent_status)
@@ -10035,13 +10453,13 @@ def _discover_period_contrary_poles(
 def _discover_generic_contrary_poles(
     ask: str, state: "ResearchState | None" = None
 ) -> list[str]:
-    """Find antithesis poles without a Motif hardcode (LLM − Sense SLM (gte-small) cousins).
+    """Find antithesis poles without a Motif hardcode (LLM − Sense SLM (gte-small) neighbors).
 
     Spins invent→vet up to ``_CONTRARY_INVENT_SPIN_MAX`` times. Rejected /
     verify-empty batches stay in the tried bag so the retry prompt bans them
     and invent proposes something else — no Ask-specific foil list.
     Reassess ``_contrary_force_retry`` starts on the retry prompt.
-    Cousin-only invent is not searched as antithesis.
+    Neighbor-only invent is not searched as antithesis.
     """
     force = bool((state or {}).get("_contrary_force_retry"))
     if force:
@@ -10112,8 +10530,8 @@ def _discover_generic_contrary_poles(
                 )
             return kept
         # Vet empty — names already remembered as tried; next spin bans them.
-    if _reject_cousin_only_poles(ask, state, all_named):
-        # Cousin-only invent — still try lexicographic antonyms (not HF cousins).
+    if _reject_neighbor_only_poles(ask, state, all_named):
+        # Neighbor-only invent — still try lexicographic antonyms (not HF neighbors).
         wn = _wordnet_antonym_contrary_poles(ask, state)
         if wn:
             return wn
@@ -10382,7 +10800,7 @@ _CONTRARY_RETRY_FLOOR = 2
 # not skip the period pass that might name bathos/profund.
 _CONTRARY_PERIOD_EXPAND_MAX = 2
 # Unsupervised Club/vocab lemma band for Invent hints + soft expand.
-# Below cousin widen (~0.42); above pure noise. No hand foil pairs.
+# Below neighbor widen (~0.42); above pure noise. No hand foil pairs.
 _CONTRARY_LEMMA_BAND_LO = 0.14
 _CONTRARY_LEMMA_BAND_HI = 0.40
 _CONTRARY_LEMMA_BAND_K = 8
@@ -10451,7 +10869,7 @@ _CONTRARY_STEP_COLOURS: dict[str, str] = {
     "A5": YELLOW,  # vet/filter
     "A6": ORANGE,  # vet/archive
     "A7": BRIGHT_CYAN,  # vet/verify
-    "A8": BRIGHT_BLUE,  # vet/prune-cousin
+    "A8": BRIGHT_BLUE,  # vet/prune-neighbor
     "A9": GREEN,  # vet/scrubbed
     "A10": BRIGHT_RED,  # vet/empty
     "A11": PURPLE,  # discover/generic
@@ -10713,10 +11131,122 @@ def _ignore_cache_key(state: "ResearchState | None") -> str:
             if str(w).strip()
         }
     )
-    return "|" + ",".join(words)
+    banned = sorted(
+        {
+            " ".join(_ban_key(w))
+            for w in ((state or {}).get("_contrary_banned") or [])
+            if _ban_key(w)
+        }
+    )
+    return "|" + ",".join(words) + ("|ban:" + ",".join(banned) if banned else "")
+
+
+def _hitl_replay_on() -> bool:
+    return os.environ.get("SCRIBLER_HITL_REPLAY", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _apply_hitl_replay(ask: str, state: "ResearchState | None") -> None:
+    """ABLATION (default off): seed this Ask with the reader's past agreed Keeps / Drops.
+
+    An oracle ceiling, not a product feature: it shows how far the pipeline
+    would go if it already knew the labels. Held-out Asks get nothing. Only
+    applied once per run, and never over a reader's explicit request.
+    """
+    if state is None or not _hitl_replay_on() or state.get("_hitl_replayed"):
+        return
+    if (state.get("relation") or "similar").lower() not in {"opposite", "contrary"}:
+        return
+    state["_hitl_replayed"] = True
+    try:
+        from training import hitl_contrary as _hitl
+
+        past = _hitl.replay_decisions(ask)
+    except Exception:
+        return
+    banned = list(state.get("_contrary_banned") or [])
+    have = {b.lower() for b in banned}
+    state["_contrary_banned"] = banned + [b for b in past["banned"] if b.lower() not in have]
+    if past["locked"] and not (state.get("_contrary_poles") or []):
+        state["_contrary_poles"] = list(past["locked"])
+        state["_contrary_fill"] = True
+    print(TEAL, f"[HITL REPLAY] {ask!r}: {past}", RESET)
+
+
+def _target_pole_min(state: "ResearchState | None") -> int:
+    """Foils the reader asked this run to seat (tune popout), else the default."""
+    del state
+    return contrary_pole_min()
+
+
+def _propose_replacement_poles(
+    ask: str, state: "ResearchState", pinned: list[str], want: int
+) -> list[str]:
+    """Run the ordinary Contrary roster for ``ask`` and take up to ``want`` new foils.
+
+    The same vet gates apply as for any invented foil; only the reader's own
+    Keeps skip them. Dropped names are excluded by the ban filter. Each
+    proposal is logged (``propose``) so a later Keep / Drop has a target.
+    """
+    held_pinned = {" ".join(str(w).split()).strip().lower() for w in pinned}
+    saved = list(state.get("_contrary_poles") or [])
+    saved_concepts = list(state.get("_contrary_concepts") or [])
+    state["_contrary_poles"] = []
+    state["_contrary_fill"] = False
+    try:
+        found = _contrary_pole_queries_inner(ask, state)
+    except Exception as exc:  # fill is best-effort; never lose the pinned foils
+        print(BRIGHT_RED, f"[FILL] replacement proposals failed: {exc!r}", RESET)
+        found = []
+    finally:
+        state["_contrary_poles"] = saved
+        state["_contrary_fill"] = True
+        if not state.get("_contrary_concepts"):
+            state["_contrary_concepts"] = saved_concepts
+    extra: list[str] = []
+    for w in found or []:
+        wl = " ".join(str(w).split()).strip().lower()
+        if not wl or wl in held_pinned or _pole_user_banned(w, state):
+            continue
+        if wl in {e.lower() for e in extra}:
+            continue
+        extra.append(" ".join(str(w).split()).strip())
+        if len(extra) >= want:
+            break
+    if extra:
+        try:
+            from training import hitl_contrary as _hitl
+
+            for slot, w in enumerate(extra):
+                _hitl.record_event(
+                    {
+                        "action": "propose",
+                        "ask": ask,
+                        "relation": "opposite",
+                        "concept": w,
+                        "window_id": state.get("_hitl_window") or None,
+                        "source": "fill",
+                        "slot_index": len(pinned) + slot,
+                        "foils_target": _target_pole_min(state),
+                        "locked_foils_snapshot": list(pinned),
+                    }
+                )
+        except Exception:
+            pass  # logging never blocks a search
+    return extra
 
 
 def _contrary_pole_queries(
+    ask: str, state: "ResearchState | None" = None
+) -> list[str]:
+    token = _contrary_run_state.set(state) if state is not None else None
+    try:
+        return _contrary_pole_queries_inner(ask, state)
+    finally:
+        if token is not None:
+            _contrary_run_state.reset(token)
+
+
+def _contrary_pole_queries_inner(
     ask: str, state: "ResearchState | None" = None
 ) -> list[str]:
     """Research Contrary poles — small path first, Ollama only when that fails.
@@ -10724,7 +11254,7 @@ def _contrary_pole_queries(
     1. Curated Club poles (`_MOTIF_ANTONYMS`) when present — deterministic.
     2. WordNet lemma antonyms (gravity→levity) — deterministic, no Ollama.
     3. Productive morphological Ask flips (guidance→misguidance) — deterministic.
-    4. Else Ollama invents antitheses (− Sense SLM cousins) — non-deterministic,
+    4. Else Ollama invents antitheses (− Sense SLM neighbors) — non-deterministic,
        probe invention only (never Matches / gold).
 
     Keeps the rhetorical + real smallness claim: Sense SLM (gte-small) spine; llama only when
@@ -10733,6 +11263,7 @@ def _contrary_pole_queries(
     q = _interest_label(ask).strip().lower()
     if not q:
         return []
+    _apply_hitl_replay(ask, state)
     cache_key = q + _ignore_cache_key(state)
     global _last_contrary_tried, _last_contrary_verify_rejected
     global _last_contrary_verify_drop_reasons
@@ -10748,7 +11279,7 @@ def _contrary_pole_queries(
         _last_contrary_verify_rejected = []
         _last_contrary_verify_drop_reasons = []
 
-    def done(poles: list[str], cousins: list[str] | None = None) -> list[str]:
+    def done(poles: list[str], ask_neighbors: list[str] | None = None) -> list[str]:
         before = list(poles)
         kept = _drop_exhausted_poles(_drop_ignored_poles(ask, poles, state), state)
         # Lifecycle reject bag (confusion from pass 1) never re-enters roster.
@@ -10756,6 +11287,21 @@ def _contrary_pole_queries(
         kept = _filter_contrary_rejected_names(
             kept, step="A15 reject-ban", state=state
         )
+        # Foils the reader Kept are searched as given: no vet, and neither the
+        # session reject bag nor the exhausted list may veto them. Only the
+        # reader's own Drop can (a name both Kept and Dropped stays dropped).
+        user = {n for n in _user_kept_names(state) if not _pole_user_banned(n, state)}
+        if _contrary_ablation_skip("user_kept_trust"):
+            user = set()
+        have = {k.lower() for k in kept}
+        pinned: list[str] = []
+        for w in list(poles) + _live_steer(state)["locked"]:
+            wl = " ".join(str(w).split()).strip().lower()
+            if wl and wl in user and wl not in have and wl != q:
+                pinned.append(" ".join(str(w).split()).strip())
+                have.add(wl)
+        if pinned:
+            kept = pinned + kept
         print("DONE DROPPED:", [p for p in before if p not in kept], "| exhausted:", (state or {}).get("_contrary_exhausted"), "| ignore:", (state or {}).get("_contrary_ignore"))
         _contrary_step_kept("A15", "roster/searchable", kept)
         if state is not None:
@@ -10764,14 +11310,15 @@ def _contrary_pole_queries(
             # A later exhausted refill that yields nothing keeps prior names.
             if kept:
                 state["_contrary_concepts"] = [
-                    _contrary_concept_record(ask, p) for p in kept
+                    _stamp_user_kept(_contrary_concept_record(ask, p), p, state)
+                    for p in kept
                 ]
             elif not retrying:
                 # First invent empty — clear. Retry empty must not erase a
                 # prior Motif roster (close note then lies \"no Motif-safe foil\").
                 state["_contrary_concepts"] = []
             state["_contrary_dropped"] = [p for p in poles if p not in kept] + list(
-                cousins or []
+                ask_neighbors or []
             )
             _sync_state_rejected_poles(state)
         return list(kept)
@@ -10788,17 +11335,25 @@ def _contrary_pole_queries(
         forced.append(t)
     if forced:
         _set_contrary_invent_status(state, "session")
+        if state is not None and state.get("_contrary_fill"):
+            # Replacement proposals: Kept foils stay pinned, Dropped ones stay
+            # out, and the normal invent / vet path proposes only what is missing.
+            want = max(0, _target_pole_min(state) - len(forced))
+            if want:
+                extra = _propose_replacement_poles(ask, state, forced, want)
+                if extra:
+                    return done(forced[:8] + extra)
         return done(forced[:8])
 
     cached = _contrary_pole_cache.get(cache_key)
     if cached is not None:
         _set_contrary_invent_status(state, "cached")
         if isinstance(cached, tuple) and len(cached) >= 3:
-            poles, cousins, neighbors = cached[0], cached[1], cached[2]
+            poles, ask_neighbors, neighbors = cached[0], cached[1], cached[2]
         elif isinstance(cached, tuple):
-            poles, cousins, neighbors = cached[0], cached[1], []
+            poles, ask_neighbors, neighbors = cached[0], cached[1], []
         else:
-            poles, cousins, neighbors = cached, [], []
+            poles, ask_neighbors, neighbors = cached, [], []
         if state is not None:
             state["_contrary_neighbor_poles"] = list(neighbors or [])
         # Re-apply hard Motif gates — cached roster may predate too-general /
@@ -10806,38 +11361,38 @@ def _contrary_pole_queries(
         poles = _filter_contrary_poles(ask, list(poles))
         _contrary_pole_cache[cache_key] = (
             list(poles),
-            list(cousins),
+            list(ask_neighbors),
             list(neighbors or []),
         )
-        return done(list(poles), list(cousins))
+        return done(list(poles), list(ask_neighbors))
     raw_curated = _motif_antonym_queries(ask)
     print(BRIGHT_RED, "contrary poles query -- ask >> ", ask, "raw_curated >> ", raw_curated, RESET)
     curated = _filter_contrary_poles(ask, raw_curated)
     kept_l = {c.lower() for c in curated}
-    cousins = [p for p in raw_curated if p.lower() not in kept_l]
+    ask_neighbors = [p for p in raw_curated if p.lower() not in kept_l]
     if curated:
         merged = curated[:8]
-        _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
+        _contrary_pole_cache[cache_key] = (list(merged), list(ask_neighbors))
         _set_contrary_invent_status(state, "curated")
-        return done(merged, cousins)
+        return done(merged, ask_neighbors)
     # Deterministic WN antonyms before invent — otherwise gravity burns
     # invent spins (minutes) before seating levity that WordNet already knew.
     wn = _wordnet_antonym_contrary_poles(ask, state)
     if wn:
         merged = wn[:8]
-        _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
-        return done(merged, cousins)
+        _contrary_pole_cache[cache_key] = (list(merged), list(ask_neighbors))
+        return done(merged, ask_neighbors)
     # Productive Ask flips before invent — guidance→misguidance; invent often
     # parks preventer stock (obstruction) that Motif-probes as Iliad junk.
     morph = _morphological_antonym_contrary_poles(ask, state)
     if morph:
         merged = morph[:8]
-        _contrary_pole_cache[cache_key] = (list(merged), list(cousins))
-        return done(merged, cousins)
+        _contrary_pole_cache[cache_key] = (list(merged), list(ask_neighbors))
+        return done(merged, ask_neighbors)
     discovered = _discover_contrary_poles(ask, state=state)
     merged = (discovered or [])[:8]
     print("THESE WILL BE KEPT: ", merged)
-    kept_poles = done(merged, cousins)
+    kept_poles = done(merged, ask_neighbors)
     # Discover returned names, then reject-ban wiped the roster — spin invent
     # again with those rejects banned (geometry: disorder hard-banned mid-merge).
     spin = 0
@@ -10867,12 +11422,12 @@ def _contrary_pole_queries(
         finally:
             state["_contrary_force_retry"] = False
         merged = (discovered or [])[:8]
-        kept_poles = done(merged, cousins)
+        kept_poles = done(merged, ask_neighbors)
     # Never cache an empty invent — a cold/timeout Ollama would poison the Motif.
     # Cache only poles that survived the exhausted-pole filter.
     if kept_poles:
         neighbors = list((state or {}).get("_contrary_neighbor_poles") or [])
-        _contrary_pole_cache[cache_key] = (list(kept_poles), list(cousins), neighbors)
+        _contrary_pole_cache[cache_key] = (list(kept_poles), list(ask_neighbors), neighbors)
     return kept_poles
 
 
@@ -11457,7 +12012,7 @@ def _contrary_lemma_band(
 def _hf_nearby_words(query: str, k: int = 8, *, min_sim: float = 0.42) -> list[str]:
     """Nearest vocab tokens to the query in the live embedder's space.
 
-    This *is* the sterile-Ask synonym fan-out seed (period_vocab / semantic_cousin).
+    This *is* the sterile-Ask synonym fan-out seed (period_vocab / semantic_neighbor).
     Must use ``semantic=True`` on the widen guard — stem overlap would drop
     horror/fear for terrifying and leave only hand ``_MOTIF_SYNONYMS`` working.
     min_sim still drops weak topic drift; blocklist still blocks faith dumps.
@@ -11832,7 +12387,7 @@ def _orthographic_false_friend(ask: str, cand: str) -> bool:
     prefix (providence↔foreknowledge) is not this trap — that is SLM sense
     territory, not orthography.
 
-    Not a suffix/morphology cousin (unify↔signify) and not a letter-shape
+    Not a suffix/morphology neighbor (unify↔signify) and not a letter-shape
     collision (glamorous↔clamorous) — those are separate traps below.
     """
     a = re.sub(r"[^a-z]", "", (ask or "").lower())
@@ -11879,7 +12434,7 @@ def _productive_verb_affix(word: str) -> tuple[str, str] | None:
     """``(stem, suffix)`` for -ify/-ize/-ise family; else None.
 
     Stem floor is 2 so ``unify`` (stem ``un``) still counts — that is the
-    suffix/morphology cousin case against ``signify``.
+    suffix/morphology neighbor case against ``signify``.
     """
     w = re.sub(r"[^a-z]", "", (word or "").lower())
     for suf in _PRODUCTIVE_VERB_SUFFIXES:
@@ -11888,8 +12443,8 @@ def _productive_verb_affix(word: str) -> tuple[str, str] | None:
     return None
 
 
-def _suffix_morphology_cousin(ask: str, cand: str) -> bool:
-    """Shared productive -ify/-ize ending, different stems — not a sense cousin.
+def _suffix_morphology_neighbor(ask: str, cand: str) -> bool:
+    """Shared productive -ify/-ize ending, different stems — not a sense neighbor.
 
     ``unify``↔``signify``: Sense SLM clusters the suffix, not the meaning.
     ``unify``↔``unified`` / ``terrify``↔``horror`` are not this trap.
@@ -11912,7 +12467,7 @@ def _suffix_morphology_cousin(ask: str, cand: str) -> bool:
 
 
 def _letter_shape_probe_trap(ask: str, cand: str) -> bool:
-    """Letter-shape collision across different stems — not a sense cousin.
+    """Letter-shape collision across different stems — not a sense neighbor.
 
     ``glamorous``↔``clamorous``. Same-stem kin (``clamour``↔``clamorous``,
     ``unify``↔``unified``) is not this trap. Two Latin uni- compounds
@@ -11977,7 +12532,7 @@ def _widen_query_ok(
     # that was never ask→probe sense — only shared prefix / embedding noise.
     if _orthographic_false_friend(orig, cand):
         return False
-    if semantic and _suffix_morphology_cousin(orig, cand):
+    if semantic and _suffix_morphology_neighbor(orig, cand):
         return False
     if semantic and _letter_shape_probe_trap(orig, cand):
         return False
@@ -12003,7 +12558,7 @@ def _lexical_synonym_queries(
 ) -> list[str]:
     """Sense queries from Sense SLM (gte-small) nearby words — not WordNet/NLTK.
 
-    Typed widen label: ``semantic_cousin`` (no period attestation gate).
+    Typed widen label: ``semantic_neighbor`` (no period attestation gate).
     """
     q = _interest_label(query)
     terms = _content_words(q)
@@ -13384,7 +13939,7 @@ def _rank_probes_by_sentence(
         for word, sim in cue_sim.items():
             m = meta[word.lower()]
             m["cue_sim"] = round(sim, 4)
-            # Period-cue drift demotes affect cousins — not Motif-named lines.
+            # Period-cue drift demotes affect neighbors — not Motif-named lines.
             if (
                 top >= _CUE_DRIFT_MIN
                 and sim < _CUE_DRIFT_RATIO * top
@@ -13442,14 +13997,14 @@ def _probe_looks_like_proper_name(word: str) -> bool:
     return any(w.endswith(tail) and len(w) > len(tail) + 1 for tail in _PROPER_PROBE_TAILS)
 
 
-def _sterile_cousin_ok(ask: str, candidate: str) -> bool:
-    """Drop pop-culture proper-name cousins unless the Ask is itself a name."""
+def _sterile_neighbor_ok(ask: str, candidate: str) -> bool:
+    """Drop pop-culture proper-name neighbors unless the Ask is itself a name."""
     cand = " ".join((candidate or "").split())
     if not cand:
         return False
     if _ask_is_name_like(ask):
         return True
-    # Multi-word cousins are phrase Motifs, not Winchester-class singles —
+    # Multi-word neighbors are phrase Motifs, not Winchester-class singles —
     # except an ALLCAPS dump, which is never a Motif phrase.
     letters = re.sub(r"[^A-Za-z]", "", cand)
     if len(letters) >= 3 and letters.isupper():
@@ -13461,7 +14016,7 @@ def _sterile_cousin_ok(ask: str, candidate: str) -> bool:
     return False
 
 
-def _prefer_sentence_held_cousins(ask: str, words: list[str]) -> list[str]:
+def _prefer_sentence_held_neighbors(ask: str, words: list[str]) -> list[str]:
     """When sentence meta exists, drop probes that already failed the hold.
 
     Unknown (no meta yet) stay — do not require a cold archive judge here.
@@ -13481,15 +14036,19 @@ def _prefer_sentence_held_cousins(ask: str, words: list[str]) -> list[str]:
     return unknown if any(_sentence_meta_for(ask, w) for w in words) else list(words)
 
 
-def _verify_semantic_cousin_sense(ask: str, words: list[str]) -> list[str]:
-    """Optional Ollama same_sense gate for leftover semantic cousins.
+def _verify_semantic_neighbor_sense(ask: str, words: list[str]) -> list[str]:
+    """Optional Ollama same_sense gate for leftover semantic neighbors.
 
     Off by default — spelling/morphology/poison gates already drop
     unify↔signify / unify↔untie / glamorous↔clamorous; a cold Ollama call
     was stalling sterile widen for tens of seconds. Opt in with
-    ``SCRIBLER_COUSIN_OLLAMA=1``. Fail-open on miss/down.
+    ``SCRIBLER_NEIGHBOR_OLLAMA=1``. Fail-open on miss/down.
     """
-    if os.environ.get("SCRIBLER_COUSIN_OLLAMA", "").strip().lower() not in {
+    if (
+        os.environ.get("SCRIBLER_NEIGHBOR_OLLAMA")
+        or os.environ.get("SCRIBLER_COUSIN_OLLAMA")  # legacy name
+        or ""
+    ).strip().lower() not in {
         "1",
         "true",
         "yes",
@@ -13512,13 +14071,13 @@ def _verify_semantic_cousin_sense(ask: str, words: list[str]) -> list[str]:
         return list(words)
     try:
         raw = _chat(
-            _SEMANTIC_COUSIN_VERIFY_PROMPT,
+            _SEMANTIC_NEIGHBOR_VERIFY_PROMPT,
             json.dumps({"ask": ask0, "candidates": need[:6]}),
             json_mode=True,
-            json_schema=_SEMANTIC_COUSIN_VERIFY_SCHEMA,
-            timeout=_OLLAMA_COUSIN_VERIFY_TIMEOUT,
+            json_schema=_SEMANTIC_NEIGHBOR_VERIFY_SCHEMA,
+            timeout=_OLLAMA_NEIGHBOR_VERIFY_TIMEOUT,
             temperature=0.0,
-            num_predict=_OLLAMA_COUSIN_VERIFY_NUM_PREDICT,
+            num_predict=_OLLAMA_NEIGHBOR_VERIFY_NUM_PREDICT,
             num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
         )
         data = _parse_json(raw)
@@ -13565,12 +14124,12 @@ def _sterile_fanout_cap(state: ResearchState | None = None) -> int:
     return STERILE_FANOUT_MAX_EMPTY
 
 
-def _filter_sterile_cousins(
+def _filter_sterile_neighbors(
     ask: str, words: list[str], *, state: ResearchState | None = None
 ) -> list[str]:
-    """Sterile semantic_cousin cleanup before widen.
+    """Sterile semantic_neighbor cleanup before widen.
 
-    Drops proper-name drift, suffix/morphology cousins (unify↔signify),
+    Drops proper-name drift, suffix/morphology neighbors (unify↔signify),
     letter-shape probe traps (glamorous↔clamorous), and uni-/un- prefix
     collisions (unify↔unlearned). Prefers sentence-held probes when meta
     is warm; optional Ollama same_sense at next_query pick (fail-open).
@@ -13584,10 +14143,10 @@ def _filter_sterile_cousins(
     skipped_shape: list[str] = []
     skipped_uni_un: list[str] = []
     for word in words:
-        if not _sterile_cousin_ok(ask, word):
+        if not _sterile_neighbor_ok(ask, word):
             skipped_proper.append(word)
             continue
-        if _suffix_morphology_cousin(ask, word):
+        if _suffix_morphology_neighbor(ask, word):
             skipped_morph.append(word)
             continue
         if _letter_shape_probe_trap(ask, word):
@@ -13599,7 +14158,7 @@ def _filter_sterile_cousins(
         kept.append(word)
     # Sentence-hold prefer only — Ollama same_sense runs at next_query pick
     # time (not on every seed filter) so a cold model cannot stall loop 0.
-    kept = _prefer_sentence_held_cousins(ask, kept)
+    kept = _prefer_sentence_held_neighbors(ask, kept)
     if state is not None:
         if skipped_proper:
             _record_decision(
@@ -13624,7 +14183,7 @@ def _filter_sterile_cousins(
                 state,
                 "widen",
                 (
-                    "Skipped suffix/morphology cousins (shared -ify/-ize, different stem): "
+                    "Skipped suffix/morphology neighbors (shared -ify/-ize, different stem): "
                     + ", ".join(repr(w) for w in skipped_morph[:4])
                 ),
             )
@@ -13658,21 +14217,21 @@ def _judged_relation(word: str) -> str:
             return "period_vocab"
     except Exception:
         pass
-    return "semantic_cousin"
+    return "semantic_neighbor"
 
 
 def _stamp_judged_relations(state: ResearchState, words: list[str]) -> None:
     attested: list[str] = []
-    cousins: list[str] = []
+    neighbors: list[str] = []
     for word in words:
         if _judged_relation(word) == "period_vocab":
             attested.append(word)
         else:
-            cousins.append(word)
+            neighbors.append(word)
     if attested:
         _note_widen_meta(state, attested, "period_vocab")
-    if cousins:
-        _note_widen_meta(state, cousins, "semantic_cousin")
+    if neighbors:
+        _note_widen_meta(state, neighbors, "semantic_neighbor")
 
 
 def _is_bare_cosine_hit(ask: str, hit: dict[str, Any]) -> bool:
@@ -14479,9 +15038,9 @@ def _hit_contrary_claim_worthy(
     claim is writing the opposing pole (contrast evidence). The
     embedding-only ceiling (Ask ≤ −0.14) is only for holds with no Motif
     evidence. Ask-cosine “same-kind” veto is **not** applied to Motif-strong
-    holds; ``_keep_is_only_ask_cousins`` still parks penny/pound noise.
+    holds; ``_keep_is_only_ask_neighbors`` still parks penny/pound noise.
 
-    Does **not** require `_MOTIF_ANTONYMS`. Sense SLM cousins (butterfly→moth)
+    Does **not** require `_MOTIF_ANTONYMS`. Sense SLM neighbors (butterfly→moth)
     are never antonyms.
     """
     if ceiling is None:
@@ -14515,16 +15074,25 @@ def _hit_contrary_claim_worthy(
         archive_lock = bool(
             hit.get("contrary_probe_surface") and ap0 and pq0 == ap0
         )
-        if (
+        if hit.get("contrary_user_kept"):
+            pass  # the reader vetted this foil; only its lines are judged below
+        elif (
             _contrary_pole_weak_anti_paraphrase(ask0, pole0)
             and not archive_lock
         ):
             return False
         # Hard block — foreign-axis Motif (denial under initiation) must not
         # Motif-name Self-denial / twenty Denials without CE validation.
-        if _contrary_pole_foreign_antonym_axis(ask0, pole0):
+        elif (
+            not _contrary_ablation_skip("foreign_axis")
+            and _contrary_pole_foreign_antonym_axis(ask0, pole0)
+        ):
+            # The FOIL stays on the desk (soft flag), but its LINES do not
+            # claim: "Self-denial" / "twenty Denials" under initiation are
+            # the false friends this block exists for. A reader who Keeps
+            # the foil trusts it (contrary_user_kept skips this chain).
             return False
-        if _contrary_pole_too_general(ask0, pole0):
+        elif _contrary_pole_too_general(ask0, pole0):
             if _contrary_ce_score_ok(hit) is not True:
                 return False
     # Distant multi-hop (horticulture→despair via hope): Motif lemma alone
@@ -14598,7 +15166,7 @@ def _hit_contrary_claim_worthy(
         reading_keep = False
         if not (
             _contrary_phrase_fragment(hit)
-            or _keep_is_only_ask_cousins(hit)
+            or _keep_is_only_ask_neighbors(hit)
             or _keep_latched_other_word(hit)
             or _pole_bound_to_other_object(hit)
         ):
@@ -14636,6 +15204,7 @@ def _hit_contrary_claim_worthy(
                         ask0,
                         pole0,
                         meta_r if isinstance(meta_r, dict) else None,
+                        hit,
                     )
                     and _contrary_ce_score_ok(hit) is not True
                 ):
@@ -14669,7 +15238,7 @@ def _hit_contrary_claim_worthy(
                     )
         if reading_keep:
             return True
-        # Failed reading-keep (bound-to-other / cousins / latched) must NOT
+        # Failed reading-keep (bound-to-other / neighbors / latched) must NOT
         # early-exit past the Motif antithesis path. That exit parked Essay on
         # Man annotation ("resignation to providence" / virtue) as
         # no_motif_evidence when Motif evidence was on the line.
@@ -14689,11 +15258,11 @@ def _hit_contrary_claim_worthy(
         ce_ok = _contrary_ce_score_ok(hit)
         if ce_ok is False:
             return False
-        # Attributive Motif-of-X / cousins / fragments still block here after
+        # Attributive Motif-of-X / neighbors / fragments still block here after
         # reading-keep fallthrough (order of providence under Ask=contrast).
         if (
             _contrary_phrase_fragment(hit)
-            or _keep_is_only_ask_cousins(hit)
+            or _keep_is_only_ask_neighbors(hit)
             or _keep_latched_other_word(hit)
             or _pole_bound_to_other_object(hit)
         ):
@@ -14829,7 +15398,10 @@ def _hit_contrary_claim_worthy(
                 and ask_l
                 and pole_l
                 and _contrary_invent_motif_needs_ask_stage(
-                    ask_l, pole_l, meta_l if isinstance(meta_l, dict) else None
+                    ask_l,
+                    pole_l,
+                    meta_l if isinstance(meta_l, dict) else None,
+                    hit,
                 )
                 and _contrary_ce_score_ok(hit) is not True
             ):
@@ -15208,10 +15780,10 @@ def _evaluate_contrary_hit(hit: dict[str, Any]) -> dict[str, Any]:
             # Same-kind words of the Ask (penny, pound for coins) are not the
             # opposition. Cues of a pole that contains the Ask stay: white and
             # black are how monochromatic is shown.
-            cousin = set(hit.get("contrary_ask_cousin_stems") or [])
+            neighbor = set(hit.get("contrary_ask_neighbor_stems") or [])
             repeats = _pole_repeats_ask(str(hit.get("contrary_target") or ""), concept)
             for s, surface in token_stems:
-                if cousin and not repeats and s in cousin:
+                if neighbor and not repeats and s in neighbor:
                     continue
                 named = next(
                     (w for w in pole_words if _surface_names_pole(w, surface)),
@@ -15478,7 +16050,7 @@ def _probe_claim_worthy(hit: dict[str, Any], probe: str) -> bool:
 def _vocab_lane_hold(hit: dict[str, Any]) -> bool:
     """The line names a period spelling of the Ask. Ask cosine may be low.
 
-    A Sense SLM (gte-small) cousin (limit beside convergence) is not this. Those lines
+    A Sense SLM (gte-small) neighbor (limit beside convergence) is not this. Those lines
     are not another sense of the Ask, and they are not its contrary.
     """
     return bool(hit.get("period_exact_hold"))
@@ -15549,7 +16121,7 @@ def _prepare_probe_claim_hits(
         PROBE_HOLD_ASK_FLOOR if exact_ask_floor is None else float(exact_ask_floor)
     )
     # Only a period spelling / period fork may keep a line whose Ask cosine
-    # is near zero. A modern cousin such as "limit" must not.
+    # is near zero. A modern neighbor such as "limit" must not.
     probe_word_near = bool(period_word) and bool(ask0) and _period_fork_near_ask(ask0, p)
     out: list[dict[str, Any]] = []
     for h in hits:
@@ -15580,7 +16152,7 @@ def _prepare_probe_claim_hits(
                 tagged["vocab_lane"] = "period"
         elif ask_sim < PROBE_HOLD_ASK_FLOOR and not tagged.get("exact_match"):
             continue
-        # Modern cousin probe (unify→signify): consideration floor is not a seat.
+        # Modern neighbor probe (unify→signify): consideration floor is not a seat.
         if (
             not period_word
             and not tagged.get("exact_match")
@@ -16472,6 +17044,129 @@ def _antithesis_sort_key(h: dict[str, Any]) -> tuple:
     )
 
 
+_CONTRARY_CE_REPAIR = os.environ.get("CONTRARY_CE_REPAIR", "").strip().lower() in {
+    "1", "true", "on", "yes",
+}
+_contrary_ask_ce_model: Any = None
+_contrary_ask_ce_failed = False
+
+
+def _load_ask_rank_cross_encoder() -> Any | None:
+    """CPU CrossEncoder used ONLY to order Contrary lines by the Ask.
+
+    Always probed and repaired (see _contrary_ce_probe_and_repair); returns
+    None when it cannot produce finite scores, and ranking falls back.
+    """
+    global _contrary_ask_ce_model, _contrary_ask_ce_failed
+    if _contrary_ask_ce_failed:
+        return None
+    if _contrary_ask_ce_model is not None:
+        return _contrary_ask_ce_model
+    try:
+        from sentence_transformers import CrossEncoder
+
+        hub = Path(__file__).resolve().parents[1] / ".hf_cache" / "hub"
+        org, _, short = _CONTRARY_CE_MODEL.rpartition("/")
+        local = hub / f"models--{org or 'cross-encoder'}--{short}"
+        model = CrossEncoder(
+            _CONTRARY_CE_MODEL,
+            device="cpu",
+            cache_folder=str(hub) if local.is_dir() else None,
+        )
+        if not _contrary_ce_probe_and_repair(model):
+            _contrary_ask_ce_failed = True
+            return None
+        _contrary_ask_ce_model = model
+        return model
+    except Exception as exc:
+        _contrary_ask_ce_failed = True
+        print(BRIGHT_RED, f"@@C7 ask-rank CE load failed: {exc!s}"[:160], RESET)
+        return None
+
+
+def _contrary_ask_ce_query(ask: str, pole: str) -> str:
+    """Verifier-independent, Ask-conditioned query (variant 4): no model
+    sentence, so a 3B template echo cannot reach the ranking."""
+    a = " ".join((ask or "").split())[:80]
+    p = " ".join((pole or "").split())[:48]
+    return f"{p}: opposite of {a}" if p and a else ""
+
+
+def _stamp_contrary_ask_ce(
+    ask: str, hits: list[dict[str, Any]], *, limit: int = 80
+) -> None:
+    """Rank-only: stamp ``contrary_ask_ce`` (CE of the Ask-conditioned query
+    against the line). No threshold, never rejects, never gates a claim.
+    Skipped lines/failed models just stay unstamped."""
+    if _contrary_ablation_skip("ask_ce_rank") or not _CONTRARY_CE_ENABLED:
+        return
+    todo: list[tuple[dict[str, Any], str, str]] = []
+    for h in hits:
+        if h.get("contrary_ask_ce") is not None:
+            continue
+        pole = _concept_of_hit(h) or str(h.get("probe_query") or "")
+        q = _contrary_ask_ce_query(ask, pole)
+        passage = _contrary_ce_passage(h)
+        if q and passage:
+            todo.append((h, q, passage))
+        if len(todo) >= limit:
+            break
+    if not todo:
+        return
+    model = _load_ask_rank_cross_encoder()
+    if model is None:
+        return
+    try:
+        scores = model.predict(
+            [(q, t) for _h, q, t in todo], show_progress_bar=False
+        )
+    except Exception:
+        return
+    for (h, _q, _t), sc in zip(todo, scores):
+        try:
+            v = float(sc)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            h["contrary_ask_ce"] = round(v, 3)
+
+
+def _contrary_ce_probe_ok(model: Any) -> bool:
+    try:
+        sc = model.predict(
+            [("what is a cat", "A cat is a small mammal."),
+             ("what is a cat", "The stock market fell today.")],
+            show_progress_bar=False,
+        )
+        return all(math.isfinite(float(x)) for x in sc)
+    except Exception:
+        return False
+
+
+def _contrary_ce_probe_and_repair(model: Any) -> bool:
+    if _contrary_ce_probe_ok(model):
+        return True
+    try:
+        import torch
+
+        with torch.no_grad():
+            for prm in model.model.parameters():
+                prm.data = prm.data.clone()
+            for buf in model.model.buffers():
+                buf.data = buf.data.clone()
+    except Exception as exc:
+        print(BRIGHT_RED, f"@@C7 CE repair failed: {exc!s}"[:160], RESET)
+        return False
+    ok = _contrary_ce_probe_ok(model)
+    print(
+        BRIGHT_YELLOW if ok else BRIGHT_RED,
+        "@@C7 CONTRARY · CE returned NaN; "
+        + ("weights re-copied, CE now scores" if ok else "repair did not help (fail-open)"),
+        RESET,
+    )
+    return ok
+
+
 def _load_contrary_cross_encoder() -> Any | None:
     """Lazy CPU CrossEncoder for Contrary sift only."""
     global _contrary_ce_model, _contrary_ce_load_failed
@@ -16487,11 +17182,23 @@ def _load_contrary_cross_encoder() -> Any | None:
         org, _, short = _CONTRARY_CE_MODEL.rpartition("/")
         local = hub / f"models--{org or 'cross-encoder'}--{short}"
         cache = str(hub) if local.is_dir() else None
-        _contrary_ce_model = CrossEncoder(
+        model = CrossEncoder(
             _CONTRARY_CE_MODEL,
             device="cpu",
             cache_folder=cache,
         )
+        # Weights memory-mapped from safetensors make some CPU BLAS builds
+        # return NaN for EVERY pair (torch 2.13 / transformers 5 here). The
+        # sift then fail-opens, so every CE-validated gate silently ran
+        # without CE. Probe once; if non-finite, copy the weights into
+        # ordinary memory (clone fixes it) and probe again.
+        # Repairing the SIFT model changes the baseline (CE-validated gates
+        # go live, and the -1.0 floor would reject nearly every line), so it
+        # is opt-in: CONTRARY_CE_REPAIR=1. The Ask-ranking model below is
+        # always repaired because it only orders lines; it never rejects.
+        if _CONTRARY_CE_REPAIR:
+            _contrary_ce_probe_and_repair(model)
+        _contrary_ce_model = model
         return _contrary_ce_model
     except Exception as exc:
         _contrary_ce_load_failed = True
@@ -16582,11 +17289,16 @@ def _contrary_stage_log(
     )
 
 
-# Motif-lemma nearest-neighbor with mid Ask cosine is same-topic, not foil
-# (concordia discors / Windsor Forest under variety). Opposition-embed hits
-# and CE-passing rows may keep mid Ask; Motif-word lexical may not.
-_CONTRARY_MOTIF_LEXICAL_ASK_MAX = float(
-    os.environ.get("CONTRARY_MOTIF_LEX_ASK_MAX", "0.08")
+# Ask-band: an Ask-cosine cutoff on Motif-word lexical lines. OFF by default.
+# Cosine is a good cutoff for Similar and a poor one for Contrary: a real foil
+# (humility under pretensions) sits mid-to-high in embedding space, so a
+# cosine cap rejects exactly the lines that name it. The tune-popout floor for
+# Contrary is gone, and this stays off with it. For an ablation, set
+# CONTRARY_MOTIF_LEX_ASK_MAX=0.08 to restore the old cutoff and compare.
+_CONTRARY_MOTIF_LEXICAL_ASK_MAX: float | None = (
+    float(os.environ["CONTRARY_MOTIF_LEX_ASK_MAX"])
+    if os.environ.get("CONTRARY_MOTIF_LEX_ASK_MAX", "").strip()
+    else None
 )
 
 
@@ -17353,13 +18065,13 @@ def _contrary_polysemy_profile(
     intended = [d for s, _syn, d in scored if s >= best - _POLYSEMY_INTENDED_BAND][
         :4
     ]
-    # Near-band stays on-sense (grow worse / falling-off cousins) — not rivals.
+    # Near-band stays on-sense (grow worse / falling-off neighbors) — not rivals.
     near_ids = {
         id(syn)
         for s, syn, _d in scored
         if s >= best - _POLYSEMY_NEAR_BAND
     }
-    # Farthest rivals first — refuse/inflect/motion, not near-foil cousins.
+    # Farthest rivals first — refuse/inflect/motion, not near-foil neighbors.
     rival_rows = sorted(
         [
             (s, syn, d)
@@ -17738,7 +18450,8 @@ def _filter_contrary_soft_sense(
         # Hedonism Essay (virtue named, Ask 0.18) must reach Ollama stance —
         # not die here. Concordia-discors lines with no Motif lemma still drop.
         if (
-            _is_motif_lemma_lexical_hit(h)
+            _CONTRARY_MOTIF_LEXICAL_ASK_MAX is not None
+            and _is_motif_lemma_lexical_hit(h)
             and ask_sim >= _CONTRARY_MOTIF_LEXICAL_ASK_MAX
             and _contrary_ce_score_ok(h) is not True
         ):
@@ -17888,10 +18601,10 @@ def _contrary_phrase_fragment(hit: dict[str, Any]) -> bool:
     return False
 
 
-def _keep_is_only_ask_cousins(hit: dict[str, Any]) -> bool:
+def _keep_is_only_ask_neighbors(hit: dict[str, Any]) -> bool:
     """True when the line's only pole words are same-kind neighbors of the Ask."""
-    cousin = set(hit.get("contrary_ask_cousin_stems") or [])
-    if not cousin:
+    neighbor = set(hit.get("contrary_ask_neighbor_stems") or [])
+    if not neighbor:
         return False
     target = str(hit.get("contrary_target") or "")
     concepts = [
@@ -17905,27 +18618,27 @@ def _keep_is_only_ask_cousins(hit: dict[str, Any]) -> bool:
             str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
         )
     }
-    if not (text_stems & cousin):
+    if not (text_stems & neighbor):
         return False
     cue_map = hit.get("contrary_cue_map") or {}
     for concept in concepts:
-        heads = {_stem_bucket(w) for w in _evidence_tokens(concept)} - cousin
+        heads = {_stem_bucket(w) for w in _evidence_tokens(concept)} - neighbor
         cues = cue_map.get(concept.lower())
         if cues is None and concept == concepts[0]:
             cues = hit.get("contrary_cues") or []
-        cue_stems = {_stem_bucket(c) for c in (cues or [])} - cousin
+        cue_stems = {_stem_bucket(c) for c in (cues or [])} - neighbor
         if (heads | cue_stems) & text_stems:
             return False
     return True
 
 
-def _measure_ask_cousin_stems(ask: str, words: list[str]) -> set[str]:
+def _measure_ask_neighbor_stems(ask: str, words: list[str]) -> set[str]:
     """Content stems Sense SLM (gte-small) places with the Ask (same kind, not an opposite)."""
     key = _interest_label(ask).strip().lower()
     if not key:
         return set()
-    known = _ask_cousin_checked.setdefault(key, set())
-    stems = _ask_cousin_stem_cache.setdefault(key, set())
+    known = _ask_neighbor_checked.setdefault(key, set())
+    stems = _ask_neighbor_stem_cache.setdefault(key, set())
     uniq: list[str] = []
     for raw in words:
         for tok in _evidence_tokens(str(raw)):
@@ -17947,19 +18660,19 @@ def _measure_ask_cousin_stems(ask: str, words: list[str]) -> set[str]:
                         q.unsqueeze(0), vecs[i + 1].unsqueeze(0)
                     ).item()
                 )
-                if sim >= float(_CONTRARY_COUSIN_MIN_SIM):
+                if sim >= float(_CONTRARY_NEIGHBOR_MIN_SIM):
                     stems.add(_stem_bucket(tok))
         except Exception:
             pass
     return set(stems)
 
 
-_ask_cousin_stem_cache: dict[str, set[str]] = {}
-_ask_cousin_checked: dict[str, set[str]] = {}
+_ask_neighbor_stem_cache: dict[str, set[str]] = {}
+_ask_neighbor_checked: dict[str, set[str]] = {}
 
 
 def _contrary_vetted_stems(ask: str, state: "ResearchState | None") -> set[str]:
-    """Stems of vetted antithesis poles (and their cues). Not ask-cousins."""
+    """Stems of vetted antithesis poles (and their cues). Not ask-neighbors."""
     stems: set[str] = set()
     key = _interest_label(ask).strip().lower()
     records = list((state or {}).get("_contrary_concepts") or [])
@@ -17977,7 +18690,7 @@ def _retarget_contrary_keeps(
     hits: list[dict[str, Any]],
     ask: str,
 ) -> None:
-    """A keep retrieved via a cousin can still hold on a vetted pole it names."""
+    """A keep retrieved via a neighbor can still hold on a vetted pole it names."""
     records = [
         r
         for r in (state.get("_contrary_concepts") or [])
@@ -17987,9 +18700,9 @@ def _retarget_contrary_keeps(
     for hit in hits:
         if not hit.get("contrary_read"):
             continue
-        stems = set(hit.get("contrary_ask_cousin_stems") or [])
+        stems = set(hit.get("contrary_ask_neighbor_stems") or [])
         if stems & allow:
-            hit["contrary_ask_cousin_stems"] = sorted(stems - allow)
+            hit["contrary_ask_neighbor_stems"] = sorted(stems - allow)
         for rec in records:
             concept = str(rec.get("concept") or "").strip()
             if not concept:
@@ -18091,9 +18804,9 @@ def _tag_contrary_concept(
     if record.get("lexical_surface") is False:
         hit["lexical_surface"] = False
         hit["contrary_semantic_only"] = True
-    cousins = _ask_cousin_stem_cache.get(_interest_label(ask).strip().lower())
-    if cousins:
-        hit["contrary_ask_cousin_stems"] = sorted(cousins)
+    neighbors = _ask_neighbor_stem_cache.get(_interest_label(ask).strip().lower())
+    if neighbors:
+        hit["contrary_ask_neighbor_stems"] = sorted(neighbors)
     probe_sim = _contrary_normalized_probe_sim(hit, probe_sim, record)
     best = hit.get("probe_similarity")
     if hit.get("contrary_via") != "antithesis_probe" or best is None or probe_sim > float(best):
@@ -18120,8 +18833,10 @@ def _tag_contrary_concept(
         hit["probe_similarity"] = probe_sim
         hit["contrary_relation"] = str(record.get("relation") or "unspecified")
         hit["contrary_pole_kind"] = (
-            "direct" if record.get("via") == "direct" else "characteristic"
+            "direct" if record.get("via") in {"direct", "user"} else "characteristic"
         )
+        if record.get("user_kept"):
+            hit["contrary_user_kept"] = True
         # Characteristic / side-trait poles need two evidence words. Forcing
         # True let invent's "stagnant" (blood) claim as the contrary of active.
         hit["contrary_one_word_ok"] = bool(record.get("one_word_ok"))
@@ -18294,7 +19009,10 @@ def _line_names_ask_lemma(ask: str, text: str) -> bool:
 
 
 def _contrary_invent_motif_needs_ask_stage(
-    ask: str, pole: str, meta: dict[str, Any] | None
+    ask: str,
+    pole: str,
+    meta: dict[str, Any] | None,
+    hit: dict[str, Any] | None = None,
 ) -> bool:
     """True when Motif-only naming would be Similar-on-pole without Ask staging.
 
@@ -18306,6 +19024,11 @@ def _contrary_invent_motif_needs_ask_stage(
     if _is_morphological_contrary(ask, pole):
         return False
     if not isinstance(meta, dict):
+        # The per-process concept cache can be empty (restart, cache reset)
+        # while the hit still carries how its pole was seated. A direct pole
+        # stays direct; only an unknown/characteristic pole needs staging.
+        if isinstance(hit, dict) and hit.get("contrary_pole_kind") == "direct":
+            return False
         return True
     via = str(meta.get("via") or "").strip().lower()
     relation = str(meta.get("relation") or "").strip().lower()
@@ -18610,12 +19333,12 @@ def _retrieve_contrary_concept_hits(
         for r in (state.get("_contrary_concepts") or [])
     }
     # Neighbor poles (moth) can appear in a line without being the opposition.
-    # Vetted pole words must not be measured as ask-cousins: Sense SLM (gte-small) puts
+    # Vetted pole words must not be measured as ask-neighbors: Sense SLM (gte-small) puts
     # war near peace, but those words ARE the hold.
-    cousin_words = list(state.get("_contrary_neighbor_poles") or [])
+    neighbor_words = list(state.get("_contrary_neighbor_poles") or [])
     for rec in records.values():
-        cousin_words.extend(list(rec.get("cues") or []))
-    _measure_ask_cousin_stems(ask, cousin_words)
+        neighbor_words.extend(list(rec.get("cues") or []))
+    _measure_ask_neighbor_stems(ask, neighbor_words)
     by_fp: dict[str, dict[str, Any]] = {}
     for c in existing:
         fp = _text_fingerprint(c)
@@ -18820,6 +19543,10 @@ def _retrieve_contrary_concept_hits(
         note=f"poles={poles[:8]}",
     )
     for concept in poles:
+        # Dropped by the reader since the roster seated: do not search it.
+        if _pole_user_banned(concept, state):
+            print(BRIGHT_RED, f"[LIVE BAN] skip retrieve for {concept!r}", RESET)
+            continue
         record = records.get(concept.lower()) or _contrary_concept_record(ask, concept)
         probes = _contrary_queries_for_pole(ask, concept, record)
         semantic_only = record.get("lexical_surface") is False
@@ -19090,11 +19817,11 @@ def _read_contrary_lines(
             hit = shown[i]
             hit["contrary_read"] = True
             body = str(hit.get("match_text") or hit.get("text") or hit.get("full_text") or "")
-            cousins = _measure_ask_cousin_stems(ask, _evidence_tokens(body))
-            cousins -= _contrary_vetted_stems(ask, state)
-            if cousins:
-                prev = set(hit.get("contrary_ask_cousin_stems") or [])
-                hit["contrary_ask_cousin_stems"] = sorted(prev | cousins)
+            neighbors = _measure_ask_neighbor_stems(ask, _evidence_tokens(body))
+            neighbors -= _contrary_vetted_stems(ask, state)
+            if neighbors:
+                prev = set(hit.get("contrary_ask_neighbor_stems") or [])
+                hit["contrary_ask_neighbor_stems"] = sorted(prev | neighbors)
             hit["contrary_via"] = hit.get("contrary_via") or "antithesis_probe"
             if anchor and not hit.get("contrary_concept"):
                 hit["contrary_concept"] = anchor
@@ -19571,7 +20298,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
     spell_q: list[str] = []
     # Always cache typed widen bait — not only when the first retrieve is empty
     # (otherwise a mediocre Sense SLM (gte-small) hit set never tries period cues).
-    # Order: curated_motif → dnb_alias → period_spelling → period_vocab → cousin.
+    # Order: curated_motif → dnb_alias → period_spelling → period_vocab → neighbor.
     if (
         relation == "similar"
         and int(state.get("loop_count") or 0) == 0
@@ -19584,7 +20311,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         dnb_q = _dnb_alias_queries(ask0)
         spell_q = _period_spelling_queries(ask0)
         period_q = _period_vocab_queries(ask0)
-        cousin_q = _filter_sterile_cousins(
+        neighbor_q = _filter_sterile_neighbors(
             ask0, _lexical_synonym_queries(ask0), state=state
         )
         # Multi-word Motif: also seed the rare pole (leaden from leaden age).
@@ -19599,8 +20326,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         _note_widen_meta(state, dnb_q, "dnb_alias")
         _note_widen_meta(state, spell_q, "period_spelling")
         _note_widen_meta(state, period_q, "period_vocab")
-        _note_widen_meta(state, cousin_q, "semantic_cousin")
-        seed_q = motif_q + dnb_q + spell_q + pole_q + period_q + cousin_q
+        _note_widen_meta(state, neighbor_q, "semantic_neighbor")
+        seed_q = motif_q + dnb_q + spell_q + pole_q + period_q + neighbor_q
 
     if (
         not candidates
@@ -19613,7 +20340,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             dnb_q = _dnb_alias_queries(query)
             spell_q = _period_spelling_queries(query)
             period_q = _period_vocab_queries(query)
-            cousin_q = _filter_sterile_cousins(
+            neighbor_q = _filter_sterile_neighbors(
                 query, _lexical_synonym_queries(query), state=state
             )
             pole_q = []
@@ -19627,8 +20354,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             _note_widen_meta(state, dnb_q, "dnb_alias")
             _note_widen_meta(state, spell_q, "period_spelling")
             _note_widen_meta(state, period_q, "period_vocab")
-            _note_widen_meta(state, cousin_q, "semantic_cousin")
-            seed_q = motif_q + dnb_q + spell_q + pole_q + period_q + cousin_q
+            _note_widen_meta(state, neighbor_q, "semantic_neighbor")
+            seed_q = motif_q + dnb_q + spell_q + pole_q + period_q + neighbor_q
         for hit in scriblerus_search.search_literature(
             db,
             query=query.strip(),
@@ -19864,8 +20591,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 and str(p).lower() not in {a.lower() for a in ant_q}
             ]
             # Do NOT cosine-window Contrary Motif poles. Sense SLM dumps real
-            # foils (far antonyms) and keeps same-kind cousins; verify already
-            # judged Ask-axis fit. Neighbor cousins stay non-search paths.
+            # foils (far antonyms) and keeps same-kind neighbors; verify already
+            # judged Ask-axis fit. Neighbor neighbors stay non-search paths.
             del neighbor_poles
             neighbor_poles = []
             _contrary_step_kept("B3", "retrieve/sense-window (no cosine)", ant_q)
@@ -20056,7 +20783,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
 
     ask_for_nearby = str(state.get("research_interest") or state.get("focus") or query).strip()
     # Ask-level synonyms always (Similar). Contrary: keep Motif antonym seeds only —
-    # do not mine Sense SLM (gte-small) cousins (moth/bird for butterfly) into widen bait.
+    # do not mine Sense SLM (gte-small) neighbors (moth/bird for butterfly) into widen bait.
     if relation in {"opposite", "contrary"}:
         # Paths were measured against this Ask. They are not widen bait.
         nearby = []
@@ -20066,7 +20793,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         for h in candidates
     ):
         # Motif exact claimed — do not mine "business"/"breaks" from Motif
-        # lines or Sense SLM (gte-small) cousins. Thin Motif still keeps period forks/vocab
+        # lines or Sense SLM (gte-small) neighbors. Thin Motif still keeps period forks/vocab
         # (familiarity → acquaintance); rich Motif keeps curated only.
         mined = []
         if _motif_claim_rich(candidates, ask_for_nearby or query):
@@ -20786,8 +21513,8 @@ def reset_search_caches() -> None:
     for cache in (
         _contrary_pole_cache, _period_fork_cache, _pole_archive_cache,
         _claim_stem_cache, _period_spelling_cache, _probe_sentence_cache,
-        _probe_line_rows, _concept_retrieval_cache, _ask_cousin_stem_cache,
-        _ask_cousin_checked, _sentence_clip_cache, _similar_cue_cache,
+        _probe_line_rows, _concept_retrieval_cache, _ask_neighbor_stem_cache,
+        _ask_neighbor_checked, _sentence_clip_cache, _similar_cue_cache,
         _contrary_concept_meta,
     ):
         cache.clear()
@@ -21779,7 +22506,7 @@ def _next_sense_query(state: ResearchState) -> str:
     Similar: curated_motif → period_spelling → sentence-ranked neighbors
     → period_fork / aside (from cache). The sentence test orders word-bank
     neighbors only. A period spelling stays on edit distance.
-    Contrary: optional Motif antonyms only — never Sense SLM (gte-small) cousins (butterfly→moth
+    Contrary: optional Motif antonyms only — never Sense SLM (gte-small) neighbors (butterfly→moth
     is same-category, not antithesis). No hand map ⇒ no auto-widen; pad / user
     Similar-on-pole stays the path for unmapped Asks.
     """
@@ -21966,7 +22693,7 @@ def _next_sense_query(state: ResearchState) -> str:
         if not soft_desk:
             judged = _unused_queries(
                 state,
-                _filter_sterile_cousins(
+                _filter_sterile_neighbors(
                     orig,
                     [
                         q
@@ -21985,7 +22712,7 @@ def _next_sense_query(state: ResearchState) -> str:
                 _stamp_judged_relations(state, judged)
                 return pick(pick_q, _judged_relation(pick_q))
 
-    # Period spellings already chosen for this Ask outrank modern cousins.
+    # Period spellings already chosen for this Ask outrank modern neighbors.
     period_spellings = _unused_queries(
         state,
         [
@@ -21998,7 +22725,7 @@ def _next_sense_query(state: ResearchState) -> str:
     if period_spellings:
         return pick(period_spellings[0], "period_spelling")
 
-    # Period words already chosen for this Ask outrank modern Sense SLM (gte-small) cousins.
+    # Period words already chosen for this Ask outrank modern Sense SLM (gte-small) neighbors.
     period_forks = _unused_queries(
         state,
         [
@@ -22011,9 +22738,9 @@ def _next_sense_query(state: ResearchState) -> str:
     if period_forks:
         return pick(period_forks[0], "period_fork")
 
-    cousins = _unused_queries(
+    neighbors = _unused_queries(
         state,
-        _filter_sterile_cousins(
+        _filter_sterile_neighbors(
             orig,
             [
                 q
@@ -22023,10 +22750,10 @@ def _next_sense_query(state: ResearchState) -> str:
             state=state,
         ),
     )
-    if cousins:
-        before = list(cousins)
-        cousins = _verify_semantic_cousin_sense(orig, cousins)
-        dropped = [w for w in before if w not in cousins]
+    if neighbors:
+        before = list(neighbors)
+        neighbors = _verify_semantic_neighbor_sense(orig, neighbors)
+        dropped = [w for w in before if w not in neighbors]
         if dropped:
             _note(
                 state,
@@ -22036,10 +22763,10 @@ def _next_sense_query(state: ResearchState) -> str:
                     + ", ".join(repr(w) for w in dropped[:4])
                 ),
             )
-    if cousins:
-        print(BRIGHT_RED, "next_query semantic_cousin fallback: ", cousins[:4], RESET)
-        _note_widen_meta(state, cousins, "semantic_cousin")
-        return pick(cousins[0], "semantic_cousin")
+    if neighbors:
+        print(BRIGHT_RED, "next_query semantic_neighbor fallback: ", neighbors[:4], RESET)
+        _note_widen_meta(state, neighbors, "semantic_neighbor")
+        return pick(neighbors[0], "semantic_neighbor")
 
     # Cached seed_q / aside-mined cues — relation from earlier stamp when present.
     # Skip aside_motif cache when Motif never held — those were mined from
@@ -22058,7 +22785,7 @@ def _next_sense_query(state: ResearchState) -> str:
     )
     if from_cache:
         meta = _widen_meta_for(state, from_cache[0])
-        return pick(from_cache[0], str(meta.get("relation") or "semantic_cousin"))
+        return pick(from_cache[0], str(meta.get("relation") or "semantic_neighbor"))
     return ""
 
 
@@ -22573,7 +23300,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         if probe_hits:
             if ask_q and _negation_shape_probe_junk(ask_q, probe_q):
                 probe_hits = []
-            # Modern cousin probes (unify→signify): only period Motif seats, or
+            # Modern neighbor probes (unify→signify): only period Motif seats, or
             # unsupported Ask-cosine — never floor-clearing probe flood.
             if probe_hits and not period_word:
                 if not _motif_seat_held(probe_hits, ask_q):
@@ -22754,6 +23481,13 @@ def _reassess(state: ResearchState) -> ResearchState:
         #         if not _hit_contrary_claim_worthy(h)
         #         else "not_held"
         #     )
+        elif relation in {"opposite", "contrary"}:
+            # Similar's floor is a cosine cutoff. Contrary has none, so never
+            # label a Contrary aside "below floor": say the real reason.
+            try:
+                tagged["aside_reason"] = _contrary_aside_reason(h)
+            except Exception:
+                tagged["aside_reason"] = "not_held"
         elif float(h.get("similarity") or 0) < _sense_floor(state):
             tagged["aside_reason"] = "below_floor"
         elif relation == "similar" and _hit_hold_worthy(h, ask=ask_q):
@@ -22827,7 +23561,7 @@ def _reassess(state: ResearchState) -> ResearchState:
     motif_rich = _motif_claim_rich(approved, ask_q)
     if motif_rich:
         nxt = ""
-        # Drop planted period_vocab / cousin bait so widen cannot pick disposd.
+        # Drop planted period_vocab / neighbor bait so widen cannot pick disposd.
         state["_nearby_queries"] = [
             q
             for q in (state.get("_nearby_queries") or [])
@@ -22835,7 +23569,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         ]
     else:
         if motif_exact_early:
-            # Thin Motif: keep curated + period forks/vocab; drop Sense SLM (gte-small) cousins.
+            # Thin Motif: keep curated + period forks/vocab; drop Sense SLM (gte-small) neighbors.
             state["_nearby_queries"] = [
                 q
                 for q in (state.get("_nearby_queries") or [])
@@ -23023,7 +23757,7 @@ def _reassess(state: ResearchState) -> ResearchState:
     # Not enough Matches → widen (curated motifs / period probes).
     # Dig still needs a claim — you cannot bear down on an empty hold.
     # Sterile Asks keep a 2–3 synonym budget; one probe must not freeze fan-out.
-    # Period spelling does not end the fan-out. A cousin word is still
+    # Period spelling does not end the fan-out. A neighbor word is still
     # searched. It is not held as another sense of the Ask.
     want_widen = (not enough or chase_gold) and (sterile_budget or not probe_held)
     # Rich Motif / hard claim: do not pad with Sense SLM (gte-small) false friends.
@@ -23071,7 +23805,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             elif not nxt:
                 want_widen = False
     # Soft Matches already painted + at least one sterile probe tried: stop
-    # fanning Sense SLM (gte-small) cousins / aside mines. Period/curated already preferred
+    # fanning Sense SLM (gte-small) neighbors / aside mines. Period/curated already preferred
     # above; further loops only recycled Not Followed.
     if (
         want_widen
@@ -23081,8 +23815,8 @@ def _reassess(state: ResearchState) -> ResearchState:
         and len(sterile_tried) >= 1
     ):
         want_widen = False
-    # Sterile Ask with no Matches: period spellings before modern Sense SLM (gte-small) cousins.
-    # Cousins of a modern token must not spend the loop budget first.
+    # Sterile Ask with no Matches: period spellings before modern Sense SLM (gte-small) neighbors.
+    # Neighbors of a modern token must not spend the loop budget first.
     rel_now = str(state.get("_widen_pick_relation") or "")
     if (
         want_widen
@@ -23090,7 +23824,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         and loops < MAX_LOOPS
         and relation == "similar"
         and not approved
-        and rel_now in {"", "semantic_cousin", "aside_motif"}
+        and rel_now in {"", "semantic_neighbor", "aside_motif"}
         and not state.get("_period_fork_asked")
         and _sentence_meta_for(ask_q, str(nxt or "")).get("sentence_rank") is None
     ):
@@ -23142,7 +23876,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         if not refreshed:
             refreshed = _unused_queries(
                 state,
-                _filter_sterile_cousins(
+                _filter_sterile_neighbors(
                     ask_q,
                     [
                         q
@@ -23158,8 +23892,8 @@ def _reassess(state: ResearchState) -> ResearchState:
                 ),
             )
             if refreshed:
-                fan_relation = "semantic_cousin"
-                _note_widen_meta(state, refreshed, "semantic_cousin")
+                fan_relation = "semantic_neighbor"
+                _note_widen_meta(state, refreshed, "semantic_neighbor")
         if not refreshed:
             # Do not mine aside Motifs from Not Followed / below-floor Sense
             # neighbors on a sterile Ask — Superior/Account loops never settle.
@@ -24539,6 +25273,58 @@ def _retrieval_snapshot(st: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fan_text(value: Any, limit: int = 160) -> str | None:
+    """JSON-safe short string for the Contrary receipt; None when empty."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:limit] if text else None
+
+
+_ASIDE_WHY = {
+    "ce_unavailable": "Opposition check was unavailable",
+    "ask_lemma_overlap": "Line restates the Ask without opposing it",
+    "ask_band_reject": "Too close to the Ask in meaning (Ask cosine above the contrary ceiling)",
+    "polysemy_offsense": "Word used in a different sense",
+    "motif_sense_reject": "A different sense of the foil",
+    "pole_bound_other": "The word is about something else on the line",
+    "motif_claim_thin": "Names the foil, but the evidence is thin",
+    "no_motif_evidence": "Line names no opposing evidence",
+}
+
+
+def _hit_names_pole_for_receipt(hit: dict[str, Any], pole: str) -> bool:
+    low = pole.lower()
+    return (
+        low in {str(c).lower() for c in (hit.get("contrary_concepts") or [])}
+        or str(hit.get("contrary_concept") or "").lower() == low
+        or str(hit.get("probe_query") or "").lower() == low
+    )
+
+
+def _pole_unheld_why(state: ResearchState, pole: str) -> tuple[int, str]:
+    """(lines found but not held, most common honest reason). Diagnostic only."""
+    pool = [h for h in _aside_pool(state) if _hit_names_pole_for_receipt(h, pole)]
+    if not pool:
+        return 0, ""
+    cache = state.setdefault("_contrary_why_cache", {})
+    ck = (pole.lower(), len(pool))
+    if ck in cache:
+        return len(pool), cache[ck]
+    tally: dict[str, int] = {}
+    for h in pool[:40]:
+        try:
+            code = _contrary_aside_reason(h)
+        except Exception:
+            code = "no_motif_evidence"
+        tally[code] = tally.get(code, 0) + 1
+    code, n = max(tally.items(), key=lambda kv: kv[1])
+    label = _ASIDE_WHY.get(code) or _why_label(code)
+    why = f"{label} ({n} of {len(pool)} lines)" if len(pool) > 1 else label
+    cache[ck] = why
+    return len(pool), why
+
+
 def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
     """Proof of this Contrary rendering: what was read, ignored, and capped.
 
@@ -24555,7 +25341,7 @@ def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
     for rec in state.get("_contrary_concepts") or []:
         pole = str(rec.get("concept") or "").strip()
         factor = str(rec.get("sense") or "").strip()
-        if not pole:
+        if not pole or _pole_user_banned(pole, state):
             continue
         cap = _contrary_path_cap(state, pole, factor)
         n_held = sum(
@@ -24565,16 +25351,37 @@ def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
             or str(h.get("contrary_concept") or "").lower() == pole.lower()
             or str(h.get("probe_query") or "").lower() == pole.lower()
         )
+        n_unheld, unheld_why = (0, "")
+        if n_held == 0:
+            n_unheld, unheld_why = _pole_unheld_why(state, pole)
         paths.append(
             {
                 "factor": factor,
                 "pole": pole,
                 "cap": cap,
                 "held": n_held,
+                # Lines retrieved under this foil that failed the claim, and why.
+                "found": n_held + n_unheld,
+                "why": unheld_why,
+                "user_kept": bool(rec.get("user_kept")),
+                "flag": str(
+                    (state.get("_contrary_flags") or {}).get(pole.lower(), "")
+                ),
+                # Provenance for HITL review / annotation. Read-only: nothing
+                # in retrieval or claim gates consumes these keys.
+                "origin": _fan_text(rec.get("origin")),
+                "via": _fan_text(rec.get("via")),
+                "period_from": _fan_text(rec.get("period_from")),
+                "contrast_axis": _fan_text(rec.get("contrast_axis")),
+                "contrast_sentence": _fan_text(rec.get("contrast_sentence")),
+                "cues": [str(c)[:40] for c in (rec.get("cues") or [])[:6]]
+                if isinstance(rec.get("cues"), (list, tuple))
+                else [],
                 "capped": pole.lower() in {str(k).lower() for k in caps} or factor.lower() in {str(k).lower() for k in caps},
             }
         )
-    tried = [t for t in _last_contrary_tried if t]
+    # This run's own rejects. The module list is shared by every open window.
+    tried = [t for t in (state.get("_contrary_tried_run") or []) if t]
     pole_names = {p["pole"].lower() for p in paths}
     dropped: list[str] = []
     seen_drop: set[str] = set()
@@ -24584,15 +25391,21 @@ def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
         key = str(name).strip().lower()
         if not key or key in seen_drop or key in pole_names:
             continue
+        if _pole_user_banned(str(name), state):
+            continue
         seen_drop.add(key)
         dropped.append(str(name).strip())
+    why_map = state.get("_contrary_why") or {}
+    dropped = dropped[:24]
     return {
         "ask": ask,
         "uses": list(state.get("_contrary_uses") or [])[:_CONTRARY_USE_N],
         "neighbors": list(state.get("_contrary_neighbors") or [])[:8],
         "ignored": ignored,
         "paths": paths,
-        "dropped": dropped[:8],
+        "dropped": dropped,
+        # Why the search rejected each candidate (blank when it was not recorded).
+        "dropped_why": {d: why_map.get(d.lower(), "") for d in dropped},
     }
 
 ## this is an essential method in main execution path!
@@ -24784,6 +25597,15 @@ def new_state(payload: dict[str, Any]) -> ResearchState:
         _contrary_retries_open=False,
         _contrary_reinvents=0,
         _contrary_ignore=[str(w).strip() for w in (payload.get("contrary_ignore") or []) if str(w).strip()],
+        _contrary_banned=[
+            str(w).strip() for w in (payload.get("contrary_banned") or []) if str(w).strip()
+        ],
+        _hitl_window=str(payload.get("hitl_window") or "").strip(),
+        _contrary_fill=bool(payload.get("contrary_fill")),
+        _hitl_ask=str(payload.get("question") or "").strip(),
+        _contrary_tried_run=[],
+        _contrary_why={},
+        _contrary_flags={},
         _contrary_caps={
             str(k): int(v)
             for k, v in (payload.get("contrary_caps") or {}).items()
@@ -24827,6 +25649,18 @@ def _prepare_turn(thread_id: Optional[str], payload: dict[str, Any]) -> tuple[st
     if "contrary_ignore" in payload:
         state["_contrary_ignore"] = [
             str(w).strip() for w in (payload.get("contrary_ignore") or []) if str(w).strip()
+        ]
+    state["_contrary_fill"] = bool(payload.get("contrary_fill"))
+    if "hitl_window" in payload:
+        state["_hitl_window"] = str(payload.get("hitl_window") or "").strip()
+        state["_hitl_ask"] = str(payload.get("question") or "").strip()
+        state["_contrary_tried_run"] = []
+        state["_contrary_why"] = {}
+        state["_contrary_flags"] = {}
+    if "contrary_banned" in payload:
+        # Replaced, not merged: the client owns the per-Ask ban list.
+        state["_contrary_banned"] = [
+            str(w).strip() for w in (payload.get("contrary_banned") or []) if str(w).strip()
         ]
     if "contrary_caps" in payload:
         caps: dict[str, int] = {}
@@ -24929,9 +25763,20 @@ def _contrary_cap_sort_key(h: dict[str, Any]) -> tuple:
     except (TypeError, ValueError):
         has_ce = False
         ce_v = float("-inf")
+    # Ask-conditioned CE (rank only): inside a band, lines that read as the
+    # foil standing against THIS Ask come first.
+    try:
+        ace = h.get("contrary_ask_ce")
+        has_ace = ace is not None and math.isfinite(float(ace))
+        ace_v = float(ace) if has_ace else float("-inf")
+    except (TypeError, ValueError):
+        has_ace = False
+        ace_v = float("-inf")
     return (
         0 if h.get("contrary_ce_rejected") else 1,
         _contrary_result_band(h),
+        1 if has_ace else 0,
+        ace_v,
         1 if has_ce else 0,
         ce_v,
         _contrary_contrast_margin(h),
@@ -24941,6 +25786,10 @@ def _contrary_cap_sort_key(h: dict[str, Any]) -> tuple:
 def _cap_display(hits: list[dict[str, Any]], state: ResearchState) -> list[dict[str, Any]]:
     relation = (state.get("relation") or "similar").lower()
     if relation in {"opposite", "contrary"}:
+        _stamp_contrary_ask_ce(
+            str(state.get("research_interest") or state.get("sense_query") or ""),
+            hits,
+        )
         ordered = sorted(hits, key=_contrary_cap_sort_key, reverse=True)
         # Default Contrary desk: keep up to per-pole cap with strata balance
         # when the UI left result_cap unset (No max → still show a fair top-K).

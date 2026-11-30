@@ -501,25 +501,25 @@ def test_sterile_proper_name_probe_filtered_and_fanout_expands_when_empty():
     from research_graph import (
         STERILE_FANOUT_MAX,
         STERILE_FANOUT_MAX_EMPTY,
-        _filter_sterile_cousins,
+        _filter_sterile_neighbors,
         _probe_looks_like_proper_name,
-        _sterile_cousin_ok,
+        _sterile_neighbor_ok,
         _sterile_fanout_cap,
     )
 
     assert _probe_looks_like_proper_name("winchester")
     assert _probe_looks_like_proper_name("MATTHEW")
     assert not _probe_looks_like_proper_name("mysterious")
-    assert not _sterile_cousin_ok("supernatural", "winchester")
-    assert not _sterile_cousin_ok("accountability", "MATTHEW")
-    assert _sterile_cousin_ok("supernatural", "mysterious")
+    assert not _sterile_neighbor_ok("supernatural", "winchester")
+    assert not _sterile_neighbor_ok("accountability", "MATTHEW")
+    assert _sterile_neighbor_ok("supernatural", "mysterious")
     state = {
         "research_interest": "supernatural",
         "approved_hits": [],
         "specialist_notes": [],
         "decision_trail": [],
     }
-    kept = _filter_sterile_cousins(
+    kept = _filter_sterile_neighbors(
         "supernatural", ["mysterious", "winchester", "uncanny"], state=state
     )
     assert "winchester" not in {k.lower() for k in kept}
@@ -1202,7 +1202,7 @@ def test_semantic_widen_allows_non_stem_near_synonym():
 
 
 def test_hf_nearby_words_does_not_require_stem_or_motif_map():
-    """Sterile modern Asks (terrifying) must get Sense SLM (gte-small) cousins without hand Motif."""
+    """Sterile modern Asks (terrifying) must get Sense SLM (gte-small) neighbors without hand Motif."""
     import pytest
     from research_graph import _hf_nearby_words, _hf_word_bank, _lexical_synonym_queries
 
@@ -1214,8 +1214,8 @@ def test_hf_nearby_words_does_not_require_stem_or_motif_map():
     assert near, "expected Sense SLM (gte-small) neighbors for terrifying"
     low = {w.lower() for w in near}
     assert low & {"horror", "fear", "scared", "afraid", "danger", "dangerous"}
-    cousins = _lexical_synonym_queries("terrifying", min_sim=0.45)
-    assert cousins, "semantic_cousin fan-out must not be empty for terrifying"
+    neighbors = _lexical_synonym_queries("terrifying", min_sim=0.45)
+    assert neighbors, "semantic_neighbor fan-out must not be empty for terrifying"
 
 
 def test_unfollowed_trim_keeps_strongest_ask_near_misses():
@@ -1363,7 +1363,7 @@ def test_period_exact_line_holds_under_probe_floor():
     assert far == []
 
 
-def test_cousin_limit_is_not_a_sense_of_convergence():
+def test_neighbor_limit_is_not_a_sense_of_convergence():
     """“No laws can limit” is not the period word and not a Match."""
     import research_graph as rg
 
@@ -1383,7 +1383,7 @@ def test_cousin_limit_is_not_a_sense_of_convergence():
     )
 
 
-def test_settle_drops_cousin_and_keeps_the_period_line():
+def test_settle_drops_neighbor_and_keeps_the_period_line():
     """Closing the desk keeps concurrence and drops a limit line."""
     period = {
         "table": "short_general_nodes",
@@ -1397,7 +1397,7 @@ def test_settle_drops_cousin_and_keeps_the_period_line():
         "legible": True,
         "valid": True,
     }
-    cousin = {
+    neighbor = {
         "table": "poem_nodes",
         "id": 2,
         "text": "No laws can limit the soul in this verse.",
@@ -1408,11 +1408,11 @@ def test_settle_drops_cousin_and_keeps_the_period_line():
         "valid": True,
     }
     assert _hit_hold_worthy(period, ask="convergence")
-    assert not _hit_hold_worthy(cousin, ask="convergence")
+    assert not _hit_hold_worthy(neighbor, ask="convergence")
     state = {
         "relation": "similar",
         "research_interest": "convergence",
-        "approved_hits": [period, cousin],
+        "approved_hits": [period, neighbor],
         "_unfollowed": [],
     }
     assert _relinquish_unclaimed_holds(state) == 1
@@ -1756,7 +1756,7 @@ def test_motif_held_skips_period_fork_invent(monkeypatch):
     assert not state.get("_widen_pick_relation")
 
 
-def test_next_query_prefers_period_spelling_over_modern_cousins():
+def test_next_query_prefers_period_spelling_over_modern_neighbors():
     import research_graph as rg
     from training import period_vocab
 
@@ -2131,14 +2131,14 @@ def test_bubble_contrary_has_period_antithesis_probes():
     assert "honesty" in ants or "thrift" in ants
 
 
-def test_filter_contrary_poles_rejects_minilm_cousins():
-    """butterfly→moth/bird are cousins; giant can pass as an antithesis pole."""
+def test_filter_contrary_poles_rejects_minilm_neighbors():
+    """butterfly→moth/bird are neighbors; giant can pass as an antithesis pole."""
     from research_graph import _filter_contrary_poles
 
     kept = _filter_contrary_poles(
         "butterfly",
         ["moth", "bird", "giant", "elephant"],
-        cousin_block={"moth", "bird", "insect"},
+        neighbor_block={"moth", "bird", "insect"},
     )
     assert "moth" not in {k.lower() for k in kept}
     assert "bird" not in {k.lower() for k in kept}

@@ -1,7 +1,8 @@
 "use client"
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame } from "../constants";
+import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath } from "../constants";
+import { getBans, hitlWindowId, logHitlEvent } from "../utils/hitlContrary";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
 import {
     fetchData,
@@ -711,8 +712,11 @@ export default function UIContainer() {
                     ...(data.relation === "opposite"
                         ? {
                               contrary_ignore: data.contrary_ignore || [],
+                              contrary_banned: getBans(data.question),
+                              hitl_window: hitlWindowId(),
                               contrary_caps: data.contrary_caps || {},
                               contrary_poles: data.contrary_poles || [],
+                              ...(data.contrary_fill ? { contrary_fill: true } : {}),
                           }
                         : {}),
                 },
@@ -721,6 +725,28 @@ export default function UIContainer() {
             );
             if (ac.signal.aborted || askGenRef.current !== gen) return;
             setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
+            if (data.relation === "opposite") {
+                // Passive record of what this Contrary run seated and held.
+                // Foils nobody touched count as implicit accepts in export.
+                const fanPaths = result?.contrary_fan?.paths ?? [];
+                if (fanPaths.length) {
+                    void logHitlEvent({
+                        action: "final_retrieve",
+                        ask: data.question,
+                        thread_id: result?.thread_id,
+                        foils_target: data.contrary_pole_min,
+                        banned_foils_snapshot: getBans(data.question),
+                        paths: fanPaths.map((p: ContraryFanPath) => ({
+                            pole: p.pole,
+                            held: p.held,
+                            origin: p.origin,
+                            via: p.via,
+                            contrast_axis: p.contrast_axis,
+                            state: "untouched",
+                        })),
+                    });
+                }
+            }
             // Contrary order is verse-first and more-opposite first. Sorting
             // by raw cosine puts a high-scoring prose neighbor above that line.
             const rankedCitations =

@@ -85,6 +85,8 @@ const METER_FULL_NAME:any = { iamb: "iambic", trochee: "trochaic", anapest: "ana
 const METER_CODE_FROM_FULL:any = { iambic: "iamb", trochaic: "trochee", anapestic: "anapest", dactylic: "dactyl" };
 const METER_LENGTH_MAP:any = { 3: "trimeter", 4: "tetrameter", 5: "pentameter", 6: "hexameter", 7: "heptameter", 8: "octameter" };
 const STORAGE_PREFIX:any = "scansion:";
+/** Shared hand-marked Sound corpus (repo root + public/ copy, like sense_pad.jsonl). */
+const SHARED_CORPUS_URL = "/sound_corpus.jsonl";
 
 const LINE_ESTIMATE = 220;
 const LINE_OVERSCAN = 8;
@@ -680,14 +682,66 @@ export default function ScansionDesk({
   const [figureComparison, setFigureComparison] = useState<string>("");
 
   useEffect(() => {
+    let initial: Record<string, any[]> = {};
+    let neverInitialised = false;
     try {
       const raw = localStorage.getItem(STORAGE_PREFIX + "corpus:master");
-      setCorpus(raw ? JSON.parse(raw) : {});
+      neverInitialised = raw === null;
+      initial = raw ? JSON.parse(raw) : {};
+      setCorpus(initial);
     } catch (e) {
       setCorpus({});
     }
     refreshSavedKeys();
+    // First visit in this browser: start from the shared hand-marked corpus.
+    // Once the bag key exists (even emptied on purpose) it is never re-seeded.
+    if (neverInitialised) void loadSharedCorpus(initial, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /**
+   * Add the shared corpus poems the bag does not already have. Poems you have
+   * marked in this browser always win; nothing local is overwritten.
+   */
+  async function loadSharedCorpus(current: Record<string, any[]>, auto = false) {
+    try {
+      setCorpusStatus("Loading shared corpus…");
+      const res = await fetch(SHARED_CORPUS_URL, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { results } = extractJsonObjects(await res.text());
+      const poemOfLine: Record<string, string> = {};
+      results.forEach((r: any) => {
+        if (r?.record_type === "line" && r.id) poemOfLine[r.id] = r.poem_id;
+      });
+      const shared: Record<string, any[]> = {};
+      results.forEach((r: any) => {
+        const pid =
+          r?.record_type === "line" ? r.poem_id : poemOfLine[r?.spans?.[0]?.line_id];
+        if (!pid) return;
+        (shared[pid] = shared[pid] || []).push(r);
+      });
+      const added = Object.keys(shared).filter((pid) => !(pid in current));
+      const next = { ...shared, ...current };
+      setCorpus(next);
+      localStorage.setItem(STORAGE_PREFIX + "corpus:master", JSON.stringify(next));
+      setCorpusStatus(
+        added.length
+          ? `${auto ? "Started from" : "Loaded"} the shared corpus: ${added.length} poem(s) added; your own marks were kept.`
+          : "Shared corpus already in your bag."
+      );
+    } catch (e) {
+      setCorpusStatus(
+        "Could not load the shared corpus (public/sound_corpus.jsonl). Use the file picker instead."
+      );
+    }
+  }
+
+  /** Open one bag poem on the desk (same path as importing its JSONL). */
+  function openBagPoem(pid: string) {
+    const recs = corpus[pid];
+    if (!Array.isArray(recs) || !recs.length) return;
+    importJsonl(recs.map((r: any) => JSON.stringify(r)).join("\n"));
+  }
 
   function refreshSavedKeys() {
     const keys:any = Object.keys(localStorage).filter((k) => k.startsWith(STORAGE_PREFIX + "poem:"));
@@ -2520,6 +2574,14 @@ export default function ScansionDesk({
                 <button
                   type="button"
                   style={styles.buttonSecondary}
+                  onClick={() => openBagPoem(pid)}
+                  title="Open this poem on the desk"
+                >
+                  Open
+                </button>
+                <button
+                  type="button"
+                  style={styles.buttonSecondary}
                   onClick={() => removeFromBag(pid)}
                 >
                   Remove
@@ -2535,6 +2597,13 @@ export default function ScansionDesk({
             disabled={!lines.length}
           >
             Add loaded poem to corpus bag
+          </button>
+          <button
+            style={styles.buttonSecondary}
+            onClick={() => loadSharedCorpus(corpus)}
+            title="Add the shared hand-marked corpus (sound_corpus.jsonl). Poems you already have are kept as they are."
+          >
+            Load shared corpus
           </button>
           <button
             style={styles.buttonSecondary}

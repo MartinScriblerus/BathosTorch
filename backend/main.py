@@ -355,6 +355,12 @@ class AskRequest(BaseModel):
     result_limit: int | None = None
     # Session-only Contrary steering. Not stored as gold.
     contrary_ignore: list[str] | None = None
+    # Foils the reader kicked out for this Ask. Whole-phrase, hard filter.
+    contrary_banned: list[str] | None = None
+    # Browser tab id. Lets live Keep/Drop reach this run (see live_steering).
+    hitl_window: str | None = None
+    # With contrary_poles: also propose replacements for the empty slots.
+    contrary_fill: bool | None = None
     contrary_caps: dict[str, int] | None = None
     # Poles already on this rendering. Searched as-is; not a new invent.
     contrary_poles: list[str] | None = None
@@ -1050,6 +1056,73 @@ def sense_feedback(req: SenseFeedbackRequest):
         return fb.record_sense_feedback(req.model_dump())
     except Exception as e:
         raise HTTPException(500, f"Feedback failed: {e}") from e
+
+
+class ContraryHitlEvent(BaseModel):
+    """One human steering action on a Contrary foil. Contrary only."""
+
+    action: str  # lock_in | kick_out | zero_held_fallback | propose | final_retrieve | annotate
+    ask: str
+    relation: str | None = "opposite"
+    ref_event_id: str | None = None  # annotate: the event this reason belongs to
+    thread_id: str | None = None
+    window_id: str | None = None
+    proposal_id: str | None = None
+    slot_index: int | None = None
+    foils_target: int | None = None
+    held_count: int | None = None
+    concept: str | None = None
+    contrast_axis: str | None = None
+    rationale: str | None = None
+    cues: list[str] | None = None
+    source: str | None = None
+    via: str | None = None
+    period_from: str | None = None
+    banned_foils_snapshot: list[str] | None = None
+    locked_foils_snapshot: list[str] | None = None
+    reason: str | None = None
+    reason_tags: list[str] | None = None
+    pipeline: str | None = None
+    decide_ms: int | None = None
+    paths: list[dict] | None = None
+
+
+@app.post("/scriblerus/feedback/contrary")
+def contrary_hitl_event(req: ContraryHitlEvent):
+    """Append one Lock In / Kick Out / annotate event to the Contrary HITL log."""
+    from training import hitl_contrary as hitl
+
+    try:
+        return hitl.record_event(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        raise HTTPException(500, f"HITL log failed: {e}") from e
+
+
+class ContrarySteer(BaseModel):
+    """Full Keep/Drop snapshot for one window + Ask. Replaces the last one."""
+
+    window_id: str
+    ask: str
+    banned: list[str] | None = None
+    locked: list[str] | None = None
+
+
+@app.post("/scriblerus/steer/contrary")
+def contrary_live_steer(req: ContrarySteer):
+    """Live view for a search that is already running. Contrary only."""
+    import live_steering
+
+    return live_steering.set_steer(req.window_id, req.ask, req.banned, req.locked)
+
+
+@app.get("/scriblerus/feedback/contrary")
+def contrary_hitl_stats():
+    """Counts of logged Contrary steering events. Not read by search."""
+    from training import hitl_contrary as hitl
+
+    return hitl.event_stats()
 
 
 @app.post("/scriblerus/feedback/sense/export-pairs")

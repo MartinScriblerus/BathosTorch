@@ -193,7 +193,7 @@ def rank_period_candidates(
 
     Returns ``[{word, ecco_n, eebo_n, mini_sim}, ...]``. When
     ``require_attested`` is True (default), unattested forms are dropped —
-    they stay available via the separate ``semantic_cousin`` widen path.
+    they stay available via the separate ``semantic_neighbor`` widen path.
     """
     scored: list[dict[str, Any]] = []
     seen: set[str] = set()

@@ -8,6 +8,8 @@ import {
 } from "../constants";
 import { buildSearchScope } from "../utils/utils";
 import SourcesArea from "./SourcesArea";
+import FoilDesk from "./FoilDesk";
+import { getBans } from "../utils/hitlContrary";
 import { MotifHud, NotFollowedFeed, ResearchLiveDesk } from "./SimilarsArea";
 
 type RelationMode = "similar" | "opposite" | "orthogonal";
@@ -58,6 +60,8 @@ export default function InputArea(props: InputAreaProps) {
     const [relation, setRelation] = useState<RelationMode>("similar");
     const [similarMin, setSimilarMin] = useState(SIMILAR_DEFAULT);
     const [foilMin, setFoilMin] = useState(FOILS_DEFAULT);
+    /** Foils dropped for the current Ask (Contrary). Owned by FoilDesk. */
+    const [bannedFoils, setBannedFoils] = useState<string[]>([]);
     const [resultLimit, setResultLimit] = useState(0);
     /** Last submitted Ask. Shown in the empty box until a character replaces it. */
     const [pendingAsk, setPendingAsk] = useState<{
@@ -194,7 +198,11 @@ export default function InputArea(props: InputAreaProps) {
 
     const testNoDoubleAsk = useRef(false);
 
-    const runAsk = (overrideQuestion?: string, overrideRelation?: RelationMode) => {
+    const runAsk = (
+        overrideQuestion?: string,
+        overrideRelation?: RelationMode,
+        lockedPoles?: string[]
+    ) => {
         // Do not pass runAsk directly to onClick — React would send the event
         // as overrideQuestion (.trim is not a function).
         const raw =
@@ -215,6 +223,10 @@ export default function InputArea(props: InputAreaProps) {
             works: scope.works,
             // Always a new Search — never continue the prior thread (no stale holds).
             continue_thread: false,
+            // Foils the reader kept: searched as given, not re-invented.
+            ...(rel === "opposite" && lockedPoles?.length
+                ? { contrary_poles: lockedPoles, contrary_fill: true }
+                : {}),
         };
         if (testNoDoubleAsk.current === false) {
             console.log("getting by ask!")
@@ -245,6 +257,67 @@ export default function InputArea(props: InputAreaProps) {
         setRelation(rel);
         runAsk(question, rel);
     };
+
+    // ---- Contrary foil steering (never rendered or applied for Similar) ----
+    const deskRel = pendingAsk?.relation || relation;
+    const foilAsk = (
+        pendingAsk?.text ||
+        askResult?.research_interest ||
+        searchProgress?.research_interest ||
+        ""
+    )
+        .toString()
+        .trim();
+    const foilFan =
+        deskRel === "opposite" && foilAsk
+            ? (searchProgress?.contrary_fan ?? askResult?.contrary_fan) ?? null
+            : null;
+    const foilPaths = foilFan?.paths ?? [];
+    // Read this Ask's own bans each render (bannedFoils only triggers the
+    // re-render), so a previous Ask's bans can never hide this Ask's lines.
+    void bannedFoils;
+    const bannedKeys = new Set(
+        (deskRel === "opposite" && foilAsk ? getBans(foilAsk) : []).map((w) =>
+            w.trim().replace(/[_\-/]+/g, " ").replace(/\s+/g, " ").toLowerCase()
+        )
+    );
+    const poleKey = (w: unknown) =>
+        String(w ?? "").trim().replace(/[_\-/]+/g, " ").replace(/\s+/g, " ").toLowerCase();
+    /** Hide lines whose only foils were dropped. Whole-phrase match, Contrary only. */
+    const hideBanned = (hits: SearchHit[]): SearchHit[] => {
+        if (deskRel !== "opposite" || !bannedKeys.size) return hits;
+        return hits.filter((h) => {
+            const hh = h as unknown as {
+                contrary_concepts?: unknown[];
+                contrary_concept?: unknown;
+                probe_query?: unknown;
+            };
+            const poles = [
+                ...(Array.isArray(hh.contrary_concepts) ? hh.contrary_concepts : []),
+                hh.contrary_concept,
+            ]
+                .map(poleKey)
+                .filter(Boolean);
+            const names = poles.length ? poles : [poleKey(hh.probe_query)].filter(Boolean);
+            return !(names.length && names.every((n) => bannedKeys.has(n)));
+        });
+    };
+    const foilDesk =
+        foilPaths.length > 0 || (foilFan?.dropped?.length ?? 0) > 0 ? (
+            <FoilDesk
+                ask={foilAsk}
+                paths={foilPaths}
+                rejected={foilFan?.dropped ?? []}
+                rejectedWhy={foilFan?.dropped_why ?? {}}
+                foilsTarget={foilMin}
+                threadId={askResult?.thread_id}
+                onBansChange={setBannedFoils}
+                onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
+            />
+        ) : null;
+    const deskResults = hideBanned(
+        liveResults.length ? liveResults : ((askResult?.citations as SearchHit[] | undefined) || [])
+    );
 
     const sendEmail = () => {
         window.location.href = "mailto:matthewfreilly@gmail.com";
@@ -504,16 +577,13 @@ export default function InputArea(props: InputAreaProps) {
                     Boolean(askResult?.error) ||
                     (askResult?.citations?.length ?? 0) > 0 ||
                     (askResult?.unfollowed?.length ?? 0) > 0 ? (
+                        <>
                         <ResearchLiveDesk
                             compact
                             live={liveSearching}
                             progress={searchProgress}
                             preview={searchPreview || ""}
-                            results={
-                                liveResults.length
-                                    ? liveResults
-                                    : (askResult?.citations as SearchHit[] | undefined) || []
-                            }
+                            results={deskResults}
                             query={
                                 searchProgress?.sense_query ||
                                 askResult?.research_interest ||
@@ -535,6 +605,7 @@ export default function InputArea(props: InputAreaProps) {
                             onRetryAsk={retryAsk}
                             deskRelation={pendingAsk?.relation || relation}
                         />
+                        </>
                     ) : null}
                 </div>
 
@@ -543,22 +614,25 @@ export default function InputArea(props: InputAreaProps) {
                         {sourcesPane}
                         <div className="research-desk-works">
                             <div className="research-desk-aside-feed">
-                                <NotFollowedFeed
-                                    glances={feedGlances}
-                                    onTuneAsk={handleAskText}
-                                    paceMs={
-                                        feedMode === "sound"
-                                            ? 900
-                                            : liveSearching
-                                              ? 1200
-                                              : 2000
-                                    }
-                                    windowSize={
-                                        liveSearching || feedMode === "sound" ? 5 : 8
-                                    }
-                                    live={liveSearching || feedMode === "sound"}
-                                    mode={feedMode}
-                                />
+                                {foilDesk}
+                                {deskRel !== "opposite" ? (
+                                    <NotFollowedFeed
+                                        glances={feedGlances}
+                                        onTuneAsk={handleAskText}
+                                        paceMs={
+                                            feedMode === "sound"
+                                                ? 900
+                                                : liveSearching
+                                                  ? 1200
+                                                  : 2000
+                                        }
+                                        windowSize={
+                                            liveSearching || feedMode === "sound" ? 5 : 8
+                                        }
+                                        live={liveSearching || feedMode === "sound"}
+                                        mode={feedMode}
+                                    />
+                                ) : null}
                                 {liveSearching || feedMode === "sound" ? (
                                     <MotifHud
                                         ask={asideSense}

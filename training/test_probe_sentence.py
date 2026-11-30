@@ -220,7 +220,7 @@ def test_bare_cosine_hit_does_not_cancel_the_sentence_judge(monkeypatch):
     monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_surface_phone_false_sense", lambda *_a, **_k: False)
     monkeypatch.setattr(rg, "_judged_neighbor_words", lambda *_a, **_k: ["gamma"])
-    monkeypatch.setattr(rg, "_judged_relation", lambda _word: "semantic_cousin")
+    monkeypatch.setattr(rg, "_judged_relation", lambda _word: "semantic_neighbor")
     state = {
         "relation": "similar",
         "research_interest": "alpha",

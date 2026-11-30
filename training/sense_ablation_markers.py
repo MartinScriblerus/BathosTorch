@@ -119,7 +119,7 @@ SENSE_ABLATIONS: list[AblationSpec] = [
         ),
         "subphases": (
             "hand map → Ask synonym → senses/direct antonym → characteristic "
-            "poles → parse → cousin filter → kind verify → Motif-only probe "
+            "poles → parse → neighbor filter → kind verify → Motif-only probe "
             "(cue-not-query; archive_probe) → evidence tiers → soft garbage / "
             "remainder regex → CE shortlist → reinvent. "
             "Nested gate diagnostics (not default matrix rows): see "
@@ -173,6 +173,10 @@ SENSE_ABLATIONS: list[AblationSpec] = [
 # SCRIBLER_CONTRARY_ABLATION=weak_anti[,ask_surface,…] to null that gate on
 # the live desk for a sampled leave-one-out. Unit tests use the same env.
 # Default empty = production behavior. Do not set from the UI.
+# Other switches that are NOT skip-lists (each is OFF by default):
+#   CONTRARY_MOTIF_LEX_ASK_MAX=0.08  restore the old Ask-cosine band (a cutoff
+#                                    Contrary no longer uses by default)
+#   SCRIBLER_HITL_REPLAY=1           seed Asks with past agreed Keeps/Drops (oracle)
 CONTRARY_GATE_ABLATIONS: list[dict[str, str]] = [
     {
         "id": "weak_anti",
@@ -203,6 +207,70 @@ CONTRARY_GATE_ABLATIONS: list[dict[str, str]] = [
         "hypothesis": (
             "Without ask-surface protect, 'No light, but rather…' parks as "
             "motif_claim_thin under soft/CE Motif-lemma sift."
+        ),
+    },
+    {
+        "id": "user_kept_trust",
+        "title": "− Trust in reader-Kept foils (re-vet them like invents)",
+        "hook": "research_graph._stamp_user_kept / roster done()",
+        "hypothesis": (
+            "A Kept foil skips the foil-level gates and the session reject bag. "
+            "Skipping that trust measures how many Kept foils the automated "
+            "gates would have rejected, and how many lines each then holds."
+        ),
+    },
+    {
+        "id": "period_foil_ask_blind",
+        "title": "− Ask-blind period translation (old Ask-aware prompt)",
+        "hook": "research_graph._periodize_archive_absent_foil",
+        "hypothesis": (
+            "Naming the Ask in the period-translation prompt makes the 3B "
+            "model return the Ask's synonyms (even the Ask itself), which the "
+            "Motif-end gate then rejects, leaving an archive-absent modern "
+            "foil with no period parallel. Skipping this restores that prompt."
+        ),
+    },
+    {
+        "id": "ask_ce_rank",
+        "title": "− Ask-conditioned cross-encoder ranking",
+        "hook": "research_graph._stamp_contrary_ask_ce / _contrary_cap_sort_key",
+        "hypothesis": (
+            "Lines are ordered by a cross-encoder reading '{foil}: opposite "
+            "of {ask}' against the line (no verifier sentence, no cutoff). "
+            "Skipping it restores the old order. Rank only: compare "
+            "precision@k against your Keep/Drop line labels, not held counts."
+        ),
+    },
+    {
+        "id": "verify_echo_retry",
+        "title": "− One-candidate re-ask when the batch echoes a template",
+        "hook": "research_graph._verify_contrary_concepts",
+        "hypothesis": (
+            "In a batch the small verifier sometimes writes one sentence for "
+            "every candidate. Re-asking only those candidates alone removes "
+            "the copy. Skipping this is variant 1 (batch free sentence)."
+        ),
+    },
+    {
+        "id": "multiword_hyphen_check",
+        "title": "− Hyphen/space down-check for multiword foils",
+        "hook": "research_graph._pole_lexical_variants / weak_anti / same_polarity",
+        "hypothesis": (
+            "A multiword foil that fails as spelled gets a second look on its "
+            "other surface (down to earth ↔ down-to-earth). Without it, a "
+            "hyphenated compound is scored as one token and dropped as a weak "
+            "anti-paraphrase, and the spaced form is read as archive-absent."
+        ),
+    },
+    {
+        "id": "period_child_closer_to_foil",
+        "title": "− Relative-closeness evidence for period children",
+        "hook": "research_graph._periodize_child_inherits_motif_end",
+        "hypothesis": (
+            "WordNet cannot certify idiom/polyseme parallels, so period "
+            "children like downright for down to earth are rejected. The "
+            "relative test (nearer the foil than the Ask, no floor) seats "
+            "them. Skipping it restores WordNet-only evidence."
         ),
     },
     {
