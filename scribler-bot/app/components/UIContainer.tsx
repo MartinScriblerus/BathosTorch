@@ -221,37 +221,48 @@ export default function UIContainer() {
         });
         if (
             (ev.type === "partial" || ev.type === "preview") &&
-            Array.isArray(ev.citations) &&
-            ev.citations.length
+            Array.isArray(ev.citations)
         ) {
             if (askGenRef.current !== gen) return;
+            const step = String(ev.step ?? "");
+            // Drop must replace (purged foil Matches leave the desk).
+            // Keep / ordinary partials MERGE — a shorter Keep shortlist used
+            // to wipe fine provisional Results already on the desk.
+            // contrary-matches merges the same way.
+            const liveContraryDrop = step === "contrary-drop";
+            if (!ev.citations.length && !liveContraryDrop) return;
             const ranked = [...(ev.citations as SearchHit[])].sort(compareSimilarHits);
             setSearchHits((prev) => {
                 if (askGenRef.current !== gen) return prev;
                 const prevResults = prev.results || [];
-                // Later passes add lines. A shorter snapshot must not wipe
-                // matches the desk already kept.
-                const byKey = new Map<string, SearchHit>();
                 const keyOf = (h: SearchHit) =>
                     h?.table != null && h?.id != null
                         ? `${h.table}-${h.id}`
                         : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
-                for (const h of prevResults) byKey.set(keyOf(h), h);
-                for (const h of ranked) {
-                    const k = keyOf(h);
-                    const old = byKey.get(k);
-                    if (
-                        !old ||
-                        rankScore(h) > rankScore(old) ||
-                        (rankScore(h) === rankScore(old) &&
-                            sentenceEvidence(h) >= sentenceEvidence(old))
-                    ) {
-                        byKey.set(k, { ...old, ...h });
+                let merged: SearchHit[];
+                if (liveContraryDrop) {
+                    merged = ranked;
+                } else {
+                    // Later passes add lines. A shorter snapshot must not wipe
+                    // matches the desk already kept (Similar / ordinary partials).
+                    const byKey = new Map<string, SearchHit>();
+                    for (const h of prevResults) byKey.set(keyOf(h), h);
+                    for (const h of ranked) {
+                        const k = keyOf(h);
+                        const old = byKey.get(k);
+                        if (
+                            !old ||
+                            rankScore(h) > rankScore(old) ||
+                            (rankScore(h) === rankScore(old) &&
+                                sentenceEvidence(h) >= sentenceEvidence(old))
+                        ) {
+                            byKey.set(k, { ...old, ...h });
+                        }
                     }
+                    // Backend already clusters overlaps — do not O(n²) re-cluster
+                    // long prose on every SSE tick (that froze Similar).
+                    merged = [...byKey.values()].sort(compareSimilarHits);
                 }
-                // Backend already clusters overlaps — do not O(n²) re-cluster
-                // long prose on every SSE tick (that froze Similar).
-                const merged = [...byKey.values()].sort(compareSimilarHits);
                 const hitKey = (h: SearchHit) =>
                     `${keyOf(h)}:${rankScore(h)}:${sentenceEvidence(h)}`;
                 const nextKey = merged.slice(0, 12).map(hitKey).join("|");

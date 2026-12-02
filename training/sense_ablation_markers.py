@@ -7,6 +7,24 @@ complexity — optional nested diagnostics later, not default matrix rows.
 
 Ollama full-desk Asks cost ~4–5 minutes each. Prefer A0/A1 day-to-day;
 sample Asks for A2+; do not explode the matrix.
+
+**How to run (Contrary nested gates — wired):** see README § *Contrary ablation
+eval notes* / SENSE_IR_ABLATIONS.md §3.3 A5 nested. Quick start::
+
+    SCRIBLER_CONTRARY_ABLATION=weak_anti python -m training.eval_pipeline \\
+      --mode full --relations opposite
+    CONTRARY_CE_SHADOW=1 ./run_api.sh   # terminal @@C7 CE SHADOW + JSONL
+
+**Fine-tuning harvest (logging only — no claim/rank change):** A2 full
+Contrary eval appends human lines stamped ``[##fine-tuning-log] <label>``
+to ``training/out/pipeline_eval/<run>/fine_tuning_candidates.txt`` (also
+stderr). Labels include ``foil_zero_hold``, ``motif_surface_polysemy``,
+``non_ranked_aside``, ``aside_reason_tally``, etc. Candidate bag for a later
+Motif-sense annotation → CE/gte FT pass (C7); not a live desk gate. See
+``SENSE_IR_ABLATIONS.md`` §3.3 note 5.
+
+**Similar bars (not ablations):** consideration ``claim_sim`` ≈ 0.40 vs
+unsupported Matches ``UNSUPPORTED_APPROVE_SIM`` = 0.55 — see README.
 """
 
 from __future__ import annotations
@@ -64,10 +82,12 @@ SENSE_ABLATIONS: list[AblationSpec] = [
         "story_chapter": "Full Motif machinery under freeze",
         "hypothesis": (
             "Live LangGraph desk (invent + pull + window + claim) vs gold. "
-            "Contrary = Motif invent→probe→evidence (A5 path), not A1 opposite."
+            "Contrary = Motif invent→probe→evidence (A5 path), not A1 opposite. "
+            "Also emits [##fine-tuning-log] harvest for non-ranked asides / "
+            "zero-hold foils (C7 candidates; logging only)."
         ),
         "subphases": "full pipeline — see SENSE_IR_ABLATIONS.md §3",
-        "hook": "training.eval_pipeline --mode full  # sample Asks",
+        "hook": "training.eval_pipeline --mode full  # sample Asks; FT harvest",
     },
     {
         "id": "A3_no_synonym_invent",

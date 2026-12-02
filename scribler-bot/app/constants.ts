@@ -240,6 +240,8 @@ export type SearchHit = {
     contrary_rationale?: string;
     /** strong | plausible | semantic (line reading) · dense (embedding-only) · association */
     contrary_tier?: "strong" | "plausible" | "semantic" | "dense" | "geometric" | "association";
+    /** Motif foil claimed without Ask lemma on the line — soft Similar-on-pole watch. */
+    contrary_motif_name_only?: boolean;
     /** Words quoted from this passage that express the opposing concept. */
     contrary_evidence?: string[];
     /** "concept" = the concept's own word; "cues" = model-suggested cue words only. */
@@ -443,6 +445,8 @@ export type ContraryFanReceipt = {
     dropped: string[];
     /** Why the search rejected each dropped candidate. Blank when not recorded. */
     dropped_why?: Record<string, string>;
+    /** Soft Motif-name-only dominance watch (walk-back hint). */
+    watch?: string | null;
 };
 
 export type AskQuery = {

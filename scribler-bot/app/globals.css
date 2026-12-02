@@ -3222,7 +3222,7 @@ body {
   text-underline-offset: 2px;
 }
 
-/* Dynamic band: ask + works (grid so mobile can put Works above Ask) */
+/* Wide: Ask (+ hits) left | sources/rail (+ Foils) right. */
 .research-desk {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(14.5rem, 32%);
@@ -3258,6 +3258,13 @@ body {
   /* Cap the rail so a tall Not Followed list does not stretch/clip Matches. */
   /* max-height: min(70vh, 36rem); */
   height: 100%;
+}
+
+/* Foils live in the right rail on wide; stay visible on narrow (not under
+   the hidden Not Followed pane). */
+.research-desk-foils {
+  min-width: 0;
+  width: 100%;
 }
 
 .research-desk-ask-row {
@@ -3870,10 +3877,26 @@ body {
     width: 100%;
   }
 
-  /* Not Followed traps page scroll on small screens — hide the pane. */
+  /* Not Followed traps page scroll on small screens — hide that pane only.
+     Foils (.research-desk-foils) stay visible in the rail. */
   .research-desk-works,
   .research-desk-aside-feed {
     display: none !important;
+  }
+
+  .research-desk-foils {
+    display: block;
+    width: 100%;
+    order: 3;
+  }
+
+  .research-desk-ask {
+    order: 2;
+  }
+
+  .research-desk-rail,
+  .research-desk-sources {
+    order: 1;
   }
 
   .hit-sound-panel {
@@ -5217,6 +5240,18 @@ body {
 .foil-desk__word {
   display: block;
 }
+/* Soft Motif-name-only dominance watch — walk-back hint, not a hard drop. */
+.foil-desk__watch {
+  margin: 0.35rem 0 0.15rem;
+  padding: 0.35rem 0.5rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.7rem;
+  line-height: 1.35;
+  color: rgba(180, 140, 40, 0.98);
+  background: rgba(180, 140, 40, 0.08);
+  border-left: 2px solid rgba(180, 140, 40, 0.55);
+}
+
 /* Why a foil was rejected or held nothing. Small, under the word. */
 .foil-desk__note {
   display: block;

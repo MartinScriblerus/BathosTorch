@@ -115,6 +115,8 @@ def test_period_search_keeps_lexical_cue_seats(monkeypatch):
     ]
     monkeypatch.setattr(rg, "_llm_period_forks", lambda *args, **kwargs: ["folly"])
     monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: forks)
+    # Avoid live Ollama refill when the suite has a warm Ollama sidecar.
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *a, **k: ["folly"])
     monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
     monkeypatch.setattr(rg, "_emit_custom_progress", lambda *args, **kwargs: None)
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
@@ -679,7 +681,7 @@ def test_free_speech_drops_single_word_drift_above_claim_bar():
             "id": hash(t) % 100000,
             "text": t,
             "match_text": t,
-            "similarity": 0.45,
+            "similarity": 0.56,  # Motif-less bare cosine needs unsupported bar
             "legible": True,
             "valid": True,
         }
@@ -892,8 +894,8 @@ def test_bare_cosine_sentence_gate_parks_embedding_spike():
 def test_bare_cosine_sentence_gate_keeps_supported_neighbor():
     hit = {
         "id": 92,
-        "similarity": 0.42,
-        "sentence_similarity": 0.34,
+        "similarity": 0.56,
+        "sentence_similarity": 0.45,  # ≥ 0.70 × Ask cosine
         "text": "And joined, this intellectual scene compose.",
         "legible": True,
         "valid": True,

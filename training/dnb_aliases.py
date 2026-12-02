@@ -197,7 +197,15 @@ def lookup_rows(ask: str, *, limit: int = ASK_TIME_LIMIT) -> list[dict[str, str]
             continue
         headword = str(row.get("headword") or "")
         if _ambiguous_person_surname_probe(probe, headword, kind):
-            continue
+            # Spectator→Addison: promote ``Joseph Addison`` instead of dropping.
+            # Bare Robinson still expands to Ralph Robinson (Utopia translator).
+            full = _clean_person_probe(_headword_to_full_name(headword))
+            if not full or not _probe_ok(full):
+                continue
+            probe = full
+            pk = _norm_key(probe)
+            if not pk or pk == ask_n or pk in seen:
+                continue
         seen.add(pk)
         out.append({**row, "probe": probe})
         if len(out) >= max(1, int(limit)):
@@ -372,6 +380,22 @@ def _clean_person_probe(probe: str) -> str:
     if m:
         return f"{m.group(1)} {m.group(2)}"
     return p
+
+
+def _headword_to_full_name(headword: str) -> str:
+    """``Addison, Joseph`` / ``Robinson, Ralph, fl.`` → forename + surname."""
+    hw = " ".join(str(headword or "").split()).strip()
+    if "," not in hw:
+        return ""
+    sur, _, rest = hw.partition(",")
+    sur = sur.strip()
+    # Drop fl. / dates after the forename.
+    fore = re.sub(r",?\s*fl\.?.*$", "", rest, flags=re.I)
+    fore = re.sub(r"\b\d{4}\b", " ", fore)
+    fore = re.sub(r"\s+", " ", fore).strip(" ,;:")
+    if not sur or not fore:
+        return ""
+    return f"{fore} {sur}"
 
 
 def _ambiguous_person_surname_probe(probe: str, headword: str, kind: str) -> bool:

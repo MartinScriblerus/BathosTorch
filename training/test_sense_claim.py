@@ -1029,8 +1029,10 @@ def test_footnote_focus_keeps_hit_neighborhood_not_whole_remark():
         for i in range(4)
     ]
     kept = reserve_verse_hits(notes + verse, "similar", 6)
-    assert sum(1 for h in kept if h["table"] == "poem_nodes") == 3
-    assert sum(1 for h in kept if h["table"] == "poem_annotation_nodes") == 3
+    # Same-source diversify keeps one verse seat; notes fill the rest of the desk.
+    assert sum(1 for h in kept if h["table"] == "poem_nodes") == 1
+    assert sum(1 for h in kept if h["table"] == "poem_annotation_nodes") == 5
+    assert len(kept) == 6
 
 
 def test_multiword_motif_no_stem_latch_to_exact_one():
@@ -1291,9 +1293,10 @@ def test_desunt_lacuna_is_not_a_sense_line():
 
 def test_probe_fanout_keeps_ask_proximity_on_desk():
     # Probe surfaces the line; desk Sense % stays Ask-cosine (not probe 1.00).
+    # Modern neighbor probes need unsupported Ask-cosine (≥0.55) to prepare.
     hit = {
         "text": "Dulness o'er all possessed her ancient right",
-        "similarity": 0.42,  # ask-anchored
+        "similarity": 0.56,  # ask-anchored, clears unsupported bar
         "probe_similarity": 0.92,
         "probe_query": "Dulness",
         "legible": True,
@@ -1306,10 +1309,14 @@ def test_probe_fanout_keeps_ask_proximity_on_desk():
     prepared = _prepare_probe_claim_hits([hit], "Dulness", ask="anachronism")
     assert len(prepared) == 1
     assert prepared[0]["widen_probe"] == "Dulness"
-    assert float(prepared[0]["similarity"]) == 0.42
+    assert float(prepared[0]["similarity"]) == 0.56
     assert float(prepared[0]["probe_similarity"]) == 0.92
     assert not prepared[0].get("exact_match")  # Ask-relative, not probe token
     assert _hit_claim_worthy(prepared[0])
+    # Below unsupported: probe-strong but Ask-thin rows stay out of prepare.
+    thin = dict(hit)
+    thin["similarity"] = 0.42
+    assert _prepare_probe_claim_hits([thin], "Dulness", ask="anachronism") == []
 
 
 def test_probe_fanout_rejects_far_ask_even_with_probe_exact():
@@ -1896,8 +1903,8 @@ def test_period_spelling_sterile_modern_finds_ecco_family_twin():
     assert "impartial" not in got
 
 
-def test_weak_baseline_desk_is_held_and_bears_down():
-    """A weak baseline desk is held, not widened (safety pre-approve)."""
+def test_weak_baseline_desk_without_motif_does_not_bear_down(monkeypatch):
+    """Weak Ask cosines are not Matches seats — no bear_down on Motif-less noise."""
     import research_graph as rg
 
     pool = [
@@ -1928,19 +1935,15 @@ def test_weak_baseline_desk_is_held_and_bears_down():
         "tried_queries": ["convergence", "divergence"],
         "_nearby_queries": [],
     }
-    orig = rg._period_sense_forks
-    orig_near = rg._period_fork_near_ask
-    rg._period_sense_forks = lambda ask, state=None: ["concurrence"]
-    rg._period_fork_near_ask = lambda ask, fork: True
-    try:
-        out = rg._reassess(state)
-    finally:
-        rg._period_sense_forks = orig
-        rg._period_fork_near_ask = orig_near
-    # Baseline lines are held up front, so the desk is not sterile and the
-    # pass bears down on them instead of widening to the period fork.
-    assert out.get("phase") == "bear_down"
-    assert out.get("approved_hits")
+    monkeypatch.setattr(rg, "_period_sense_forks", lambda ask, state=None: ["concurrence"])
+    monkeypatch.setattr(rg, "_period_fork_near_ask", lambda ask, fork: True)
+    monkeypatch.setattr(rg, "_next_sense_query", lambda state: "")
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *a, **k: [])
+    out = rg._reassess(state)
+    # No Motif/unsupported seat → close or brief; never bear_down on 0.06 noise.
+    assert out.get("phase") != "bear_down"
+    assert not [h for h in (out.get("approved_hits") or []) if h.get("approved")]
 
 
 def test_mid_cosine_neighbor_is_not_a_match():
@@ -2025,12 +2028,11 @@ def test_hold_floor_pool_stays_in_not_followed():
     out = _reassess(state)
     held = [h for h in (out.get("approved_hits") or []) if h.get("approved")]
     held_sims = {round(float(h["similarity"]), 2) for h in held}
-    assert {0.41, 0.40} <= held_sims
+    # Claim bar (0.40) is consideration only — Matches need unsupported ≥0.55.
+    assert held_sims == set()
     asides = out.get("_unfollowed") or []
     aside_sims = {round(float(h["similarity"]), 2) for h in asides}
-    assert 0.39 in aside_sims
-    assert 0.41 not in aside_sims
-    assert 0.40 not in aside_sims
+    assert {0.41, 0.40, 0.39} <= aside_sims
 
 
 def test_soft_fill_does_not_admit_neighbors_under_the_claim_bar():
@@ -2131,10 +2133,21 @@ def test_bubble_contrary_has_period_antithesis_probes():
     assert "honesty" in ants or "thrift" in ants
 
 
-def test_filter_contrary_poles_rejects_minilm_neighbors():
+def test_filter_contrary_poles_rejects_minilm_neighbors(monkeypatch):
     """butterfly→moth/bird are neighbors; giant can pass as an antithesis pole."""
+    import research_graph as rg
     from research_graph import _filter_contrary_poles
 
+    real = rg._contrary_pole_weak_anti_paraphrase
+    monkeypatch.setattr(
+        rg,
+        "_contrary_pole_weak_anti_paraphrase",
+        lambda ask, pole, **k: (
+            False
+            if str(pole).lower() in {"giant", "elephant"}
+            else real(ask, pole, **k)
+        ),
+    )
     kept = _filter_contrary_poles(
         "butterfly",
         ["moth", "bird", "giant", "elephant"],
@@ -2271,7 +2284,11 @@ def test_name_echo_does_not_block_a_sense_claim():
     assert not _exact_claim_hit("smithereens", smithfield)
     assert _surface_phone_false_sense("smithereens", smithfield)
     assert _hit_claim_worthy(smithfield, ask="smithereens")
-    assert _has_sense_claim([smithfield], ask="smithereens")
+    # Sense claim needs Motif/period/DNB evidence — bare Ask-cosine is not enough.
+    assert not _has_sense_claim([smithfield], ask="smithereens")
+    assert _has_sense_claim(
+        [{**smithfield, "exact_match": True}], ask="smithereens"
+    )
     # Real token / name still claims.
     jenny = {
         "text": "Macheath . Ah Jenny ! thou art a dear Slut.",

@@ -273,6 +273,17 @@ export default function InputArea(props: InputAreaProps) {
             ? (searchProgress?.contrary_fan ?? askResult?.contrary_fan) ?? null
             : null;
     const foilPaths = foilFan?.paths ?? [];
+    // Keep FoilDesk mounted once this Ask has shown foils — a brief empty
+    // fan used to unmount and wipe mid-Ask Keep pins.
+    const foilDeskAskRef = useRef("");
+    if (deskRel !== "opposite" || !foilAsk) {
+        foilDeskAskRef.current = "";
+    } else if (foilPaths.length > 0 || (foilFan?.dropped?.length ?? 0) > 0) {
+        foilDeskAskRef.current = foilAsk;
+    } else if (foilDeskAskRef.current && foilDeskAskRef.current !== foilAsk) {
+        // Switched Ask text before the new fan arrived — hide old desk.
+        foilDeskAskRef.current = "";
+    }
     // Read this Ask's own bans each render (bannedFoils only triggers the
     // re-render), so a previous Ask's bans can never hide this Ask's lines.
     void bannedFoils;
@@ -302,13 +313,15 @@ export default function InputArea(props: InputAreaProps) {
             return !(names.length && names.every((n) => bannedKeys.has(n)));
         });
     };
-    const foilDesk =
-        foilPaths.length > 0 || (foilFan?.dropped?.length ?? 0) > 0 ? (
+    const showFoilDesk =
+        deskRel === "opposite" && !!foilAsk && foilDeskAskRef.current === foilAsk;
+    const foilDesk = showFoilDesk ? (
             <FoilDesk
                 ask={foilAsk}
                 paths={foilPaths}
                 rejected={foilFan?.dropped ?? []}
                 rejectedWhy={foilFan?.dropped_why ?? {}}
+                watch={foilFan?.watch ?? null}
                 foilsTarget={foilMin}
                 threadId={askResult?.thread_id}
                 onBansChange={setBannedFoils}
@@ -331,7 +344,7 @@ export default function InputArea(props: InputAreaProps) {
                 // Don't steal focus while selecting/copying held lines or using the aside.
                 if (
                     el.closest(
-                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
+                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .foil-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
                     )
                 ) {
                     return;
@@ -455,9 +468,6 @@ export default function InputArea(props: InputAreaProps) {
                                     <option value="opposite">
                                         Contrary — antithesis of the motif
                                     </option>
-                                    {/* <option value="orthogonal">
-                                        Orthogonal — neither motif nor antithesis
-                                    </option> */}
                                 </select>
                             </label>
                             <details className="ask-tune" ref={tuneRef}>
@@ -577,7 +587,6 @@ export default function InputArea(props: InputAreaProps) {
                     Boolean(askResult?.error) ||
                     (askResult?.citations?.length ?? 0) > 0 ||
                     (askResult?.unfollowed?.length ?? 0) > 0 ? (
-                        <>
                         <ResearchLiveDesk
                             compact
                             live={liveSearching}
@@ -605,16 +614,19 @@ export default function InputArea(props: InputAreaProps) {
                             onRetryAsk={retryAsk}
                             deskRelation={pendingAsk?.relation || relation}
                         />
-                        </>
                     ) : null}
                 </div>
 
                 {showNotFollowedPane ? (
                     <aside className="research-desk-rail" aria-label="Works and not followed">
                         {sourcesPane}
+                        {/* Foils sit outside aside-feed — narrow CSS hides that
+                            pane (Not Followed), which was swallowing FoilDesk. */}
+                        {foilDesk ? (
+                            <div className="research-desk-foils">{foilDesk}</div>
+                        ) : null}
                         <div className="research-desk-works">
                             <div className="research-desk-aside-feed">
-                                {foilDesk}
                                 {deskRel !== "opposite" ? (
                                     <NotFollowedFeed
                                         glances={feedGlances}
@@ -651,7 +663,12 @@ export default function InputArea(props: InputAreaProps) {
                         </div>
                     </aside>
                 ) : (
-                    sourcesPane
+                    <>
+                        {sourcesPane}
+                        {foilDesk ? (
+                            <div className="research-desk-foils">{foilDesk}</div>
+                        ) : null}
+                    </>
                 )}
             </div>
         </div>

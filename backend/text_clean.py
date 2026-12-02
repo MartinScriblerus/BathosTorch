@@ -380,6 +380,11 @@ _DANGLING_LINE_END = re.compile(
     r"(?i)\b(to|of|and|or|a|an|the|in|on|with|from|by|where|than|as|for|at|"
     r"into|unto|upon|over|under|their|his|her|its|our|your|my)$"
 )
+
+
+def line_ends_dangling(text: str | None) -> bool:
+    """True when the line stops on a function word (``…no other than``)."""
+    return bool(_DANGLING_LINE_END.search((text or "").strip()))
 # Soft max words for one coalesced pentameter-ish cell (allows alexandrines).
 _VERSE_CRUMB_MAX_WORDS = 14
 
@@ -417,16 +422,24 @@ _ABBREV_BEFORE_DOT = frozenset(
         "ll",
     }
 )
+# Multi-dot Latin / editorial abbrevs. Token-before-dot alone would see ``e.``
+# in ``i.e.`` and amputate Warburton lemmas (``Alike in ignorance, &c. ] i.e.``).
+_DOTTED_LATIN_ABBREV_TAIL = re.compile(
+    r"(?i)\b(?:i\.e|e\.g|a\.d|b\.c|n\.b|q\.v|p\.s|v\.i|v\.s)\."
+    r"[\s\"'\u201c\u201d\u2018\u2019)\]]*$"
+)
 _ABBREV_PERIOD_TAIL = re.compile(
     r"([A-Za-z&]+)\.[\s\"'\u201c\u201d\u2018\u2019)\]]*$"
 )
 
 
 def ends_with_abbrev_period(text: str | None) -> bool:
-    """True when the line's final ``.`` is ``Mr.`` / ``cent.`` / ``&c.`` &c., not a stop."""
+    """True when the line's final ``.`` is ``Mr.`` / ``cent.`` / ``&c.`` / ``i.e.``, not a stop."""
     t = (text or "").strip()
     if not t:
         return False
+    if _DOTTED_LATIN_ABBREV_TAIL.search(t):
+        return True
     m = _ABBREV_PERIOD_TAIL.search(t)
     if not m:
         return False

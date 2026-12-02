@@ -33,8 +33,10 @@ function clipToSentenceEnd(text: string, softMax = 480, hardMax = 1200): string 
     const window = t.slice(0, Math.min(t.length, stretchMax));
     const openers = "\"\u201c\u2018";
     const closers = "\"\u201d\u2019";
+    // Include dotted Latin (i.e. / e.g.) — token-before-dot alone amputates
+    // Warburton lemmas at ``… &c. ] i.e.``.
     const abbrev =
-        /(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c|cent|Esq|Jr|Sr|ver|vv|cf|ibid|ib|pp|ll)\.$/i;
+        /(?:Mr|Mrs|Ms|Dr|St|Prof|Rev|Hon|Gen|Col|Sgt|viz|etc|vol|&c|cent|Esq|Jr|Sr|ver|vv|cf|ibid|ib|pp|ll|i\.e|e\.g|a\.d|b\.c|n\.b|q\.v|p\.s)\.$/i;
 
     const quoteDelta = (ch: string, inQuote: boolean): boolean => {
         // Only paired quotation marks — never ASCII/curly apostrophe alone.
@@ -435,8 +437,12 @@ function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
     
     console.log("FIT: ", fit);
 
+    const motifOnly = hit.contrary_motif_name_only
+        ? " · names the foil"
+        : "";
+
     return {
-        text: `${label} · opposes via “${concept}”
+        text: `${label} · opposes via “${concept}”${motifOnly}
 
    
         ${also}`,

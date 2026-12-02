@@ -3,13 +3,16 @@ from literary_works import LITERARY_WORKS, build_works_filter, title_for_hit
 
 def test_pope_work_filters_do_not_include_warburton_notes():
     _, pope_params = build_works_filter(["essay_on_man"])
+    # Universal Prayer is its own LITERARY_WORKS entry — not an Essay on Man category.
     assert pope_params["work_categories_0"] == [
         "epistle_1",
         "epistle_2",
         "epistle_3",
         "epistle_4",
-        "universal_prayer",
     ]
+    assert "universal_prayer" not in pope_params["work_categories_0"]
+    up = LITERARY_WORKS["universal_prayer"]
+    assert up["categories"] == ["universal_prayer"]
 
     _, criticism_params = build_works_filter(["essay_on_criticism"])
     assert criticism_params["work_prefixes_0"] == ["essay_on_criticism_%"]

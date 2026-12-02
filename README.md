@@ -281,6 +281,8 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 | `MAX_LOOPS` | 3 | extra **widen** passes only (bear_down is separate, once) |
 | `RESEARCH_RANGE_MIN` | 0.35 | first Sense floor |
 | `_sense_floor` | −0.03 per widen loop, min 0.22 | later pebbles can still surface |
+| `claim_sim()` / `RESEARCH_MIN_SIM` | **0.40** (tune popout can raise it) | Similar **consideration** floor — score, Not Followed, sentence boost |
+| `UNSUPPORTED_APPROVE_SIM` | **0.55** | Similar **Matches** seat for Motif-less bare Ask-cosine (`unsupported_approve_sim()` = `max(claim_sim(), 0.55)`) |
 | `RESEARCH_ON_TARGET_MEAN` | 0.60 | below this, a fat pass is “scatter” → `need_focus` |
 | `_reassess` order | thin→widen, then multi-path bear_down on peer tops, then scatter wait | peer band `BEAR_DOWN_PEER_BAND` (0.05); elite merge `MERGE_SCORE_BAND` |
 | Exact lexical hits | always held | if they exceed `target_n` / limit, `target_n` expands to fit them |
@@ -293,7 +295,7 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 
 **Improve retrieve without swapping Sense SLM (gte-small):** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. Optional later: fine-tune **the same** Sense SLM (gte-small) on Ask↔line pairs from this dump — do not re-embed on a historical MLM.
 
-**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking.
+**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking. Verse↔prose bridge, hygiene TODOs, FT vs calibrate, and hop-layer irony/satire strategy: **`SOUND_TODO.md`** (locks in `PRODUCT_PLAN_SENSE_SOUND.md`).
 
 **Do not:** regex → Club-work tables, out-of-corpus phrase lists, wiki surveys, NLTK POS on context, pinning `sources` in `_narrow`.
 
@@ -319,6 +321,17 @@ curl -s -X POST http://127.0.0.1:8000/scriblerus/ask \
 
 A healthy research Ask returns `phase: guide` or `need_focus`, `awaiting_user: true`, and **citations**. `stats.loop` counts widen passes only.
 
+### Similar claim bars (0.40 vs 0.55)
+
+These are **two different bars**. Do not conflate them when reading tests or ablations.
+
+| Bar | Constant | Role |
+| --- | --- | --- |
+| **Consideration (~0.40)** | `claim_sim()` / tune-popout Similar floor | A line may be scored, sit in Not Followed, get a sentence boost, or carry `concept_similarity`. Raising the popout raises this floor. |
+| **Unsupported Matches (0.55)** | `UNSUPPORTED_APPROVE_SIM` | Motif-less bare Ask-cosine may enter **Matches** only at/above this. Motif exact / period exact / DNB / held `concept_hold` seats bypass it. |
+
+`unsupported_approve_sim()` is `max(claim_sim(), 0.55)`, so a popout floor above 0.55 becomes the Matches bar too. Sentence check can stamp scores below 0.55; promotion onto Matches still goes through `_similar_pass_for_matches` / `_hit_hold_worthy`. Soft `_approve_hits` may stamp dual-signed lines for ranking, but desk hold / reassess / probe-prepare use the unsupported credential for Motif-less rows.
+
 ### Contrary search pipeline (current approach)
 
 Contrary retrieval lives strictly in its own branch of `backend/research_graph.py` (never alters the Similar path):
@@ -329,6 +342,9 @@ Contrary retrieval lives strictly in its own branch of `backend/research_graph.p
 4. **Bounded Ollama budget:** At most `_CONTRARY_REINVENT_MAX = 3` reinvents and `_CONTRARY_BARREN_MAX = 1` barren retry round; `period refill` skips after a timeout or 0-pole pass; retry rounds retain rejected-neighbor history instead of looping blind.
 5. **Motif-only probing & fair desk sift:** Contrary probes run with `motif_only=True` (no 80s full-corpus fallback scans). Early approval in `_search` and final sifting in `_reassess` both enforce `_CONTRARY_CONCEPT_DESK_CAP = 3` per pole so a single Motif cannot flood Matches. Cached polysemy checks (`_soft_contrary_motif_sense_ok`) drop false-friend senses (e.g. remainder `rest`, adverb `still`, geographic `level`). Bare embedding-only (`dense`, Ask cosine ≤ −0.14) lines only serve as fallback when no concept-validated Contrary poles landed.
 6. **Memory & streaming hygiene:** Each fresh Ask clears per-process search memos (`reset_search_caches()`); transient probe caches are dropped after search/turn; `_threads` is a bounded LRU (`_MAX_THREADS = 16`); the Contrary MiniLM cross-encoder reranker defaults on (`CONTRARY_CE=1`; set `CONTRARY_CE=0` on tight 8 GB Macs) and skips blind `search/early-approve` while CE will sift. SSE emits JSON-safe payloads (`_json_safe`) with 5s proxy heartbeats and 8s Ollama wait pulses.
+
+**Known gap — Motif-surface polysemy (defer hard gate; label for CE / FT).**  
+Invent may seat a fair foil (`sedate` → `excited`) while Motif inject still pulls **wrong uses** of that surface: `excite attention` (arouse interest) beside `passionately excited` (agitated). Soft polysemy aside exists; coverage is incomplete. Final Match metrics hide the miss (offsense lines park as asides / never reach Sense pad ranks). **Do not** harden a one-off collocation rule yet — overfits other Asks. Document examples and train later. Label path: Sense pad can mark the **on-sense** Contrary passage; for **offsense** Motif-named lines that never rank, append to `training/out/contrary_motif_sense.jsonl` (or annotate `CONTRARY_CE_SHADOW=1` rows in `training/out/contrary_ce_shadow.jsonl`) as `{ask, foil, passage, sense: on|off}`. Cross-encoder improve needs those triples under query `{foil}: opposite of {ask}` — held-vs-aside proxy alone mixes many failure modes. Ablation harvest (logging only): `eval_pipeline --mode full` writes ``[##fine-tuning-log]`` candidate lines for zero-hold foils / non-ranked asides — use after pad freeze, not as a live claim change. Details: [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7; [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) §3.3.
 
 ### Contrary foil steering (human-in-the-loop)
 
@@ -410,7 +426,43 @@ flowchart LR
 
 ### Contrary ablation eval notes
 
-Use these when comparing pipeline variants. **Ablation** means switching one part off (or on) and measuring the change against the full desk. Run Contrary only; Similar has its own harness.
+Use these when comparing pipeline variants. **Ablation** means switching one part off (or on) and measuring the change against the full desk. Run Contrary only; Similar has its own harness (`eval_pipeline --mode retrieval` defaults Similar).
+
+#### How to run locally
+
+From the repo root, with `venv` active and Postgres + (for `full`) Ollama up:
+
+```bash
+# Unit / contract tests (no live Ollama invent required for most)
+python -m pytest training/test_contrary_concepts.py training/test_hitl_contrary.py -q
+
+# Nested Contrary gate ablation (null one gate; compare to a clean full desk)
+SCRIBLER_CONTRARY_ABLATION=weak_anti python -m training.eval_pipeline \
+  --mode full --relations opposite
+# Comma-separated gates: weak_anti,foreign_axis,ask_surface,ask_ce_rank,…
+# Registry: training/sense_ablation_markers.py → CONTRARY_GATE_ABLATIONS
+
+# Soft foreign-axis vs old hard drop
+CONTRARY_FOREIGN_AXIS_HARD=1 python -m training.eval_pipeline \
+  --mode full --relations opposite
+
+# Shadow CE (non-blocking): terminal @@C7 CE SHADOW lines + JSONL
+CONTRARY_CE_SHADOW=1 ./run_api.sh
+# then run a Contrary Ask in the UI — watch the API terminal for:
+#   @@C7 CE SHADOW · ask=… · n=… · floor=-8.8 · would_drop=…
+# and per-line keep?/DROP? @score. Log file (override with CONTRARY_CE_SHADOW_LOG):
+#   training/out/contrary_ce_shadow.jsonl
+
+# Optional: NLI vs ms-marco probe (does not change the live pipeline)
+python -m training.eval_nli_vs_msmarco   # if present; see script docstring
+
+# Sense IR baselines (pad gold)
+python -m training.eval_pipeline --mode retrieval   # Similar A1; no Ollama invent dig
+python -m training.eval_pipeline --mode full --relations opposite   # real Contrary desk
+python -m training.eval_sense_pad
+```
+
+Full-desk Asks take about **4–5 minutes** each with Ollama. Prefer `retrieval` / pad-pool day-to-day; sample Asks for `full`. Leave-one-out of whole Similar stages (A3–A6) is **documented but not wired** yet — only Contrary nested gates + baselines above are runnable today.
 
 **What is wired today.** All switches default to production behaviour. None is set by the UI.
 
@@ -428,6 +480,7 @@ Use these when comparing pipeline variants. **Ablation** means switching one par
 | `SCRIBLER_CONTRARY_ABLATION=period_child_closer_to_foil` | Period children need WordNet evidence only (no nearer-the-foil-than-the-Ask test) | Period parallels seated per archive-absent foil |
 | `SCRIBLER_CONTRARY_ABLATION=period_foil_ask_blind` | Period-translate an archive-absent foil with the old Ask-aware prompt | Period parallels seated per archive-absent foil; share that survive the Motif-end gate |
 | `CONTRARY_MOTIF_LEX_ASK_MAX=0.08` | **Restore** the old Ask-cosine band (off by default now) | Default (no band) |
+| `CONTRARY_MOTIF_ASK_STAGE_STRICT=1` | **Walk-back:** require Ask-end staging even for verified Motif reverses (Motif-name-only claims off) | Default: Motif-naming a verified foil is enough; terminal `@@C7 MOTIF-NAME-ONLY WATCH` if those holds dominate (desk stays quiet) |
 | `SCRIBLER_HITL_REPLAY=1` | Seed each Ask with its past agreed Keeps/Drops (oracle) | Default, on non-held-out Asks only |
 
 Combine gate ids with commas (`weak_anti,foreign_axis`). The registry is `training/sense_ablation_markers.py` (`CONTRARY_GATE_ABLATIONS`).
@@ -443,6 +496,8 @@ Combine gate ids with commas (`weak_anti,foreign_axis`). The registry is `traini
 
 Score each on foil precision against your Keep/Drop labels, lines held per kept foil, and Ollama seconds per Ask.
 
+**Shadow CE (non-blocking).** `CONTRARY_CE_SHADOW=1` scores each Contrary sift candidate with the repaired ask-rank MiniLM (`{foil}: opposite of {ask}`) and attaches `ce_shadow_score` and `ce_shadow_would_drop` (true when score &lt; `CONTRARY_CE_SHADOW_FLOOR`, default **-8.8** from the Phase-2 held-vs-aside proxy). Nothing in claim, filter, or ranking reads these fields. The API terminal always prints a `@@C7 CE SHADOW` summary and up to ~24 per-line `keep?` / `DROP? @score` lines while shadow is on (so the numbers stay top of mind during markups). Rows also append to `training/out/contrary_ce_shadow.jsonl` (`CONTRARY_CE_SHADOW_LOG` overrides the path). Use for ablation evals and fine-tune features; turn the gate on only after recalibrating `CONTRARY_CE_MIN`. **Motif-surface polysemy:** shadow rows are the natural place to hand-tag `sense=on|off` when an aside Motif-names the foil in the wrong use (`excite attention` under `sedate`→`excited`) — Sense pad never sees lines that never rank.
+
 **Ask-conditioned ranking.** Lines are ordered, inside each result band, by a cross-encoder reading `{foil}: opposite of {ask}` against the line (`contrary_ask_ce`). It only orders: no threshold, nothing is removed, no claim reads it. The Ask alone is not enough as a query (`opposite of {ask}` scores every line the same), so the foil is part of it. Ablation: `ask_ce_rank`. Evaluate it as precision@k against line-level labels, which the Keep/Drop log does not have yet.
 
 **The sift cross-encoder returned NaN here.** On this machine (`torch 2.13`, `transformers 5.14`) the MiniLM cross-encoder loads memory-mapped weights and returns NaN for every pair. The sift then fails open, so every cross-encoder-validated gate (too general, distant multi-hop) has been running **without** the cross-encoder, and the `-1.0` score floor never fired. Copying the weights into ordinary memory fixes it. The Ask-ranking model is always repaired. The sift model is **not** repaired by default, because turning it on would make those gates live and the old `-1.0` floor would reject almost every line (real opposition lines score between about −3 and −10 on this scorer). `CONTRARY_CE_REPAIR=1` turns it on. Treat that as its own baseline before using it, and recalibrate or remove the floor first.
@@ -455,7 +510,7 @@ Score each on foil precision against your Keep/Drop labels, lines held per kept 
 2. Report replay as the oracle ceiling, never as a result.
 3. Compare variants on the same Asks, with Ollama and the corpus unchanged between runs. Full-desk runs take about 4 to 5 minutes per Ask.
 4. Labels exist only for foils the pipeline proposed, so precision is measured and recall is not.
-5. At the time of writing 47 tests fail across `test_contrary_concepts.py` (22), `test_probe_sentence.py` (9), `test_contrary_poles.py` (6), `test_sense_claim.py` (6), `test_similar_period_search.py` (2) and `test_dnb_aliases.py` (1). They were failing before the foreign-axis, hyphen, period and ranking changes (re-running them with those switches restored gives the same set), and none is an `AttributeError` from the neighbor rename. They are not diagnosed. Record the failing set with each run so a change is not blamed for them, or credited with fixing them.
+5. Re-run `python -m pytest training/ -q` after pipeline changes. Contrary invent/verify contracts and Similar unsupported-bar tests were aligned to the live gates (0.40 consideration / 0.55 Motif-less Matches). Record any new failures with the ablation switch that produced them.
 
 ### Ollama (research sidecar — expected for desk use)
 
@@ -526,7 +581,7 @@ Sense pad does **not** change live gte-small (Sense SLM) ranking, claim bars, or
 
 Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10** unlocks once Motif-fit ranks (1 = best) are on the pad. Report Similar and Contrary separately; break out Match kind and Satiric when tagged. Sound IR (`training/eval_sound.py`) is a separate instrument — do not overwrite its metrics or figures.
 
-**Ablations (Sense/Similar planned, not wired; Contrary switches are wired, see *Contrary ablation eval notes*).** Standard IR term is **ablation**. Informal “peel” is avoided. Story = Research RAG pipeline: synonym invent → period pull (ECCO/DNB channels) → conceptual poles → window generation (sentence · verse unit) → claim. Primary metrics: **leave-one-out** of each stage vs full desk; narrative order follows the pipeline (cut order does not change leave-one-out numbers). Subphases (verify, archive-sense, evidence tiers, rhyme-cell quirks) are named complexity — not a second Ollama matrix. Draft: **`SENSE_IR_ABLATIONS.md`**. Registry: `training/sense_ablation_markers.py` (incl. `CONTRARY_GATE_ABLATIONS` + env `SCRIBLER_CONTRARY_ABLATION` for nested Contrary gate samples). Full-desk ~4–5 min/Ask with Ollama — prefer `retrieval` / pad-pool; sample for `full`. Do **not** wire the leave-one-out runner until Contraries marking/ranking stabilize and the pad is frozen. **A1 honesty:** `--mode retrieval` defaults to Similar; `retrieval` + `opposite` is Ask-corpus opposition, not live Motif-only Contrary — use `--mode full --relations opposite` for desk Contraries. **Similar widen:** Motif-held desks still try ECCO `period_spelling` (`bolingbroke`→`bolinbroke`) then STOP before slow `period_fork` invent; empty DNB is fine.
+**Ablations (Sense/Similar stages planned; Contrary nested gates wired).** Standard IR term is **ablation**. Informal “peel” is avoided. Story = Research RAG pipeline: synonym invent → period pull (ECCO/DNB channels) → conceptual poles → window generation (sentence · verse unit) → claim. Primary metrics: **leave-one-out** of each stage vs full desk; narrative order follows the pipeline (cut order does not change leave-one-out numbers). Subphases are named complexity — not a second Ollama matrix. Draft: **`SENSE_IR_ABLATIONS.md`**. Registry: `training/sense_ablation_markers.py` (`CONTRARY_GATE_ABLATIONS` + `SCRIBLER_CONTRARY_ABLATION`). **Copy-paste local commands:** README § *Contrary ablation eval notes* → *How to run locally* (gates, Shadow CE terminal, `eval_pipeline`, pad). Full-desk ~4–5 min/Ask — prefer `retrieval` / pad-pool; sample for `full`. Do **not** wire Similar leave-one-out until Contraries gold freezes. **A1 honesty:** `--mode retrieval` defaults Similar; `retrieval` + `opposite` ≠ live Motif-only Contrary — use `--mode full --relations opposite`. **Similar bars:** 0.40 consideration vs 0.55 Motif-less Matches (see § *Similar claim bars*). **Similar widen:** Motif-held desks still try ECCO `period_spelling` then STOP before slow `period_fork` invent.
 
 **Fine-tuning (after ablations — plan only).** Sense pad gold does not fine-tune live gte-small today. When labels, freeze, baselines, and ablations are done:
 
@@ -544,9 +599,10 @@ Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10** unlo
 Checkpoint FT weights beside stock; do not overwrite the live default until held-out eval says so. Full checklist: **`SENSE_IR_TODO.md`** (Fine-tuning). Pipeline vs FT boundary: **`SENSE_IR_ABLATIONS.md`** §7.
 
 Running methods (hops, tape, Sense ranking proposal, quality gates): **`TOOL_METHODS.md`**.  
-Sense IR labeling → baselines → ablations → fine-tune: **`SENSE_IR_TODO.md`**.  
-Eval challenges (UI rank / ablations; polysemy, period Motif, satire axis): **`SENSE_IR_CHALLENGES.md`**.  
+Sense IR labeling → baselines → ablations → fine-tune: **`SENSE_IR_TODO.md`**.
+Eval challenges (graded relevance / ablations; polysemy, period motif, satire axis): **`SENSE_IR_CHALLENGES.md`**.
 Product locks (sentence-sound, pandemonium, Dunciad notes / exact-text reuse, ablation phases): **`PRODUCT_PLAN_SENSE_SOUND.md`**.
+**Publishable legitimacy** (external baselines, annotator agreement, fusion foil, glossary query≠Ask): **`SANITY_LEGITIMACY_TODOS.md`**. Sound plan + **Sound@k**: **`SOUND_TODO.md`**.
 
 <!-- EARLY METHODS IDEAS
 

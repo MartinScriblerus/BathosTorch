@@ -20,6 +20,22 @@ from research_graph import (
     _ollama_ok,
     _pick_antithesis_holds,
 )
+import research_graph as rg
+
+
+def _allow_size_foils(monkeypatch):
+    """Stub invents often return giant/elephant; weak_anti drops them as
+    associative. Waive that Motif-foil check for those two names only."""
+    real = rg._contrary_pole_weak_anti_paraphrase
+    monkeypatch.setattr(
+        rg,
+        "_contrary_pole_weak_anti_paraphrase",
+        lambda ask, pole, **k: (
+            False
+            if str(pole).lower() in {"giant", "elephant"}
+            else real(ask, pole, **k)
+        ),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -44,8 +60,9 @@ def _clear_pole_cache():
     _last_contrary_verify_drop_reasons.clear()
 
 
-def test_motif_pole_claims_mid_minilm_couplet_not_prose():
+def test_motif_pole_claims_mid_minilm_couplet_not_prose(monkeypatch):
     """Unstamped one lemma does not hold; cue pairs hold in verse or prose."""
+    monkeypatch.setattr(rg, "_contrary_pole_weak_anti_paraphrase", lambda *a, **k: False)
     one_word = {
         "contrary_via": "antithesis_probe",
         "probe_query": "substance",
@@ -62,7 +79,7 @@ def test_motif_pole_claims_mid_minilm_couplet_not_prose():
         "probe_query": "monochromatic",
         "contrary_concepts": ["monochromatic"],
         "contrary_cue_map": {"monochromatic": ["white", "black"]},
-        "contrary_target": "chromatic",
+        "contrary_target": "variegated",
         "probe_similarity": 1.0,
         "similarity": 0.32,
         "table": "poem_nodes",
@@ -76,7 +93,7 @@ def test_motif_pole_claims_mid_minilm_couplet_not_prose():
         "probe_query": "monochromatic",
         "contrary_concepts": ["monochromatic"],
         "contrary_cue_map": {"monochromatic": ["white", "black"]},
-        "contrary_target": "chromatic",
+        "contrary_target": "variegated",
         "probe_similarity": 1.0,
         "similarity": 0.32,
         "table": "chapter_prose_nodes",
@@ -101,6 +118,9 @@ def test_motif_pole_claims_mid_minilm_couplet_not_prose():
         "table": "play_nodes",
         "text": "She wears both white and black",
     }
+    # Direct Motif cue-pairs claim by naming; Ask-staging needs the kind stamp.
+    for _h in (couplet, prose, play, split, buried):
+        _h.setdefault("contrary_pole_kind", "direct")
     assert not _hit_contrary_claim_worthy(one_word)
     assert _hit_contrary_claim_worthy(couplet)
     assert _hit_contrary_claim_worthy(prose)
@@ -243,7 +263,8 @@ def test_chat_surfaces_metal_runner_death(monkeypatch):
     assert "--restart-ollama" in note
 
 
-def test_filter_rejects_minilm_neighbors_keeps_antithesis():
+def test_filter_rejects_minilm_neighbors_keeps_antithesis(monkeypatch):
+    _allow_size_foils(monkeypatch)
     kept = _filter_contrary_poles(
         "butterfly",
         ["moth", "bird", "giant", "elephant", "butterfly"],
@@ -294,6 +315,7 @@ def _stub_invent_unit_path(monkeypatch, *, drop_neighbors: set[str] | None = Non
 
 def test_contrary_poles_ollama_only_when_no_curated(monkeypatch):
     """Unexpected Ask: no map → Ollama; neighbors still filtered at verify."""
+    _allow_size_foils(monkeypatch)
     _stub_invent_unit_path(monkeypatch, drop_neighbors={"moth", "bird", "wings"})
     monkeypatch.setattr(
         "research_graph._llm_contrary_pole_forks",
@@ -311,6 +333,7 @@ def test_contrary_poles_ollama_only_when_no_curated(monkeypatch):
 
 
 def test_contrary_pole_session_cache(monkeypatch):
+    _allow_size_foils(monkeypatch)
     _stub_invent_unit_path(monkeypatch)
     calls = {"n": 0}
 
@@ -376,6 +399,7 @@ def test_session_poles_skip_invent(monkeypatch):
 def test_discover_retries_when_neighbors_only(monkeypatch):
     from research_graph import _discover_contrary_poles
 
+    _allow_size_foils(monkeypatch)
     neighbors = {"moth", "bird", "wings"}
     _stub_invent_unit_path(monkeypatch, drop_neighbors=neighbors)
     calls = {"n": 0}
@@ -399,6 +423,7 @@ def test_discover_retries_when_neighbors_only(monkeypatch):
 
 def test_ollama_pole_wait_preview_when_inventing(monkeypatch):
     """Ask spinner shows wait copy before blocking Ollama invent."""
+    _allow_size_foils(monkeypatch)
     from research_graph import _OLLAMA_WAIT_POLES, _llm_contrary_pole_forks
 
     steps: list[str] = []

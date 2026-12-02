@@ -122,9 +122,12 @@ def leave_off(left: dict, right: dict) -> bool:
     four = left_cat.startswith("fourbk_dunciad") or right_cat.startswith("fourbk_dunciad")
     if three and four and left_cat != right_cat:
         return True
+    # Same-edition ROL pairs (canonical rape_of_the_lock source, or the
+    # Elwin rol_poem category) are reprints — leave them off the couplet desk.
+    rol_sources = {"rape_of_the_lock", "elwin_popeworks"}
     if (
-        left.get("source") == "rape_of_the_lock"
-        and right.get("source") == "rape_of_the_lock"
+        left.get("source") in rol_sources
+        and right.get("source") in rol_sources
         and "rol_poem" in left_cat
         and "rol_poem" in right_cat
     ):

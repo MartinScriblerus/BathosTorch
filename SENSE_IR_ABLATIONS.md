@@ -8,11 +8,14 @@
 
 **Terminology.** **Ablation** = run with one component removed (or nulled) and
 compare IR metrics. Informal “peel” is not used in project docs.
+For **papers / legitimacy** (query not “Ask”, gold judgments not “pad”, path
+label not “hop”; keep **Sound@k**): [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md).
 
 **Companions.** [`SENSE_IR_TODO.md`](SENSE_IR_TODO.md) ·
 [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) · [`README.md`](README.md) ·
 [`TOOL_METHODS.md`](TOOL_METHODS.md) (Pipe B detail) · inert registry
-`training/sense_ablation_markers.py`.
+`training/sense_ablation_markers.py` ·
+[`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md).
 
 ---
 
@@ -36,6 +39,13 @@ both the pipeline and the ablation story.
 4. Contraries: Motif → optional synonym → invent **opposing concepts** → verify kind → probe → evidence tiers → claim.  
 5. Only then generate the **window** (sentence or verse unit) and score Ask / Motif fit there.  
 6. Credential Matches: Motif / period / DNB / concept seat (or high unsupported Ask bar) — not “any synonym appeared” and not “any span cleared 0.40.”
+
+**Similar Ask bars (do not conflate):**
+
+| Bar | Value | Means |
+|---|---|---|
+| Consideration (`claim_sim`) | **0.40** (tune popout can raise) | Score / Not Followed / sentence boost |
+| Unsupported Matches (`UNSUPPORTED_APPROVE_SIM`) | **0.55** | Motif-less bare Ask-cosine may enter Matches only here (`max(claim_sim(), 0.55)`) |
 
 Windowing cannot lead invent. Synonym invent cannot replace conceptual poles.
 Embedding-only near-zero is not Contrary reckoning.
@@ -217,23 +227,51 @@ matrix rows.
 #### A5 nested gate ablations (Contrary tests — wired lightly)
 
 Live desk gates that often decide Motif foils vs junk. **Not** default matrix
-rows. For a sampled leave-one-out or unit test:
+rows. Full switch table + Shadow CE notes: [`README.md`](README.md) § *Contrary
+ablation eval notes*.
+
+**How to run locally** (repo root, `venv` on, Postgres + Ollama for `full`):
 
 ```bash
+# Contract tests for Contrary / HITL
+python -m pytest training/test_contrary_concepts.py training/test_hitl_contrary.py -q
+
+# Null one (or several) nested gates vs a clean full desk
 SCRIBLER_CONTRARY_ABLATION=weak_anti python -m training.eval_pipeline \
-  --mode full --relations opposite --sample …
-# comma-separated: weak_anti,foreign_axis,ask_surface
+  --mode full --relations opposite
+# comma-separated: weak_anti,foreign_axis,ask_surface,ask_ce_rank,verify_echo_retry,…
+
+# Soft foreign-axis default vs old hard drop
+CONTRARY_FOREIGN_AXIS_HARD=1 python -m training.eval_pipeline \
+  --mode full --relations opposite
+
+# Shadow CE (non-blocking): API terminal prints @@C7 CE SHADOW + JSONL
+CONTRARY_CE_SHADOW=1 ./run_api.sh
+# → training/out/contrary_ce_shadow.jsonl  (CONTRARY_CE_SHADOW_LOG overrides)
+
+# Sense IR baselines
+python -m training.eval_pipeline --mode retrieval          # Similar A1
+python -m training.eval_pipeline --mode full --relations opposite
+python -m training.eval_sense_pad
 ```
 
 | Gate id | What it nulls | Typical Ask / failure |
 |---|---|---|
 | `weak_anti` | Associative invent drop (`fermentation` under horticulture) | Invent seats near-topic junk |
-| `foreign_axis` | Off-Ask WN antonym hubs | `denial` under `initiation` |
+| `foreign_axis` | Off-Ask WN antonym hubs (soft flag by default; `CONTRARY_FOREIGN_AXIS_HARD=1` restores drop) | `denial` under `initiation` |
 | `ask_surface` | Ask-surface contrast retrieve + sift protect | `No light, but rather darkness visible` parks as `motif_claim_thin` |
+| `ask_ce_rank` | Ask-conditioned MiniLM line order (`{foil}: opposite of {ask}`) | Precision@k of first lines |
+| `verify_echo_retry` | One-at-a-time re-ask when verify echoes one template | Foil precision / Ollama seconds |
+| `multiword_hyphen_check` | Hyphen↔space second look for multiword foils | `down to earth` / `down-to-earth` |
+| `period_child_closer_to_foil` | Nearer-foil-than-Ask evidence for period children | Period parallels of archive-absent Motifs |
+| `period_foil_ask_blind` | Ask-blind period-translate prompt (skip → old Ask-aware) | Period parallels that Motif-end would reject |
+| `user_kept_trust` | Trust in reader-Kept foils (re-vet like invent) | Kept foils the gates would have dropped |
 | `phrase_foil` | (doc / unit only) bare head → `golden age` | `leaden age` drops `golden` before promote |
 
 Registry: `CONTRARY_GATE_ABLATIONS` in `training/sense_ablation_markers.py`.
 Helper: `research_graph._contrary_ablation_skip`. Default env empty = production.
+Shadow CE is **not** an ablation skip — it is opt-in scoring
+(`CONTRARY_CE_SHADOW=1`) that never gates claim.
 
 **Recent process notes (Contrary invent → claim):**
 
@@ -250,6 +288,26 @@ Helper: `research_graph._contrary_ablation_skip`. Default env empty = production
    **period_spelling even when Motif held** → Motif-held STOP (skip slow
    `period_fork` invent). Empty DNB for a person Ask is OK; ECCO spelling
    (`bolingbroke`→`bolinbroke`) is the orthography channel.
+5. **Motif-surface polysemy (known; defer hard gate).** Fair invent foil can
+   still Motif-inject wrong *uses*: Ask `sedate` → foil `excited` is fine as
+   opposition, but `excite attention` (arouse interest) is not the same Motif
+   use as `passionately excited` (agitated). Soft `_contrary_polysemy_*`
+   aside helps; Match metrics hide survivors that never hold. Label for CE /
+   fine-tune (`contrary_ce_shadow.jsonl` + planned
+   `contrary_motif_sense.jsonl`) rather than a collocation hard-drop now —
+   see [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7 / README Contrary
+   pipeline.
+
+   **Ablation harvest (logging only — no claim/rank change).** Full-desk
+   Contrary eval (`python -m training.eval_pipeline --mode full --relations
+   opposite`) appends human lines to
+   `training/out/pipeline_eval/<run>/fine_tuning_candidates.txt` and stderr,
+   stamped ``[##fine-tuning-log] <label> …``. Labels capture what **never
+   ranks** but still burns Motif-probe space: `foil_zero_hold` /
+   `foil_dropped` / `motif_surface_polysemy` / `foil_thin_evidence` /
+   `non_ranked_aside` (+ aside-reason tallies). Use this bag as the candidate
+   set for a later Motif-sense annotation pass → CE / gte FT; do **not** treat
+   it as a live gate during initial pad annotation.
 
 ### 3.4 Window generation (A6) — navigating text idiosyncrasies
 

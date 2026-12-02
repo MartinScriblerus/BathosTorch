@@ -24,6 +24,7 @@ from text_clean import (
     is_apparatus_line,
     is_editor_prose_in_verse,
     is_title_or_contents_line,
+    line_ends_dangling,
     should_join_verse_crumb,
     should_join_split_word,
     short_exclamation_head,
@@ -94,10 +95,53 @@ MIN_SOUND_CHARS = 4
 MAX_SOUND_WORDS = 36
 MIN_SENSE_SIMILARITY = 0.35
 # MIN_SENSE_SIMILARITY = 0.25
+# Opposite corpus search: drop near-Ask Sense neighbors. Without an upper
+# bound every row is kept, mid-scan sorts explode, and Next surfaces 500.
+MAX_SENSE_SIMILARITY_OPPOSITE = 0.22
+# Keep at most this many opposite/orthogonal Sense candidates while scanning.
+# Ceiling alone still admits most of the corpus (sim ≤ 0.22); a hard pool
+# cap is what stops hop /api-backend search from hanging into a Next 500.
+OPPOSITE_SCAN_POOL = 96
 # Result-result overlap: catches near-duplicate lines across editions/sources.
 TEXT_OVERLAP_THRESHOLD = 0.82
 # Cluster only a ranked pool so we never do O(n²) on the full corpus.
 CLUSTER_POOL = 80
+
+
+def _opposite_rank_key(similarity: float, relation: str) -> float:
+    """Lower is better for opposite (anti) and orthogonal (near-zero)."""
+    rel = (relation or "similar").lower()
+    if rel == "orthogonal":
+        return abs(float(similarity))
+    return float(similarity)
+
+
+def _push_opposite_pool(
+    pool: List[Dict[str, Any]],
+    hit: Dict[str, Any],
+    *,
+    relation: str,
+    limit: int,
+) -> None:
+    """Bounded opposite shortlist — O(limit) replace, never grows past ``limit``."""
+    if limit <= 0:
+        return
+    key = _opposite_rank_key(float(hit.get("similarity") or 0), relation)
+    if len(pool) < limit:
+        pool.append(hit)
+        return
+    # Evict the worst (highest key) when the new hit is strictly better.
+    worst_i = max(
+        range(len(pool)),
+        key=lambda i: _opposite_rank_key(
+            float(pool[i].get("similarity") or 0), relation
+        ),
+    )
+    worst_key = _opposite_rank_key(
+        float(pool[worst_i].get("similarity") or 0), relation
+    )
+    if key < worst_key:
+        pool[worst_i] = hit
 
 # A scribe's gap, not a sentence: "Desunt cœtera" means "the rest is missing."
 _LACUNA_TOKENS = frozenset({
@@ -404,6 +448,25 @@ def _looks_like_display_line(text: str, *, prose_crumb: bool = False) -> bool:
     return False
 
 
+def _prose_closing_title_crumb(prev: str, nxt: str) -> bool:
+    """True when ``nxt`` finishes a dangling prose seed (``…than`` + ``The DUNCIAD.``).
+
+    Ingest often parked the announced title on its own row. The crumb guard
+    rejects short stopped titles, so ``expand_to_period`` must allow this
+    join explicitly — not absorb the next full paragraph.
+    """
+    left = (prev or "").strip()
+    right = (nxt or "").strip()
+    if not left or not right:
+        return False
+    if ends_with_sentence_punct(left) or not line_ends_dangling(left):
+        return False
+    if not ends_with_sentence_punct(right) or not right[:1].isupper():
+        return False
+    words = re.findall(r"[A-Za-z']+", right)
+    return 1 <= len(words) <= 4 and len(right) <= 48
+
+
 def expand_to_period(
     db: Session,
     table: str,
@@ -525,9 +588,12 @@ def expand_to_period(
         nxt = clean_display_text(row._mapping["text"] or "")
         if not nxt:
             continue
-        if not _looks_like_display_line(nxt, prose_crumb=prose_join):
-            break
         prev = parts[-1]
+        if not _looks_like_display_line(nxt, prose_crumb=prose_join):
+            # ``…no other than`` / ``The DUNCIAD.`` — title crumb finishes the
+            # cut sentence; crumb guard alone would leave the desk amputated.
+            if not (prose_join and _prose_closing_title_crumb(prev, nxt)):
+                break
         if prose_join and should_join_split_word(prev, nxt):
             parts[-1] = prev.rstrip("-\u00ad") + nxt.lstrip()
         else:
@@ -4088,15 +4154,35 @@ def rank_by_relation(
     limit: int = 20,
     score_key: str = "similarity",
 ) -> List[Dict[str, Any]]:
-    """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0)."""
+    """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0).
+
+    Bound the sort — ``reserve_verse_hits`` used to pass ``len(results)`` and
+    sort the whole corpus for opposite (no Sense floor). That hung
+    ``POST /scriblerus/search`` and Next rewrote the stall as HTTP 500.
+    """
+    import heapq
+
     rel = (relation or "similar").lower()
+    if limit <= 0 or not results:
+        return []
+    n = max(1, int(limit))
+    # Prefer linear-time select when the pool dwarfs the desk.
+    if len(results) > max(n * 4, 256):
+        if rel == "opposite":
+            return heapq.nsmallest(n, results, key=lambda x: float(x.get(score_key) or 0))
+        if rel == "orthogonal":
+            return heapq.nsmallest(
+                n, results, key=lambda x: abs(float(x.get(score_key) or 0))
+            )
+        return heapq.nlargest(n, results, key=lambda x: float(x.get(score_key) or 0))
+    ranked = list(results)
     if rel == "opposite":
-        results.sort(key=lambda x: x[score_key])
+        ranked.sort(key=lambda x: float(x.get(score_key) or 0))
     elif rel == "orthogonal":
-        results.sort(key=lambda x: abs(x[score_key]))
+        ranked.sort(key=lambda x: abs(float(x.get(score_key) or 0)))
     else:
-        results.sort(key=lambda x: x[score_key], reverse=True)
-    return results[:limit]
+        ranked.sort(key=lambda x: float(x.get(score_key) or 0), reverse=True)
+    return ranked[:n]
 
 
 def diversify_by_source(
@@ -4200,9 +4286,10 @@ def reserve_verse_hits(
     out = seated_v + seated_p
     if len(out) < limit:
         taken = {(r.get("table"), r.get("id")) for r in out}
+        # Bound the fill pass — never sort the full corpus (opposite flood).
         rest = [
             r
-            for r in rank_by_relation(list(results), relation, len(results))
+            for r in rank_by_relation(list(results), relation, max(limit * 4, limit))
             if (r.get("table"), r.get("id")) not in taken
         ]
         out.extend(rest[: limit - len(out)])
@@ -4349,6 +4436,15 @@ def search_literature(
     ]
     
     results = []
+    rel_scan = (relation or "similar").lower()
+    opposite_scan = rel_scan in {"opposite", "orthogonal"}
+    # Opposite/orthogonal: hard-cap the Sense pool while scanning. A cosine
+    # ceiling alone still keeps most of the corpus and hung the desk proxy.
+    opposite_pool_limit = max(
+        int(candidate_cap or OPPOSITE_SCAN_POOL),
+        OPPOSITE_SCAN_POOL,
+        int(limit) * 4,
+    )
     step = 0
 
     def _ping(table: str, offset: int, *, message: str | None = None) -> None:
@@ -4596,7 +4692,19 @@ def search_literature(
                 if is_excluded_sense_category(category):
                     continue
 
+                emb = row_map['embedding']
+                if not emb:
+                    continue
+
                 raw_text = row_map['txt']
+                # Opposite/orthogonal: cosine first, then clean only the
+                # shortlist. Regex-cleaning every corpus row made desk
+                # ``POST /search`` hang until Next rewrote it as 500.
+                if opposite_scan:
+                    embeddings.append(emb)
+                    kept_rows.append((row_map, raw_text, category))
+                    continue
+
                 extracted = extract_text_from_row(
                     {'text': raw_text} if is_jsonb else {'line': raw_text}
                 )
@@ -4610,10 +4718,6 @@ def search_literature(
 
                 syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)
                 if max_syllables and syllable_count and syllable_count > max_syllables:
-                    continue
-
-                emb = row_map['embedding']
-                if not emb:
                     continue
 
                 embeddings.append(emb)
@@ -4635,42 +4739,120 @@ def search_literature(
                 sim_list = similarities.tolist()
                 del row_embeddings, similarities, embeddings
 
-                for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
-                    if (
-                        exclude_table
-                        and exclude_id is not None
-                        and table == exclude_table
-                        and int(row_map["id"]) == int(exclude_id)
-                    ):
-                        continue
-                    similarity = float(sim_list[i])
-                    # Motif lexical lock is applied after ranking (inject +
-                    # claim stamp). Never run lexical_match_score on every
-                    # corpus row here — that regex-scans ~100k lines and
-                    # cooks the machine while the desk pinwheels empty.
-                    # Do NOT unswamp here — per-row re-embed of long prose
-                    # makes Ask search take forever. Enrich re-scores the
-                    # shortlisted Motif window after ranking.
-                    floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
-                    # print("FLOOR!? ", floor)
-                    if (relation or "similar").lower() == "similar" and similarity < floor:
-                        # print("ARE WE RETURNING EARLY?")
-                        continue
+                if opposite_scan:
+                    # Rank this batch's raw cosines, then clean only the
+                    # seats that could enter the bounded opposite pool.
+                    floor = (
+                        MIN_SENSE_SIMILARITY
+                        if min_similarity is None
+                        else float(min_similarity)
+                    )
+                    batch_cands: List[tuple[float, int]] = []
+                    for i, similarity in enumerate(sim_list):
+                        sim = float(similarity)
+                        if rel_scan == "opposite" and sim > MAX_SENSE_SIMILARITY_OPPOSITE:
+                            continue
+                        # Orthogonal: near-zero band; skip strong similar.
+                        if rel_scan == "orthogonal" and sim >= floor:
+                            continue
+                        row_map = kept_rows[i][0]
+                        if (
+                            exclude_table
+                            and exclude_id is not None
+                            and table == exclude_table
+                            and int(row_map["id"]) == int(exclude_id)
+                        ):
+                            continue
+                        batch_cands.append((_opposite_rank_key(sim, rel_scan), i))
+                    batch_cands.sort(key=lambda x: x[0])
+                    for key, i in batch_cands:
+                        if len(results) >= opposite_pool_limit:
+                            worst = max(
+                                _opposite_rank_key(
+                                    float(r.get("similarity") or 0), rel_scan
+                                )
+                                for r in results
+                            )
+                            if key >= worst:
+                                break
+                        row_map, raw_text, category = kept_rows[i]
+                        similarity = float(sim_list[i])
+                        extracted = extract_text_from_row(
+                            {'text': raw_text} if is_jsonb else {'line': raw_text}
+                        )
+                        if is_prose_fragment_or_heading(extracted, table):
+                            continue
+                        text_content = clean_display_text(extracted)
+                        if not is_searchable_sense_text(
+                            text_content, table=table, category=category
+                        ):
+                            continue
+                        syllable_count = (
+                            row_map['syllable_count']
+                            if has_syllables
+                            else cheap_syllable_count(text_content)
+                        )
+                        if (
+                            max_syllables
+                            and syllable_count
+                            and syllable_count > max_syllables
+                        ):
+                            continue
+                        result = {
+                            'table': table,
+                            'id': row_map['id'],
+                            'source': row_map['source'],
+                            'category': category,
+                            'text': text_content,
+                            'full_text': text_content,
+                            'similarity': similarity,
+                            'syllable_count': syllable_count,
+                        }
+                        if include_vectors:
+                            result['embedding'] = row_map['embedding']
+                        _push_opposite_pool(
+                            results,
+                            result,
+                            relation=rel_scan,
+                            limit=opposite_pool_limit,
+                        )
+                else:
+                    for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
+                        if (
+                            exclude_table
+                            and exclude_id is not None
+                            and table == exclude_table
+                            and int(row_map["id"]) == int(exclude_id)
+                        ):
+                            continue
+                        similarity = float(sim_list[i])
+                        # Motif lexical lock is applied after ranking (inject +
+                        # claim stamp). Never run lexical_match_score on every
+                        # corpus row here — that regex-scans ~100k lines and
+                        # cooks the machine while the desk pinwheels empty.
+                        # Do NOT unswamp here — per-row re-embed of long prose
+                        # makes Ask search take forever. Enrich re-scores the
+                        # shortlisted Motif window after ranking.
+                        floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
+                        # print("FLOOR!? ", floor)
+                        if similarity < floor:
+                            # print("ARE WE RETURNING EARLY?")
+                            continue
 
-                    result = {
-                        'table': table,
-                        'id': row_map['id'],
-                        'source': row_map['source'],
-                        'category': category,
-                        # Seed line/chunk; enrich expands through next period for display.
-                        'text': text_content,
-                        'full_text': text_content,
-                        'similarity': similarity,
-                        'syllable_count': syllable_count,
-                    }
-                    if include_vectors:
-                        result['embedding'] = row_map['embedding']
-                    results.append(result)
+                        result = {
+                            'table': table,
+                            'id': row_map['id'],
+                            'source': row_map['source'],
+                            'category': category,
+                            # Seed line/chunk; enrich expands through next period for display.
+                            'text': text_content,
+                            'full_text': text_content,
+                            'similarity': similarity,
+                            'syllable_count': syllable_count,
+                        }
+                        if include_vectors:
+                            result['embedding'] = row_map['embedding']
+                        results.append(result)
 
             offset += len(rows)
             if len(rows) < _VECTOR_BATCH:
@@ -4682,8 +4864,9 @@ def search_literature(
         # seats, then diversify inside those pools.
         # Collapse Motif-sentence + swamp duplicates first so prose Motif
         # exacts rank on the Motif sentence — not a diluted chapter blob.
+        # Opposite already kept a bounded pool during the scan.
         results = collapse_duplicate_row_hits(results)
-        if len(results) > candidate_cap * 3:
+        if (not opposite_scan) and len(results) > candidate_cap * 3:
             pool = results
             trimmed = reserve_verse_hits(pool, relation, candidate_cap * 2)
             results = pin_lexical_motif_hits(pool, trimmed)

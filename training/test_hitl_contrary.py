@@ -360,6 +360,68 @@ def test_hit_from_a_kept_foil_is_marked_and_skips_ask_staging():
     assert rg._contrary_invent_motif_needs_ask_stage("pretensions", "humility", None, plain) is True
 
 
+def test_live_keep_stamps_and_promotes_asides_mid_flow(_live, monkeypatch):
+    """Keep mid-Ask must trust the foil and promote claimable asides now."""
+    st = _run_state()
+    st["research_interest"] = "stability"
+    st["_hitl_ask"] = "stability"
+    st["_contrary_concepts"] = [
+        {
+            "concept": "inconstancy",
+            "via": "characteristic",
+            "origin": "ollama",
+            "verified": True,
+            "one_word_ok": True,
+            "reverses_target": True,
+        }
+    ]
+    line = (
+        "Now as this is a plausible pretence for their inconstancy, "
+        "and our author has himself afterwards approved of it."
+    )
+    aside = {
+        "table": "poem_annotation_nodes",
+        "id": 99,
+        "approved": False,
+        "contrary_target": "stability",
+        "contrary_concept": "inconstancy",
+        "contrary_concepts": ["inconstancy"],
+        "contrary_via": "antithesis_probe",
+        "contrary_relation": "characteristic",
+        "contrary_pole_kind": "characteristic",
+        "contrary_one_word_ok": True,
+        "probe_query": "inconstancy",
+        "probe_similarity": 0.55,
+        "similarity": 0.2,
+        "match_text": line,
+        "text": line,
+        "full_text": line,
+        "contrary_evidence": ["inconstancy"],
+        "contrary_evidence_kind": "concept",
+        "contrary_tier": "strong",
+        "contrary_read": True,
+        "legible": True,
+        "valid": True,
+    }
+    st["hits"] = [aside]
+    st["_pass_hits"] = [aside]
+    st["approved_hits"] = []
+    # Soft sense / CE fail-open for the unit test.
+    monkeypatch.setattr(rg, "_soft_contrary_motif_sense_ok", lambda *a, **k: True)
+    monkeypatch.setattr(rg, "_contrary_ce_score_ok", lambda _h: None)
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *a, **k: None)
+    live_steering.set_steer("w1", "stability", locked=["inconstancy"])
+    stamped = rg._apply_live_keeps(st)
+    assert "inconstancy" in {s.lower() for s in stamped}
+    assert aside.get("contrary_user_kept") is True
+    meta = (rg._contrary_concept_meta.get("stability") or {}).get("inconstancy") or {}
+    assert meta.get("user_kept") is True
+    rec = st["_contrary_concepts"][0]
+    assert rec.get("user_kept") is True and rec.get("via") == "user"
+    approved = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
+    assert any(rg._hit_belongs_to_pole(h, "inconstancy") for h in approved)
+
+
 def test_fill_proposes_only_the_missing_slots_and_never_a_dropped_foil(_live, monkeypatch):
     st = _run_state(contrary_poles=["humility"], contrary_fill=True)
     monkeypatch.setattr(
@@ -371,6 +433,51 @@ def test_fill_proposes_only_the_missing_slots_and_never_a_dropped_foil(_live, mo
     extra = rg._propose_replacement_poles("pretensions", st, ["humility"], 2)
     assert extra == ["disdain", "modesty"]
     assert st["_contrary_poles"] == ["humility"] and st["_contrary_fill"] is True
+
+
+def test_invent_spin_aborts_when_ollama_only_recycles_rejects(monkeypatch):
+    """Do not burn five Ollama rounds when invent ignores the reject bag."""
+    calls = {"n": 0}
+    rg._last_contrary_tried[:] = ["overgrowth", "negligence", "harmony"]
+
+    def fake_llm(ask, state=None, retry=False):
+        calls["n"] += 1
+        return ["overgrowth", "negligence", "harmony"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake_llm)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda ask, poles: [])
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_reject_neighbor_only_poles", lambda *a, **k: False)
+    st: dict = {"relation": "opposite", "phase": "search"}
+    out = rg._discover_generic_contrary_poles("pruning", state=st)
+    assert out == []
+    # spin0 (all already tried → novel empty only aborts when spin>0) + spin1 abort
+    assert calls["n"] == 2
+
+
+def test_roster_scrub_preserves_user_kept_foils(_live, monkeypatch):
+    """Keep/Drop pins must survive the post-roster junk scrub."""
+    st = _run_state(contrary_poles=["overgrowth", "negligence"])
+    live_steering.set_steer(
+        "w1", "pruning", locked=["overgrowth", "negligence"], banned=["harmony"]
+    )
+    monkeypatch.setattr(
+        rg,
+        "_filter_contrary_poles",
+        lambda ask, poles, **k: [],  # scrub would wipe everything
+    )
+    # Minimal stand-in for the scrub block inside search.
+    ant_q = ["overgrowth", "negligence", "harmony"]
+    user_pin = {
+        n for n in rg._user_kept_names(st) if not rg._pole_user_banned(n, st)
+    }
+    scrubbed = rg._filter_contrary_poles("pruning", ant_q)
+    have = {x.lower() for x in scrubbed}
+    pinned = [p for p in ant_q if p.lower() in user_pin and p.lower() not in have]
+    scrubbed = list(pinned) + list(scrubbed)
+    lows = {s.lower() for s in scrubbed}
+    assert "overgrowth" in lows and "negligence" in lows
+    assert "harmony" not in lows
 
 
 def test_fan_receipt_says_why_a_foil_held_nothing_and_why_a_candidate_was_rejected(_live):
@@ -660,8 +767,74 @@ def test_no_cousin_identifier_left_in_backend():
 
 
 def test_period_child_of_an_ask_negation_gets_no_closeness_credit(monkeypatch):
-    # unpretentiousness embeds as the Ask, so everything "sits nearer the
-    # foil" than the Ask. That must not seat vanity under pretensions.
+    # Ask-morph parents (unpretentiousness / misattribution) may use relative
+    # closeness only when the child also clears the anti-paraphrase floor vs
+    # the Ask — vanity fails that; misrepresentation passes.
     monkeypatch.setattr(rg, "_contrary_pole_same_polarity_ask_content", lambda a, p: False)
-    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.1 if b == "pretensions" else 0.4)
+    monkeypatch.setattr(rg, "_text_cosine", lambda a, b: 0.1 if b in {"pretensions", "attribution"} else 0.4)
+    monkeypatch.setattr(rg, "_contrary_pole_anti_paraphrase_score", lambda a, p: 0.05)
     assert rg._periodize_child_inherits_motif_end("pretensions", "unpretentiousness", "vanity") is False
+    monkeypatch.setattr(rg, "_contrary_pole_anti_paraphrase_score", lambda a, p: 0.40)
+    assert rg._periodize_child_inherits_motif_end("attribution", "misattribution", "misrepresentation") is True
+
+
+# ---- shadow CE: scores only; results unchanged --------------------------------
+
+
+def test_ce_shadow_does_not_change_kept_dropped_order_or_reasons(monkeypatch, tmp_path):
+    """CONTRARY_CE_SHADOW stamps fields and logs; gate outcomes stay identical."""
+    monkeypatch.setattr(rg, "_CONTRARY_CE_SHADOW", True)
+    monkeypatch.setattr(rg, "_CONTRARY_CE_SHADOW_FLOOR", -8.8)
+    monkeypatch.setattr(rg, "_CONTRARY_CE_ENABLED", False)  # skip broken gate CE
+    log = tmp_path / "shadow.jsonl"
+    monkeypatch.setattr(rg, "_CONTRARY_CE_SHADOW_LOG", log)
+
+    class _Fake:
+        def predict(self, pairs, show_progress_bar=False):
+            # held-like vs aside-like spread around the Phase-2 floor
+            return [-3.0 if i % 2 == 0 else -11.0 for i, _ in enumerate(pairs)]
+
+    monkeypatch.setattr(rg, "_load_ask_rank_cross_encoder", lambda: _Fake())
+
+    def hit(i, text):
+        return {
+            "id": i,
+            "table": "poem_nodes",
+            "text": text,
+            "match_text": text,
+            "contrary_concept": "humility",
+            "probe_query": "humility",
+            "contrary_target": "pretensions",
+            "similarity": 0.2,
+        }
+
+    base = [hit(1, "Humility knocks at the door."), hit(2, "History was brought up by Dulness.")]
+    off = [dict(h) for h in base]
+    on = [dict(h) for h in base]
+
+    monkeypatch.setattr(rg, "_CONTRARY_CE_SHADOW", False)
+    out_off = rg._contrary_ce_sift_shortlist("pretensions", off, state={"decision_trail": []})
+    monkeypatch.setattr(rg, "_CONTRARY_CE_SHADOW", True)
+    out_on = rg._contrary_ce_sift_shortlist("pretensions", on, state={"decision_trail": []})
+
+    def core(h):
+        return {
+            k: h.get(k)
+            for k in (
+                "id",
+                "text",
+                "contrary_ce_score",
+                "contrary_ce_rejected",
+                "aside_reason",
+                "approved",
+            )
+        }
+
+    assert [core(h) for h in out_off] == [core(h) for h in out_on]
+    assert [h["id"] for h in out_off] == [h["id"] for h in out_on]
+    assert all(h.get("ce_shadow_score") is None for h in out_off)
+    assert out_on[0]["ce_shadow_score"] == -3.0
+    assert out_on[0]["ce_shadow_would_drop"] is False
+    assert out_on[1]["ce_shadow_score"] == -11.0
+    assert out_on[1]["ce_shadow_would_drop"] is True
+    assert log.is_file() and log.read_text().count("\n") == 2

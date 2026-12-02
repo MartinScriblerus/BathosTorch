@@ -83,7 +83,7 @@ Sense (MiniLM) and Sound stay separate. Join at the **path** (hop labels), never
 
 **ELI5:** bake ranking with all parts; bake again leaving one part out each time. If nothing changes, that part was decoration. If it collapses, that part earned keep. Standard IR/ML term is **ablation** (informal “peel” is avoided in project docs).
 
-**Sense Motif IR ablations (summary draft for edit pass):** RAG pipeline cuts (synonym invent · period pull · conceptual poles · window gen), subphase awareness, leave-one-out IR protocol — [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md). Markers only while Contraries are marked; full-desk Asks ~4–5 min with Ollama.
+**Sense Motif IR ablations (summary draft for edit pass):** RAG pipeline cuts (synonym invent · period pull · conceptual poles · window gen), subphase awareness, leave-one-out IR protocol — [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md). Markers only while Contraries are marked; full-desk Asks ~4–5 min with Ollama. **C7:** Motif-surface polysemy (fair foil, wrong line use — e.g. `sedate`→`excited` / `excite attention`) — label asides for CE; Sense pad never ranks them — [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7.
 
 **Configs to run (when gold + Sound channels exist):**
 
@@ -198,6 +198,9 @@ No sentence-sound / fusion code until pad gold + ablates earn it.
 4. **Then:** Sentence-sound feature recipe + soft veto + critic; ablate line / sentence / both.  
 5. **Later:** Richer Figures once Sound Save-mix + Sense check both look trustworthy; one-text Create Data reuse; RRF only when separate ranks exist.  
 6. **Not:** MiniLM fine-tune from a thin pad; MegaIndex; fake feet on prose; notes as Sound demons.
+
+**Working checklist (hygiene + FT/calibrate + path labels + verse→prose lane):** [`SOUND_TODO.md`](SOUND_TODO.md).  
+**Publishable IR legitimacy (baselines, agreement, fusion foil, standard terminology):** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md).
 
 ---
 

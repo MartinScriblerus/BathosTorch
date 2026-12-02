@@ -42,6 +42,8 @@ type Props = {
     rejected?: string[];
     /** Why the search rejected each of those, by lower-cased name. */
     rejectedWhy?: Record<string, string>;
+    /** Soft Motif-name-only dominance watch (walk-back hint). */
+    watch?: string | null;
     foilsTarget: number;
     threadId?: string;
     /** Called after any ban change so the parent can hide that foil's lines. */
@@ -54,31 +56,49 @@ type Decision = "keep" | "drop" | null;
 
 const norm = (s: string) => s.trim().replace(/[_\-/]+/g, " ").replace(/\s+/g, " ").toLowerCase();
 
+/** Survive FoilDesk remount mid-Ask so Keep pins are not wiped to []. */
+const lockedByAsk = new Map<string, string[]>();
+
 export default function FoilDesk(props: Props) {
-    const { ask, paths, rejected = [], rejectedWhy = {}, foilsTarget, threadId, onBansChange, onRerun } = props;
+    const {
+        ask,
+        paths,
+        rejected = [],
+        rejectedWhy = {},
+        watch = null,
+        foilsTarget,
+        threadId,
+        onBansChange,
+        onRerun,
+    } = props;
     const askKey = hitlAskKey(ask);
 
     const [banned, setBanned] = useState<string[]>([]);
-    const [locked, setLocked] = useState<string[]>([]);
+    const [locked, setLocked] = useState<string[]>(() => lockedByAsk.get(askKey) || []);
     const [dirty, setDirty] = useState(false);
     const [reasonFor, setReasonFor] = useState<string | null>(null);
     const [reasonText, setReasonText] = useState("");
     const eventIds = useRef<Record<string, string | null>>({});
     const firstSeen = useRef<Record<string, number>>({});
 
-    // A new Ask starts with only its own bans and no pins.
+    // Remount mid-Ask restores Keep pins; a brand-new AskKey starts empty.
     useEffect(() => {
         const bans = getBans(ask);
+        const pins = lockedByAsk.get(askKey) || [];
         setBanned(bans);
-        setLocked([]);
-        setDirty(false);
+        setLocked(pins);
+        setDirty(pins.length > 0);
         setReasonFor(null);
         onBansChange?.(bans);
-        pushSteer(ask, bans, []); // server snapshot = this tab's truth
+        pushSteer(ask, bans, pins);
         eventIds.current = {};
         firstSeen.current = {};
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [askKey]);
+
+    useEffect(() => {
+        lockedByAsk.set(askKey, locked);
+    }, [askKey, locked]);
 
     const bannedSet = useMemo(() => new Set(banned.map(norm)), [banned]);
     const lockedSet = useMemo(() => new Set(locked.map(norm)), [locked]);
@@ -203,6 +223,16 @@ export default function FoilDesk(props: Props) {
                 Number(a.origin === "system_rejected") - Number(b.origin === "system_rejected") ||
                 b.held - a.held
         );
+    // Foils=N: Open (still seated) + explicit Keep. Dropped never count.
+    // Human Keep of a system-rejected rescue still counts — that is a Keep.
+    // Unkept system-rejected candidates stay out of the counter.
+    const filledN = rows.filter((p) => {
+        const d = decisionOf(p);
+        if (d === "drop") return false;
+        if (d === "keep") return true;
+        if (p.origin === "system_rejected") return false;
+        return true;
+    }).length;
     const groups: Array<{ key: string; label: string; items: ContraryFanPath[] }> = [
         { key: "kept", label: "Kept", items: keptRows },
         { key: "open", label: "Open", items: openRows },
@@ -259,8 +289,11 @@ export default function FoilDesk(props: Props) {
                 <span className="foil-desk__ask" title={ask}>
                     {ask}
                 </span>
-                <span className="foil-desk__count" title="Foils you kept, of the number you asked for">
-                    {keptRows.length}/{foilsTarget}
+                <span
+                    className="foil-desk__count"
+                    title="Seated Motif foils (Open + Kept) of the number you asked for"
+                >
+                    {filledN}/{foilsTarget}
                 </span>
                 {banned.length > 1 ? (
                     <button className="foil-desk__link" onClick={resetAll}>
@@ -273,6 +306,12 @@ export default function FoilDesk(props: Props) {
                     </button>
                 ) : null}
             </header>
+
+            {watch ? (
+                <p className="foil-desk__watch" role="status">
+                    {watch}
+                </p>
+            ) : null}
 
             <div className="foil-desk__scroll">
                 <table className="foil-desk__table">

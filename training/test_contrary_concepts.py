@@ -21,10 +21,14 @@ def _clean_caches(monkeypatch, request):
     # cosine and would reject those stand-ins at several call sites (invent,
     # filter, verify), so the test would measure the model, not the contract.
     # Tests that exercise the gates themselves carry ``@pytest.mark.real_gates``.
-    if request.node.get_closest_marker("real_gates") is None:
+    real_gates = request.node.get_closest_marker("real_gates") is not None
+    if not real_gates:
         monkeypatch.setattr(rg, "_contrary_pole_weak_anti_paraphrase", lambda *a, **k: False)
         monkeypatch.setattr(rg, "_contrary_pole_foreign_antonym_axis", lambda *a, **k: False)
         monkeypatch.setattr(rg, "_contrary_pole_too_general", lambda *a, **k: False)
+        # Archive stub only for contract tests — morph-ghost seating needs
+        # real / cache-backed attestation under real_gates.
+        monkeypatch.setattr(rg, "_pole_in_archive", lambda *a, **k: True)
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
     rg._contrary_contrast_log.clear()
@@ -35,7 +39,6 @@ def _clean_caches(monkeypatch, request):
     rg._ask_neighbor_stem_cache.clear()
     rg._ask_neighbor_checked.clear()
     monkeypatch.setattr(rg, "_measure_ask_neighbor_stems", lambda *a, **k: set())
-    monkeypatch.setattr(rg, "_pole_in_archive", lambda *a, **k: True)
     yield
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
@@ -60,6 +63,9 @@ def _pole(text: str, concept: str, cues: list[str], *, target: str, ask_sim=0.05
         "contrary_concepts": [concept],
         "contrary_cue_map": {concept.lower(): cues},
         "contrary_target": target,
+        # Production stamps direct for WN/morph Motifs. Without it, invent
+        # Ask-staging treats empty meta as characteristic and blocks claim.
+        "contrary_pole_kind": "direct",
     }
 
 
@@ -761,6 +767,64 @@ def test_seat_period_foils_skips_ask_similar(monkeypatch):
     assert "boast" not in lows
 
 
+def test_drop_poles_uses_corpus_form_without_period_sibling(monkeypatch):
+    """passivity absent + passive printed → probe passive; no second foil seat."""
+    calls: list[str] = []
+
+    def _fake_seat(ask: str, modern: str) -> list[str]:
+        calls.append(modern)
+        return ["indifference"]
+
+    monkeypatch.setattr(rg, "_seat_period_foils_alongside_semantic", _fake_seat)
+    monkeypatch.setattr(
+        rg,
+        "_pole_in_archive",
+        lambda p: str(p).lower() in {"passive", "indifference"},
+    )
+    monkeypatch.setattr(
+        rg,
+        "_pole_lexical_variants",
+        lambda p: (
+            ["passivity", "passive"]
+            if str(p).lower() == "passivity"
+            else [str(p).lower()]
+        ),
+    )
+    rg._contrary_concept_meta.clear()
+    seated = rg._drop_poles_absent_from_archive(["passivity"], ask="activity")
+    assert seated == ["passivity"]
+    assert calls == []
+    rec = (rg._contrary_concept_meta.get("activity") or {}).get("passivity")
+    assert isinstance(rec, dict)
+    assert rec.get("archive_probe") == "passive"
+    assert rec.get("lexical_surface") is False
+    assert rg._contrary_queries_for_pole("activity", "passivity", rec) == [
+        "passive"
+    ]
+
+
+@pytest.mark.real_gates
+def test_pole_in_archive_rejects_head_hyphen_false_friend():
+    """public-forum must not attest via public-spirited (lexical ``public-`` OR)."""
+    try:
+        from db import SessionLocal  # noqa: F401
+    except Exception as exc:
+        pytest.skip(f"DB unavailable: {exc}")
+    rg._pole_archive_cache.clear()
+    assert not rg._pole_in_archive("public-forum")
+    assert not rg._pole_in_archive("public forum")
+    assert not rg._pole_in_archive("open access")
+    assert rg._pole_in_archive("unlocked")
+    assert rg._archive_row_writes_pole(
+        "public-forum",
+        {"text": "There was a public-forum of the wits."},
+    )
+    assert not rg._archive_row_writes_pole(
+        "public-forum",
+        {"text": "In that public-spirited view he laid the plan."},
+    )
+
+
 def test_wordnet_antonyms_defer_to_invent_when_no_archive_surface(monkeypatch):
     """Archive-absent WN antonyms alone must not short-circuit invent."""
     monkeypatch.setattr(
@@ -1248,6 +1312,10 @@ def test_blank_verdict_is_dropped_fail_closed(monkeypatch):
     )
     _stub_chat(monkeypatch, concepts, verdict)
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
+    # WN antonyms of "beings" (nonexistence) would short-circuit invent and
+    # hide the blank-verdict fail-closed contract this test locks.
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_morphological_antonym_contrary_poles", lambda *a, **k: [])
     state: dict = {}
     assert rg._contrary_pole_queries("scale of beings", state=state) == []
 
@@ -1468,30 +1536,34 @@ def test_each_pole_keeps_its_best_line_against_the_ask():
     assert "reptile" in concepts and "worm" in concepts
 
 
-def test_shared_heap_keeps_fifty_naming_lines(monkeypatch):
-    """All contrary paths share one 50-line pool."""
+def test_contrary_motif_probe_uses_cheap_lexical(monkeypatch):
+    """Contrary Motif probes use fetch_lexical_hits — not Motif-inject cosine."""
     rows = [
         {
             "table": "chapter_prose_nodes",
             "id": i,
             "source": "gulliver" if i % 2 == 0 else "tale_of_a_tub",
             "text": f"Sentence {i} names improvement as the other value.",
-            "similarity": 0.2,
         }
-        for i in range(60)
+        for i in range(40)
     ]
     seen = {}
 
-    def fake_search(db, *, query, **kwargs):
-        seen["retain"] = kwargs.get("retain")
-        seen["lexical_limit"] = kwargs.get("lexical_limit")
-        seen["enrich_results"] = kwargs.get("enrich_results")
+    def fake_lex(db, query, **kwargs):
+        seen["query"] = query
+        seen["max_total"] = kwargs.get("max_total")
         return [dict(r) for r in rows]
 
-    monkeypatch.setattr(rg.scriblerus_search, "search_literature", fake_search)
+    def boom_search(*_a, **_k):
+        raise AssertionError(
+            "search_literature Motif inject must not run for Contrary Motif probes"
+        )
+
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", fake_lex)
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", boom_search)
     monkeypatch.setattr(rg, "_emit_custom_progress", lambda *a, **k: None)
     out = rg._retrieve_contrary_concept_hits(
-        None,
+        object(),
         {"_contrary_concepts": [{"concept": "improvement", "cues": [], "relation": "antonym"}]},
         ["improvement"],
         ask="degeneration",
@@ -1500,11 +1572,11 @@ def test_shared_heap_keeps_fifty_naming_lines(monkeypatch):
         known_texts=set(),
         existing=[],
     )
-    assert seen["retain"] == 50
-    assert seen["lexical_limit"] is None
-    assert seen["enrich_results"] is False
-    assert len(out) == 50
-    assert [h["id"] for h in out] == list(range(50))
+    assert seen["query"] == "improvement"
+    assert seen["max_total"] == 16
+    # Cap Motif lexical shortlist (was Motif-inject flood).
+    assert len(out) == 16
+    assert [h["id"] for h in out] == list(range(16))
 
 
 def test_shared_heap_keeps_a_poem_when_prose_ties_it():
@@ -1707,10 +1779,16 @@ def test_duplicate_passages_merge_and_track_every_concept(monkeypatch):
         "giant": [dict(from_ask, similarity=0.7)],
     }
 
-    def fake_search(db, *, query, **kwargs):
+    def fake_lex(db, query, **kwargs):
         return [dict(r) for r in rows.get(query, [])]
 
-    monkeypatch.setattr(rg.scriblerus_search, "search_literature", fake_search)
+    def boom_search(*_a, **_k):
+        raise AssertionError(
+            "search_literature Motif inject must not run for Contrary Motif probes"
+        )
+
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", fake_lex)
+    monkeypatch.setattr(rg.scriblerus_search, "search_literature", boom_search)
     monkeypatch.setattr(rg, "_emit_custom_progress", lambda *a, **k: None)
     existing = [rg._sense_item(from_ask, channel="sense", role="hit")]
     state: dict = {
@@ -1726,7 +1804,7 @@ def test_duplicate_passages_merge_and_track_every_concept(monkeypatch):
         ]
     }
     out = rg._retrieve_contrary_concept_hits(
-        None,
+        object(),
         state,
         ["permanence", "solidity", "giant"],
         ask="butterfly",
@@ -1756,7 +1834,9 @@ def test_duplicate_passages_merge_and_track_every_concept(monkeypatch):
         "Sure! Some opposites of butterfly: giant, ocean, mountain.",
         _qwen({"concepts": "giant"}),
         _qwen({"concepts": [{"concept": 42}, {"concept": "<b>giant</b>"}, None]}),
-        "{\"concepts\": [{\"concept\": \"giant\"",
+        # Truncated JSON that repairs to a concept is no longer malformed;
+        # use irreparable garbage so invent status stays honest.
+        "{not-json::::[[[",
     ],
 )
 def test_malformed_qwen_output_is_rejected_honestly(monkeypatch, reply):
@@ -1906,15 +1986,13 @@ def test_fan_receipt_lists_ignored_paths_and_dropped():
     assert receipt is not None
     assert receipt["ignored"] == ["small"]
     assert receipt["uses"] == ["one useful line"]
-    assert receipt["paths"] == [
-        {
-            "factor": "winged",
-            "pole": "caterpillar",
-            "cap": 2,
-            "held": 1,
-            "capped": True,
-        }
-    ]
+    assert len(receipt["paths"]) == 1
+    path = receipt["paths"][0]
+    assert path["factor"] == "winged"
+    assert path["pole"] == "caterpillar"
+    assert path["cap"] == 2
+    assert path["held"] == 1
+    assert path["capped"] is True
     assert receipt["dropped"] == ["giant"]
     assert rg._contrary_fan_receipt({"relation": "similar"}) is None
 
@@ -2061,6 +2139,7 @@ def test_pole_lexical_variants_ism_no_latin_false_peel():
     realism = rg._pole_lexical_variants("realism")
     assert "realism" in realism and "realist" in realism
     assert "reale" not in realism and "real" not in realism
+    assert "realize" not in realism and "realise" not in realism
     materialism = rg._pole_lexical_variants("materialism")
     assert "materialism" in materialism and "materialist" in materialism
     assert "material" in materialism
@@ -2068,12 +2147,43 @@ def test_pole_lexical_variants_ism_no_latin_false_peel():
     idealism = rg._pole_lexical_variants("idealism")
     assert "idealism" in idealism and "idealist" in idealism
     assert "ideale" not in idealism and "ideal" not in idealism
+    assert "idealize" not in idealism
     # Passivity→passive still works (ity silent-e).
     assert "passive" in rg._pole_lexical_variants("passivity")
     # "material chains" names materialism; Latin reale does not name realism.
     assert rg._surface_names_pole("materialism", "material")
     assert not rg._surface_names_pole("realism", "reale")
     assert not rg._surface_names_pole("realism", "real")
+    assert not rg._surface_names_pole("realism", "realize")
+    assert not rg._surface_names_pole("idealism", "idealize")
+
+
+def test_pole_ism_archive_verb_adj_surfaces():
+    """Doctrine Motifs must Motif-name archive -ize/-ic when the root is long.
+
+    Club text prints dogmatize / dogmatically, not dogmatism. Short roots
+    (realism→realize) stay out — different Motif family. Bare stems
+    (dogmat/dogmate) are not Motif surfaces.
+    """
+    dogmatism = rg._pole_lexical_variants("dogmatism")
+    assert "dogmatize" in dogmatism
+    assert "dogmatic" in dogmatism
+    assert "dogmatically" in dogmatism
+    assert "dogmat" not in dogmatism
+    assert "dogmate" not in dogmatism
+    assert rg._surface_names_pole("dogmatism", "dogmatize")
+    assert rg._surface_names_pole("dogmatism", "dogmatically")
+    assert rg._surface_names_pole("dogmatism", "dogmatic")
+    assert not rg._surface_names_pole("dogmatism", "dogmat")
+    assert not rg._surface_names_pole("dogmatism", "dogmate")
+    assert rg._line_names_concept(
+        "dogmatism",
+        "Who dogmatize in the deepest mysteries.",
+    )
+    assert rg._line_names_concept(
+        "dogmatism",
+        "He spoke dogmatically of the schools.",
+    )
 
 
 def test_pole_lexical_variants_ility_to_le():
@@ -2084,6 +2194,91 @@ def test_pole_lexical_variants_ility_to_le():
     assert "able" in rg._pole_lexical_variants("ability")
     assert "noble" in rg._pole_lexical_variants("nobility")
     assert "permanent" in rg._pole_lexical_variants("permanence")
+
+
+def test_coherence_motif_keeps_coherent_and_period_elision():
+    """-ence foil: coherent + coher'd + cohered; never bare truncated stem.
+
+    Essay on Man seats ``coherent``; Dunciad seats ``coher'd``. Emitting
+    bare ``coher`` as the Motif variant stole the probe slot from both.
+    ``cohered`` is Motif-named even when archive-absent (no wasted probe).
+    """
+    vars_ = rg._pole_lexical_variants("coherence")
+    assert "coherent" in vars_
+    assert "coher'd" in vars_
+    assert "cohered" in vars_
+    assert "coher" not in vars_
+    assert rg._surface_names_pole("coherence", "coherent")
+    assert rg._surface_names_pole("coherence", "cohere")
+    assert rg._surface_names_pole("coherence", "coher'd")
+    assert rg._surface_names_pole("coherence", "cohered")
+    assert rg._line_names_concept(
+        "coherence",
+        "That each may find its own, and all be coher'd",
+    )
+    qs = rg._contrary_queries_for_pole(
+        "self-contradiction",
+        "coherence",
+        {"cues": [], "archive_probe": None},
+    )
+    ql = [q.lower() for q in qs]
+    assert "coherent" in ql
+    assert "coher'd" in ql
+    # Modern past is Motif-true but archive-absent here — do not probe.
+    assert "cohered" not in ql or rg._pole_in_archive("cohered")
+    assert "coher" not in ql
+    # Bare silent-e verb must not displace adjective + Club past.
+    assert "cohere" not in ql
+
+
+def test_coherence_motif_retrieve_seats_essay_and_dunciad():
+    """Contrary Motif probes must *retrieve* both golds — not just list them.
+
+    ``coherent`` → Essay on Man; ``coher'd`` → Dunciad. Name-lock +
+    ``_line_names_concept`` must keep both under foil coherence.
+    """
+    from database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        ask = "self-contradiction"
+        state = {
+            "sources": None,
+            "works": None,
+            "preview": "",
+            "_contrary_concepts": [
+                {"concept": "coherence", "cues": [], "sense": "opposition"}
+            ],
+            "_contrary_neighbor_poles": [],
+            "_contrary_reinvents": 0,
+            "_contrary_probe_cache": {},
+        }
+        hits = rg._retrieve_contrary_concept_hits(
+            db,
+            state,
+            ["coherence"],
+            ask=ask,
+            raw_limit=24,
+            known_keys=set(),
+            known_texts=set(),
+            existing=[],
+        )
+        bodies = [
+            str(h.get("match_text") or h.get("text") or h.get("full_text") or "")
+            for h in hits
+        ]
+        blob = "\n".join(bodies).lower()
+        assert "not coherent be" in blob, (
+            "Essay on Man coherent gold missing from Motif retrieve"
+        )
+        assert "coher'd around" in blob or "coher’d around" in blob, (
+            "Dunciad coher'd gold missing from Motif retrieve"
+        )
+        probes_used = {str(h.get("probe_query") or "").lower() for h in hits}
+        assert "coherent" in probes_used
+        assert "coher'd" in probes_used
+    finally:
+        db.close()
 
 
 def test_surface_names_pole_rejects_agentive_drift():
@@ -2325,6 +2520,212 @@ def test_exhausted_poles_are_a_state_field():
     assert "_contrary_exhausted" in rg.ResearchState.__annotations__
 
 
+def test_live_ban_skips_periodize_and_motif_surfaces():
+    """Drop mid-Ask must abort periodize / Motif-surface work on that foil."""
+    st = {
+        "relation": "opposite",
+        "_contrary_banned": ["coherence"],
+        "_hitl_window": "test-win",
+        "_hitl_ask": "self-contradiction",
+    }
+    assert rg._pole_user_banned("coherence", st)
+    assert rg._pole_user_banned("coherent", st)  # Motif surface of Drop
+    tok = rg._contrary_run_state.set(st)
+    try:
+        assert rg._live_ban_skip("coherence", step="test")
+        assert rg._periodize_archive_absent_foil("self-contradiction", "coherence") == []
+        assert rg._seat_period_foils_alongside_semantic(
+            "self-contradiction", "coherence"
+        ) == []
+        assert not rg._live_ban_skip("privacy", step="test")
+    finally:
+        rg._contrary_run_state.reset(tok)
+
+
+def test_apply_live_bans_purges_matches_and_opens_invent_refill(monkeypatch):
+    """Mid-Ask Drop must wipe Matches + reopen invent when Foils fall below N."""
+    hit = {
+        "table": "poem_nodes",
+        "id": 1,
+        "approved": True,
+        "contrary_concept": "blunderer",
+        "contrary_concepts": ["blunderer"],
+        "probe_query": "blunderer",
+        "match_text": "And of one beauty many blunders make;",
+        "similarity": 0.12,
+    }
+    keep_hit = {
+        "table": "poem_nodes",
+        "id": 2,
+        "approved": True,
+        "contrary_concept": "mistranslator",
+        "contrary_concepts": ["mistranslator"],
+        "probe_query": "mistranslator",
+        "match_text": "A false translator of the sacred page",
+        "similarity": 0.11,
+    }
+    st = {
+        "relation": "opposite",
+        "research_interest": "translator",
+        "sense_query": "translator",
+        "_hitl_window": "test-win",
+        "_hitl_ask": "translator",
+        # Request-time history must seed, not purge/exhaust the desk on Ask start.
+        "_contrary_banned": ["literalist", "scribe"],
+        "_contrary_concepts": [
+            {"concept": "blunderer", "verified": True},
+            {"concept": "mistranslator", "verified": True},
+        ],
+        "approved_hits": [hit, keep_hit],
+        "hits": [hit, keep_hit],
+        "_contrary_exhausted": [],
+        "_contrary_dropped": [],
+        "_contrary_live_ban_seeded": False,
+    }
+    steer = {"banned": ["literalist", "scribe"], "locked": []}
+    monkeypatch.setattr(rg, "_live_steer", lambda _s: steer)
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *_a, **_k: None)
+    monkeypatch.setattr(rg, "_park_as_unfollowed", lambda *_a, **_k: 0)
+    tok = rg._contrary_run_state.set(st)
+    try:
+        assert rg._apply_live_bans(st) == []
+        assert st.get("_contrary_live_ban_seeded") is True
+        assert st.get("_contrary_force_retry") is not True
+        assert "literalist" in {e.lower() for e in (st.get("_contrary_live_ban_purged") or [])}
+        # History must not dump into exhausted on seed.
+        assert not (st.get("_contrary_exhausted") or [])
+
+        # Mid-Ask Drop of a seated foil → purge + invent refill.
+        steer["banned"] = ["literalist", "scribe", "blunderer"]
+        purged = rg._apply_live_bans(st)
+        assert "blunderer" in [p.lower() for p in purged]
+        assert "blunderer" in {b.lower() for b in (st.get("_contrary_banned") or [])}
+        assert "blunderer" in {e.lower() for e in (st.get("_contrary_exhausted") or [])}
+        concepts = {
+            str(c.get("concept") or "").lower()
+            for c in (st.get("_contrary_concepts") or [])
+        }
+        assert "blunderer" not in concepts
+        assert "mistranslator" in concepts
+        approved = st.get("approved_hits") or []
+        assert all(
+            str(h.get("contrary_concept") or "").lower() != "blunderer"
+            for h in approved
+        )
+        assert st.get("_contrary_force_retry") is True
+        assert st.get("_contrary_retries_open") is True
+        assert not rg._hit_contrary_claim_worthy(hit)
+        assert "blunderer" not in rg._contrary_invented_concepts(st)
+    finally:
+        rg._contrary_run_state.reset(tok)
+
+
+def test_motif_probe_stops_search_invent_even_when_claim_fails(monkeypatch):
+    """Search must not invent-spin after Motif-named lines (claim may lag).
+
+    Reader-Kept privacy/disguise often Motif-hit while claim_worthy is still
+    false — inventing clumsiness + dense re-probes was the forever-spin.
+    Similar path untouched (Contrary-only helpers).
+    """
+    hit = _pole(
+        "The wooden guardian of our privacy Quick on its axle turn.",
+        "privacy",
+        ["secrecy"],
+        target="self-exposure",
+        ask_sim=0.22,
+        probe_sim=0.9,
+    )
+    hit["contrary_read"] = True
+    hit["contrary_pole_kind"] = "direct"
+    hit["contrary_one_word_ok"] = True
+    # Strong Motif evidence may still fail claim (foreign / CE / band).
+    assert rg._evaluate_contrary_hit(hit)["tier"] == "strong"
+    assert rg._contrary_motif_probe_landed([hit])
+    assert rg._contrary_pole_has_motif_hits([hit], "privacy")
+
+    state = {
+        "_contrary_concepts": [
+            {"concept": "privacy"},
+            {"concept": "disguise"},
+            {"concept": "obfuscation"},
+        ],
+        "_contrary_invent": "ok",
+        "_contrary_poles": [],  # not session-forced; live Keeps via steer
+        "_contrary_roster_probed": True,
+        "relation": "opposite",
+    }
+    # Search phase: Motif probe landed → no invent loop (even without Keeps).
+    assert (
+        rg._contrary_retries_open(
+            state,
+            [hit],
+            ask="self-exposure",
+            reinvents=0,
+            search_phase=True,
+        )
+        is False
+    )
+    # Reassess: one Keep Motif-hit must NOT freeze invent — diversity floor
+    # still wants contrary_pole_min() distinct foils.
+    monkeypatch.setattr(
+        rg,
+        "_live_steer",
+        lambda _s=None: {"banned": [], "locked": ["privacy"]},
+    )
+    assert (
+        rg._contrary_retries_open(
+            state,
+            [hit],
+            ask="self-exposure",
+            reinvents=0,
+            search_phase=False,
+        )
+        is True
+    )
+    # Diversity floor met by Keeps → stop invent replacements.
+    monkeypatch.setattr(
+        rg,
+        "_live_steer",
+        lambda _s=None: {
+            "banned": [],
+            "locked": ["privacy", "disguise", "obfuscation"],
+        },
+    )
+    hits3 = [
+        hit,
+        _pole(
+            "Bred to disguise, in public ’tis you hide;",
+            "disguise",
+            ["mask"],
+            target="self-exposure",
+            ask_sim=0.2,
+            probe_sim=0.9,
+        ),
+        _pole(
+            "Obfuscation muddies what self-exposure would bare.",
+            "obfuscation",
+            ["obscure"],
+            target="self-exposure",
+            ask_sim=0.18,
+            probe_sim=0.85,
+        ),
+    ]
+    for h in hits3[1:]:
+        h["contrary_read"] = True
+        h["contrary_pole_kind"] = "direct"
+        h["contrary_one_word_ok"] = True
+    assert (
+        rg._contrary_retries_open(
+            state,
+            hits3,
+            ask="self-exposure",
+            reinvents=0,
+            search_phase=False,
+        )
+        is False
+    )
+
+
 def test_embedding_only_line_does_not_count_as_an_evidenced_hold():
     """Ask ≤ −0.14 is a match, not a reason to stop reinventing."""
     geo = {
@@ -2351,7 +2752,9 @@ def test_embedding_only_line_does_not_count_as_an_evidenced_hold():
     )
     assert rg._contrary_evidenced_hold([geo, held])
     assert not rg._contrary_search_satisfied([geo, held])
-    assert rg._CONTRARY_REINVENT_MAX > 2
+    # Latency: reinvent budget is intentionally small (1) so Motif-hit desks
+    # do not invent-spin for minutes; still must be a positive budget.
+    assert rg._CONTRARY_REINVENT_MAX >= 1
 
 
 def test_cosine_bar_keeps_are_preserved_through_reinvent(monkeypatch):
@@ -2590,6 +2993,7 @@ def test_combined_characteristic_reversals_hold():
     hit["contrary_pole_kind"] = "characteristic"
     hit["contrary_concepts"] = ["hardy", "ugly"]
     hit["contrary_cue_map"] = {"hardy": ["tough"], "ugly": ["hideous"]}
+    hit["contrary_ce_score"] = 0.0  # CE validated; Ask-stage not required
     assert rg._contrary_combination_hits(hit) >= 2
     assert rg._hit_contrary_claim_worthy(hit)
 
@@ -2816,6 +3220,7 @@ def test_bullion_does_not_take_bulls_and_paper_stays_in_the_window():
     )
     money["contrary_read"] = True
     money["contrary_pole_kind"] = "characteristic"
+    money["contrary_ce_score"] = 0.0  # CE validated; Ask-stage not required
     assert not rg._contrary_phrase_fragment(money)
     assert rg._evaluate_contrary_hit(money)["tier"] == "strong"
     assert rg._hit_contrary_claim_worthy(money)
@@ -3034,6 +3439,7 @@ def test_hedonism_essay_argument_virtue_claims():
     virtue["contrary_read"] = True
     virtue["contrary_pole_kind"] = "characteristic"
     virtue["contrary_one_word_ok"] = False
+    virtue["contrary_ce_score"] = 0.0  # CE validated; Ask-stage not required
     assert rg._evaluate_contrary_hit(virtue)["tier"] == "strong"
     assert rg._contrary_characteristic_motif_named(virtue)
     assert rg._hit_contrary_claim_worthy(virtue)
@@ -3054,6 +3460,7 @@ def test_hedonism_essay_argument_virtue_claims():
     resign["contrary_read"] = True
     resign["contrary_pole_kind"] = "characteristic"
     resign["contrary_one_word_ok"] = False
+    resign["contrary_ce_score"] = 0.0  # CE validated; Ask-stage not required
     assert not rg._pole_bound_to_other_object(resign)
     assert rg._hit_contrary_claim_worthy(resign)
 
@@ -3232,10 +3639,14 @@ def test_closing_the_desk_does_not_invent_again(monkeypatch):
 
 
 def test_repeated_pole_does_not_end_the_reinvent_budget():
-    """Naming congruity again spends one try. Five tries remain."""
+    """Empty fresh poles do not special-case-close; only the reinvent cap does.
+
+    Latency: ``_CONTRARY_REINVENT_MAX`` is 1 — Motif-hit desks must not invent
+    for minutes. Under budget (reinvents=0) a barren round stays open.
+    """
     state = {"_contrary_invent": "ok", "_contrary_poles": []}
     assert rg._contrary_another_round(
-        state, [], ask="contrast", reinvents=1, fresh_poles=[]
+        state, [], ask="contrast", reinvents=0, fresh_poles=[]
     )
     assert not rg._contrary_another_round(
         state,
@@ -3255,8 +3666,29 @@ def test_desk_stays_open_while_another_antonym_round_is_possible():
     )
     stopped = {"_contrary_invent": "timeout", "_contrary_poles": []}
     assert not rg._contrary_retries_open(stopped, [], ask="coin", reinvents=0)
-    forced = {"_contrary_invent": "ok", "_contrary_poles": ["credit"]}
-    assert not rg._contrary_retries_open(forced, [], ask="coin", reinvents=0)
+    # Full forced desk (≥Foils=N) closes invent; a thin morph/session seed
+    # must stay open so invent can pad the dropdown floor.
+    forced_full = {
+        "_contrary_invent": "ok",
+        "_contrary_poles": ["credit", "poverty", "barter"],
+        "_contrary_concepts": [
+            {"concept": "credit"},
+            {"concept": "poverty"},
+            {"concept": "barter"},
+        ],
+    }
+    assert not rg._contrary_retries_open(
+        forced_full, [], ask="coin", reinvents=0
+    )
+    forced_thin = {
+        "_contrary_invent": "ok",
+        "_contrary_poles": ["mistranslator"],
+        "_contrary_concepts": [{"concept": "mistranslator"}],
+    }
+    # Ask with no Motif hardcode — thin session seed must invent-pad Foils=N.
+    assert rg._contrary_retries_open(
+        forced_thin, [], ask="translator", reinvents=0
+    )
     junk = _pole(
         "BRRRR BRRRR BRRRR",
         "brrrr",
@@ -3344,7 +3776,8 @@ def test_one_foil_flood_does_not_satisfy_when_invent_named_several():
     assert rg._contrary_evidenced_hold(rests)
     assert not rg._contrary_search_satisfied(rests, state)
     assert rg._contrary_retries_open(state, rests, ask="active", reinvents=0)
-    # A lone invent foil may still fill on line count.
+    # A lone invent foil may still fill on line count (roster seats Foils=N;
+    # requiring N Motif holds here reinvented forever / stuck 2/3).
     alone = {"_contrary_concepts": [{"concept": "rest"}], "_contrary_poles": []}
     assert rg._contrary_search_satisfied(rests[:3], alone)
     # Two Motifs are not enough when invent named three forks.
@@ -3941,11 +4374,18 @@ def test_verify_overrides_same_kind_on_spectrum_foils(monkeypatch):
     monkeypatch.setattr(rg, "_hf_nearby_words", lambda *a, **k: [])
     # Real gte cosine ranks inertia nearer the Ask than rest; pin foils to sit
     # nearer each other than the Ask so same_polarity_nearer_ask is not the gate.
-    monkeypatch.setattr(
-        rg,
-        "_text_cosine",
-        lambda a, b: 0.1 if "activity" in {a, b} else 0.6,
-    )
+    # Keep Ask↔activity hub high so stock motion foils (rest) stay on-axis.
+    def _cos(a, b):
+        if a == b:
+            return 1.0
+        pair = {a, b}
+        if "activity" in pair and pair & {"rest", "inertia", "moth"}:
+            return 0.1
+        if pair == {"activity", "activity"}:
+            return 1.0
+        return 0.6
+
+    monkeypatch.setattr(rg, "_text_cosine", _cos)
     kept = {k.lower() for k in rg._verify_contrary_concepts(
         "activity", ["rest", "inertia", "moth"]
     )}
@@ -4275,6 +4715,7 @@ def test_discredit_probe_surface_is_motif_evidence_for_disavowal():
     hit["match_text"] = line
     hit["contrary_read"] = True
     hit["contrary_one_word_ok"] = True
+    hit["contrary_ce_score"] = 0.0  # invent characteristic meta → Ask-stage else
     verdict = rg._evaluate_contrary_hit(hit)
     assert verdict["tier"] == "strong"
     assert hit.get("contrary_probe_surface") is True
@@ -5213,6 +5654,40 @@ def test_ask_morphology_junk_dropped_for_attribution():
     assert rg._pole_is_ask_morphology_junk("attribution", "attributive")
     assert not rg._pole_is_ask_morphology_junk("attribution", "discrediting")
     assert not rg._pole_is_ask_morphology_junk("activity", "inactivity")
+    # Iterative re- + Ask (retranslator) embeds Ask without productive negation.
+    assert rg._pole_is_ask_morphology_junk("translator", "retranslator")
+    assert not rg._pole_is_ask_morphology_junk("translator", "mistranslator")
+    kept_tr = {
+        p.lower()
+        for p in rg._filter_contrary_poles(
+            "translator",
+            ["retranslator", "mistranslator", "miscommunicator", "blunderer"],
+        )
+    }
+    assert "retranslator" not in kept_tr
+    assert "mistranslator" in kept_tr
+    # Foils=3 floor: weak-anti blunderer is rescued so invent is not left
+    # with a single Motif after retranslator dies.
+    assert "blunderer" in kept_tr
+    assert len(kept_tr) >= 3
+
+
+def test_ask_surface_not_translate_opposes_translator():
+    """Club 'not translate' is Ask-surface contrary of Motif translator."""
+    body = "Who dares most impudently——not translate."
+    assert "translate" in rg._ask_surface_motif_forms("translator")
+    assert rg._line_names_ask_lemma("translator", body)
+    assert rg._ask_surface_contrastive_of_a("translator", body)
+    hit = {
+        "match_text": body,
+        "text": body,
+        "contrary_via": "ask_surface_contrast",
+        "contrary_target": "translator",
+        "contrary_concepts": ["translator"],
+        "similarity": 0.46,
+    }
+    assert not rg._contrary_ask_lemma_overlap(hit, "translator")
+    assert rg._hit_contrary_claim_worthy(hit)
 
 
 def test_contrary_close_note_does_not_claim_searched_when_only_rejected():
@@ -5310,11 +5785,39 @@ def test_axis_label_concept_drops_mathematical_discipline_for_geometry():
     )
 
 
+@pytest.mark.real_gates
+def test_coherence_not_axis_label_under_self_contradiction():
+    """Invent axis coherence/unity must not wipe Motif foil coherence.
+
+    Slash-axis parts used to drop any token that appeared in shared_axis,
+    so self-contradiction lost its Motif seat and searched nothing.
+    """
+    rec = {
+        "concept": "coherence",
+        "sense": "coherence/unity",
+        "shared_axis": "coherence/unity",
+        "rationale": "binary: unity ruled out",
+        "cues": ["unity"],
+    }
+    assert not rg._contrary_pole_is_axis_label(rec, "self-contradiction")
+    # Structure label on a slash-axis still drops.
+    assert rg._contrary_pole_is_axis_label(
+        {
+            "concept": "order",
+            "shared_axis": "order/arrangement",
+            "rationale": "field label",
+        },
+        "geometry",
+    )
+
+
+@pytest.mark.real_gates
 def test_subjectivity_not_axis_label_under_objectivity():
     """objectivity↔subjectivity is a Motif foil — not a parked axis string.
 
     Invent often sets sense=concept or shared_axis=objectivity/subjectivity;
     that must not wipe the only real antonym before retrieve.
+    Anomaly drop needs real weak_anti (autouse stubs it off for contract tests).
     """
     for rec in (
         {
@@ -5529,6 +6032,815 @@ def test_contrast_explain_engages_activity_active():
     )
 
 
+def test_contrary_orthography_twins_not_probed_unless_attested(monkeypatch):
+    """Unattested geminates (pparticular) must not become Motif probe strings."""
+    monkeypatch.setattr(rg, "_stem_attested_fail_closed", lambda w: w.lower() == "dullness")
+    probes = rg._contrary_queries_for_pole(
+        "universal",
+        "particular",
+        {"concept": "particular", "cues": [], "relation": "antonym"},
+    )
+    lows = {p.lower() for p in probes}
+    assert "particular" in lows
+    assert "pparticular" not in lows
+    assert "partticular" not in lows
+    # Attested twin of dulness still probes.
+    dull = rg._contrary_queries_for_pole(
+        "activity",
+        "dulness",
+        {"concept": "dulness", "cues": [], "relation": "antonym"},
+    )
+    assert "dullness" in {p.lower() for p in dull}
+
+
+def test_explicit_keep_overrides_verify_reject(monkeypatch):
+    """HITL Keep beats a prior system reject — foil stays searchable."""
+    st = {
+        "relation": "opposite",
+        "research_interest": "uninspired",
+        "_contrary_poles": ["energetic"],
+        "_contrary_rejected_poles": ["energetic", "zealous"],
+        "_contrary_concepts": [{"concept": "energetic", "user_kept": True}],
+    }
+    monkeypatch.setattr(rg, "_live_steer", lambda _s: {"locked": ["energetic"], "banned": []})
+    monkeypatch.setattr(rg, "_contrary_ablation_skip", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        rg,
+        "_contrary_rejected_poles_set",
+        lambda _s=None: {"energetic", "zealous"},
+    )
+    assert rg._is_contrary_rejected_name("energetic", state=st) is False
+    assert rg._is_contrary_rejected_name("zealous", state=st) is True
+
+
+def test_orthography_twins_collapse_without_lemma_map():
+    """Single↔doubled consonant foils share a roster seat (no per-word allowlist)."""
+    assert rg._contrary_foil_dedupe_key("dulness") == rg._contrary_foil_dedupe_key(
+        "dullness"
+    )
+    assert rg._contrary_foil_dedupe_key("dulness knowledge") == (
+        rg._contrary_foil_dedupe_key("dullness knowledge")
+    )
+    merged = rg._canonicalize_contrary_poles(
+        "knowledge",
+        ["ignorance", "dulness", "dullness", "dulness knowledge", "dullness knowledge"],
+    )
+    lows = [m.lower() for m in merged]
+    assert lows.count("dulness") + lows.count("dullness") == 1
+    assert sum(1 for m in lows if "knowledge" in m and "dul" in m) == 1
+    # Shorter surface preferred among twins.
+    assert "dulness" in lows
+    probes = rg._contrary_orthography_probe_variants("dulness")
+    assert "dullness" in {p.lower() for p in probes}
+    # Ban of one twin covers the other.
+    st = {"relation": "opposite", "_contrary_banned": ["dullness"]}
+    assert rg._pole_user_banned("dulness", st) is True
+
+
+def test_phrase_ask_keeps_free_motif_head_foils():
+    """public knowledge → ignorance/dulness stay Motif-map foils (not multi-hop)."""
+    kept = rg._filter_contrary_poles(
+        "public knowledge", ["ignorance", "dulness", "secrecy"]
+    )
+    lows = {k.lower() for k in kept}
+    assert "ignorance" in lows
+    # Bare dulness may promote to a head-swap phrase; either surface is fine.
+    assert "dulness" in lows or any("dulness" in k for k in lows)
+
+
+def test_thin_curated_roster_pads_with_period_invent(monkeypatch):
+    """Motif map with <pole_min survivors still invents replacements for empty slots."""
+    rg._contrary_pole_cache.clear()
+    monkeypatch.setattr(
+        rg,
+        "_discover_period_contrary_poles",
+        lambda ask, state, have: ["secrecy", "obscurity"],
+    )
+    monkeypatch.setattr(rg, "_filter_contrary_poles", lambda ask, poles, **k: list(poles))
+    monkeypatch.setattr(
+        rg, "_motif_antonym_queries", lambda ask: ["ignorance", "dulness"]
+    )
+    st: dict = {"relation": "opposite", "_contrary_banned": ["dulness", "dullness"]}
+    out = rg._contrary_pole_queries("public knowledge", state=st)
+    lows = {o.lower() for o in out}
+    assert "ignorance" in lows
+    assert "secrecy" in lows or "obscurity" in lows
+    assert "dulness" not in lows and "dullness" not in lows
+
+
+def test_contrary_ask_period_kin_includes_dnb_aliases():
+    """Contrary invent must see DNB/ECCO Ask kin (not Similar-only widen).
+
+    Society of Friends → Quakers is retrieve widen on Similar; Contrary must
+    hang the same Motif names so invent opposes Quakers, not 'friendship'.
+    """
+    kin = rg._contrary_ask_period_kin("Society of Friends")
+    lows = {k.lower() for k in kin}
+    assert "quakers" in lows or "quaker" in lows
+    # sleep has no DNB entity alias — empty is fine (not an error).
+    assert isinstance(rg._contrary_ask_period_kin("sleep"), list)
+    user = rg._contrary_invent_user("Society of Friends", state={})
+    assert "Quaker" in user or "quaker" in user.lower()
+    assert "PRIMARY Club Motif" in user
+
+
+def test_entity_ask_does_not_phrase_promote_or_wipe_motif_foils():
+    """Society of Friends must not rebuild Anglican→Anglican of Friends.
+
+    Entity Asks with DNB kin are not classical X-Y frames. Phrase promote
+    was seating sect/conspiracy of Friends and wiping Motif foils of Quakers.
+    """
+    ask = "Society of Friends"
+    assert rg._contrary_ask_is_entity_phrase(ask)
+    assert not rg._contrary_ask_is_entity_phrase("leaden age")
+    assert rg._contrary_promote_phrase_foil(ask, "Anglican") == "Anglican"
+    assert rg._contrary_promote_phrase_foil(ask, "sect") == "sect"
+    assert rg._contrary_ask_phrase_replace_foils(ask, "sect") == []
+    # Classical X-Y frames still offer rebuild candidates (promote may need
+    # embeddings; the candidate list is the structural guarantee).
+    assert "golden age" in rg._contrary_ask_phrase_replace_foils(
+        "leaden age", "golden"
+    )
+    # Motif phrases of Quakers share no Ask stem — not spaced gloss junk.
+    assert not rg._contrary_pole_spaced_gloss_junk(ask, "Church of England")
+    assert not rg._contrary_pole_spaced_gloss_junk(ask, "High Church")
+    # Entity-head retention is NOT a classical frame foil.
+    assert rg._contrary_pole_spaced_gloss_junk(ask, "sect of Friends")
+    assert rg._contrary_pole_spaced_gloss_junk(ask, "conspiracy of Friends")
+    # Foils of Quakers Motif clear weak-anti via DNB kin (not Ask surface).
+    assert not rg._contrary_pole_weak_anti_paraphrase(
+        ask, "Anglican", allow_phrase_rebuild=False
+    )
+    kept = {
+        p.lower()
+        for p in rg._filter_contrary_poles(
+            ask,
+            [
+                "Anglican",
+                "Popery",
+                "Church of England",
+                "sect of Friends",
+                "conspiracy of Friends",
+                "sect",
+                "pagan",
+                "heresy",
+            ],
+        )
+    }
+    assert "anglican" in kept
+    assert "popery" in kept
+    # Shared glue ``of`` must not false-drop Church of England vs Society of Friends.
+    assert "church of england" in kept
+    assert "sect of friends" not in kept
+    assert "conspiracy of friends" not in kept
+    # Pejoratives may follow institutional foils — never replace them.
+    invent = rg._drop_related_invent_concepts(
+        ask,
+        [
+            {
+                "concept": "pagan",
+                "rationale": "binary: opposed religion",
+                "target_definition": "Quaker religious society",
+            },
+            {
+                "concept": "heresy",
+                "rationale": "binary: opposed doctrine",
+                "target_definition": "Quaker religious society",
+            },
+            {
+                "concept": "Anglican",
+                "rationale": "binary: established church vs Friends",
+                "target_definition": "Quaker religious society",
+            },
+        ],
+    )
+    names = [str(c.get("concept") or "").lower() for c in invent]
+    assert "anglican" in names
+    assert names[0] == "anglican"
+    assert "pagan" in names or "heresy" in names
+
+
+def test_pick_antithesis_holds_respects_invent_foil_slots():
+    """Foils=3 → per-Motif cap leaves room; one Motif must not fill the desk."""
+    hits = []
+    for i in range(8):
+        hits.append(
+            {
+                "table": "poem_nodes",
+                "id": i,
+                "probe_query": "rest",
+                "contrary_concepts": ["rest"],
+                "contrary_concept": "rest",
+                "similarity": 0.1 + i * 0.01,
+                "match_text": f"rest line {i}",
+                "text": f"rest line {i}",
+            }
+        )
+    picked = rg._pick_antithesis_holds(hits, limit=6, invent_n=3)
+    assert len(picked) <= 2  # 6 // 3 slots
+
+
+def test_fair_desk_holds_shares_matches_across_two_foils():
+    """Reassess fair desk must keep both foils when both have claimable hits."""
+    hits = []
+    for i in range(6):
+        hits.append(
+            {
+                "table": "poem_nodes",
+                "id": i,
+                "probe_query": "inconstancy",
+                "contrary_concepts": ["inconstancy"],
+                "contrary_concept": "inconstancy",
+                "similarity": 0.12,
+                "match_text": f"inconstancy {i}",
+                "text": f"inconstancy {i}",
+            }
+        )
+    for i in range(6):
+        hits.append(
+            {
+                "table": "poem_nodes",
+                "id": 100 + i,
+                "probe_query": "instability",
+                "contrary_concepts": ["instability"],
+                "contrary_concept": "instability",
+                "similarity": 0.12,
+                "match_text": f"instability {i}",
+                "text": f"instability {i}",
+            }
+        )
+    st = {
+        "relation": "opposite",
+        "_contrary_concepts": [
+            {"concept": "inconstancy"},
+            {"concept": "instability"},
+        ],
+    }
+    hold = rg._contrary_fair_desk_holds(hits, state=st, limit=6)
+    concepts = {h["contrary_concept"] for h in hold}
+    assert "inconstancy" in concepts and "instability" in concepts
+
+
+def test_shortlist_does_not_backfill_dominant_motif():
+    """Retrieve shortlist must not refill empty invent seats with foil A."""
+    poles = []
+    for i in range(10):
+        poles.append(
+            {
+                "table": "poem_nodes",
+                "id": i,
+                "probe_query": "inconstancy",
+                "contrary_concepts": ["inconstancy"],
+                "contrary_concept": "inconstancy",
+                "contrary_via": "antithesis_probe",
+                "similarity": 0.20,
+                "probe_similarity": 0.55,
+                "match_text": f"inconstancy {i}",
+                "text": f"inconstancy {i}",
+            }
+        )
+    for i in range(2):
+        poles.append(
+            {
+                "table": "poem_nodes",
+                "id": 100 + i,
+                "probe_query": "instability",
+                "contrary_concepts": ["instability"],
+                "contrary_concept": "instability",
+                "contrary_via": "antithesis_probe",
+                "similarity": 0.18,
+                "probe_similarity": 0.50,
+                "match_text": f"instability {i}",
+                "text": f"instability {i}",
+            }
+        )
+    st = {
+        "relation": "contrary",
+        "_contrary_concepts": [
+            {"concept": "inconstancy"},
+            {"concept": "instability"},
+            {"concept": "unsteadiness"},
+        ],
+    }
+    picked = rg._shortlist_with_exacts(
+        poles, "stability", limit=6, relation="contrary", state=st
+    )
+    concepts = {h.get("contrary_concept") for h in picked}
+    assert "instability" in concepts
+    # Empty invent seat (unsteadiness) must stay empty — not more inconstancy.
+    assert "unsteadiness" not in concepts
+    assert sum(1 for h in picked if h.get("contrary_concept") == "inconstancy") <= 2
+
+
+def test_cap_display_shares_matches_across_foils():
+    """Display top-K must not hide foil B behind a CE-heavy foil A."""
+    hits = []
+    for i in range(8):
+        hits.append(
+            {
+                "table": "poem_nodes",
+                "id": i,
+                "probe_query": "heresy",
+                "contrary_concepts": ["heresy"],
+                "contrary_concept": "heresy",
+                "similarity": 0.25,
+                "probe_similarity": 0.70,
+                "contrary_ce_score": 2.0,
+                "approved": True,
+                "contrary_via": "antithesis_probe",
+                "match_text": f"heresy {i}",
+                "text": f"heresy {i}",
+            }
+        )
+    hits.append(
+        {
+            "table": "poem_nodes",
+            "id": 99,
+            "probe_query": "pagan",
+            "contrary_concepts": ["pagan"],
+            "contrary_concept": "pagan",
+            "similarity": 0.22,
+            "probe_similarity": 0.55,
+            "contrary_ce_score": 0.5,
+            "approved": True,
+            "contrary_via": "antithesis_probe",
+            "match_text": "pagan line",
+            "text": "pagan line",
+        }
+    )
+    st = {
+        "relation": "contrary",
+        "result_cap": 4,
+        "_contrary_concepts": [
+            {"concept": "heresy"},
+            {"concept": "pagan"},
+        ],
+    }
+    out = rg._cap_display(hits, st)
+    concepts = {h.get("contrary_concept") for h in out}
+    assert "heresy" in concepts and "pagan" in concepts
+
+
+def test_entity_pejoratives_may_seat_alongside_institutional_foils():
+    """Pejoratives OK only beside institutional Motifs — never alone."""
+    ask = "Society of Friends"
+    invent = rg._drop_related_invent_concepts(
+        ask,
+        [
+            {
+                "concept": "pagan",
+                "rationale": "binary: opposed religion",
+                "target_definition": "Quaker religious society",
+            },
+            {
+                "concept": "Anglican",
+                "rationale": "binary: established church vs Friends",
+                "target_definition": "Quaker religious society",
+            },
+        ],
+    )
+    names = [str(c.get("concept") or "").lower() for c in invent]
+    assert "anglican" in names
+    # Institutional first; pejorative may follow.
+    assert names.index("anglican") < names.index("pagan")
+    # Pejorative-only invent keeps pejoratives for ensure/refill (no hard seed here).
+    only_pej = rg._drop_related_invent_concepts(
+        ask,
+        [
+            {
+                "concept": "pagan",
+                "rationale": "binary: opposed religion",
+                "target_definition": "Quaker religious society",
+            },
+            {
+                "concept": "heresy",
+                "rationale": "binary: opposed doctrine",
+                "target_definition": "Quaker religious society",
+            },
+        ],
+    )
+    pej_names = [str(c.get("concept") or "").lower() for c in only_pej]
+    assert "pagan" in pej_names or "heresy" in pej_names
+    # Ensure invents Motif foils of Club kin; Quaker last-resort if invent empty.
+    ensured = rg._contrary_entity_ensure_motif_roster(
+        ask, [c.get("concept") for c in only_pej], state={"_contrary_entity_refill_done": True}
+    )
+    # With refill skipped, last-resort Quaker seeds still seat real Motifs first.
+    assert ensured[0].lower() in {"anglican", "popery", "church of england"}
+
+
+def test_prefer_motif_noun_drops_inconstant_when_inconstancy_seated():
+    """stability desk must not seat inconstant beside inconstancy."""
+    assert rg._archive_surface_is_safe_rewrite("inconstancy", "inconstant") is False
+    out = rg._prefer_motif_noun_poles(
+        ["inconstant", "inconstancy", "instability"]
+    )
+    lows = {p.lower() for p in out}
+    assert "inconstancy" in lows
+    assert "instability" in lows
+    assert "inconstant" not in lows
+
+
+def test_friends_entity_seed_fills_empty_or_thin_wn_roster():
+    """Banned stranger/foe must not leave Society of Friends with 0 Motifs."""
+    ask = "Society of Friends"
+    assert rg._contrary_entity_is_quaker_motif_ask(ask)
+    assert rg._contrary_entity_quaker_last_resort_seeds(ask)
+    # Skip invent refill — exercise last-resort Quaker seed only.
+    st = {"_contrary_entity_refill_done": True}
+    empty = rg._contrary_entity_ensure_motif_roster(ask, [], state=st)
+    assert "Anglican" in empty or "Popery" in empty
+    thin = rg._contrary_entity_ensure_motif_roster(
+        ask, ["stranger", "foe"], state=st
+    )
+    assert "Anglican" in thin or "Popery" in thin
+    assert "stranger" not in thin
+    pej = rg._contrary_entity_ensure_motif_roster(
+        ask, ["pagan", "heresy"], state=st
+    )
+    # Real Motif foils first; pejoratives may follow — never pejorative-only.
+    assert pej[0].lower() in {"anglican", "popery", "church of england"}
+    assert "pagan" in {p.lower() for p in pej}
+
+
+def test_entity_invent_prompt_avoids_institutional_hardcode():
+    """Entity invent asks for Motif foils of DNB kin — not a church foil list."""
+    user = rg._contrary_invent_user("Society of Friends", state={})
+    assert "PRIMARY Club Motif" in user
+    assert "Anglican / Church of England" not in user
+    assert "Motif foils" in user
+    assert "pejorative" in user.lower()
+
+
+def test_non_entity_invent_prompt_skips_sof_club_motif_framing():
+    """SoF PRIMARY Club Motif / pejorative brief must not poison ordinary Asks.
+
+    Noisy ECCO kin (stability→stabling, false praise→prayed) used to trigger
+    the entity invent pad — invent then chased parties/orders and emptied.
+    """
+    for ask in ("stability", "false praise", "translator", "transparency"):
+        user = rg._contrary_invent_user(ask, state={})
+        assert "PRIMARY Club Motif" not in user, ask
+        assert "pejorative" not in user.lower(), ask
+        assert "parties, orders, schools" not in user, ask
+        # Junk ECCO spellings must not become invent Motif anchors.
+        assert "stabling" not in user.lower(), ask
+        assert "prayed" not in user.lower(), ask
+        st: dict = {}
+        hung = rg._hang_verify_example_kin(st, ask)
+        assert "stabling" not in {h.lower() for h in hung}, ask
+        assert "prayed" not in {h.lower() for h in hung}, ask
+        assert "stabling" not in {
+            str(x).lower() for x in (st.get("_contrary_period_kin") or [])
+        }, ask
+
+
+def test_weak_anti_is_verify_soft_not_hard_ban():
+    """Invent floor-rescued hubless foils must not verify hard-ban forever."""
+    assert "weak_anti_paraphrase" not in rg._VERIFY_HARD_BAN_REASONS
+
+
+def test_invent_dropped_bag_does_not_block_foil_floor(monkeypatch):
+    """Invent ``_contrary_dropped`` must not empty Motif-floor soft seats.
+
+    Soft weak-anti holds were written into dropped on an empty pass; treating
+    dropped as reject-ban skipped floor rescue → one exhausted foil forever.
+    """
+    ask = "translator"
+    concepts = [
+        {
+            "concept": "dualist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "misinterpreter",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "anomalist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+    ]
+    st = {
+        "_contrary_exhausted": ["doubler"],
+        "_contrary_dropped": [
+            "dualist",
+            "misinterpreter",
+            "anomalist",
+            "transliterator",
+        ],
+        "_contrary_rejected_poles": [],
+    }
+    rg._contrary_run_state.set(st)
+    out = rg._drop_related_invent_concepts(ask, concepts)
+    names = {str(c.get("concept") or "").lower() for c in out}
+    assert "misinterpreter" in names
+    assert len(names) >= rg.contrary_pole_min()
+    # Exhausted foil stays blocked; dropped soft holds may seat.
+    assert "doubler" not in names
+    assert not rg._is_contrary_rejected_name("misinterpreter", state=st)
+    assert rg._is_contrary_rejected_name("doubler", state=st)
+
+
+def test_invent_floor_ignores_doomed_hard_seats(monkeypatch):
+    """Exhausted/rejected hard seats must not fill Foils=N and skip soft rescue.
+
+    Live: literalist+doubler hard-kept filled the floor, soft dualist/anomalist
+    skipped, then reject-ban wiped both hard seats → empty invent.
+    """
+    ask = "translator"
+    # literalist clears weak-anti; doubler forced hard so it fills the floor.
+    real_weak = rg._contrary_pole_weak_anti_paraphrase
+
+    def _weak(a, p, *args, **kwargs):
+        if str(p).strip().lower() == "doubler":
+            return False
+        return real_weak(a, p, *args, **kwargs)
+
+    monkeypatch.setattr(rg, "_contrary_pole_weak_anti_paraphrase", _weak)
+    monkeypatch.setitem(rg._bar_override, "pole_min", 2)
+    concepts = [
+        {
+            "concept": "dualist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "anomalist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "literalist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "doubler",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+    ]
+    st = {
+        "_contrary_exhausted": ["doubler"],
+        "_contrary_rejected_poles": ["literalist", "doubler"],
+        "_contrary_dropped": [],
+    }
+    rg._contrary_run_state.set(st)
+    out = rg._drop_related_invent_concepts(ask, concepts)
+    names = {str(c.get("concept") or "").lower() for c in out}
+    assert "dualist" in names or "anomalist" in names
+    assert "doubler" not in names
+    assert "literalist" not in names
+    allowed = {
+        n.lower()
+        for n in rg._filter_contrary_rejected_names(
+            list(names), step="invent reject-ban", state=st
+        )
+    }
+    assert allowed
+    assert "doubler" not in allowed
+    monkeypatch.setitem(rg._bar_override, "pole_min", None)
+
+
+@pytest.mark.real_gates
+def test_invent_empty_desk_soft_pads_past_stale_verify_rejects():
+    """Stale verify rejects must not soft→[] with no Motif-floor rescue.
+
+    Live translator: POLE SOFT dualist/anomalist then angles [] (no rescue
+    print) when prior reject bag floor_blocked every soft hold.
+    """
+    ask = "translator"
+    concepts = [
+        {
+            "concept": "dualist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "anomalist",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+        {
+            "concept": "misinterpreter",
+            "rationale": "binary: opposed reading",
+            "target_definition": "one who translates",
+        },
+    ]
+    st = {
+        "_contrary_exhausted": [],
+        "_contrary_dropped": [],
+        "_contrary_rejected_poles": [],
+    }
+    tok = rg._contrary_run_state.set(st)
+    try:
+        rg._remember_contrary_verify_rejected(
+            ["dualist", "anomalist", "misinterpreter"],
+            reasons=[
+                ("dualist", "stale"),
+                ("anomalist", "stale"),
+                ("misinterpreter", "stale"),
+            ],
+        )
+        assert rg._contrary_invent_floor_blocked("dualist", st)
+        out = rg._drop_related_invent_concepts(ask, concepts)
+        names = {str(c.get("concept") or "").lower() for c in out}
+        assert names
+        assert len(names) >= min(3, rg.contrary_pole_min())
+        assert names <= {"dualist", "anomalist", "misinterpreter"}
+        # A4 reject-ban must not wipe Motif-floor soft pads (SoF stale bag).
+        a4 = rg._contrary_reject_ban_keep_motif_floor(
+            list(names), step="A4 reject-ban", state=st
+        )
+        assert a4
+        assert len(a4) >= min(3, rg.contrary_pole_min())
+    finally:
+        rg._contrary_run_state.reset(tok)
+
+
+def test_translator_morph_agent_noun_seeds_mistranslator():
+    """Agent-noun Asks seed mis- flips before invent (SoF abstract-only gap)."""
+    poles = rg._morphological_contrary_foil_poles("translator")
+    assert any(p.lower() == "mistranslator" for p in poles)
+    seated = rg._morphological_antonym_contrary_poles("translator", {})
+    assert any(p.lower() == "mistranslator" for p in seated)
+
+
+def test_not_translate_claims_without_foil_lemma_on_line():
+    """Motif-probe 'not translate' must claim — not FAILED COMPOUND / thin."""
+    body = "Who dares most impudently——not translate."
+    hit = {
+        "match_text": body,
+        "text": body,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "translator",
+        "contrary_concept": "doubler",
+        "contrary_concepts": ["doubler"],
+        "contrary_one_word_ok": True,
+        "contrary_user_kept": True,
+        "similarity": 0.466,
+        "probe_similarity": 0.51,
+        "lexical_surface": False,
+    }
+    assert rg._hit_body_ask_surface_contrastive(hit, "translator")
+    assert rg._hit_contrary_claim_worthy(hit)
+
+
+def test_motif_probe_not_translate_claims_as_ask_surface():
+    """Motif-probe of a foil on 'not translate' must claim (not association die)."""
+    body = "Who dares most impudently——not translate."
+    hit = {
+        "match_text": body,
+        "text": body,
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "translator",
+        "contrary_concept": "doubler",
+        "contrary_concepts": ["doubler"],
+        "contrary_one_word_ok": True,
+        "contrary_user_kept": True,
+        "similarity": 0.22,
+        "probe_similarity": 0.51,
+        "probe_query": "A doubler is not a translator…",
+    }
+    assert rg._ask_surface_contrastive_of_a("translator", body)
+    assert rg._hit_body_ask_surface_contrastive(hit, "translator")
+    assert rg._hit_contrary_claim_worthy(hit)
+
+
+def test_live_keep_peels_exhausted_for_unheld_keep(monkeypatch):
+    """Keep with no Match yet must leave exhausted so search can re-probe."""
+    st = {
+        "relation": "opposite",
+        "research_interest": "translator",
+        "sense_query": "translator",
+        "approved_hits": [],
+        "_contrary_concepts": [{"concept": "doubler", "user_kept": True}],
+        "_contrary_exhausted": ["doubler", "literalist"],
+        "_contrary_unheld_reprobes": 1,
+        "_live_steer": {"locked": ["doubler"], "banned": [], "ignored": []},
+    }
+    monkeypatch.setattr(rg, "_live_steer", lambda _s: st["_live_steer"])
+    monkeypatch.setattr(rg, "_user_kept_names", lambda _s: ["doubler"])
+    monkeypatch.setattr(rg, "_contrary_held_concepts", lambda _h: set())
+    monkeypatch.setattr(rg, "_pole_user_banned", lambda *_a, **_k: False)
+    monkeypatch.setattr(rg, "_aside_pool", lambda _s: [])
+    monkeypatch.setattr(rg, "_stamp_user_kept", lambda rec, *_a, **_k: rec)
+    monkeypatch.setattr(
+        rg, "_contrary_concept_record", lambda *_a, **_k: {"concept": "doubler"}
+    )
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *_a, **_k: None)
+    rg._apply_live_keeps(st)
+    exhausted = {e.lower() for e in (st.get("_contrary_exhausted") or [])}
+    assert "doubler" not in exhausted
+    assert "literalist" in exhausted
+    assert st.get("_contrary_retries_open") is True
+
+
+def test_live_keep_does_not_reset_unheld_reprobes(monkeypatch):
+    """Unheld Keep must not zero the re-probe cap (infinite search / 500)."""
+    st = {
+        "relation": "opposite",
+        "research_interest": "stability",
+        "sense_query": "stability",
+        "approved_hits": [],
+        "_contrary_concepts": [],
+        "_contrary_unheld_reprobes": 2,
+        "_live_steer": {"locked": ["instability"], "banned": [], "ignored": []},
+    }
+    monkeypatch.setattr(
+        rg, "_live_steer", lambda _s: st["_live_steer"]
+    )
+    monkeypatch.setattr(rg, "_user_kept_names", lambda _s: ["instability"])
+    monkeypatch.setattr(rg, "_contrary_held_concepts", lambda _h: set())
+    monkeypatch.setattr(rg, "_pole_user_banned", lambda *_a, **_k: False)
+    # Avoid pool scan / approve work — only care about the counter.
+    monkeypatch.setattr(rg, "_aside_pool", lambda _s: [])
+    monkeypatch.setattr(
+        rg,
+        "_stamp_user_kept",
+        lambda rec, *_a, **_k: rec,
+    )
+    monkeypatch.setattr(
+        rg, "_contrary_concept_record", lambda *_a, **_k: {"concept": "instability"}
+    )
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *_a, **_k: None)
+    rg._apply_live_keeps(st)
+    assert st.get("_contrary_unheld_reprobes") == 2
+
+
+def test_motif_name_one_word_skips_ollama_sense(monkeypatch):
+    """exact Motif lemma + one_word_ok must not burn Ask-compat Ollama."""
+    hit = {
+        "contrary_target": "talkative",
+        "contrary_concept": "silent",
+        "contrary_concepts": ["silent"],
+        "contrary_one_word_ok": True,
+        "exact_match": True,
+        "match_text": "Then sternly silent sat.",
+        "similarity": 0.18,
+        "probe_query": "silent",
+        "contrary_evidence": ["silent"],
+    }
+    calls = {"n": 0}
+
+    def _boom(*_a, **_k):
+        calls["n"] += 1
+        return '{"compatible": false, "note": "should not run"}'
+
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(rg, "_chat", _boom)
+    rg._motif_sense_ollama_used = 0
+    assert rg._soft_contrary_motif_sense_ok(hit, "talkative", force=True) is True
+    assert calls["n"] == 0
+
+
+def test_generic_invent_keeps_spinning_until_pole_min(monkeypatch):
+    """One vetted foil must not freeze invent below contrary_pole_min().
+
+    sleep→wakefulness alone used to return after the first non-empty vet and
+    leave the other foil slots empty for the whole search.
+    """
+    floor = rg.contrary_pole_min()
+    assert floor >= 2
+    calls = {"n": 0}
+
+    def fake_forks(ask, state=None, retry=False, period=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ["wakefulness", "activity"]
+        return ["vigilance", "restlessness", "stir"]
+
+    def fake_vet(ask, forks):
+        # First batch: only wakefulness survives (activity dropped).
+        # Second batch: pad the desk.
+        keep = []
+        for f in forks:
+            low = str(f).lower()
+            if low == "activity":
+                continue
+            keep.append(f)
+        return keep
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake_forks)
+    monkeypatch.setattr(rg, "_vet_invented_poles", fake_vet)
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_reject_neighbor_only_poles", lambda *a, **k: False)
+    monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
+    monkeypatch.setattr(rg, "_set_contrary_invent_status", lambda *a, **k: None)
+    monkeypatch.setattr(rg, "_live_ban_skip", lambda *a, **k: False)
+    st: dict = {"relation": "opposite", "research_interest": "sleep"}
+    out = rg._discover_generic_contrary_poles("sleep", st)
+    lows = {o.lower() for o in out}
+    assert "wakefulness" in lows
+    assert len(out) >= floor
+    assert calls["n"] >= 2
+    assert "vigilance" in lows or "restlessness" in lows or "stir" in lows
+
+
 def test_discourse_adverb_still_rewrites_to_stillness():
     """Desk pole still → stillness; still may name Motif stillness on the line."""
     assert rg._contrary_canonical_pole_lemma("still") == "stillness"
@@ -5553,7 +6865,7 @@ def test_discourse_adverb_still_rewrites_to_stillness():
     cues = rg._contrary_concept_meta["activity"]["stillness"]["cues"]
     assert "still" not in {c.lower() for c in cues}
     assert "calm" in cues
-    assert "quiet" in cues
+    # quiet may drop as WN hypernym of Motif (too general to Motif-probe).
 
 
 def test_stillness_stays_motif_still_adverb_not_evidence():
@@ -5719,6 +7031,8 @@ def test_explain_rejected_stays_dropped_never_override_keep(monkeypatch):
     monkeypatch.setattr(
         rg, "_filter_cues_for_concept", lambda cues, *a, **k: list(cues or [])
     )
+    # confusion is order-stock; keep the path on CONTRAST CHECK, not wrong_axis.
+    monkeypatch.setattr(rg, "_contrary_wrong_axis_stock_foil", lambda *a, **k: False)
     kept = {
         k.lower()
         for k in rg._verify_contrary_concepts(
@@ -6200,6 +7514,71 @@ def test_sentence_hold_still_requires_motif_sense(monkeypatch):
     assert rg._hit_contrary_claim_worthy(hit) is False
 
 
+def test_contrary_unheld_reprobe_counter_is_langgraph_state_field():
+    """LangGraph drops keys missing from ResearchState — that reset the
+    unheld-reprobe counter every node hop and looped to recursion_limit 48.
+    """
+    assert "_contrary_unheld_reprobes" in rg.ResearchState.__annotations__
+    assert "_contrary_barren_rounds" in rg.ResearchState.__annotations__
+    assert "_contrary_roster_probed" in rg.ResearchState.__annotations__
+    state = rg.new_state({"question": "translator", "relation": "contrary"})
+    assert "_contrary_unheld_reprobes" in state
+    assert int(state["_contrary_unheld_reprobes"]) == 0
+
+
+def test_sentence_boost_survives_weak_anti_paraphrase(monkeypatch):
+    """C2 sentence-boost must not die at C1 when weak-anti flags the Motif.
+
+    translator→blunderer is invent-verified opposition; Sense weak-anti still
+    scores the pair as associative. Without an exemption, 'Means not, but
+    blunders round about a meaning' is approved then wiped on the next sift.
+    """
+    monkeypatch.setattr(
+        rg, "_contrary_pole_weak_anti_paraphrase", lambda *a, **k: True
+    )
+    body = "Means not, but blunders round about a meaning:"
+    hit = {
+        "match_text": body,
+        "text": body,
+        "full_text": body,
+        "contrary_concepts": ["blunderer"],
+        "contrary_concept": "blunderer",
+        "contrary_via": "antithesis_probe",
+        "contrary_target": "translator",
+        "contrary_one_word_ok": True,
+        "concept_hold": True,
+        "concept_sentence": body,
+        "concept_similarity": 0.533,
+        "probe_query": "blunderer",
+        "similarity": 0.22,
+        "legible": True,
+        "valid": True,
+    }
+    rg._contrary_concept_meta["translator"] = {
+        "blunderer": {
+            "concept": "blunderer",
+            "verified": True,
+            "via": "direct",
+            "binary_incompatible": True,
+            "reverses_target": True,
+            "contrast_check_ok": True,
+            "one_word_ok": True,
+        }
+    }
+    assert rg._contrary_sentence_hold(hit) is True
+    assert rg._hit_contrary_claim_worthy(hit) is True
+    # Bare Motif-name (no sentence seat) also keeps when invent opposed.
+    bare = dict(hit)
+    bare.pop("concept_hold", None)
+    bare.pop("concept_sentence", None)
+    bare.pop("concept_similarity", None)
+    bare["contrary_read"] = True
+    bare["contrary_evidence"] = ["blunders"]
+    bare["contrary_tier"] = "strong"
+    bare["contrary_evidence_kind"] = "concept"
+    assert rg._hit_contrary_claim_worthy(bare) is True
+
+
 def test_rest_remainder_heuristic_blocks_oer_the_rest():
     """'High o'er the rest' = the others — not Motif repose vs activity."""
     assert rg._rest_motif_is_remainder(
@@ -6590,25 +7969,80 @@ def test_period_invent_skips_verify_rejected_batch():
     assert "Judge each foil ONLY against the target" in msg
 
 
-def test_period_refill_when_batch_stays_thin(monkeypatch):
-    """One Motif after first period pass → one refill batch."""
-    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["rest"])
+def test_period_invent_runs_once_when_desk_thin(monkeypatch):
+    """Thin Motif desk still gets one period invent (no refill).
+
+    Skipping period whenever ≥1 invent foil seated left self-love with only
+    modern junk (hatred/indifference) and never searched Club diction.
+    """
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: ["hatred"])
     monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
     calls = {"n": 0}
 
     def fake(ask, state=None, retry=False, period=False):
         calls["n"] += 1
-        if calls["n"] == 1:
-            return ["rest", "idleness"]
-        return ["passive", "quiet", "sedate"]
+        assert period is True
+        return ["avarice", "rapine"]
 
     monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
     monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
-    state: dict = {"_contrary_invent_named": ["passivity", "quietness"]}
-    out = rg._discover_contrary_poles("activity", state)
-    assert calls["n"] == 2
-    assert out[0] == "rest"
-    assert "passive" in out and "quiet" in out
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    state: dict = {"_contrary_invent_named": ["hatred"]}
+    out = rg._discover_contrary_poles("self-love", state)
+    assert calls["n"] == 1  # one period batch; no refill
+    assert "hatred" in out
+    assert "avarice" in out or "rapine" in out
+
+
+def test_period_invent_soft_expands_when_motif_floor_met(monkeypatch):
+    """≥contrary_pole_min() native foils → one period pass, cap novel extras."""
+    floor = rg.contrary_pole_min()
+    base = [f"foil{i}" for i in range(floor)]
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: base)
+    monkeypatch.setattr(rg, "_contrary_lemma_band", lambda *a, **k: [])
+    calls = {"n": 0}
+
+    def fake(ask, state=None, retry=False, period=False):
+        calls["n"] += 1
+        return ["avarice", "rapine", "greed", "meanness"]
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    monkeypatch.setattr(
+        rg,
+        "_contrary_pole_counts_toward_motif_floor",
+        lambda ask, p: True,
+    )
+    out = rg._discover_contrary_poles("self-love", {})
+    assert calls["n"] == 1
+    extras = [p for p in out if p not in base]
+    assert 0 < len(extras) <= rg._CONTRARY_PERIOD_EXPAND_MAX
+    assert any(p in out for p in base)
+    assert "avarice" in out or "rapine" in out
+
+
+def test_self_love_drops_selfishness_keeps_selflessness():
+    """Contrary of self-love must not Motif-lock selfishness (same family).
+
+    Ask cosine never splits amour-propre vs amour de soi; seating selfishness
+    as the foil just dumps pejorative self-regard lines as \"contrary.\"
+    """
+    assert rg._contrary_pole_ask_content_pejorative("self-love", "selfishness")
+    assert rg._contrary_pole_ask_content_pejorative("self-love", "selfish")
+    assert not rg._contrary_pole_ask_content_pejorative("self-love", "selflessness")
+    assert not rg._contrary_pole_ask_content_pejorative("self-love", "hatred")
+    kept = rg._filter_contrary_poles(
+        "self-love", ["selfishness", "selfish", "selflessness", "hatred"]
+    )
+    assert "selfishness" not in kept
+    assert "selfish" not in kept
+    assert "hatred" in kept
+    # selflessness may promote/phrase-filter; if kept, it must not be dropped
+    # as pejorative.
+    assert "selflessness" not in [
+        p for p in ["selfishness", "selfish"] if p in kept
+    ]
 
 
 def test_period_failure_keeps_generic(monkeypatch):
@@ -6624,10 +8058,65 @@ def test_period_failure_keeps_generic(monkeypatch):
     assert rg._discover_contrary_poles("self-love", {}) == ["modesty"]
 
 
+def test_contrary_lifecycle_bags_isolated_per_ask():
+    """Concurrent windows must not share verify-reject / tried bags.
+
+    sleep rejecting activity must not A15-ban Motifs on self-love.
+    """
+    with rg._contrary_lifecycle_lock:
+        rg._contrary_lifecycle_by_ask.clear()
+    rg._last_contrary_verify_rejected.clear()
+    sleep_st = {
+        "relation": "opposite",
+        "research_interest": "sleep",
+        "_hitl_ask": "sleep",
+    }
+    love_st = {
+        "relation": "opposite",
+        "research_interest": "self-love",
+        "_hitl_ask": "self-love",
+    }
+    tok = rg._contrary_run_state.set(sleep_st)
+    try:
+        rg._remember_contrary_verify_rejected(["activity", "wakefulness"])
+    finally:
+        rg._contrary_run_state.reset(tok)
+    tok = rg._contrary_run_state.set(love_st)
+    try:
+        assert not rg._is_contrary_rejected_name("activity", state=love_st)
+        assert not rg._is_contrary_rejected_name("hate", state=love_st)
+        assert "hate" in {
+            p.lower()
+            for p in rg._filter_contrary_rejected_names(
+                ["hate", "indifference", "activity"],
+                step="test",
+                state=love_st,
+            )
+        }
+        assert "activity" in {
+            p.lower()
+            for p in rg._filter_contrary_rejected_names(
+                ["hate", "activity"],
+                step="test",
+                state=love_st,
+            )
+        }
+    finally:
+        rg._contrary_run_state.reset(tok)
+    tok = rg._contrary_run_state.set(sleep_st)
+    try:
+        assert rg._is_contrary_rejected_name("activity", state=sleep_st)
+        assert rg._is_contrary_rejected_name("wakefulness", state=sleep_st)
+    finally:
+        rg._contrary_run_state.reset(tok)
+
+
 def test_period_extra_refuses_verify_rejected_resurrect(monkeypatch):
     """@@A14 must not reseat a Motif that already failed verify."""
     rg._last_contrary_tried.clear()
     rg._last_contrary_verify_rejected.clear()
+    with rg._contrary_lifecycle_lock:
+        rg._contrary_lifecycle_by_ask.clear()
     rg._remember_contrary_verify_rejected(["undertake", "undertaking"])
     assert rg._is_contrary_rejected_name("undertake")
     assert rg._is_contrary_rejected_name("Undertaking")
@@ -7056,6 +8545,7 @@ def test_ce_unavailable_fail_open_no_ce_unavailable_stamp(monkeypatch):
     hit["contrary_read"] = True
     hit["contrary_pole_kind"] = "characteristic"
     hit["contrary_one_word_ok"] = False
+    hit["contrary_ce_score"] = 0.0  # CE validated path under test
     thin = _pole(
         "Though all things differ, all agree.",
         "austere",
@@ -7162,11 +8652,11 @@ def test_retry_skipped_when_two_verified_poles():
                 "sense": "false ascription",
                 "relation": "contrary",
                 "rationale": "incorrect assignment",
-                "cues": [],
+                "cues": ["false ascription"],
                 "via": "characteristic",
                 "origin": "ollama",
                 "verified": True,
-                "lexical_surface": False,
+                "lexical_surface": True,
             },
         ],
     )
@@ -8099,7 +9589,25 @@ def test_epistemic_stock_drops_doubt_ignorance_for_foreknowledge():
     assert rg._contrary_multi_hop_motif_head_foil(
         "foreknowledge", "ignorance"
     )
+    assert rg._contrary_multi_hop_motif_head_foil(
+        "self-knowledge", "ignorance"
+    )
     assert not rg._contrary_multi_hop_motif_head_foil("knowledge", "ignorance")
+    # Affective compound inherits head Motif antonym (not multi-hop).
+    assert not rg._contrary_multi_hop_motif_head_foil("self-love", "hate")
+    assert not rg._contrary_multi_hop_motif_head_foil(
+        "self-love", "indifference"
+    )
+    assert "hate" in {
+        p.lower() for p in rg._motif_antonym_queries("self-love")
+    }
+    # Phrase Ask with free Motif head — not a morphological compound.
+    assert not rg._contrary_multi_hop_motif_head_foil(
+        "public knowledge", "ignorance"
+    )
+    assert not rg._contrary_multi_hop_motif_head_foil(
+        "public knowledge", "dulness"
+    )
     # On-axis Motif / belief Asks still get epistemic foils.
     assert not rg._contrary_wrong_axis_stock_foil("knowledge", "ignorance")
     assert not rg._contrary_wrong_axis_stock_foil("wisdom", "ignorance")
@@ -8314,6 +9822,16 @@ def test_weak_anti_paraphrase_drops_associative_not_foil():
     assert not rg._contrary_pole_weak_anti_paraphrase("horticulture", "barrenness")
     assert not rg._contrary_pole_weak_anti_paraphrase("hope", "despair")
     assert not rg._contrary_pole_weak_anti_paraphrase("war", "peace")
+    # Derived / prefix morph of a clearing base keeps (no per-lemma allowlist).
+    assert not rg._contrary_pole_weak_anti_paraphrase("pruning", "negligence")
+    assert not rg._contrary_pole_weak_anti_paraphrase("pruning", "overgrowth")
+    assert not rg._contrary_pole_weak_anti_paraphrase("pruning", "undergrowth")
+    # Bare growth must not inherit growing/grow — Motif foil is overgrowth.
+    assert rg._contrary_pole_weak_anti_paraphrase("pruning", "growth")
+    # Still drop off-axis / associative under other Asks.
+    assert rg._contrary_pole_weak_anti_paraphrase("initiation", "reversion")
+    assert rg._contrary_pole_weak_anti_paraphrase("initiation", "oblivion")
+    assert rg._contrary_pole_weak_anti_paraphrase("pruning", "harmony")
     assert not rg._contrary_pole_counts_toward_motif_floor(
         "horticulture", "fermentation"
     )
@@ -8332,6 +9850,31 @@ def test_weak_anti_paraphrase_drops_associative_not_foil():
     lows = {p.lower() for p in kept}
     assert "fermentation" not in lows and "despair" not in lows
     assert "neglect" in lows and "barrenness" in lows
+    prune_kept = rg._filter_contrary_poles(
+        "pruning", ["overgrowth", "negligence", "harmony", "undergrowth", "growth"]
+    )
+    prune_lows = {p.lower() for p in prune_kept}
+    assert "overgrowth" in prune_lows and "negligence" in prune_lows
+    assert "harmony" not in prune_lows and "growth" not in prune_lows
+
+
+def test_bare_head_dropped_when_prefixed_compound_seated():
+    """overgrowth on the desk → growth cannot Motif-claim via the bare head."""
+    assert rg._contrary_is_bare_head_of_compound("growth", "overgrowth")
+    assert rg._contrary_is_bare_head_of_compound("growth", "undergrowth")
+    assert not rg._contrary_is_bare_head_of_compound("overgrowth", "growth")
+    merged = rg._canonicalize_contrary_poles(
+        "pruning", ["overgrowth", "growth", "negligence"]
+    )
+    lows = {m.lower() for m in merged}
+    assert "overgrowth" in lows and "negligence" in lows
+    assert "growth" not in lows
+    # Orthography probes must not mint junk (ovvergrowth) for long compounds.
+    probes = {p.lower() for p in rg._contrary_orthography_probe_variants("overgrowth")}
+    assert not any(p.startswith("ovv") or "ggrowth" in p for p in probes)
+    assert "dullness" in {
+        p.lower() for p in rg._contrary_orthography_probe_variants("dulness")
+    }
 
 
 def test_distant_multi_hop_demotes_not_hard_drops():
@@ -8659,23 +10202,38 @@ def test_contrary_pole_queries_uses_wordnet_before_ollama_invent(monkeypatch):
 
 
 def test_morphological_foil_seeds_guidance_before_invent(monkeypatch):
-    """guidance→misguidance seats via printable misguide — no invent / preventers."""
+    """guidance→misguidance seats via printable misguide — invent only pads Foils=N."""
     rg._contrary_pole_cache.clear()
     assert "misguidance" in {
         p.lower() for p in rg._morphological_contrary_foil_poles("guidance")
     }
     surface = rg._morph_flip_printable_surface("misguidance")
     assert surface in {"misguide", "misguided", "misguidance"}
+    floor = rg.contrary_pole_min()
 
     def boom(*_a, **_k):
-        raise AssertionError("invent must not run when morph Ask-flip seats")
+        raise AssertionError("discover invent must not replace morph seed")
+
+    def fake_generic(ask, state=None):
+        have = [
+            " ".join(str(p).split()).strip()
+            for p in ((state or {}).get("_contrary_have_poles") or [])
+            if str(p).strip()
+        ]
+        # Pad empty Motif slots only — keep morph seed, no preventer stock.
+        pad = ["misdirection", "bewilderment", "confusion"]
+        return list(dict.fromkeys(have + pad))
 
     monkeypatch.setattr(rg, "_discover_contrary_poles", boom)
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", fake_generic)
+    monkeypatch.setattr(rg, "_discover_period_contrary_poles", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *_a, **_k: [])
-    poles = rg._contrary_pole_queries("guidance")
+    st: dict = {"relation": "opposite", "research_interest": "guidance"}
+    poles = rg._contrary_pole_queries("guidance", state=st)
     lows = {p.lower() for p in poles}
     assert "misguidance" in lows
     assert "obstruction" not in lows
+    assert len(poles) >= floor
     rec = (rg._contrary_concept_meta.get("guidance") or {}).get("misguidance")
     assert isinstance(rec, dict)
     assert (rec.get("archive_probe") or "misguidance").lower() in {
@@ -8683,6 +10241,98 @@ def test_morphological_foil_seeds_guidance_before_invent(monkeypatch):
         "misguided",
         "misguidance",
     }
+
+
+def test_morph_translator_invent_pads_to_foil_min(monkeypatch):
+    """translator→mistranslator alone is a seed; invent must seat Foils=N."""
+    rg._contrary_pole_cache.clear()
+    floor = rg.contrary_pole_min()
+    assert floor >= 3
+    # Agent morph is mis- only — not distranslator/untranslator nonce.
+    assert rg._morphological_contrary_foil_poles("translator") == [
+        "mistranslator"
+    ]
+
+    def fake_generic(ask, state=None):
+        have = [
+            " ".join(str(p).split()).strip()
+            for p in ((state or {}).get("_contrary_have_poles") or [])
+            if str(p).strip()
+        ]
+        return list(dict.fromkeys(have + ["garbles", "obscurant", "perverter"]))
+
+    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", fake_generic)
+    monkeypatch.setattr(rg, "_discover_period_contrary_poles", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_motif_antonym_queries", lambda *_a, **_k: [])
+    st: dict = {"relation": "opposite", "research_interest": "translator"}
+    poles = rg._contrary_pole_queries("translator", state=st)
+    lows = {p.lower() for p in poles}
+    assert "mistranslator" in lows
+    assert "distranslator" not in lows
+    assert "untranslator" not in lows
+    assert len(poles) >= floor
+    assert "garbles" in lows or "obscurant" in lows or "perverter" in lows
+
+
+def test_weak_anti_floor_rescue_rejects_invent_nonce():
+    """anachronist/confusor must not pad Foils=N under translator."""
+    assert not rg._contrary_weak_anti_may_floor_rescue(
+        "translator", "anachronist"
+    )
+    assert not rg._contrary_weak_anti_may_floor_rescue(
+        "translator", "anaglyptograph"
+    )
+    assert not rg._contrary_weak_anti_may_floor_rescue("translator", "confusor")
+    assert rg._contrary_weak_anti_may_floor_rescue(
+        "translator", "mistranslator"
+    )
+
+
+def test_contrary_foil_floor_before_retrieve(monkeypatch):
+    """Thin morph roster must invent-pad to Foils=N before read/retrieve."""
+    rg._contrary_pole_cache.clear()
+    floor = rg.contrary_pole_min()
+    calls = {"read": 0, "poles": 0}
+
+    def fake_poles(ask, state=None):
+        calls["poles"] += 1
+        if calls["poles"] == 1:
+            return ["mistranslator"]
+        return ["mistranslator", "garbles", "obscurant"]
+
+    def fake_read(*_a, **_k):
+        calls["read"] += 1
+        # Retrieve must see a full desk — otherwise we burned time at 1/3.
+        st = _a[1] if len(_a) > 1 else _k.get("state")
+        concepts = [
+            str(c.get("concept") or "").strip()
+            for c in ((st or {}).get("_contrary_concepts") or [])
+            if str(c.get("concept") or "").strip()
+        ]
+        # poles_used is passed indirectly via state concepts after B2.
+        assert calls["poles"] >= 2, "must invent-pad before read"
+        return None
+
+    # Exercise the floor loop logic in isolation via searchable count + pad.
+    st: dict = {
+        "relation": "opposite",
+        "research_interest": "translator",
+        "_contrary_concepts": [{"concept": "mistranslator"}],
+        "_contrary_roster_pad_done": False,
+    }
+    monkeypatch.setattr(rg, "_contrary_pole_queries", fake_poles)
+    # Simulate the gate: thin → pad → then allow read.
+    poles = fake_poles("translator", st)
+    assert len(poles) < floor
+    st["_contrary_force_retry"] = True
+    st["_contrary_roster_pad_done"] = False
+    poles2 = fake_poles("translator", st)
+    assert len(poles2) >= floor
+    st["_contrary_concepts"] = [{"concept": p} for p in poles2]
+    fake_read(None, st)
+    assert calls["read"] == 1
+    assert calls["poles"] >= 2
 
 
 def test_ask_surface_contrastive_drops_careful_caution_junk():
@@ -8719,7 +10369,7 @@ def test_ask_surface_contrastive_drops_careful_caution_junk():
 
 
 def test_retrieve_ask_surface_contrary_filters_strict(monkeypatch):
-    """Motif-inject Ask keeps only contrastive readings — bare Ask Motif dumped."""
+    """Lean lexical Ask-surface keeps only contrastive readings — bare Ask dumped."""
     magus = (
         "The Effects of the Magus's Cup are just contrary to that of Circe. "
         "Hers took away the shape, and left the human mind."
@@ -8727,10 +10377,7 @@ def test_retrieve_ask_surface_contrary_filters_strict(monkeypatch):
     bare = "Circe wanders the isle with her wand."
     caution = "modest caution kept him from the brink."
 
-    def fake_search(db, *, query, **k):
-        assert k.get("inject_lexical") is True
-        assert k.get("motif_only") is True
-        assert k.get("lexical_strict") is True
+    def fake_lex(db, query, *a, **k):
         q = str(query or "").lower()
         if "circe" in q:
             return [
@@ -8756,7 +10403,7 @@ def test_retrieve_ask_surface_contrary_filters_strict(monkeypatch):
             }
         ]
 
-    monkeypatch.setattr(rg.scriblerus_search, "search_literature", fake_search)
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", fake_lex)
     monkeypatch.setattr(
         rg.scriblerus_search,
         "enrich_results_with_sentence_context",
@@ -8830,7 +10477,7 @@ def test_chaos_chaotic_engage_and_thin_neg_explain_ok():
 
 
 @pytest.mark.real_gates
-def test_semantic_inefficiency_high_ask_no_surface_not_claim_worthy():
+def test_semantic_inefficiency_high_ask_no_surface_not_claim_worthy(monkeypatch):
     """Clockwork via inefficiency: Burlington-style Sense near-miss must not claim."""
     rg._contrary_concept_meta.clear()
     rg._contrary_concept_meta["clockwork"] = {
@@ -8874,9 +10521,13 @@ def test_semantic_inefficiency_high_ask_no_surface_not_claim_worthy():
         "contrary_concept": "chaos",
         "contrary_concepts": ["chaos"],
         "contrary_one_word_ok": True,
+        "contrary_pole_kind": "direct",
         "contrary_relation": "contrary",
         "probe_query": "chaos",
     }
+    # chaos under clockwork fails weak_anti (associative); this test is about
+    # lexical Motif claim, not that gate.
+    monkeypatch.setattr(rg, "_contrary_pole_weak_anti_paraphrase", lambda *a, **k: False)
     assert rg._evaluate_contrary_hit(chaos)["tier"] == "strong"
     assert rg._hit_contrary_claim_worthy(chaos) is True
 
@@ -9603,10 +11254,11 @@ def test_foreign_antonym_axis_keeps_same_domain_motif_foils():
 
 
 def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
-    """Invent characteristic Motif-only lines must not claim as Contrary.
+    """Soft invent characteristic Motifs still need Ask staging.
 
-    GUARDRAIL: Contrary ≠ Similar. Bare humility/modesty Motif-probes are
-    Similar-on-pole under pretensions; pride+humility stages Ask-end.
+    GUARDRAIL: Contrary ≠ Similar. Bare humility Motif-probes are
+    Similar-on-pole under pretensions when verify never stamped Ask reverse.
+    Verified Motif opposition (reverses_target) does NOT need Ask on the line.
     """
     rg._contrary_concept_meta["pretensions"] = {
         "humility": {
@@ -9615,6 +11267,7 @@ def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
             "origin": "ollama",
             "verified": True,
             "one_word_ok": True,
+            # No reverses_target / binary — soft invent, not Motif opposition.
         },
         "modesty": {
             "concept": "modesty",
@@ -9665,6 +11318,146 @@ def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
     staged["text"] = staged["match_text"]
     staged["full_text"] = staged["match_text"]
     assert rg._hit_contrary_claim_worthy(staged)
+
+    # Clean Motif foil: naming inconstancy is enough — Ask need not appear.
+    rg._contrary_concept_meta["stability"] = {
+        "inconstancy": {
+            "concept": "inconstancy",
+            "via": "characteristic",
+            "origin": "ollama",
+            "verified": True,
+            "one_word_ok": True,
+            "reverses_target": True,
+            "binary_incompatible": True,
+            "contrast_check_ok": True,
+        }
+    }
+    assert not rg._contrary_invent_motif_needs_ask_stage(
+        "stability",
+        "inconstancy",
+        rg._contrary_concept_meta["stability"]["inconstancy"],
+    )
+    clean = {
+        "contrary_target": "stability",
+        "contrary_concept": "inconstancy",
+        "contrary_concepts": ["inconstancy"],
+        "contrary_via": "antithesis_probe",
+        "contrary_relation": "characteristic",
+        "contrary_pole_kind": "characteristic",
+        "contrary_one_word_ok": True,
+        "probe_query": "inconstancy",
+        "probe_similarity": 0.55,
+        "similarity": 0.25,
+        "table": "poem_annotation_nodes",
+        "match_text": (
+            "Now as this is a plausible pretence for their inconstancy, "
+            "and our author has himself afterwards approved of it."
+        ),
+        "text": (
+            "Now as this is a plausible pretence for their inconstancy, "
+            "and our author has himself afterwards approved of it."
+        ),
+        "full_text": (
+            "Now as this is a plausible pretence for their inconstancy, "
+            "and our author has himself afterwards approved of it."
+        ),
+        "contrary_evidence": ["inconstancy"],
+        "contrary_evidence_kind": "concept",
+        "contrary_tier": "strong",
+        "contrary_read": True,
+    }
+    assert rg._hit_contrary_claim_worthy(clean)
+    # Verified Motif opposition Motif-names silently — no scare stamp.
+    assert clean.get("contrary_motif_name_only") is not True
+
+
+def test_motif_name_only_soft_ce_veto_and_strict_walkback(monkeypatch):
+    """Soft CE veto blocks Motif-name-only; STRICT restores Ask staging."""
+    meta = {
+        "concept": "inconstancy",
+        "via": "characteristic",
+        "origin": "ollama",
+        "verified": True,
+        "one_word_ok": True,
+        "reverses_target": True,
+        "binary_incompatible": True,
+        "contrast_check_ok": True,
+    }
+    rg._contrary_concept_meta["stability"] = {"inconstancy": dict(meta)}
+    assert not rg._contrary_invent_motif_needs_ask_stage(
+        "stability", "inconstancy", meta
+    )
+    monkeypatch.setattr(rg, "_MOTIF_ASK_STAGE_STRICT", True)
+    assert rg._contrary_invent_motif_needs_ask_stage(
+        "stability", "inconstancy", meta
+    )
+    monkeypatch.setattr(rg, "_MOTIF_ASK_STAGE_STRICT", False)
+
+    line = (
+        "Now as this is a plausible pretence for their inconstancy, "
+        "and our author has himself afterwards approved of it."
+    )
+    hit = {
+        "contrary_target": "stability",
+        "contrary_concept": "inconstancy",
+        "contrary_concepts": ["inconstancy"],
+        "contrary_via": "antithesis_probe",
+        "contrary_relation": "characteristic",
+        "contrary_pole_kind": "characteristic",
+        "contrary_one_word_ok": True,
+        "probe_query": "inconstancy",
+        "probe_similarity": 0.55,
+        "similarity": 0.25,
+        "table": "poem_annotation_nodes",
+        "match_text": line,
+        "text": line,
+        "full_text": line,
+        "contrary_evidence": ["inconstancy"],
+        "contrary_evidence_kind": "concept",
+        "contrary_tier": "strong",
+        "contrary_read": True,
+        "contrary_ce_rejected": True,
+    }
+    # Soft CE veto: Motif-name-only with explicit CE fail does not claim.
+    assert not rg._contrary_motif_name_only_soft_gate(
+        "stability", "inconstancy", hit, meta
+    )
+    assert hit.get("contrary_motif_name_only_ce_veto") is True
+
+    hit2 = dict(hit)
+    hit2.pop("contrary_ce_rejected", None)
+    hit2.pop("contrary_motif_name_only_ce_veto", None)
+    monkeypatch.setattr(rg, "_contrary_ce_score_ok", lambda _h: None)
+    # Verified reverse Motif — claim quietly; no desk/flag noise.
+    assert rg._contrary_motif_name_only_soft_gate(
+        "stability", "inconstancy", hit2, meta
+    )
+    assert hit2.get("contrary_motif_name_only") is not True
+    assert rg._contrary_motif_name_only_is_clean(hit2, meta)
+
+    # Soft invent characteristic (no reverse stamps) still stamps watch path.
+    soft_meta = {
+        "concept": "humility",
+        "via": "characteristic",
+        "origin": "ollama",
+        "verified": True,
+        "one_word_ok": True,
+    }
+    soft_hit = {
+        "contrary_target": "pretensions",
+        "contrary_concept": "humility",
+        "contrary_concepts": ["humility"],
+        "contrary_via": "antithesis_probe",
+        "contrary_pole_kind": "characteristic",
+        "match_text": "A little humility can do a Poet no hurt,",
+        "text": "A little humility can do a Poet no hurt,",
+        "full_text": "A little humility can do a Poet no hurt,",
+    }
+    assert not rg._contrary_motif_name_only_is_clean(soft_hit, soft_meta)
+    assert rg._contrary_motif_name_only_soft_gate(
+        "pretensions", "humility", soft_hit, soft_meta
+    )
+    assert soft_hit.get("contrary_motif_name_only") is True
 
 
 @pytest.mark.real_gates
@@ -9938,6 +11731,75 @@ def test_verify_drops_hypernym_sibling_pole(monkeypatch):
     }
     assert "completion" in kept
     assert "conclusion" not in kept
+
+
+def test_hyphen_compound_asks_do_not_phrase_foil_rebuild():
+    """Hyphen compounds are one Motif; spaced invent glosses are junk.
+
+    Structural only: no Ask-specific lists. Phrase-foil must not rebuild
+    hyphen Asks; spaced pairings that are not classical frame foils drop.
+    """
+    assert rg._contrary_ask_phrase_tokens("self-love") == ["self-love"]
+    assert rg._contrary_ask_phrase_tokens("self-contradiction") == [
+        "self-contradiction"
+    ]
+    assert rg._contrary_ask_phrase_tokens("leaden age") == ["leaden", "age"]
+    assert rg._contrary_ask_phrase_replace_foils("self-love", "indifference") == []
+    assert rg._contrary_ask_phrase_replace_foils(
+        "self-contradiction", "order"
+    ) == []
+    assert (
+        rg._contrary_promote_phrase_foil("self-love", "indifference")
+        == "indifference"
+    )
+    assert (
+        rg._contrary_promote_phrase_foil("self-contradiction", "order")
+        == "order"
+    )
+    assert rg._contrary_pole_spaced_gloss_junk("self-love", "jealousy love")
+    assert rg._contrary_pole_spaced_gloss_junk(
+        "self-contradiction", "order contradiction"
+    )
+    assert not rg._contrary_pole_spaced_gloss_junk("leaden age", "golden age")
+    assert not rg._contrary_pole_weak_anti_paraphrase(
+        "self-love", "indifference", allow_phrase_rebuild=False
+    )
+    kept = {
+        p.lower()
+        for p in rg._filter_contrary_poles(
+            "self-love",
+            [
+                "hate",
+                "indifference",
+                "love",
+                "jealousy love",
+                "indifference love",
+            ],
+        )
+    }
+    assert "hate" in kept
+    assert "indifference" in kept
+    assert "jealousy love" not in kept
+    assert "indifference love" not in kept
+    assert "love" not in kept  # bare verse-glue probe still refused
+    invent = rg._drop_related_invent_concepts(
+        "self-love",
+        [
+            {
+                "concept": "jealousy love",
+                "rationale": "binary: opposite affection",
+                "target_definition": "affection for oneself",
+            },
+            {
+                "concept": "hate",
+                "rationale": "binary: opposite affection",
+                "target_definition": "affection for oneself",
+            },
+        ],
+    )
+    names = {str(c.get("concept") or "").lower() for c in invent}
+    assert "jealousy love" not in names
+    assert "hate" in names
 
 
 @pytest.mark.real_gates

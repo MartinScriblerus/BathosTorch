@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-11-26 — Contrary phrase-foil / ask-surface sift protect / period_spelling-with-Motif; A5 gate ablations (`SCRIBLER_CONTRARY_ABLATION`). Prior: 2026-10-20 (test review); 2026-10-15 — Chromatic monochromatic cues.
+Last updated: 2026-12-01 — C7 Motif-surface polysemy (label for CE; defer hard gate). Prior: 2026-11-26 — Contrary phrase-foil / ask-surface / period_spelling-with-Motif; A5 gate ablations. Prior: 2026-10-20 (test review); 2026-10-15 — Chromatic monochromatic cues.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -90,7 +90,7 @@ Pope’s comet couplet (“Could he, whose rules the rapid comet bind, / Describ
 
 Kenner & O’Rourke, “A Travesty Generator for Micros” (*BYTE*, Nov 1984): order-*n* character generation so every local pattern in the output occurred in a source text. It **emits** style-like nonsense without understanding meaning. Thematic cousin to Sound locking while Sense sits aside — but the **verb is generation**, not retrieval. This site finds and labels existing Club rows (Ask → Sound fan → hop types); it does not travesty-generate neighbors into Explore or Save-mix. Kenner’s wider criticism may matter for essays about Augustan style and machines as reading aids; **nothing in Methods rose from Travesty into site design.** Keep any Travesty experiment hermetic if you ever build one.
 
-**Held — poetry ↔ prose Sound:** Explore-from-line stays verse-only for now. A future prose *lane* (not a fused list) might reuse portable mid-line cues — assonance / consonance / punctuation-as-join — with scale maps (line↔sentence, couplet/stanza↔paragraph) instead of iambic frame admission. No implementation until that lane cannot break verse Pass A/B or Save-mix.
+**Held — poetry ↔ prose Sound:** Explore-from-line stays verse-only for now. A future prose *lane* (not a fused list) might reuse portable mid-line cues — assonance / consonance / punctuation-as-join — with scale maps (line↔sentence, couplet/stanza↔paragraph) instead of iambic frame admission. No implementation until that lane cannot break verse Pass A/B or Save-mix. Checklist + strategy: [`SOUND_TODO.md`](SOUND_TODO.md). **Paper / legitimacy terminology + baselines:** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md) (keep **Sound@k**; map Ask→query, pad→gold judgments, hop→path label).
 
 ### Design validation (claims → this implementation)
 
@@ -306,6 +306,8 @@ Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are 
 **Invent (unmapped Contrary):** still on — hand map first, else Ollama invents poles (generic + period prompts), neighbor-filter, Sense SLM (gte-small) retrieve. No Motif hardcode required for unexpected Asks. Empty invent is not cached; desk copy names the real failure (low memory / timeout / down / **Metal** / server / neighbors-only).
 
 **Contrary quality gates (2026-11):** after invent, weak anti-paraphrase drops associative junk (`horticulture`→`fermentation`); foreign WN antonym-axis blocks off-Ask hubs (`denial` under `initiation`); phrase-foil promote rebuilds classical pairs (`leaden age`+`golden`→`golden age`, never `leaden golden`); Ask-surface contrast seats explicit `no/not/without A` lines and protects them (and Motif probes of the same couplet) through soft/CE sift so they are not parked as `motif_claim_thin`. Nested leave-one-out: `SCRIBLER_CONTRARY_ABLATION=weak_anti,foreign_axis,ask_surface` — see `SENSE_IR_ABLATIONS.md` §3.3 / `CONTRARY_GATE_ABLATIONS`.
+
+**Known — Motif-surface polysemy (label, don’t hard-gate yet):** invent foil OK (`sedate`→`excited`) can still Motif-pull wrong uses (`excite attention` vs `passionately excited`). Soft polysemy aside incomplete; Matches/Sense pad hide asides. Tag Shadow CE / `contrary_motif_sense.jsonl` for CE FT — [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7.
 
 *Memory preflight.* On Apple Silicon, Metal model buffers are wired memory; a load that pushes wired memory near physical RAM freezes or reboots the Mac (an 8B Q4 needs ~4.9 GB, which an 8 GB machine with ~2.6 GB already wired cannot hold). Before every chat, `_ollama_preflight` reads the pulled model size (`/api/tags`), whether it is already resident (`/api/ps`), and wired memory (`vm_stat`). A cold load is refused with status `low_memory` unless `total − wired − model ≥ OLLAMA_MIN_HEADROOM_GB` (default 2.0). Already-resident models skip the check. The preflight never loads weights; the wait cue only shows when invent will actually run.
 
