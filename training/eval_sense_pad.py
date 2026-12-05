@@ -102,6 +102,7 @@ def _row_from_obj(obj: Mapping[str, Any], *, fallback_id: str) -> dict[str, Any]
         ),
         # Annotation strata only (not used by live retrieve / SLM prompts).
         "satiric": bool(obj.get("satiric")) if obj.get("satiric") is not None else False,
+        "mild_orthogonal": bool(obj.get("mild_orthogonal")) if obj.get("mild_orthogonal") is not None else False,
         "persona": bool(obj.get("persona")) if obj.get("persona") is not None else False,
         "polysemous": polysemous,
         "anachronism": anachronism,
@@ -172,13 +173,15 @@ def pad_inventory(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     by_rel: dict[str, int] = defaultdict(int)
     by_unit: dict[str, int] = defaultdict(int)
     asks = distinct_asks(rows)
-    n_poly = n_ana = n_sat = n_gloss = 0
+    n_poly = n_ana = n_sat = n_mild = n_gloss = 0
     seen_ask: set[str] = set()
     for r in rows:
         by_rel[str(r.get("relation"))] += 1
         by_unit[str(r.get("unit") or "line")] += 1
         if r.get("satiric"):
             n_sat += 1
+        if r.get("mild_orthogonal"):
+            n_mild += 1
         a = str(r.get("ask_norm") or "")
         if a and a not in seen_ask:
             seen_ask.add(a)
@@ -197,6 +200,7 @@ def pad_inventory(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "n_asks_anachronism": n_ana,
         "n_asks_with_gloss": n_gloss,
         "n_passages_satiric": n_sat,
+        "n_passages_mild_orthogonal": n_mild,
     }
 
 
@@ -937,6 +941,7 @@ def run_hermetic_sense_k(
             "anachronism": bool(r.get("anachronism")),
             "gloss": str(r.get("gloss") or ""),
             "satiric": bool(r.get("satiric")),
+            "mild_orthogonal": bool(r.get("mild_orthogonal")),
             "persona": bool(r.get("persona")),
             "source": r.get("source"),
             "work_title": r.get("work_title"),

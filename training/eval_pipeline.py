@@ -235,6 +235,7 @@ def build_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "gold_ids": [],
                 "gold_motif_fit": [],
                 "gold_satiric": [],
+                "gold_mild_orthogonal": [],
                 "units": [],
                 "sources": [],
                 "other_pole": [],
@@ -251,6 +252,7 @@ def build_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         g["gold_ids"].append(str(r.get("id") or f"{key[0]}:{len(g['gold'])}"))
         g["gold_motif_fit"].append(parse_motif_fit_rank(r.get("rank")))
         g["gold_satiric"].append(bool(r.get("satiric")))
+        g["gold_mild_orthogonal"].append(bool(r.get("mild_orthogonal")))
         g["units"].append(r.get("unit") or "line")
         g["sources"].append(r.get("source") or "")
     for (ask, rel), g in by.items():
@@ -882,6 +884,7 @@ def write_outputs(
                         "anachronism": bool(r.get("anachronism")),
                         "gloss": str(r.get("gloss") or ""),
                         "satiric": bool(r.get("satiric")),
+                        "mild_orthogonal": bool(r.get("mild_orthogonal")),
                         "persona": bool(r.get("persona")),
                         "source": r.get("source"),
                         "work_title": r.get("work_title"),

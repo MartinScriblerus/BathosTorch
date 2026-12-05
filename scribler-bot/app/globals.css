@@ -924,6 +924,13 @@ body {
   color: #fbcfe8;
 }
 
+.sense-pad-voice-btn.is-active.is-mild-orthogonal {
+  opacity: 1;
+  border-color: rgba(45, 212, 191, 0.8);
+  background: rgba(45, 212, 191, 0.16);
+  color: #99f6e4;
+}
+
 .sense-pad-voice-btn.is-active.is-persona {
   opacity: 1;
   border-color: rgba(129, 140, 248, 0.8);
@@ -988,6 +995,11 @@ body {
 .sense-pad-chip--satiric {
   border-color: rgba(232, 121, 149, 0.55);
   color: #f9a8d4;
+}
+
+.sense-pad-chip--mild-orthogonal {
+  border-color: rgba(45, 212, 191, 0.55);
+  color: #5eead4;
 }
 
 .sense-pad-chip--persona {

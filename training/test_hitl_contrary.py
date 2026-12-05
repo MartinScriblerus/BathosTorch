@@ -496,6 +496,28 @@ def test_fan_receipt_says_why_a_foil_held_nothing_and_why_a_candidate_was_reject
     assert fan["dropped_why"] == {"disdain": "Same polarity as the Ask"}
 
 
+def test_filter_drops_fan_out_to_actionable_hitl_receipt(_live):
+    st = _run_state()
+    st["relation"] = "opposite"
+    st["research_interest"] = "butterfly"
+
+    kept = rg._filter_contrary_poles(
+        "butterfly",
+        ["moth", "bird", "giant"],
+        neighbor_block={"moth", "bird"},
+        state=st,
+    )
+
+    lows = {str(p).lower() for p in kept}
+    assert "moth" not in lows
+    assert "bird" not in lows
+    fan = rg._contrary_fan_receipt(st)
+    assert "moth" in {p.lower() for p in fan["dropped"]}
+    assert "bird" in {p.lower() for p in fan["dropped"]}
+    assert fan["dropped_why"]["moth"]
+    assert fan["dropped_why"]["bird"]
+
+
 # ---- training export + replay toggle ---------------------------------------
 
 

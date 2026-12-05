@@ -92,6 +92,12 @@ export type SenseGoldRow = {
      */
     satiric?: boolean | null;
     /**
+     * Mildly orthogonal Motif: adjacent but not strictly Similar or Contrary.
+     * Annotation only; no live retrieval change; feeds eval and fine-tune export.
+     * `null` clears the local overlay.
+     */
+    mild_orthogonal?: boolean | null;
+    /**
      * Persona / title / character-voice hit for the Ask. Annotation only —
      * does **not** change live retrieval. Either pole; high Rank ok;
      * eval strata + fine-tune export. `null` clears overlay.
@@ -188,6 +194,7 @@ function passageDedupeKey(ask: string, line: string): string {
 function annotationRichness(r: SenseGoldRow): number {
     let s = 0;
     if (r.satiric) s += 2;
+    if (r.mild_orthogonal) s += 2;
     if (r.persona) s += 2;
     if (r.polysemous) s += 1;
     if (r.anachronism) s += 1;
@@ -240,6 +247,7 @@ function prunePassageDupes(rows: SenseGoldRow[]): {
         const keep = { ...ranked[0] };
         for (const other of ranked.slice(1)) {
             if (other.satiric) keep.satiric = true;
+            if (other.mild_orthogonal) keep.mild_orthogonal = true;
             if (other.persona) keep.persona = true;
             if (other.polysemous) keep.polysemous = true;
             if (other.anachronism) keep.anachronism = true;
@@ -485,6 +493,7 @@ function parseJsonl(text: string, defaultOrigin: SenseOrigin): SenseGoldRow[] {
             note: obj.note ? String(obj.note) : undefined,
             rank: parseRank(obj.rank),
             satiric: parseTriBool(obj.satiric),
+            mild_orthogonal: parseTriBool(obj.mild_orthogonal) ?? false,
             persona: parseTriBool(obj.persona),
             // Ask-level meta: new key ``polysemous``; legacy ``polysemy`` still loads.
             polysemous:
@@ -586,6 +595,8 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
             r,
             "satiric"
         );
+        const localHasMildOrthogonal =
+            Object.prototype.hasOwnProperty.call(r, "mild_orthogonal");
         const localHasPersona = Object.prototype.hasOwnProperty.call(
             r,
             "persona"
@@ -617,6 +628,9 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
                 satiric: localHasSatiric
                     ? parseTriBool(r.satiric) ?? null
                     : prev?.satiric,
+                mild_orthogonal: localHasMildOrthogonal
+                    ? parseTriBool(r.mild_orthogonal) ?? null
+                    : prev?.mild_orthogonal,
                 persona: localHasPersona
                     ? parseTriBool(r.persona) ?? null
                     : prev?.persona,
@@ -645,6 +659,7 @@ function jsonlBody(rows: SenseGoldRow[]): string {
                     origin: _origin,
                     rank,
                     satiric,
+                    mild_orthogonal,
                     persona,
                     polysemous,
                     anachronism,
@@ -661,6 +676,9 @@ function jsonlBody(rows: SenseGoldRow[]): string {
                 delete row.polysemy;
                 if (grade !== undefined) row = { ...row, rank: grade };
                 if (satiric === true) row = { ...row, satiric: true };
+                if (mild_orthogonal === true) {
+                    row = { ...row, mild_orthogonal: true };
+                }
                 if (persona === true) row = { ...row, persona: true };
                 row.polysemous = polysemous === true;
                 row.anachronism = anachronism === true;
@@ -917,7 +935,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
     const voiceCrossSizes = useMemo(() => {
         const sizes = new Map<string, number>();
         for (const r of padBag) {
-            if (r.satiric !== true && r.persona !== true) continue;
+            if (
+                r.satiric !== true &&
+                r.mild_orthogonal !== true &&
+                r.persona !== true
+            ) continue;
             const key = normalizeAsk(r.ask);
             sizes.set(key, (sizes.get(key) || 0) + 1);
         }
@@ -981,7 +1003,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
 
     const setVoiceFlag = (
         id: string,
-        flag: "satiric" | "persona",
+        flag: "satiric" | "mild_orthogonal" | "persona",
         on: boolean | undefined
     ) => {
         const next = bag.map((r) =>
@@ -994,7 +1016,12 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 : r
         );
         persistLocal(next);
-        const label = flag === "satiric" ? "Satiric" : "Persona";
+        const label =
+            flag === "satiric"
+                ? "Satiric"
+                : flag === "mild_orthogonal"
+                  ? "Mild Orthogonal"
+                  : "Persona";
         setStatus(
             on
                 ? `${label} on — annotation only (no retrieve change); may Rank 1; keeps for fine-tune. Save baseline to keep.`
@@ -1815,7 +1842,9 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                   ) || 1
                                 : 1;
                         const voiceTagged =
-                            r.satiric === true || r.persona === true;
+                            r.satiric === true ||
+                            r.mild_orthogonal === true ||
+                            r.persona === true;
                         const voiceSize = voiceTagged
                             ? voiceCrossSizes.get(normalizeAsk(r.ask)) || 1
                             : 0;
@@ -1839,6 +1868,14 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                             title="Satiric Motif — cool hit; may Rank 1"
                                         >
                                             Satiric
+                                        </span>
+                                    ) : null}
+                                    {r.mild_orthogonal === true ? (
+                                        <span
+                                            className="sense-pad-chip sense-pad-chip--mild-orthogonal"
+                                            title="Mild Orthogonal Motif — adjacent but not strictly Similar or Contrary"
+                                        >
+                                            Mild Orthogonal
                                         </span>
                                     ) : null}
                                     {r.persona === true ? (
@@ -1894,11 +1931,8 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                     <div
                                         className="sense-pad-voice-flags"
                                         role="group"
-                                        aria-label={`Satiric voice for Ask ${r.ask}`}
+                                        aria-label={`Passage annotations for Ask ${r.ask}`}
                                     >
-                                        <span className="sense-pad-rank-label">
-                                            Voice
-                                        </span>
                                         <button
                                             type="button"
                                             className={
@@ -1919,6 +1953,27 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                             }
                                         >
                                             Satiric
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={
+                                                r.mild_orthogonal === true
+                                                    ? "sense-pad-voice-btn is-active is-mild-orthogonal"
+                                                    : "sense-pad-voice-btn"
+                                            }
+                                            aria-pressed={r.mild_orthogonal === true}
+                                            title="Mild Orthogonal Motif — adjacent to the Ask but not strictly Similar or Contrary; annotation only"
+                                            onClick={() =>
+                                                setVoiceFlag(
+                                                    r.id,
+                                                    "mild_orthogonal",
+                                                    r.mild_orthogonal === true
+                                                        ? undefined
+                                                        : true
+                                                )
+                                            }
+                                        >
+                                            Mild Orthogonal
                                         </button>
                                     </div>
                                     <button
@@ -1966,7 +2021,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                     {axisFilter === "all"
                         ? "No examples yet. Type an Ask, paste a passage, choose Similar or Contrary, Save."
                         : axisFilter === "satiric"
-                          ? "No Satiric marks yet — toggle Voice → Satiric on a cool inverted Motif hit."
+                          ? "No Satiric marks yet — toggle Satiric on a cool inverted Motif hit."
                           : `No ${AXIS_LABEL[axisFilter]} examples yet.`}
                 </p>
             )}

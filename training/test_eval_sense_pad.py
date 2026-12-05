@@ -56,6 +56,7 @@ def test_load_skips_orthogonal(tmp_path: Path):
     assert all(r["polysemous"] is False for r in loaded)
     assert all(r["anachronism"] is False for r in loaded)
     assert all(r["gloss"] == "" for r in loaded)
+    assert all(r["mild_orthogonal"] is False for r in loaded)
 
 
 def test_load_ask_meta_defaults_and_legacy_polysemy(tmp_path: Path):

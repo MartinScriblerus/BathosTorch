@@ -807,14 +807,19 @@ def _remember_contrary_tried(names: list[str], why: str | None = None) -> None:
     run_list = run.setdefault("_contrary_tried_run", []) if run is not None else None
     bag = _contrary_lifecycle_bag(run)
     tried = bag["tried"]
+    run_lowers = {x.lower() for x in (run_list or [])}
+    tried_lowers = {x.lower() for x in tried}
     for name in names:
         t = " ".join(str(name or "").split()).strip()
         if why:
             _note_pole_why(t, why)
-        if t and t.lower() not in {x.lower() for x in tried}:
+        low = t.lower()
+        if t and low not in tried_lowers:
             tried.append(t)
-        if t and run_list is not None and t.lower() not in {x.lower() for x in run_list}:
+            tried_lowers.add(low)
+        if t and run_list is not None and low not in run_lowers:
             run_list.append(t)
+            run_lowers.add(low)
 
 
 def _remember_contrary_verify_rejected(
@@ -827,13 +832,15 @@ def _remember_contrary_verify_rejected(
     bag = _contrary_lifecycle_bag(run)
     rejected = bag["rejected"]
     drop_reasons = bag["reasons"]
+    rejected_lowers = {x.lower() for x in rejected}
     for name in names:
         t = " ".join(str(name or "").split()).strip()
         if not t:
             continue
         low = t.lower()
-        if low not in {x.lower() for x in rejected}:
+        if low not in rejected_lowers:
             rejected.append(t)
+            rejected_lowers.add(low)
         _remember_contrary_tried([t])
     if reasons:
         for name, why in reasons:
@@ -6676,7 +6683,7 @@ def _drop_related_invent_concepts(
             if not _contrary_weak_anti_may_floor_rescue(ask, name):
                 print(
                     BRIGHT_RED,
-                    f"[POLE DROP] invent nonce / weak Motif: {name!r}",
+                    f"[POLE DROP] invent nonce 1 / weak Motif: {name!r}",
                     RESET,
                 )
                 _remember_contrary_tried([name], why="invent nonce weak Motif")
@@ -7818,6 +7825,71 @@ def _filter_contrary_poles(
     poles: list[str],
     *,
     neighbor_block: set[str] | None = None,
+    state: "ResearchState | None" = None,
+) -> list[str]:
+    """Filter poles and keep every drop/record fan-out inside this run state.
+
+    The filter is also used after the probe context unwinds (roster scrub).
+    Binding the state here makes dropped names, reasons, Keep rescue, and
+    rerun bans visible in the same Contrary fan receipt.
+    """
+    token = _contrary_run_state.set(state) if state is not None else None
+    try:
+        kept = _filter_contrary_poles_inner(
+            ask,
+            poles,
+            neighbor_block=neighbor_block,
+        )
+        if state is not None:
+            kept_keys = {
+                _contrary_foil_dedupe_key(p) or p.strip().lower()
+                for p in kept
+                if str(p).strip()
+            }
+            dropped: list[str] = []
+            seen_dropped: set[str] = set()
+            for raw in poles:
+                name = " ".join(str(raw or "").split()).strip()
+                key = _contrary_foil_dedupe_key(name) or name.lower()
+                if not name or key in kept_keys or key in seen_dropped:
+                    continue
+                if _pole_user_banned(name, state):
+                    continue
+                seen_dropped.add(key)
+                dropped.append(name)
+            if dropped:
+                existing = list(state.setdefault("_contrary_dropped", []))
+                existing_keys = {
+                    _contrary_foil_dedupe_key(str(x).strip()) or str(x).strip().lower()
+                    for x in existing
+                    if str(x).strip()
+                }
+                for name in dropped:
+                    key = _contrary_foil_dedupe_key(name) or name.lower()
+                    if key not in existing_keys:
+                        existing.append(name)
+                        existing_keys.add(key)
+                state["_contrary_dropped"] = existing
+                # The fan receipt needs filter drops even when a later helper
+                # resets or unwinds the probe context.
+                _remember_contrary_tried(dropped)
+                why_map = state.setdefault("_contrary_why", {})
+                for name in dropped:
+                    why_map.setdefault(
+                        name.lower(),
+                        "Filtered by the Contrary foil gates",
+                    )
+        return kept
+    finally:
+        if token is not None:
+            _contrary_run_state.reset(token)
+
+
+def _filter_contrary_poles_inner(
+    ask: str,
+    poles: list[str],
+    *,
+    neighbor_block: set[str] | None = None,
 ) -> list[str]:
     """Drop restatements / explicit neighbor blocks; keep real antitheses.
 
@@ -7944,7 +8016,7 @@ def _filter_contrary_poles(
                 if not _contrary_weak_anti_may_floor_rescue(q, t):
                     print(
                         BRIGHT_RED,
-                        f"[POLE DROP] invent nonce / weak Motif: {t!r}",
+                        f"[POLE DROP] invent nonce 2 / weak Motif: {t!r}",
                         RESET,
                     )
                     _remember_contrary_tried(
@@ -12443,7 +12515,6 @@ def _note_unsearched_neighbors(
             continue
         seen.add(t.lower())
         extra.append(t)
-    # print("WTF EXTRA??? ", extra[:4])
     state["_contrary_neighbor_poles"] = extra[:4]
 
 
@@ -24244,7 +24315,11 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                         for n in _user_kept_names(state)
                         if not _pole_user_banned(n, state)
                     }
-                    scrubbed = _filter_contrary_poles(ask_contrary or query, ant_q)
+                    scrubbed = _filter_contrary_poles(
+                        ask_contrary or query,
+                        ant_q,
+                        state=state,
+                    )
                     if user_pin:
                         have = {x.lower() for x in scrubbed}
                         pinned = [
@@ -28100,7 +28175,6 @@ def _reassess(state: ResearchState) -> ResearchState:
         ).strip()
         if rel:
             why = f"[{rel}] {why}"
-        print(BRIGHT_MAGENTA, "WTF IS WHY? ", why, RESET)
         _record_decision(
             state,
             decision="widen",
@@ -29542,7 +29616,18 @@ def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
         seen_path.add(dkey)
     paths = list(path_by_key.values())
     # This run's own rejects. The module list is shared by every open window.
-    tried = [t for t in (state.get("_contrary_tried_run") or []) if t]
+    lifecycle = _contrary_lifecycle_bag(state)
+    tried_names = list(state.get("_contrary_tried_run") or []) + list(
+        lifecycle.get("tried") or []
+    ) + list(lifecycle.get("rejected") or [])
+    tried: list[str] = []
+    tried_seen: set[str] = set()
+    for t in tried_names:
+        name = str(t).strip()
+        low = name.lower()
+        if name and low not in tried_seen:
+            tried_seen.add(low)
+            tried.append(name)
     pole_names = {p["pole"].lower() for p in paths}
     pole_keys = set(path_by_key.keys())
     dropped: list[str] = []
@@ -29560,7 +29645,11 @@ def _contrary_fan_receipt(state: ResearchState) -> dict[str, Any] | None:
             continue
         seen_drop.add(key)
         dropped.append(str(name).strip())
-    why_map = state.get("_contrary_why") or {}
+    why_map = dict(state.get("_contrary_why") or {})
+    for name, reason in lifecycle.get("reasons") or []:
+        low = str(name or "").strip().lower()
+        if low and low not in why_map:
+            why_map[low] = str(reason or "").strip()[:80]
     dropped = dropped[:24]
     watch = str(state.get("_motif_name_only_alert") or "").strip()
     return {
