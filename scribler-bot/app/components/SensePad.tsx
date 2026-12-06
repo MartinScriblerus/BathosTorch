@@ -217,6 +217,20 @@ function parseTriBool(value: unknown): boolean | null | undefined {
     return undefined;
 }
 
+function normalizeSingletonRanks(rows: SenseGoldRow[]): SenseGoldRow[] {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+        if (row.relation !== "similar" && row.relation !== "opposite") continue;
+        const key = `${normalizeAsk(row.ask)}::${row.relation}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return rows.map((row) => {
+        if (row.relation !== "similar" && row.relation !== "opposite") return row;
+        const key = `${normalizeAsk(row.ask)}::${row.relation}`;
+        return counts.get(key) === 1 ? { ...row, rank: 1 } : row;
+    });
+}
+
 /**
  * Collapse same Ask + same passage text (local overlay often doubles shared).
  * Prefer richer annotations; merge satiric/persona/ask-meta onto the keeper.
@@ -317,14 +331,9 @@ function saveExpandedAsks(expanded: Set<string>) {
 
 /** Rank buttons 1…N for a Similar/Contrary group (keep current if oversize). */
 function rankOptionsForGroup(
-    groupSize: number,
-    current?: SenseRank | null
+    groupSize: number
 ): SenseRank[] {
-    const kept =
-        typeof current === "number" && Number.isFinite(current)
-            ? Math.floor(current)
-            : 0;
-    const n = Math.max(1, Math.floor(groupSize) || 0, kept);
+    const n = Math.max(1, Math.floor(groupSize) || 1);
     return Array.from({ length: n }, (_, i) => i + 1);
 }
 
@@ -509,7 +518,7 @@ function parseJsonl(text: string, defaultOrigin: SenseOrigin): SenseGoldRow[] {
             origin: (obj.origin as SenseOrigin) || defaultOrigin,
         });
     }
-    return rows;
+    return normalizeSingletonRanks(rows);
 }
 
 function stripRetiredMatchFields<T extends Record<string, unknown>>(row: T): T {
@@ -646,9 +655,10 @@ function mergeById(shared: SenseGoldRow[], local: SenseGoldRow[]): SenseGoldRow[
             })
         );
     }
-    return [...out.values()].sort((a, b) =>
+    const merged = [...out.values()].sort((a, b) =>
         (b.created_at || "").localeCompare(a.created_at || "")
     );
+    return normalizeSingletonRanks(merged);
 }
 
 function jsonlBody(rows: SenseGoldRow[]): string {
@@ -923,24 +933,6 @@ export default function SensePad({ onGoSenseCheck }: Props) {
         for (const r of padBag) {
             if (r.relation !== "similar" && r.relation !== "opposite") continue;
             const key = poleGroupKey(r.ask, r.relation);
-            sizes.set(key, (sizes.get(key) || 0) + 1);
-        }
-        return sizes;
-    }, [padBag]);
-
-    /**
-     * Ask-wide satiric∪persona count (crosses Similar/Contrary) — Rank ceiling
-     * for tagged cool hits so they can sit at 1…N across both poles.
-     */
-    const voiceCrossSizes = useMemo(() => {
-        const sizes = new Map<string, number>();
-        for (const r of padBag) {
-            if (
-                r.satiric !== true &&
-                r.mild_orthogonal !== true &&
-                r.persona !== true
-            ) continue;
-            const key = normalizeAsk(r.ask);
             sizes.set(key, (sizes.get(key) || 0) + 1);
         }
         return sizes;
@@ -1845,14 +1837,11 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                             r.satiric === true ||
                             r.mild_orthogonal === true ||
                             r.persona === true;
-                        const voiceSize = voiceTagged
-                            ? voiceCrossSizes.get(normalizeAsk(r.ask)) || 1
-                            : 0;
-                        // Satiric/persona may Rank high across both poles.
-                        const groupSize = Math.max(poleSize, voiceSize || 0);
+                        // Rank within this Ask × relation only. Voice/Mild marks
+                        // annotate a hit but must not inflate the rank button count.
+                        const groupSize = poleSize;
                         const rankOpts = rankOptionsForGroup(
-                            groupSize,
-                            r.rank
+                            groupSize
                         );
                         return (
                             <li key={r.id} className="sense-pad-passage-card">
@@ -1891,7 +1880,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                         role="group"
                                         aria-label={
                                             voiceTagged
-                                                ? `Best-first rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} and Ask-wide satiric/persona for ${r.ask}`
+                                                ? `Best-first rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} passages for ${r.ask}; annotation may stay on either relation`
                                                 : `Best-first rank 1 to ${groupSize} among ${AXIS_LABEL[r.relation]} for Ask ${r.ask}`
                                         }
                                     >
@@ -1911,7 +1900,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                                 title={
                                                     n === 1
                                                         ? voiceTagged
-                                                            ? `Rank 1 — best Motif fit (satiric/persona may top either pole)`
+                                                            ? `Rank 1 — best Motif fit among ${AXIS_LABEL[r.relation]} passages for this Ask`
                                                             : `Rank 1 — best ${AXIS_LABEL[r.relation]} Motif fit among ${groupSize} for this Ask`
                                                         : `Rank ${n} of ${groupSize} (1 = best). Leave unmarked if you would be reaching.`
                                                 }

@@ -124,6 +124,14 @@ def load_sense_pad_text(text: str) -> list[dict[str, Any]]:
         row = _row_from_obj(obj, fallback_id=f"pad_{len(rows)}")
         if row:
             rows.append(row)
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    for row in rows:
+        if row["relation"] in {"similar", "opposite"}:
+            counts[(str(row["ask_norm"]), str(row["relation"]))] += 1
+    for row in rows:
+        key = (str(row["ask_norm"]), str(row["relation"]))
+        if counts.get(key) == 1:
+            row["rank"] = 1
     return rows
 
 
@@ -250,12 +258,16 @@ def score_annotation_slices(
     polysemous = sorted(a for a in want if meta.get(a, {}).get("polysemous"))
     anachronism = sorted(a for a in want if meta.get(a, {}).get("anachronism"))
 
-    def _block(asks: Sequence[str], *, satiric_passages: bool = False) -> dict[str, Any]:
-        if satiric_passages:
+    def _block(
+        asks: Sequence[str],
+        *,
+        passage_field: str | None = None,
+    ) -> dict[str, Any]:
+        if passage_field:
             qrels: dict[str, set[str]] = defaultdict(set)
             grades_src: dict[str, dict[str, int]] = defaultdict(dict)
             for r in rows:
-                if r.get("relation") != relation or not r.get("satiric"):
+                if r.get("relation") != relation or not r.get(passage_field):
                     continue
                 a = str(r.get("ask_norm") or "")
                 if a not in want:
@@ -278,7 +290,7 @@ def score_annotation_slices(
             graded_qrels=graded,
             ndcg_ready=ndcg_ready,
         )
-        block["n_asks_in_slice"] = len(asks) if not satiric_passages else len(qrels)
+        block["n_asks_in_slice"] = len(asks) if not passage_field else len(qrels)
         return block
 
     return {
@@ -287,12 +299,13 @@ def score_annotation_slices(
             "never passed to the embedder or rank_fn. "
             "monosemous = ¬polysemous ∧ ¬anachronism; "
             "polysemous / anachronism may overlap; "
-            "satiric = passage-level satiric gold only."
+            "satiric / mild_orthogonal = passage-level gold only."
         ),
         "monosemous": _block(monosemous),
         "polysemous": _block(polysemous),
         "anachronism": _block(anachronism),
-        "satiric": _block([], satiric_passages=True),
+        "satiric": _block([], passage_field="satiric"),
+        "mild_orthogonal": _block([], passage_field="mild_orthogonal"),
     }
 
 
@@ -1106,7 +1119,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     )
     slices = report.get("annotation_slices") or {}
-    for name in ("monosemous", "polysemous", "anachronism", "satiric"):
+    for name in (
+        "monosemous",
+        "polysemous",
+        "anachronism",
+        "satiric",
+        "mild_orthogonal",
+    ):
         block = slices.get(name) or {}
         m = block.get("metrics") or {}
         if not m:

@@ -33,7 +33,14 @@ import {
 } from "../utils/hitlContrary";
 
 /** Annotation labels offered after a Drop. Free strings; the pipeline never reads them. */
-const REASON_CHIPS = ["off-axis", "too like the Ask", "not period", "too general", "other"];
+const REASON_CHIPS = [
+    "off-axis",
+    "too like the Ask",
+    "not period",
+    "not a word",
+    "too general",
+    "other",
+];
 
 type Props = {
     ask: string;

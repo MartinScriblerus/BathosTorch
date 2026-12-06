@@ -505,6 +505,27 @@ def strip_note_markers(text: str) -> str:
     return re.sub(r"\s+([.,;:!?])", r"\1", out) if out != text else out
 
 
+def is_broken_page_continuation(previous: str, following: str) -> bool:
+    """True when two ECCO prose chunks are one sentence split by a page."""
+    p = " ".join((previous or "").split()).strip()
+    f = " ".join((following or "").split()).strip()
+    if not p or not f:
+        return False
+    if re.search(r"[.!?…][\"'”’)\]]*\s*$", p):
+        return False
+    if p[-1:] in {",", ":", ";"}:
+        return True
+    if f[:1].islower():
+        return True
+    return bool(
+        re.match(
+            r"(?i)^(?:that|of the|in the|with|from|by|to|and|but|nor|or|as|"
+            r"which|who|whom|whose|so|then|therefore)\b",
+            f,
+        )
+    )
+
+
 def split_sentences(text: str) -> list[str]:
     """Split on . ! ? …, leaving abbreviation periods inside the sentence.
 

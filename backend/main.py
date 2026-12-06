@@ -132,8 +132,23 @@ def find_similar(post_id: int, db: Session = Depends(get_db)):
     if target_idx is None:
         raise HTTPException(status_code=404, detail="Post Not Found!")
     ranked_idx = ml.cosine_sim_ranked(embeddings[target_idx], embeddings)
-    top_matches = [posts[i] for i in ranked_idx.tolist() if i != target_idx][:5]
-    return [{"id": p.id, "text": p.text, "score": p.score} for p in top_matches]
+    target_vec = embeddings[target_idx]
+    scores = ml.cosine_similarity(
+        target_vec.unsqueeze(0), embeddings
+    ).detach().cpu().tolist()
+    top_matches: list[tuple[models.Post, float]] = []
+    ranked_indices = ranked_idx.detach().cpu().tolist()
+    for raw_index in ranked_indices:
+        index = int(raw_index)
+        if index == target_idx:
+            continue
+        top_matches.append((posts[index], float(scores[index])))
+        if len(top_matches) >= 5:
+            break
+    return [
+        {"id": post.id, "text": post.text, "score": score}
+        for post, score in top_matches
+    ]
 
 @app.patch("/users/{user_id}")
 def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends(get_db)):

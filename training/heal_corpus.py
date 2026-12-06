@@ -341,6 +341,40 @@ def heal_note_markers(*, dry_run: bool = False) -> dict[str, int]:
     return {"note_markers_stripped": changed}
 
 
+def heal_editorial_verse_lemmas(
+    *, dry_run: bool = False
+) -> dict[str, int]:
+    """Strip Warburton/Elwin verse lemma prefixes from stored prose text."""
+    changed = 0
+    with engine.begin() as conn:
+        for table, col, category_filter in (
+            ("general_nodes", "text", "source LIKE 'warburton_%'"),
+            ("short_general_nodes", "text", "source LIKE 'warburton_%'"),
+        ):
+            rows = conn.execute(
+                text(
+                    f"SELECT id, {col} AS body FROM {table} "
+                    f"WHERE {col} IS NOT NULL AND {category_filter}"
+                )
+            ).mappings().all()
+            for row in rows:
+                raw = str(row["body"] or "")
+                cleaned = clean_display_text(raw)
+                if cleaned == raw:
+                    continue
+                changed += 1
+                if dry_run:
+                    continue
+                conn.execute(
+                    text(
+                        f"UPDATE {table} SET {col} = :body, embedding = NULL "
+                        f"WHERE id = :id"
+                    ),
+                    {"body": cleaned, "id": int(row["id"])},
+                )
+    return {"warburton_lemma_rows_cleaned": changed}
+
+
 def heal_abbrev_sentence_crumbs(
     *, source: str = "pope_letters", dry_run: bool = False
 ) -> dict[str, int]:
@@ -416,6 +450,7 @@ def main() -> None:
     ap.add_argument("--wrapped-prose", action="store_true")
     ap.add_argument("--note-markers", action="store_true")
     ap.add_argument("--abbrev-crumbs", action="store_true")
+    ap.add_argument("--editorial-lemmas", action="store_true")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -426,6 +461,7 @@ def main() -> None:
         or args.wrapped_prose
         or args.note_markers
         or args.abbrev_crumbs
+        or args.editorial_lemmas
         or args.all
     ):
         ap.error("pass --soft-hyphen and/or --dunciad-crumbs (or --all)")
@@ -447,6 +483,9 @@ def main() -> None:
     if args.note_markers:
         stats = heal_note_markers(dry_run=args.dry_run)
         print("note-markers", stats, "(dry-run)" if args.dry_run else "")
+    if args.all or args.editorial_lemmas:
+        stats = heal_editorial_verse_lemmas(dry_run=args.dry_run)
+        print("editorial-lemmas", stats, "(dry-run)" if args.dry_run else "")
     if args.all or args.abbrev_crumbs:
         stats = heal_abbrev_sentence_crumbs(dry_run=args.dry_run)
         print("abbrev-crumbs", stats, "(dry-run)" if args.dry_run else "")

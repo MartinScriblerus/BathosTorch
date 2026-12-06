@@ -74,6 +74,7 @@ def test_load_ask_meta_defaults_and_legacy_polysemy(tmp_path: Path):
         {
             **_row(2, "Wit", "similar", "True wit is nature to advantage dressed"),
             "satiric": True,
+            "mild_orthogonal": True,
         },
         {
             **_row(3, "Wit", "similar", "A flash of satire without Motif naming"),
@@ -112,6 +113,7 @@ def test_load_ask_meta_defaults_and_legacy_polysemy(tmp_path: Path):
     assert slices["anachronism"]["n_scored"] >= 1
     assert slices["monosemous"]["n_scored"] >= 1  # Wit
     assert slices["satiric"]["n_scored"] >= 1
+    assert slices["mild_orthogonal"]["n_scored"] >= 1
     # Gloss must not be required for ranking — Ask display text only.
     assert "gloss" not in (rank_fn.__code__.co_varnames)
 

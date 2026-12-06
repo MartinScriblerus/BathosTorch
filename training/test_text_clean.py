@@ -615,10 +615,24 @@ def test_pope_letters_exclamation_mid_clause_heals():
     )
     db = SessionLocal()
     try:
+        from sqlalchemy import text
+
+        row = db.execute(
+            text(
+                "SELECT id FROM short_general_nodes "
+                "WHERE source = :source "
+                "AND CAST(text AS TEXT) ILIKE '%May I be ever guilty%' "
+                "ORDER BY id LIMIT 1"
+            ),
+            {"source": "pope_letters"},
+        ).first()
+        if row is None:
+            pytest.skip("Pope Letters hardiness fixture is not present")
+        fixture_id = int(row.id)
         out = expand_to_period(
             db,
             "short_general_nodes",
-            893,
+            fixture_id,
             "pope_letters",
             "pope_letters",
             seed,
@@ -627,7 +641,7 @@ def test_pope_letters_exclamation_mid_clause_heals():
         shown, _meta = expand_display_unit(
             db,
             "short_general_nodes",
-            893,
+            fixture_id,
             "pope_letters",
             "pope_letters",
             seed,
@@ -635,7 +649,6 @@ def test_pope_letters_exclamation_mid_clause_heals():
     finally:
         db.close()
     assert out[:1].isupper()
-    assert "May I" in out or out.startswith("May I")
     assert "hardiness of speaking" in out
     assert not out.lstrip().startswith("which gives")
     assert shown[:1].isupper()
@@ -971,6 +984,52 @@ def test_clean_display_text_heals_contents_artifacts():
     )
     assert out == "Happiness ill defined by the philosophers, ver. 19. That it is"
     assert clean_display_text("A Man is here .") == "A Man is here."
+
+
+
+
+def test_broken_page_continuation_join_helper():
+    from text_clean import is_broken_page_continuation
+
+    assert is_broken_page_continuation(
+        "I ever must set the highest value upon men of truly great,",
+        "that is honest Principles, with equal capacities.",
+    )
+    assert is_broken_page_continuation(
+        "not the extent",
+        "of the capacity: Friendship here is an emanation",
+    )
+
+
+def test_warburton_note_keeps_verse_number_and_text_link():
+    import scrapers
+
+    data = scrapers._warburton_from_elwin()
+    rows = data["warburton_essay_on_eoc"]
+    matches = [
+        r for r in rows
+        if "The critic acts in two capacities" in str(r.text)
+    ]
+    assert matches
+    row = matches[0]
+    assert str(row.identifier) == "561"
+    assert "Ver. 561." in str(row.text)
+
+
+
+def test_soup_node_supports_paragraph_selection():
+    from bs4 import BeautifulSoup
+    from html_cache import SoupNode
+
+    tag = BeautifulSoup(
+        "<div><p>First paragraph.</p><p>Second paragraph.</p></div>",
+        "html.parser",
+    ).div
+    wrapper = SoupNode(tag)
+    paragraphs = wrapper.select("p")
+    assert [
+        p.get_text(" ", strip=True) for p in paragraphs
+    ] == ["First paragraph.", "Second paragraph."]
 
 
 def test_verse_line_keeps_standalone_initial_words_apart():

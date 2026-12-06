@@ -432,18 +432,25 @@ def summarize(
         for r in scored
         if any(r.get("gold_satiric") or [])
     ]
+    mild = [
+        r
+        for r in scored
+        if any(r.get("gold_mild_orthogonal") or [])
+    ]
     for name, subset in (
         ("monosemous", mono),
         ("polysemous", poly),
         ("anachronism", ana),
         ("satiric", sat),
+        ("mild_orthogonal", mild),
     ):
         slices[name] = _agg(subset) if subset else {"queries": 0, "metrics": {}}
     summary["annotation_slices"] = slices
     summary["annotation_slices_note"] = (
         "monosemous = ¬polysemous ∧ ¬anachronism; "
         "polysemous / anachronism may overlap; "
-        "satiric = any gold_satiric passage on the Ask. "
+        "satiric = any gold_satiric passage on the Ask; "
+        "mild_orthogonal = any gold_mild_orthogonal passage on the Ask. "
         "Gloss is preserved on per_query rows but never passed to retrieve."
     )
     return summary

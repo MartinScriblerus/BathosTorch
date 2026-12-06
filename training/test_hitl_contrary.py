@@ -496,6 +496,23 @@ def test_fan_receipt_says_why_a_foil_held_nothing_and_why_a_candidate_was_reject
     assert fan["dropped_why"] == {"disdain": "Same polarity as the Ask"}
 
 
+def test_filter_marks_non_word_contrary_candidate(_live):
+    st = _run_state()
+    st["relation"] = "opposite"
+    st["research_interest"] = "peaceful"
+
+    kept = rg._filter_contrary_poles(
+        "peaceful",
+        ["warful", "confusor"],
+        state=st,
+    )
+    assert "warful" not in {p.lower() for p in kept}
+    assert "confusor" not in {p.lower() for p in kept}
+    fan = rg._contrary_fan_receipt(st)
+    assert any(p.lower() in {"warful", "confusor"} for p in fan["dropped"])
+    assert all(v == "Not a word" for v in fan["dropped_why"].values() if v)
+
+
 def test_filter_drops_fan_out_to_actionable_hitl_receipt(_live):
     st = _run_state()
     st["relation"] = "opposite"
@@ -590,6 +607,7 @@ def test_replay_never_touches_similar(monkeypatch):
 
 def test_drop_codes_read_as_plain_english():
     assert rg._why_label("foreign_antonym_axis").startswith("It is the opposite of a different word")
+    assert rg._why_label("not_a_word") == "Not a word"
     assert "clear contrast" in rg._why_label("salient_weak")
     assert rg._why_label("primary_opposes 3") == rg._WHY_PLAIN["primary_opposes"]
     assert rg._why_label("some_new_code") == "Some new code"   # unknown codes still readable
