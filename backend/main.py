@@ -233,25 +233,22 @@ def search_scriblerus(
     Returns ranked results with similarity scores and metadata.
     """
     try:
-        kwargs: dict = {
-            "db": db,
-            "query": req.query,
-            "sources": req.sources,
-            "categories": req.categories,
-            "works": req.works,
-            "limit": req.limit,
-            "include_vectors": req.include_vectors,
-            "relation": req.relation,
-            "max_syllables": req.max_syllables,
-            "exclude_table": req.exclude_table,
-            "exclude_id": req.exclude_id,
-            "drop_near_query": req.drop_near_query,
-        }
-        if req.name_lock is not None:
-            kwargs["name_lock"] = req.name_lock
-        if req.lexical_strict is not None:
-            kwargs["lexical_strict"] = req.lexical_strict
-        results = scriblerus_search.search_literature(**kwargs)
+        results = scriblerus_search.search_literature(
+            db=db,
+            query=req.query,
+            sources=req.sources,
+            categories=req.categories,
+            works=req.works,
+            limit=req.limit,
+            include_vectors=req.include_vectors,
+            relation=req.relation,
+            max_syllables=req.max_syllables,
+            exclude_table=req.exclude_table,
+            exclude_id=req.exclude_id,
+            drop_near_query=req.drop_near_query,
+            name_lock=req.name_lock if req.name_lock is not None else True,
+            lexical_strict=req.lexical_strict,
+        )
         return {
             "query": req.query,
             "results": results,
@@ -546,14 +543,12 @@ def sound_sense_bridges(req: SoundSenseBridgeRequest):
     """
     from training import dual_space
 
-    kwargs = {
-        "ask": req.ask or "",
-        "hits": req.hits or [],
-        "relation": req.relation or "orthogonal",
-    }
-    if req.sound_min is not None:
-        kwargs["sound_min"] = req.sound_min
-    return dual_space.score_sound_sense_bridges(**kwargs)
+    return dual_space.score_sound_sense_bridges(
+        ask=req.ask or "",
+        hits=req.hits or [],
+        relation=req.relation or "orthogonal",
+        sound_min=req.sound_min if req.sound_min is not None else 0.42,
+    )
 
 
 class TrainTestRequest(BaseModel):

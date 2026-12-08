@@ -40,6 +40,7 @@ import argparse
 import html
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -61,6 +62,11 @@ from training.sense_ir_metrics import (
 )
 
 OUT_ROOT = Path("training/out/pipeline_eval")
+os.environ.setdefault(
+    "SCRIBLER_OLLAMA_CACHE",
+    str(Path(__file__).resolve().parents[1] / "foil_cache.json"),
+)
+os.environ.setdefault("OLLAMA_SEED", "42")
 KS = SENSE_IR_KS
 CURVE_KS = (1, 2, 3, 5, 10, 20, 40, 80)
 EMBEDDER_NOTE = (
@@ -227,6 +233,7 @@ def build_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "ask": r["ask"],
                 "ask_norm": r["ask_norm"],
                 "relation": r["relation"],
+                "split": r.get("split") or "train",
                 # Ask-level pad meta (eval / FT only — never passed to retrieve).
                 "polysemous": False,
                 "anachronism": False,
@@ -345,7 +352,7 @@ def score_group(
         "metrics": {k: round(float(v), 4) for k, v in metrics.items()},
         "top_hits": [
             {"source": h.get("source"), "text": (hit_texts(h) or [""])[0][:160]}
-            for h in hits[:5]
+            for h in hits
         ],
     }
 
@@ -970,6 +977,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--limit", type=int, default=80)
     ap.add_argument("--sample", type=int, default=0, help="random queries per relation (0 = all)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument(
+        "--split",
+        choices=["train", "val", "test"],
+        default="",
+        help="Evaluate only groups assigned to this gold split",
+    )
     ap.add_argument("--overlap", type=float, default=0.85)
     ap.add_argument("--run", default="", help="run name; an existing run is resumed")
     ap.add_argument("--report", default="", help="rebuild summary and report for a run folder")
@@ -999,6 +1012,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pad_rows = load_sense_pad(args.pad)
     ndcg_ready = motif_fit_grades_ready(pad_rows)
     groups = build_groups(pad_rows)
+    if args.split:
+        groups = [g for g in groups if g.get("split") == args.split]
     chosen: list[dict[str, Any]] = []
     for rel in rels:
         gs = sorted((g for g in groups if g["relation"] == rel), key=lambda g: g["ask_norm"])
@@ -1028,6 +1043,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "embedder": "gte-small (Sense SLM)",
         "ndcg_ready": ndcg_ready,
         "relations": list(rels),
+        "split": args.split or "all",
         "contrary_candidate_set": contrary_candidate_set,
         "ablation_note": (
             "A1 retrieval opposite ≠ Motif Contrary; A2 full = live A5 path. "

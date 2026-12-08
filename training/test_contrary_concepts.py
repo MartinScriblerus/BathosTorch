@@ -8631,8 +8631,8 @@ def test_filter_soft_sense_drops_ask_lemma_and_ce_rejected():
     assert rg._contrary_aside_reason(rejected) == "ce_unavailable"
 
 
-def test_retry_skipped_when_two_verified_poles():
-    """Do not fire Retrying motif poles when ≥2 Motifs already verified."""
+def test_retry_skipped_when_dropdown_floor_verified(monkeypatch):
+    """Retry closes only after the configured dropdown foil floor is verified."""
     rg._contrary_concept_meta.clear()
     rg._remember_contrary_concepts(
         "attribution",
@@ -8658,12 +8658,41 @@ def test_retry_skipped_when_two_verified_poles():
                 "verified": True,
                 "lexical_surface": True,
             },
+            {
+                "concept": "attribution",
+                "sense": "assignment",
+                "relation": "contrary",
+                "rationale": "binary",
+                "cues": ["assignment"],
+                "via": "characteristic",
+                "origin": "ollama",
+                "verified": True,
+            },
         ],
     )
-    assert len(rg._contrary_verified_desk_poles("attribution", {})) >= 2
+    state = {
+        "_contrary_concepts": [
+            {
+                "concept": "denial",
+                "verified": True,
+                "via": "characteristic",
+            },
+            {
+                "concept": "misattribution",
+                "verified": True,
+                "via": "characteristic",
+            },
+            {
+                "concept": "attribution",
+                "verified": True,
+                "via": "characteristic",
+            },
+        ],
+    }
+    assert len(rg._contrary_verified_desk_poles("attribution", state)) >= 2
     assert (
         rg._contrary_retries_open(
-            {},
+            state,
             [],
             ask="attribution",
             reinvents=0,
@@ -8671,6 +8700,26 @@ def test_retry_skipped_when_two_verified_poles():
         )
         is False
     )
+    # The retry floor follows the dropdown: 3 verified at dropdown 3 closes,
+    # but 3 verified is still not enough if the Ask selected Foils=5.
+    old = rg.bind_ask_bars({"contrary_pole_min": 5})
+    try:
+        assert rg.contrary_pole_min() == 5
+        assert rg._contrary_retries_open(
+            state,
+            [],
+            ask="attribution",
+            reinvents=0,
+            search_phase=True,
+        )
+    finally:
+        rg.bind_ask_bars(
+            {
+                "similar_min": old[0],
+                "contrary_max": old[1],
+                "contrary_pole_min": old[2],
+            }
+        )
     # Period invent / refill also skips at the same floor.
     assert (
         rg._discover_period_contrary_poles(

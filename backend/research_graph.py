@@ -13,6 +13,7 @@ Ablation markers in Similar helpers stay; see ``SENSE_IR_ABLATIONS.md``.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import math
 import os
@@ -39,9 +40,66 @@ except ImportError:  # package-style import (tests)
     from backend import live_steering  # type: ignore
 import literary_works
 
+# Live logs: quiet by default. Set SCRIBLER_LIVE_LOG=verbose for the old
+# per-gate trace; set =normal for one-line search milestones.
+_LIVE_LOG_MODE = os.environ.get("SCRIBLER_LIVE_LOG", "quiet").strip().lower()
+_BUILTIN_PRINT = print
+
+
+def _live_log_is_consequential(text: str) -> bool:
+    low = " ".join(str(text or "").split()).lower()
+    if not low:
+        return False
+    return any(
+        marker in low
+        for marker in (
+            "fail",
+            "error",
+            "timeout",
+            "aborted",
+            "no contrary hold",
+            "foil floor",
+            "seating motif foils",
+            "invent returning thin desk",
+            "invent desk thin",
+            "final",
+        )
+    )
+
+
+def _live_log_is_milestone(text: str) -> bool:
+    low = " ".join(str(text or "").split()).lower()
+    return any(
+        marker in low
+        for marker in (
+            "search step=",
+            "latency.summary",
+            "foil floor",
+            "invent returning thin desk",
+            "no contrary hold",
+        )
+    )
+
+
+def print(*args: Any, **kwargs: Any) -> None:
+    """Module-local print: suppress routine gate chatter in quiet/live runs."""
+    if _LIVE_LOG_MODE == "verbose":
+        _BUILTIN_PRINT(*args, **kwargs)
+        return
+    text = " ".join(str(arg) for arg in args)
+    if (
+        (_LIVE_LOG_MODE == "normal" and _live_log_is_milestone(text))
+        or _live_log_is_consequential(text)
+    ):
+        _BUILTIN_PRINT(*args, **kwargs)
+
 # Set up logging for structure-term debugging
 _logger = logging.getLogger(__name__)
-_logger.setLevel(logging.DEBUG)
+_logger.setLevel(
+    logging.DEBUG
+    if _LIVE_LOG_MODE == "verbose"
+    else logging.WARNING
+)
 if not _logger.handlers:
     handler = logging.StreamHandler(sys.stdout)
     handler.setLevel(logging.DEBUG)
@@ -52,6 +110,13 @@ if not _logger.handlers:
 # ~1.9 GB Q4 — fits beside Sense SLM (gte-small) + Next on an 8 GB Apple Silicon Mac.
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
 OLLAMA_BASE = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+_OLLAMA_SEED = int(os.environ.get("OLLAMA_SEED", "42"))
+_OLLAMA_CACHE_PATH = Path(
+    os.environ.get("SCRIBLER_OLLAMA_CACHE", "")
+).expanduser() if os.environ.get("SCRIBLER_OLLAMA_CACHE") else None
+_ollama_disk_cache: dict[str, dict[str, Any]] | None = None
+_contrary_embedder: Any | None = None
+_contrary_embedder_lock = threading.Lock()
 
 _SEARCH_MARK = "scribler:search"
 
@@ -1197,6 +1262,10 @@ def _contrary_reject_ban_keep_motif_floor(
         for raw in names
         if " ".join(str(raw or "").split()).strip()
     ]
+    if _contrary_ablation_skip("user_kept_trust"):
+        return _filter_contrary_rejected_names(
+            prior, step=step, state=state
+        )
     kept = _filter_contrary_rejected_names(
         prior, step=step, state=state
     )
@@ -1352,6 +1421,47 @@ _ask_progress_state: contextvars.ContextVar[Any] = contextvars.ContextVar(
 _OLLAMA_PROGRESS_PULSE_S = float(os.environ.get("OLLAMA_PROGRESS_PULSE_S", "8"))
 
 
+def _load_ollama_disk_cache() -> dict[str, dict[str, Any]]:
+    global _ollama_disk_cache
+    if _ollama_disk_cache is not None:
+        return _ollama_disk_cache
+    if _OLLAMA_CACHE_PATH is None:
+        _ollama_disk_cache = {}
+        return _ollama_disk_cache
+    try:
+        value = json.loads(_OLLAMA_CACHE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        value = {"version": 1, "entries": {}}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Cannot read Ollama cache {_OLLAMA_CACHE_PATH}: {exc}"
+        ) from exc
+    entries = value.get("entries") if isinstance(value, dict) else None
+    if not isinstance(entries, dict):
+        raise RuntimeError(
+            f"Invalid Ollama cache schema in {_OLLAMA_CACHE_PATH}: "
+            "expected an 'entries' object"
+        )
+    _ollama_disk_cache = entries
+    return _ollama_disk_cache
+
+
+def _write_ollama_disk_cache() -> None:
+    if _OLLAMA_CACHE_PATH is None:
+        return
+    cache = _load_ollama_disk_cache()
+    _OLLAMA_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _OLLAMA_CACHE_PATH.with_suffix(
+        _OLLAMA_CACHE_PATH.suffix + ".tmp"
+    )
+    document = {"version": 1, "entries": cache}
+    temporary.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(_OLLAMA_CACHE_PATH)
+
+
 def _chat(
     system: str,
     user: str,
@@ -1359,7 +1469,7 @@ def _chat(
     json_mode: bool = False,
     json_schema: dict[str, Any] | None = None,
     timeout: float = 45.0,
-    temperature: float = 0.3,
+    temperature: float = 0.0,
     num_predict: int | None = None,
     num_ctx: int | None = None,
     repeat_penalty: float | None = None,
@@ -1375,18 +1485,9 @@ def _chat(
     global _last_ollama_status, _last_ollama_detail
     _last_ollama_detail = ""
     started = time.perf_counter()
-    pre = _ollama_preflight()
-    if pre != "ok":
-        _search_trace(
-            "ollama",
-            status=pre,
-            model=OLLAMA_MODEL,
-            base=OLLAMA_BASE,
-            detail=_last_ollama_detail,
-        )
-        return ""
     options: dict[str, Any] = {
         "temperature": float(temperature),
+        "seed": _OLLAMA_SEED,
         "num_ctx": int(num_ctx if num_ctx is not None else _OLLAMA_DEFAULT_NUM_CTX),
     }
     if num_predict is not None:
@@ -1407,6 +1508,39 @@ def _chat(
         payload["format"] = json_schema
     elif json_mode:
         payload["format"] = "json"
+
+    cache_key = ""
+    if _OLLAMA_CACHE_PATH is not None:
+        cache_request = {
+            "model": payload["model"],
+            "messages": payload["messages"],
+            "options": options,
+            "format": payload.get("format"),
+        }
+        cache_key = hashlib.sha256(
+            json.dumps(
+                cache_request,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        cached = _load_ollama_disk_cache().get(cache_key)
+        if isinstance(cached, dict) and isinstance(cached.get("response"), str):
+            _last_ollama_status = "cache"
+            _last_ollama_detail = str(_OLLAMA_CACHE_PATH)
+            return str(cached["response"])
+
+    pre = _ollama_preflight()
+    if pre != "ok":
+        _search_trace(
+            "ollama",
+            status=pre,
+            model=OLLAMA_MODEL,
+            base=OLLAMA_BASE,
+            detail=_last_ollama_detail,
+        )
+        return ""
 
     def _post_once() -> str:
         global _last_ollama_status, _last_ollama_detail
@@ -1429,6 +1563,19 @@ def _chat(
             msg = r.json().get("message") or {}
             text = str(msg.get("content") or "").strip()
             _last_ollama_status = "ok" if text else "empty"
+            if text and cache_key:
+                _load_ollama_disk_cache()[cache_key] = {
+                    "ask": user,
+                    "model": OLLAMA_MODEL,
+                    "temperature": options["temperature"],
+                    "seed": options["seed"],
+                    "response": text,
+                }
+                try:
+                    _write_ollama_disk_cache()
+                except OSError as exc:
+                    _last_ollama_status = "cache_write_error"
+                    _last_ollama_detail = str(exc)
             return text
         except httpx.TimeoutException:
             _last_ollama_status = "timeout"
@@ -13417,7 +13564,6 @@ _CONTRARY_HOLD_MIN = 3
 _CONTRARY_POLE_MIN = 3
 # Skip ``Retrying motif poles…`` only once the Motif foil floor is met.
 # Was 2 — that froze invent at denial+misattribution while Foils=3.
-_CONTRARY_RETRY_FLOOR = 3
 # Period invent always runs once per Ask (merge, never replace). When the
 # desk already has ≥_CONTRARY_POLE_MIN Motifs, soft-expand by at most this
 # many novel period / lemma-band foils — so morph invent (sink/level) does
@@ -13835,32 +13981,35 @@ def _contrary_retries_open(
     """
     if reinvents >= _CONTRARY_REINVENT_MAX:
         return False
-    verified_n = len(_contrary_verified_desk_poles(ask, state))
-    foil_floor = max(int(_CONTRARY_RETRY_FLOOR), contrary_pole_min())
+    verified = _contrary_verified_desk_poles(ask, state)
+    verified_n = len(verified)
+    foil_floor = contrary_pole_min()
     if verified_n >= foil_floor:
         print(
             TEAL,
             f"retry invent skipped — {verified_n}≥{foil_floor} "
-            f"verified Motifs: {_contrary_verified_desk_poles(ask, state)[:6]}",
+            f"verified Motifs: {verified[:6]}",
             RESET,
         )
         return False
     if _contrary_search_satisfied(hits, state):
         return False
-    if search_phase and _contrary_evidenced_hold(hits):
-        return False
+    if search_phase:
+        evidenced = _contrary_evidenced_hold(hits)
+        if evidenced:
+            return False
+        if _contrary_motif_probe_landed(hits):
+            print(
+                TEAL,
+                f"retry invent skipped — Motif probe landed "
+                f"(n={len(_contrary_motif_probe_hits(hits))}; claim sift later)",
+                RESET,
+            )
+            return False
     # Motif inject already named foil lines — claim_worthy may still fail until
     # reassess. Inventing junk / dense-reburning in Search is the hang.
     # Reassess still owns multi-foil invent when invent named ≥2 forks and
     # held concepts < ``contrary_pole_min()`` (diversity floor).
-    if search_phase and _contrary_motif_probe_landed(hits):
-        print(
-            TEAL,
-            "retry invent skipped — Motif probe already landed "
-            f"(n={len(_contrary_motif_probe_hits(hits))}; claim sift later)",
-            RESET,
-        )
-        return False
     # Reader Keeps Motif-hit: stop invent replacements only when Keeps already
     # meet the Motif diversity floor. One Keep (coherence×N) must not freeze
     # invent while the desk still wants ``contrary_pole_min()`` distinct foils.
@@ -18534,7 +18683,7 @@ def _hit_contrary_claim_worthy(
             )
             if sig not in _FAILED_COMPOUND_PRINTED:
                 _FAILED_COMPOUND_PRINTED.add(sig)
-                print(RED, "FAILED COMPOUND HIT!", RESET)
+                # print(RED, "FAILED COMPOUND HIT!", RESET)
             return False
         coupletish, poem, _compact = _antithesis_line_quality(hit)
         if not (coupletish or poem):
@@ -20065,6 +20214,157 @@ def _shortlist_probe_fanout(
     return picked
 
 
+def _get_contrary_embedder() -> Any | None:
+    global _contrary_embedder
+    if os.environ.get("SCRIBLER_CONTRARY_RERANK", "1").strip().lower() not in {
+        "1",
+        "true",
+        "on",
+        "yes",
+    }:
+        return None
+    if _contrary_embedder is None:
+        with _contrary_embedder_lock:
+            if _contrary_embedder is None:
+                from sentence_transformers import SentenceTransformer
+
+                model_path = (
+                    Path(__file__).resolve().parents[1]
+                    / "training"
+                    / "out"
+                    / "contrary_embedder"
+                )
+                _contrary_embedder = SentenceTransformer(
+                    str(model_path),
+                    device="cpu",
+                ).float()
+                _contrary_embedder.max_seq_length = 256
+    return _contrary_embedder
+
+
+def _stamp_contrary_embed_scores(
+    ask: str,
+    hits: list[dict[str, Any]],
+) -> None:
+    try:
+        model = _get_contrary_embedder()
+    except Exception as exc:
+        print(
+            BRIGHT_RED,
+            f"@@C7 contrary embedder load failed (no rerank): {exc!s}"[:160],
+            RESET,
+        )
+        return
+    if model is None or not hits:
+        return
+    passages = [
+        str(
+            hit.get("match_text")
+            or hit.get("text")
+            or hit.get("full_text")
+            or ""
+        ).strip()
+        for hit in hits
+    ]
+    try:
+        embeddings = model.encode(
+            [ask, *passages],
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        )
+    except Exception as exc:
+        print(
+            BRIGHT_RED,
+            f"@@C7 contrary embedder predict failed (no rerank): {exc!s}"[:160],
+            RESET,
+        )
+        return
+    ask_embedding = embeddings[0]
+    for hit, passage_embedding in zip(hits, embeddings[1:]):
+        hit["contrary_embed_score"] = float(ask_embedding @ passage_embedding)
+
+
+def _rerank_contrary_output(
+    ask: str,
+    hits: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not hits:
+        return hits
+    _stamp_contrary_embed_scores(ask, hits)
+    if _CONTRARY_CE_ENABLED:
+        model = _load_contrary_cross_encoder()
+        if model is not None:
+            pairs = [
+                (
+                    _contrary_ce_pair_query(
+                        ask,
+                        _concept_of_hit(hit)
+                        or str(hit.get("probe_query") or ""),
+                    ),
+                    _contrary_ce_passage(hit),
+                )
+                for hit in hits
+            ]
+            try:
+                scores = model.predict(pairs, show_progress_bar=False)
+                for hit, raw_score in zip(hits, scores):
+                    try:
+                        score = float(raw_score)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(score):
+                        hit["contrary_ce_score"] = round(score, 4)
+            except Exception as exc:
+                print(
+                    BRIGHT_RED,
+                    f"@@C7 output CE failed (no rerank): {exc!s}"[:160],
+                    RESET,
+                )
+
+    components: list[str] = []
+    if any(isinstance(h.get("contrary_embed_score"), (int, float)) for h in hits):
+        components.append("contrary_embed_score")
+    if any(isinstance(h.get("contrary_ce_score"), (int, float)) for h in hits):
+        components.append("contrary_ce_score")
+    if not components:
+        return list(hits)
+
+    rank_scores: dict[int, list[float]] = {
+        id(hit): [] for hit in hits
+    }
+    for component in components:
+        scored = sorted(
+            (
+                (int(index), hit)
+                for index, hit in enumerate(hits)
+                if isinstance(hit.get(component), (int, float))
+                and math.isfinite(float(hit[component]))
+            ),
+            key=lambda pair: float(pair[1][component]),
+            reverse=True,
+        )
+        for rank, (_original_index, hit) in enumerate(scored):
+            rank_scores[id(hit)].append(
+                1.0 - (rank / max(1, len(scored) - 1))
+            )
+
+    baseline_index = {id(hit): index for index, hit in enumerate(hits)}
+    for hit in hits:
+        scores = rank_scores[id(hit)]
+        hit["contrary_output_rerank_score"] = (
+            sum(scores) / len(scores) if scores else -1.0
+        )
+    return sorted(
+        hits,
+        key=lambda hit: (
+            float(hit["contrary_output_rerank_score"]),
+            -baseline_index[id(hit)],
+        ),
+        reverse=True,
+    )
+
+
 def _shortlist_with_exacts(
     candidates: list[dict[str, Any]],
     query: str,
@@ -20114,8 +20414,6 @@ def _shortlist_with_exacts(
             # and _contrary_tier_rank(h) >= 2
         ]
         poles = poles + _each_pole_best_contrary(ranked, poles)
-        # Contrary-only CE shortlist sift — never on Similar branch above.
-        poles = _contrary_ce_sift_shortlist(query, poles, state=state)
         if poles:
             hit_concepts = len(
                 {
@@ -20310,7 +20608,7 @@ def _antithesis_sort_key(h: dict[str, Any]) -> tuple:
     )
 
 
-_CONTRARY_CE_REPAIR = os.environ.get("CONTRARY_CE_REPAIR", "").strip().lower() in {
+_CONTRARY_CE_REPAIR = os.environ.get("CONTRARY_CE_REPAIR", "1").strip().lower() in {
     "1", "true", "on", "yes",
 }
 # Shadow CE: score with the repaired ask-rank model; never gates or reorders.
@@ -20556,7 +20854,7 @@ def _contrary_ce_probe_and_repair(model: Any) -> bool:
 
 
 def _load_contrary_cross_encoder() -> Any | None:
-    """Lazy CPU CrossEncoder for Contrary sift only."""
+    """Lazy CPU CrossEncoder for bounded Contrary output reranking."""
     global _contrary_ce_model, _contrary_ce_load_failed
     if not _CONTRARY_CE_ENABLED or _contrary_ce_load_failed:
         return None
@@ -20580,10 +20878,8 @@ def _load_contrary_cross_encoder() -> Any | None:
         # sift then fail-opens, so every CE-validated gate silently ran
         # without CE. Probe once; if non-finite, copy the weights into
         # ordinary memory (clone fixes it) and probe again.
-        # Repairing the SIFT model changes the baseline (CE-validated gates
-        # go live, and the -1.0 floor would reject nearly every line), so it
-        # is opt-in: CONTRARY_CE_REPAIR=1. The Ask-ranking model below is
-        # always repaired because it only orders lines; it never rejects.
+        # Repair memory-mapped CE weights by default on affected CPU builds.
+        # Ablation runs may disable this explicitly with CONTRARY_CE_REPAIR=0.
         if _CONTRARY_CE_REPAIR:
             _contrary_ce_probe_and_repair(model)
         _contrary_ce_model = model
@@ -25881,12 +26177,7 @@ def _rank_hits_by_sense(
         return sorted(
             hits,
             key=lambda h: (
-                0 if h.get("contrary_ce_rejected") else 1,
-                # Embedding-only CE ≥ raw exact lexical (confusion dumps).
                 _contrary_result_band(h),
-                float(h["contrary_ce_score"])
-                if h.get("contrary_ce_score") is not None
-                else float("-inf"),
                 1 if _hit_contrary_claim_worthy(h) else 0,
                 _contrary_tier_rank(h),
                 *(
@@ -26290,12 +26581,9 @@ def _search(state: ResearchState) -> ResearchState:
                     if str(c or "").strip()
                 )
             ]
-            # When CE is on, do not blind-hold raw lexical Motif hits
-            # (similarity 0.17 undertaker floods). Reassess/C7 must sift first.
-            # Always early-approve claim_worthy Motif holds so the desk paints
-            # Matches mid-search (CE still re-sifts at C7). Skipping here with
-            # CONTRARY_CE=1 left held=0 through language/topic/echo while 26
-            # antithesis hits sat unseen — SoF-era CE gate sabotage.
+            # Early approval belongs to graph admission, not optional output
+            # rerankers. Keep it identical with SCRIBLER_CONTRARY_RERANK /
+            # CONTRARY_CE enabled or disabled.
             early = _pick_antithesis_holds(
                 early,
                 max(contrary_pole_min() * 2, min(len(early), 8)),
@@ -26305,8 +26593,7 @@ def _search(state: ResearchState) -> ResearchState:
             _contrary_step_kept(
                 "B8",
                 f"search/early-approve held="
-                f"{len(state.get('approved_hits') or [])}"
-                + (" · CE on (C7 re-sifts)" if _CONTRARY_CE_ENABLED else ""),
+                f"{len(state.get('approved_hits') or [])}",
                 fresh or early,
             )
             _emit_custom_progress(
@@ -27078,7 +27365,6 @@ def _reassess(state: ResearchState) -> ResearchState:
             # (this pass + prior Keeps + asides). Never let one Motif wipe
             # the others when replacing approved_hits.
             desk_limit = max(contrary_pole_min() * 2, min(max(len(poles), 8), 12))
-            poles = _contrary_ce_sift_shortlist(ask_q, poles, state=state)
             poles = _filter_contrary_soft_sense(poles, ask_q)
             pool: list[dict[str, Any]] = list(poles)
             pool_keys = {_hit_key(h) for h in pool}
@@ -30021,32 +30307,12 @@ def _balance_contrary_strata(
 def _contrary_cap_sort_key(h: dict[str, Any]) -> tuple:
     """Final Contrary desk order — never Ask-cosine ascending as the primary key.
 
-    Prefer CE / result band (Embedding-only ≥ raw exact lexical), then
-    contrast margin (``probe_similarity - 0.15 * similarity``).
+    Preserve baseline result-band order, then contrast margin
+    (``probe_similarity - 0.15 * similarity``). Optional rerankers run only
+    after the final list is capped.
     """
-    ce = h.get("contrary_ce_score")
-    try:
-        has_ce = ce is not None and math.isfinite(float(ce))
-        ce_v = float(ce) if has_ce else float("-inf")
-    except (TypeError, ValueError):
-        has_ce = False
-        ce_v = float("-inf")
-    # Ask-conditioned CE (rank only): inside a band, lines that read as the
-    # foil standing against THIS Ask come first.
-    try:
-        ace = h.get("contrary_ask_ce")
-        has_ace = ace is not None and math.isfinite(float(ace))
-        ace_v = float(ace) if has_ace else float("-inf")
-    except (TypeError, ValueError):
-        has_ace = False
-        ace_v = float("-inf")
     return (
-        0 if h.get("contrary_ce_rejected") else 1,
         _contrary_result_band(h),
-        1 if has_ace else 0,
-        ace_v,
-        1 if has_ce else 0,
-        ce_v,
         _contrary_contrast_margin(h),
     )
 
@@ -30054,10 +30320,6 @@ def _contrary_cap_sort_key(h: dict[str, Any]) -> tuple:
 def _cap_display(hits: list[dict[str, Any]], state: ResearchState) -> list[dict[str, Any]]:
     relation = (state.get("relation") or "similar").lower()
     if relation in {"opposite", "contrary"}:
-        _stamp_contrary_ask_ce(
-            str(state.get("research_interest") or state.get("sense_query") or ""),
-            hits,
-        )
         ordered = sorted(hits, key=_contrary_cap_sort_key, reverse=True)
         # Default Contrary desk: fair Motif share (multi-foil) then strata
         # balance when the UI left result_cap unset (No max → fair top-K).
@@ -30077,7 +30339,7 @@ def _cap_display(hits: list[dict[str, Any]], state: ResearchState) -> list[dict[
                 invent_n=len(present),
             )
             fair_keys = {_hit_key(h) for h in fair}
-            # Preserve CE / contrast-margin order from ``ordered``.
+            # Preserve baseline contrast-margin order from ``ordered``.
             ordered = [h for h in ordered if _hit_key(h) in fair_keys]
         return _balance_contrary_strata(ordered, max(1, n))
     stamp_similar_rank(hits)
@@ -30116,6 +30378,15 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         ),
         state,
     )
+    if relation in {"opposite", "contrary"}:
+        hits = _rerank_contrary_output(
+            str(
+                state.get("research_interest")
+                or state.get("sense_query")
+                or ""
+            ),
+            hits,
+        )
     if relation not in {"opposite", "contrary"}:
         hits = _decorate_similar_citations(hits, state)
     asides = _aside_pool(state)

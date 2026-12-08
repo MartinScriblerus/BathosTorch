@@ -18,6 +18,11 @@ OLLAMA_URL="http://${OLLAMA_HOST}:${OLLAMA_PORT}"
 # ~1.9 GB Q4 invent model — fits an 8 GB Apple Silicon Mac beside MiniLM + Next.
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:3b}"
 export OLLAMA_MODEL
+# Live Contrary search defaults to the bounded post-graph bi-encoder + repaired
+# cross-encoder. Explicit 0 values remain intact for ablation runs.
+export SCRIBLER_CONTRARY_RERANK="${SCRIBLER_CONTRARY_RERANK:-1}"
+export CONTRARY_CE="${CONTRARY_CE:-1}"
+export CONTRARY_CE_REPAIR="${CONTRARY_CE_REPAIR:-1}"
 # Embedder: ml.py names it (gte-small). Override with SCRIBLER_EMBED_MODEL only when
 # you have also rolled the stored vectors back (`python reembed.py rollback`).
 if [[ -n "${SCRIBLER_EMBED_MODEL:-}" ]]; then

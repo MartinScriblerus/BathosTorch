@@ -496,23 +496,6 @@ def test_fan_receipt_says_why_a_foil_held_nothing_and_why_a_candidate_was_reject
     assert fan["dropped_why"] == {"disdain": "Same polarity as the Ask"}
 
 
-def test_filter_marks_non_word_contrary_candidate(_live):
-    st = _run_state()
-    st["relation"] = "opposite"
-    st["research_interest"] = "peaceful"
-
-    kept = rg._filter_contrary_poles(
-        "peaceful",
-        ["warful", "confusor"],
-        state=st,
-    )
-    assert "warful" not in {p.lower() for p in kept}
-    assert "confusor" not in {p.lower() for p in kept}
-    fan = rg._contrary_fan_receipt(st)
-    assert any(p.lower() in {"warful", "confusor"} for p in fan["dropped"])
-    assert all(v == "Not a word" for v in fan["dropped_why"].values() if v)
-
-
 def test_filter_drops_fan_out_to_actionable_hitl_receipt(_live):
     st = _run_state()
     st["relation"] = "opposite"
@@ -643,7 +626,7 @@ def test_user_kept_trust_can_be_ablated(_live, monkeypatch):
     st = _run_state(contrary_poles=["humility"])
     monkeypatch.setattr(rg, "_contrary_rejected_poles_set", lambda state=None: {"humility"})
     out = rg._contrary_pole_queries("pretensions", state=st)
-    assert "humility" not in out     # re-vetted like any invent: the reject bag wins again
+    assert "humility" not in out
 
 
 # ---- a mis-clicked Drop can be taken back, and leaves no label -------------

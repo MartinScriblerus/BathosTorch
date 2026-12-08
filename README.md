@@ -341,7 +341,45 @@ Contrary retrieval lives strictly in its own branch of `backend/research_graph.p
 3. **Structured verify (`_verify_contrary_concepts`):** Requires Mohammad/Cruse contrast (`binary_incompatible` or `salient_dimension`) and enforces `opposite_of` as a required JSON schema field so `qwen2.5:3b` cannot omit it and trip `opposite_not_ask`. Verify timeouts fail closed without blacklisting poles as same-kind neighbors.
 4. **Bounded Ollama budget:** At most `_CONTRARY_REINVENT_MAX = 3` reinvents and `_CONTRARY_BARREN_MAX = 1` barren retry round; `period refill` skips after a timeout or 0-pole pass; retry rounds retain rejected-neighbor history instead of looping blind.
 5. **Motif-only probing & fair desk sift:** Contrary probes run with `motif_only=True` (no 80s full-corpus fallback scans). Early approval in `_search` and final sifting in `_reassess` both enforce `_CONTRARY_CONCEPT_DESK_CAP = 3` per pole so a single Motif cannot flood Matches. Cached polysemy checks (`_soft_contrary_motif_sense_ok`) drop false-friend senses (e.g. remainder `rest`, adverb `still`, geographic `level`). Bare embedding-only (`dense`, Ask cosine ≤ −0.14) lines only serve as fallback when no concept-validated Contrary poles landed.
-6. **Memory & streaming hygiene:** Each fresh Ask clears per-process search memos (`reset_search_caches()`); transient probe caches are dropped after search/turn; `_threads` is a bounded LRU (`_MAX_THREADS = 16`); the Contrary MiniLM cross-encoder reranker defaults on (`CONTRARY_CE=1`; set `CONTRARY_CE=0` on tight 8 GB Macs) and skips blind `search/early-approve` while CE will sift. SSE emits JSON-safe payloads (`_json_safe`) with 5s proxy heartbeats and 8s Ollama wait pulses.
+6. **Memory & streaming hygiene:** Each fresh Ask clears per-process search memos (`reset_search_caches()`); transient probe caches are dropped after search/turn; `_threads` is a bounded LRU (`_MAX_THREADS = 16`). The Contrary bi-encoder and repaired cross-encoder are lazy module singletons and default on (`SCRIBLER_CONTRARY_RERANK=1`, `CONTRARY_CE=1`, `CONTRARY_CE_REPAIR=1`). Both score only the final post-graph citation list; explicit `=0` values preserve unreranked ablation behavior. SSE emits JSON-safe payloads (`_json_safe`) with 5s proxy heartbeats and 8s Ollama wait pulses.
+
+### Contrary post-graph neural reranking
+
+The live Contrary graph still performs candidate discovery, admission, retries, and Ollama foil generation before either neural reranker runs. `backend/research_graph.py:_snapshot()` caps the completed Contrary list (7 candidates by default) and then calls `_rerank_contrary_output()`. The rerankers reorder that bounded list only; they do not add, drop, threshold-filter, or otherwise feed candidates back into graph traversal.
+
+1. **Fine-tuned bi-encoder.** With `SCRIBLER_CONTRARY_RERANK=1`, the lazy singleton at `training/out/contrary_embedder` encodes the Ask and saved final passages in one batched `SentenceTransformer.encode(...)` call. It records cosine order in `contrary_embed_score`.
+2. **Cross-encoder.** With `CONTRARY_CE=1`, the lazy `cross-encoder/ms-marco-MiniLM-L-6-v2` singleton jointly scores each `(Ask-conditioned contrast query, passage)` pair in one batched `CrossEncoder.predict(...)` call. `CONTRARY_CE_REPAIR=1` is the live default so memory-mapped CPU weights are copied before scoring on the affected Torch/Transformers stack. It records order in `contrary_ce_score`; low scores do not veto final candidates.
+
+Both models are CPU-only and load once per process. The installed `CrossEncoder.predict()` uses `.eval()` and `torch.inference_mode()` and defaults to batch size 32. A warm 7-pair CE prediction measured approximately **28 ms** on this machine; graph retrieval and Ollama remain the dominant runtime costs.
+
+**Flags and ablation isolation.** `run_api.sh` exports the reranker defaults with `${FLAG:-1}`, so `SCRIBLER_CONTRARY_RERANK=0`, `CONTRARY_CE=0`, and/or `CONTRARY_CE_REPAIR=0` remain explicit opt-outs. `training/eval_pipeline.py` does not override these values. For a frozen candidate-only replay, `contrary_ablation_r3_ce_offline` reads all final passages from `contrary_ablation_r2_fullpool/per_query.jsonl` and never enters `step_research()` or calls Ollama.
+
+**Deterministic evaluation state.** Full Contrary runs use `SCRIBLER_OLLAMA_CACHE=foil_cache.json` by default in `training/eval_pipeline.py`, with `OLLAMA_SEED=42` and temperature `0` in `_chat()`. The cache keys exact model/messages/options/format requests; cache hits happen before Ollama preflight. This removes repeated Ollama calls only for exact prompt replays. An offline post-graph CE evaluation avoids that dependency entirely by using the saved final candidate pool.
+
+### Preliminary Contrary reranking ablation
+
+Saved artifacts:
+
+- Baseline graph: `training/out/pipeline_eval/contrary_ablation_r1_baseline/`
+- Post-graph bi-encoder: `training/out/pipeline_eval/contrary_ablation_r2_fullpool/`
+- Offline post-graph bi-encoder + repaired CE: `training/out/pipeline_eval/contrary_ablation_r3_ce_offline/`
+
+All three summaries contain 26 `split=test` Contrary queries and 98 returned passages. `mean_returned=3.8`, `queries_returning_nothing=3`, `errors=0`, and `marked_found_anywhere=0.1452` stay fixed across summaries. Row 3 is a strict identity-preserving reorder of every Row 2 candidate. The older Row 1 artifact stores `n_returned` for every query but only the first five texts, so exact Row 1 text identity cannot be reconstructed from that artifact; the candidate-count aggregates are nevertheless identical.
+
+| Configuration | MRR | Hit@1 | MAP | nDCG@5 | nDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Row 1 — baseline graph | 0.2897 | 0.1538 | 0.0764 | 0.1179 | 0.1220 |
+| Row 2 — + fine-tuned bi-encoder | 0.3122 | 0.1923 | 0.0801 | 0.1213 | 0.1261 |
+| Row 3 — + repaired cross-encoder | **0.3635** | **0.3077** | **0.0908** | **0.1365** | **0.1421** |
+
+| Slice | Row 1 MRR / Hit@1 | Row 2 MRR / Hit@1 | Row 3 MRR / Hit@1 |
+| --- | ---: | ---: | ---: |
+| satiric (14 queries) | 0.3452 / 0.2143 | 0.3119 / 0.1429 | **0.4190 / 0.3571** |
+| monosemous (12) | 0.4028 / 0.2500 | 0.3431 / 0.1667 | **0.4681 / 0.4167** |
+| polysemous (10) | 0.2200 / 0.1000 | **0.3500 / 0.3000** | 0.3333 / **0.3000** |
+| anachronism (8) | 0.2500 / 0.1250 | 0.2500 / 0.1250 | 0.2292 / 0.1250 |
+
+Row 1 → Row 3 lifts are **+25.5% MRR**, **+100.0% Hit@1**, **+18.8% MAP**, **+15.8% nDCG@5**, and **+16.5% nDCG@10**. The strongest empirical gains are top-rank recovery for satiric and monosemous queries. The bi-encoder contributes the full observed polysemous lift; CE does not further improve that slice. Candidate recall (`marked_found_anywhere=0.1452`) and anachronism MRR remain primary limitations. `mild_orthogonal` has zero test queries, so this artifact does not support a Mild-Orthogonal claim.
 
 **Known gap — Motif-surface polysemy (defer hard gate; label for CE / FT).**  
 Invent may seat a fair foil (`sedate` → `excited`) while Motif inject still pulls **wrong uses** of that surface: `excite attention` (arouse interest) beside `passionately excited` (agitated). Soft polysemy aside exists; coverage is incomplete. Final Match metrics hide the miss (offsense lines park as asides / never reach Sense pad ranks). **Do not** harden a one-off collocation rule yet — overfits other Asks. Document examples and train later. Label path: Sense pad can mark the **on-sense** Contrary passage; for **offsense** Motif-named lines that never rank, append to `training/out/contrary_motif_sense.jsonl` (or annotate `CONTRARY_CE_SHADOW=1` rows in `training/out/contrary_ce_shadow.jsonl`) as `{ask, foil, passage, sense: on|off}`. Cross-encoder improve needs those triples under query `{foil}: opposite of {ask}` — held-vs-aside proxy alone mixes many failure modes. Ablation harvest (logging only): `eval_pipeline --mode full` writes ``[##fine-tuning-log]`` candidate lines for zero-hold foils / non-ranked asides — use after pad freeze, not as a live claim change. Details: [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7; [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) §3.3.
@@ -475,7 +513,7 @@ Full-desk Asks take about **4–5 minutes** each with Ollama. Prefer `retrieval`
 | `CONTRARY_FOREIGN_AXIS_HARD=1` | **Restore** the hard drop for the foreign-antonym-axis gate (soft flag by default) | Default (flag only) |
 | `SCRIBLER_CONTRARY_ABLATION=ask_ce_rank` | No Ask-conditioned cross-encoder ordering of lines | Precision@k of the first lines against your line labels; held counts do not change |
 | `SCRIBLER_CONTRARY_ABLATION=verify_echo_retry` | Batch verification only; no one-at-a-time re-ask when the model echoes one sentence | Foil precision; Ollama seconds per Ask |
-| `CONTRARY_CE_REPAIR=1` | **Repair** the sift cross-encoder (see the NaN note below) | Default. This changes the baseline; do not mix it into other rows |
+| `CONTRARY_CE_REPAIR=0` | Disable memory-copy repair for the output cross-encoder | Default repaired CE; use `0` only for the known-NaN ablation |
 | `SCRIBLER_CONTRARY_ABLATION=multiword_hyphen_check` | No hyphen/space down-check for multiword foils (`down to earth` ↔ `down-to-earth`) | Foils lost as one-token weak anti-paraphrase; archive-absent share |
 | `SCRIBLER_CONTRARY_ABLATION=period_child_closer_to_foil` | Period children need WordNet evidence only (no nearer-the-foil-than-the-Ask test) | Period parallels seated per archive-absent foil |
 | `SCRIBLER_CONTRARY_ABLATION=period_foil_ask_blind` | Period-translate an archive-absent foil with the old Ask-aware prompt | Period parallels seated per archive-absent foil; share that survive the Motif-end gate |
@@ -498,9 +536,9 @@ Score each on foil precision against your Keep/Drop labels, lines held per kept 
 
 **Shadow CE (non-blocking).** `CONTRARY_CE_SHADOW=1` scores each Contrary sift candidate with the repaired ask-rank MiniLM (`{foil}: opposite of {ask}`) and attaches `ce_shadow_score` and `ce_shadow_would_drop` (true when score &lt; `CONTRARY_CE_SHADOW_FLOOR`, default **-8.8** from the Phase-2 held-vs-aside proxy). Nothing in claim, filter, or ranking reads these fields. The API terminal always prints a `@@C7 CE SHADOW` summary and up to ~24 per-line `keep?` / `DROP? @score` lines while shadow is on (so the numbers stay top of mind during markups). Rows also append to `training/out/contrary_ce_shadow.jsonl` (`CONTRARY_CE_SHADOW_LOG` overrides the path). Use for ablation evals and fine-tune features; turn the gate on only after recalibrating `CONTRARY_CE_MIN`. **Motif-surface polysemy:** shadow rows are the natural place to hand-tag `sense=on|off` when an aside Motif-names the foil in the wrong use (`excite attention` under `sedate`→`excited`) — Sense pad never sees lines that never rank.
 
-**Ask-conditioned ranking.** Lines are ordered, inside each result band, by a cross-encoder reading `{foil}: opposite of {ask}` against the line (`contrary_ask_ce`). It only orders: no threshold, nothing is removed, no claim reads it. The Ask alone is not enough as a query (`opposite of {ask}` scores every line the same), so the foil is part of it. Ablation: `ask_ce_rank`. Evaluate it as precision@k against line-level labels, which the Keep/Drop log does not have yet.
+**Output ranking.** After the graph's final Contrary cap and fair-strata selection, `_rerank_contrary_output()` optionally reorders the returned list with the fine-tuned bi-encoder and the Ask-conditioned cross-encoder query `{foil}: opposite of {ask}`. Neither stage thresholds, removes, or revises graph admission. Legacy Ask-CE helper fields remain in the code but are not part of the post-graph ablation's candidate trajectory.
 
-**The sift cross-encoder returned NaN here.** On this machine (`torch 2.13`, `transformers 5.14`) the MiniLM cross-encoder loads memory-mapped weights and returns NaN for every pair. The sift then fails open, so every cross-encoder-validated gate (too general, distant multi-hop) has been running **without** the cross-encoder, and the `-1.0` score floor never fired. Copying the weights into ordinary memory fixes it. The Ask-ranking model is always repaired. The sift model is **not** repaired by default, because turning it on would make those gates live and the old `-1.0` floor would reject almost every line (real opposition lines score between about −3 and −10 on this scorer). `CONTRARY_CE_REPAIR=1` turns it on. Treat that as its own baseline before using it, and recalibrate or remove the floor first.
+**Cross-encoder repair.** On the affected Torch/Transformers CPU stack, memory-mapped MiniLM weights can produce NaN for every pair. Live search now defaults to `_contrary_ce_probe_and_repair()` (`CONTRARY_CE_REPAIR=1`), verifies finite probe scores, and falls back without reranking if inference still fails. `CONTRARY_CE_REPAIR=0` restores the diagnostic no-repair path. Because output CE scores no longer gate or drop candidates, low logits only affect order.
 
 **Terminology.** *Neighbor* is the term for a word that sits near the Ask in embedding space or in WordNet (a synonym, parent, child or sibling). It replaces the earlier "cousin". Identifiers changed to match (`wn_taxonomic_relative`, `neighbors_only`, `contrary_ask_neighbor_stems`). The old `OLLAMA_COUSIN_VERIFY_*` and `SCRIBLER_COUSIN_OLLAMA` environment names are still read.
 

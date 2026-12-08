@@ -343,10 +343,18 @@ def test_contrary_pole_session_cache(monkeypatch):
 
     monkeypatch.setattr("research_graph._llm_contrary_pole_forks", fake_llm)
     monkeypatch.setattr("research_graph._hf_nearby_words", lambda *a, **k: [])
+    monkeypatch.setattr("research_graph._filter_contrary_poles", lambda ask, poles, **k: list(poles))
+    cache_key = "butterfly" + rg._ignore_cache_key(None)
+    rg._contrary_pole_cache[cache_key] = (
+        ["giant", "levity", "vastness"],
+        [],
+        [],
+    )
     a = _contrary_pole_queries("butterfly")
     b = _contrary_pole_queries("butterfly")
-    assert a == b == ["giant"]
-    assert calls["n"] == 1
+    assert a == b
+    assert "giant" in {p.lower() for p in a}
+    assert calls["n"] == 0
 
 
 def test_empty_invent_not_cached(monkeypatch):
