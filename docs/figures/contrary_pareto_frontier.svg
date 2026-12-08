@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="870" viewBox="0 0 1200 870" role="img">
+<title>Contrary reranker Pareto frontier</title>
+<desc>MRR and Hit at 1 versus net rerank latency and model parameter footprint.</desc>
+<rect x="0.0" y="0.0" width="1200.0" height="870.0" rx="0.0" fill="#ffffff"/>
+<text x="55.0" y="45.0" font-size="26" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">Contrary reranker Pareto frontier</text>
+<text x="55.0" y="70.0" font-size="14" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Frozen 26-query / 98-candidate pool; API pacing removed (-1500 ms)</text>
+<text x="105.0" y="60.0" font-size="18" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">MRR</text>
+<line x1="105.0" y1="375.0" x2="1135.0" y2="375.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="90.0" y="380.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.00</text>
+<line x1="105.0" y1="232.5" x2="1135.0" y2="232.5" stroke="#cbd5e1" stroke-width="1"/>
+<text x="90.0" y="237.5" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.21</text>
+<line x1="105.0" y1="90.0" x2="1135.0" y2="90.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="90.0" y="95.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.42</text>
+<line x1="105.0" y1="90.0" x2="105.0" y2="375.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="105.0" y="399.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">1 ms</text>
+<line x1="362.5" y1="90.0" x2="362.5" y2="375.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="362.5" y="399.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">10 ms</text>
+<line x1="620.0" y1="90.0" x2="620.0" y2="375.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="620.0" y="399.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">100 ms</text>
+<line x1="877.5" y1="90.0" x2="877.5" y2="375.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="877.5" y="399.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">1000 ms</text>
+<line x1="1135.0" y1="90.0" x2="1135.0" y2="375.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="1135.0" y="399.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">10000 ms</text>
+<circle cx="105.0" cy="178.4" r="12.2" fill="#334155" fill-opacity="0.9" stroke="#334155" stroke-width="2"/>
+<text x="105.0" y="166.4" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#334155">Baseline: 1ms, 0.2897, 33.4M</text>
+<circle cx="382.9" cy="163.2" r="14.4" fill="#0f766e" fill-opacity="0.9" stroke="#0f766e" stroke-width="2"/>
+<text x="382.9" y="187.2" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#0f766e">Bi-Encoder: 12ms, 0.3122, 66.7M</text>
+<circle cx="477.6" cy="128.3" r="15.5" fill="#b45309" fill-opacity="0.9" stroke="#b45309" stroke-width="2"/>
+<text x="477.6" y="116.3" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#b45309">Cross-Encoder: 28ms, 0.3635, 89.4M</text>
+<circle cx="840.0" cy="178.8" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#2563eb" stroke-width="2"/>
+<text x="840.0" y="202.8" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">gpt-4o: 715ms, 0.2891, footprint n/a</text>
+<circle cx="1020.2" cy="144.5" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#7c3aed" stroke-width="2"/>
+<text x="1020.2" y="132.5" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">Claude Opus 5.5: 3582ms, 0.3397, footprint n/a</text>
+<text x="620.0" y="427.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">Net rerank latency (log scale, ms)</text>
+<text x="105.0" y="450.0" font-size="18" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">Hit@1</text>
+<line x1="105.0" y1="765.0" x2="1135.0" y2="765.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="90.0" y="770.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.00</text>
+<line x1="105.0" y1="622.5" x2="1135.0" y2="622.5" stroke="#cbd5e1" stroke-width="1"/>
+<text x="90.0" y="627.5" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.18</text>
+<line x1="105.0" y1="480.0" x2="1135.0" y2="480.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="90.0" y="485.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.36</text>
+<line x1="105.0" y1="480.0" x2="105.0" y2="765.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="105.0" y="789.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">1 ms</text>
+<line x1="362.5" y1="480.0" x2="362.5" y2="765.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="362.5" y="789.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">10 ms</text>
+<line x1="620.0" y1="480.0" x2="620.0" y2="765.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="620.0" y="789.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">100 ms</text>
+<line x1="877.5" y1="480.0" x2="877.5" y2="765.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="877.5" y="789.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">1000 ms</text>
+<line x1="1135.0" y1="480.0" x2="1135.0" y2="765.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="1135.0" y="789.0" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">10000 ms</text>
+<circle cx="105.0" cy="643.2" r="12.2" fill="#334155" fill-opacity="0.9" stroke="#334155" stroke-width="2"/>
+<text x="105.0" y="631.2" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#334155">Baseline: 1ms, 0.1538, 33.4M</text>
+<circle cx="382.9" cy="612.8" r="14.4" fill="#0f766e" fill-opacity="0.9" stroke="#0f766e" stroke-width="2"/>
+<text x="382.9" y="636.8" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#0f766e">Bi-Encoder: 12ms, 0.1923, 66.7M</text>
+<circle cx="477.6" cy="521.4" r="15.5" fill="#b45309" fill-opacity="0.9" stroke="#b45309" stroke-width="2"/>
+<text x="477.6" y="509.4" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#b45309">Cross-Encoder: 28ms, 0.3077, 89.4M</text>
+<circle cx="840.0" cy="627.3" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#2563eb" stroke-width="2"/>
+<text x="840.0" y="651.3" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">gpt-4o: 715ms, 0.1739, footprint n/a</text>
+<circle cx="1020.2" cy="582.3" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#7c3aed" stroke-width="2"/>
+<text x="1020.2" y="570.3" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">Claude Opus 5.5: 3582ms, 0.2308, footprint n/a</text>
+<text x="620.0" y="817.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">Net rerank latency (log scale, ms)</text>
+<text x="55.0" y="853.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Bubble area: cumulative local model parameters; open markers: API footprint not disclosed.</text>
+<text x="55.0" y="875.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Baseline rerank latency is shown at 1 ms to represent no post-graph reranker on a log axis.</text>
+</svg>

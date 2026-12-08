@@ -42,6 +42,19 @@ html_sources/three_hours.html
 training/data/
 training/out/
 
+# Proprietary hand-labeled gold, private evaluation state, and local caches.
+# Keep working copies local; promote only aggregate summaries/figures.
+/contrary_gold_enriched.jsonl
+/foil_cache.json
+/prosody_seed*.jsonl
+/sense_pad*.jsonl
+/sound_corpus*.jsonl
+/backups/*sense_pad*.jsonl
+/scribler-bot/public/sense_pad*.jsonl
+/scribler-bot/public/sound_corpus*.jsonl
+/training/hitl_contrary_events.jsonl
+/training/hitl_heldout_asks.txt
+
 
 # Next.js and React specific
 node_modules/

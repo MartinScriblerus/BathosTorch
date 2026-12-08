@@ -381,6 +381,58 @@ All three summaries contain 26 `split=test` Contrary queries and 98 returned pas
 
 Row 1 → Row 3 lifts are **+25.5% MRR**, **+100.0% Hit@1**, **+18.8% MAP**, **+15.8% nDCG@5**, and **+16.5% nDCG@10**. The strongest empirical gains are top-rank recovery for satiric and monosemous queries. The bi-encoder contributes the full observed polysemous lift; CE does not further improve that slice. Candidate recall (`marked_found_anywhere=0.1452`) and anachronism MRR remain primary limitations. `mild_orthogonal` has zero test queries, so this artifact does not support a Mild-Orthogonal claim.
 
+### Frontier LLM Pareto comparison
+
+`training/pareto_llm_eval.py` reranks the same saved Row 2 candidate pool without re-entering graph retrieval or invoking Ollama. Before each model prompt, it shuffles the candidate list with `random.Random(42)`; returned indices are repaired to a permutation so reranking cannot drop candidates. LLM telemetry subtracts the 1500 ms pacing delay from reported mean latency to show net inference time.
+
+| Model | Rerank latency, net | Parameters | Queries | MRR | Hit@1 | MAP | nDCG@5 | nDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Row 1 — baseline graph | 0 ms / <1 ms | 33.36M base encoder | 26 | 0.2897 | 0.1538 | 0.0764 | 0.1179 | 0.1220 |
+| Row 2 — + bi-encoder | ~12 ms | +33.36M reranker | 26 | 0.3122 | 0.1923 | 0.0801 | 0.1213 | 0.1261 |
+| Row 3 — + cross-encoder | ~28 ms | +22.7M CE | 26 | **0.3635** | **0.3077** | 0.0908 | **0.1365** | **0.1421** |
+| `openai/gpt-4o` | ~715 ms | provider undisclosed | 23 | 0.2891 | 0.1739 | 0.0657 | 0.1247 | 0.1248 |
+| `anthropic/claude-opus-5.5` | ~3582 ms | provider undisclosed | 26 | 0.3397 | 0.2308 | **0.0904** | 0.1346 | 0.1313 |
+
+The GPT-4o artifact has 23 scored queries after three provider errors; its metric denominator is therefore `n=23`, not 26. Its reported `mean_returned=4.0` is the mean for those 23 completed rows. The Claude artifact was routed through the compatible OpenAI-style endpoint but retains the provider model identifier in `pareto_meta.model`.
+
+| Slice | Row 1 MRR / Hit@1 | Row 2 MRR / Hit@1 | Row 3 MRR / Hit@1 | gpt-4o | Claude Opus 5.5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| satiric | 0.3452 / 0.2143 | 0.3119 / 0.1429 | **0.4190 / 0.3571** | 0.2208 / 0.0833 | 0.3214 / 0.1429 |
+| monosemous | 0.4028 / 0.2500 | 0.3431 / 0.1667 | **0.4681 / 0.4167** | 0.3288 / 0.1818 | 0.4167 / 0.2500 |
+| polysemous | 0.2200 / 0.1000 | **0.3500 / 0.3000** | 0.3333 / **0.3000** | 0.3148 / 0.2222 | 0.2833 / 0.2000 |
+| anachronism | 0.2500 / 0.1250 | 0.2500 / 0.1250 | 0.2292 / 0.1250 | 0.2190 / 0.1429 | **0.3125 / 0.2500** |
+
+**Interpretation.** The local Row 3 reranker is the best observed overall MRR/Hit@1 point and is over an order of magnitude faster than either frontier endpoint. Claude Opus 5.5 is the strongest anachronism point in this artifact, while Row 3 has the strongest satiric and monosemous results. No claim is made for public API parameter counts; those footprints are undisclosed.
+
+Figures:
+
+- [Pareto frontier](docs/figures/contrary_pareto_frontier.svg)
+- [Diagnostic slice breakdown](docs/figures/contrary_diagnostic_slices.svg)
+- [Frozen-pool ablation progression](docs/figures/contrary_ablation_progression.svg)
+
+Reproduce the vector figures without API calls:
+
+```bash
+python training/pareto_figures.py
+```
+
+Run the search interface locally:
+
+```bash
+./run_api.sh --no-reload
+cd scribler-bot && npm install && npm run dev
+```
+
+Run the frozen-pool LLM harness only when explicitly evaluating a provider:
+
+```bash
+python training/pareto_llm_eval.py \
+  --provider ollama \
+  --model qwen2.5:7b
+```
+
+OpenAI and Anthropic runs use `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`; the harness never calls a provider until it is executed and always scores the saved 98-passage pool.
+
 **Known gap — Motif-surface polysemy (defer hard gate; label for CE / FT).**  
 Invent may seat a fair foil (`sedate` → `excited`) while Motif inject still pulls **wrong uses** of that surface: `excite attention` (arouse interest) beside `passionately excited` (agitated). Soft polysemy aside exists; coverage is incomplete. Final Match metrics hide the miss (offsense lines park as asides / never reach Sense pad ranks). **Do not** harden a one-off collocation rule yet — overfits other Asks. Document examples and train later. Label path: Sense pad can mark the **on-sense** Contrary passage; for **offsense** Motif-named lines that never rank, append to `training/out/contrary_motif_sense.jsonl` (or annotate `CONTRARY_CE_SHADOW=1` rows in `training/out/contrary_ce_shadow.jsonl`) as `{ask, foil, passage, sense: on|off}`. Cross-encoder improve needs those triples under query `{foil}: opposite of {ask}` — held-vs-aside proxy alone mixes many failure modes. Ablation harvest (logging only): `eval_pipeline --mode full` writes ``[##fine-tuning-log]`` candidate lines for zero-hold foils / non-ranked asides — use after pad freeze, not as a live claim change. Details: [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7; [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) §3.3.
 
@@ -672,6 +724,14 @@ Self-consistency compares live gte-small (Sense SLM) to Postgres FLOAT[] (should
 
 6. What this is not
 Not a substitute for critical editions; not a claim of SOTA retrieval; not an evaluation bake-off against nonexistent poetry-prosody baselines. Success = whether the instrument supports interpretive moves a concordance or chat interface discourages.
+
+## Copyright, Academic Use & Intellectual Property Notice
+
+**Copyright:** © 2026 Matthew Reilly. All Rights Reserved.
+
+**Permitted Non-Commercial & Review Use:** Individual literary scholars, researchers, reviewers, and prospective employers are expressly permitted to clone, inspect, and execute this software locally on their own machines for non-commercial humanities research, scholarly citation, and technical evaluation.
+
+**Reserved Commercial & Derivative Rights:** No license is granted to redistribute, sublicense, host as a service, fork into commercial or derivative software products, extract proprietary annotation schemas/rubrics, or use any code, weights, datasets, or written materials in this repository for training, fine-tuning, or evaluating third-party machine learning models without explicit prior written permission from the author.
 
 7. Status
 Early public demo. Corpus and UI will change; method commitments above are the stable core. -->

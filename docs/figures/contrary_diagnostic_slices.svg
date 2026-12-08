@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="980" viewBox="0 0 1200 980" role="img">
+<title>Contrary diagnostic slice breakdown</title>
+<desc>Grouped MRR and Hit at 1 by satiric, monosemous, polysemous, and anachronism slices.</desc>
+<rect x="0.0" y="0.0" width="1200.0" height="980.0" rx="0.0" fill="#ffffff"/>
+<text x="55.0" y="45.0" font-size="26" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">Contrary diagnostic slices</text>
+<text x="55.0" y="70.0" font-size="14" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Five reranking configurations on the same 26-query frozen pool</text>
+<text x="105.0" y="70.0" font-size="18" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">MRR</text>
+<line x1="105.0" y1="395.0" x2="1150.0" y2="395.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="93.0" y="400.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.00</text>
+<line x1="105.0" y1="250.8" x2="1150.0" y2="250.8" stroke="#cbd5e1" stroke-width="1"/>
+<text x="93.0" y="255.8" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.25</text>
+<line x1="105.0" y1="106.5" x2="1150.0" y2="106.5" stroke="#cbd5e1" stroke-width="1"/>
+<text x="93.0" y="111.5" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.50</text>
+<rect x="175.6" y="195.8" width="20.0" height="199.2" rx="0.0" fill="#334155"/>
+<text x="185.6" y="188.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.35</text>
+<rect x="199.6" y="215.1" width="20.0" height="179.9" rx="0.0" fill="#0f766e"/>
+<text x="209.6" y="208.1" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.31</text>
+<rect x="223.6" y="153.3" width="20.0" height="241.7" rx="0.0" fill="#b45309"/>
+<text x="233.6" y="146.3" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.42</text>
+<rect x="247.6" y="267.6" width="20.0" height="127.4" rx="0.0" fill="#2563eb"/>
+<text x="257.6" y="260.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.22</text>
+<rect x="271.6" y="209.6" width="20.0" height="185.4" rx="0.0" fill="#7c3aed"/>
+<text x="281.6" y="202.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.32</text>
+<text x="235.6" y="419.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">satiric</text>
+<rect x="436.9" y="162.6" width="20.0" height="232.4" rx="0.0" fill="#334155"/>
+<text x="446.9" y="155.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.40</text>
+<rect x="460.9" y="197.1" width="20.0" height="197.9" rx="0.0" fill="#0f766e"/>
+<text x="470.9" y="190.1" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.34</text>
+<rect x="484.9" y="124.9" width="20.0" height="270.1" rx="0.0" fill="#b45309"/>
+<text x="494.9" y="117.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.47</text>
+<rect x="508.9" y="205.3" width="20.0" height="189.7" rx="0.0" fill="#2563eb"/>
+<text x="518.9" y="198.3" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.33</text>
+<rect x="532.9" y="154.6" width="20.0" height="240.4" rx="0.0" fill="#7c3aed"/>
+<text x="542.9" y="147.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.42</text>
+<text x="496.9" y="419.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">monosemous</text>
+<rect x="698.1" y="268.1" width="20.0" height="126.9" rx="0.0" fill="#334155"/>
+<text x="708.1" y="261.1" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.22</text>
+<rect x="722.1" y="193.1" width="20.0" height="201.9" rx="0.0" fill="#0f766e"/>
+<text x="732.1" y="186.1" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.35</text>
+<rect x="746.1" y="202.7" width="20.0" height="192.3" rx="0.0" fill="#b45309"/>
+<text x="756.1" y="195.7" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.33</text>
+<rect x="770.1" y="213.4" width="20.0" height="181.6" rx="0.0" fill="#2563eb"/>
+<text x="780.1" y="206.4" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.31</text>
+<rect x="794.1" y="231.6" width="20.0" height="163.4" rx="0.0" fill="#7c3aed"/>
+<text x="804.1" y="224.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.28</text>
+<text x="758.1" y="419.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">polysemous</text>
+<rect x="959.4" y="250.8" width="20.0" height="144.2" rx="0.0" fill="#334155"/>
+<text x="969.4" y="243.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.25</text>
+<rect x="983.4" y="250.8" width="20.0" height="144.2" rx="0.0" fill="#0f766e"/>
+<text x="993.4" y="243.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.25</text>
+<rect x="1007.4" y="262.8" width="20.0" height="132.2" rx="0.0" fill="#b45309"/>
+<text x="1017.4" y="255.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.23</text>
+<rect x="1031.4" y="268.7" width="20.0" height="126.3" rx="0.0" fill="#2563eb"/>
+<text x="1041.4" y="261.7" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.22</text>
+<rect x="1055.4" y="214.7" width="20.0" height="180.3" rx="0.0" fill="#7c3aed"/>
+<text x="1065.4" y="207.7" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.31</text>
+<text x="1019.4" y="419.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">anachronism</text>
+<text x="105.0" y="485.0" font-size="18" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">Hit@1</text>
+<line x1="105.0" y1="810.0" x2="1150.0" y2="810.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="93.0" y="815.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.00</text>
+<line x1="105.0" y1="665.8" x2="1150.0" y2="665.8" stroke="#cbd5e1" stroke-width="1"/>
+<text x="93.0" y="670.8" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.25</text>
+<line x1="105.0" y1="521.5" x2="1150.0" y2="521.5" stroke="#cbd5e1" stroke-width="1"/>
+<text x="93.0" y="526.5" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.50</text>
+<rect x="175.6" y="686.4" width="20.0" height="123.6" rx="0.0" fill="#334155"/>
+<text x="185.6" y="679.4" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.21</text>
+<rect x="199.6" y="727.6" width="20.0" height="82.4" rx="0.0" fill="#0f766e"/>
+<text x="209.6" y="720.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.14</text>
+<rect x="223.6" y="604.0" width="20.0" height="206.0" rx="0.0" fill="#b45309"/>
+<text x="233.6" y="597.0" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.36</text>
+<rect x="247.6" y="761.9" width="20.0" height="48.1" rx="0.0" fill="#2563eb"/>
+<text x="257.6" y="754.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.08</text>
+<rect x="271.6" y="727.6" width="20.0" height="82.4" rx="0.0" fill="#7c3aed"/>
+<text x="281.6" y="720.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.14</text>
+<text x="235.6" y="834.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">satiric</text>
+<rect x="436.9" y="665.8" width="20.0" height="144.2" rx="0.0" fill="#334155"/>
+<text x="446.9" y="658.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.25</text>
+<rect x="460.9" y="713.8" width="20.0" height="96.2" rx="0.0" fill="#0f766e"/>
+<text x="470.9" y="706.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.17</text>
+<rect x="484.9" y="569.6" width="20.0" height="240.4" rx="0.0" fill="#b45309"/>
+<text x="494.9" y="562.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.42</text>
+<rect x="508.9" y="705.1" width="20.0" height="104.9" rx="0.0" fill="#2563eb"/>
+<text x="518.9" y="698.1" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.18</text>
+<rect x="532.9" y="665.8" width="20.0" height="144.2" rx="0.0" fill="#7c3aed"/>
+<text x="542.9" y="658.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.25</text>
+<text x="496.9" y="834.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">monosemous</text>
+<rect x="698.1" y="752.3" width="20.0" height="57.7" rx="0.0" fill="#334155"/>
+<text x="708.1" y="745.3" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.10</text>
+<rect x="722.1" y="636.9" width="20.0" height="173.1" rx="0.0" fill="#0f766e"/>
+<text x="732.1" y="629.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.30</text>
+<rect x="746.1" y="636.9" width="20.0" height="173.1" rx="0.0" fill="#b45309"/>
+<text x="756.1" y="629.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.30</text>
+<rect x="770.1" y="681.8" width="20.0" height="128.2" rx="0.0" fill="#2563eb"/>
+<text x="780.1" y="674.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.22</text>
+<rect x="794.1" y="694.6" width="20.0" height="115.4" rx="0.0" fill="#7c3aed"/>
+<text x="804.1" y="687.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.20</text>
+<text x="758.1" y="834.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">polysemous</text>
+<rect x="959.4" y="737.9" width="20.0" height="72.1" rx="0.0" fill="#334155"/>
+<text x="969.4" y="730.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#334155">0.12</text>
+<rect x="983.4" y="737.9" width="20.0" height="72.1" rx="0.0" fill="#0f766e"/>
+<text x="993.4" y="730.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#0f766e">0.12</text>
+<rect x="1007.4" y="737.9" width="20.0" height="72.1" rx="0.0" fill="#b45309"/>
+<text x="1017.4" y="730.9" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#b45309">0.12</text>
+<rect x="1031.4" y="727.6" width="20.0" height="82.4" rx="0.0" fill="#2563eb"/>
+<text x="1041.4" y="720.6" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#2563eb">0.14</text>
+<rect x="1055.4" y="665.8" width="20.0" height="144.2" rx="0.0" fill="#7c3aed"/>
+<text x="1065.4" y="658.8" font-size="9" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#7c3aed">0.25</text>
+<text x="1019.4" y="834.0" font-size="13" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">anachronism</text>
+<rect x="70.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#334155"/>
+<text x="94.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Baseline</text>
+<rect x="290.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#0f766e"/>
+<text x="314.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Bi-Encoder</text>
+<rect x="510.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#b45309"/>
+<text x="534.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Cross-Encoder</text>
+<rect x="730.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#2563eb"/>
+<text x="754.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">gpt-4o</text>
+<rect x="950.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#7c3aed"/>
+<text x="974.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Claude Opus 5.5</text>
+<text x="55.0" y="945.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">gpt-4o uses its saved n=23 non-empty query denominator; other rows use n=26.</text>
+</svg>
