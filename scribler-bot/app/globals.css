@@ -562,6 +562,116 @@ body {
   min-width: 0;
 }
 
+.contrary-eval-figure {
+  min-width: 0;
+  color: #e8ecf4;
+}
+
+.contrary-eval-figure svg {
+  display: block;
+  width: 100%;
+  min-width: 36rem;
+  height: auto;
+}
+
+.contrary-eval-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  margin-bottom: 0.35rem;
+}
+
+.contrary-eval-toolbar button {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 2px;
+  background: transparent;
+  color: rgba(226, 232, 240, 0.72);
+  padding: 0.3rem 0.6rem;
+  cursor: pointer;
+  font: 600 0.65rem/1 var(--font-inter), system-ui, sans-serif;
+}
+
+.contrary-eval-toolbar button.active {
+  border-color: rgba(30, 176, 185, 0.75);
+  color: #67e8f9;
+}
+
+.chart-grid {
+  stroke: rgba(148, 163, 184, 0.22);
+  stroke-width: 1;
+}
+
+.chart-grid--vertical {
+  stroke-dasharray: 3 5;
+  opacity: 0.65;
+}
+
+.chart-axis,
+.chart-axis-title,
+.chart-point-label,
+.chart-bar-label {
+  font-family: var(--font-inter), system-ui, sans-serif;
+}
+
+.chart-axis {
+  fill: #94a3b8;
+  font-size: 11px;
+}
+
+.chart-axis-title {
+  fill: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chart-point-label {
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.chart-bar-label {
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.contrary-eval-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.8rem;
+  margin-top: 0.25rem;
+  font: 0.65rem/1.4 var(--font-inter), system-ui, sans-serif;
+  color: #cbd5e1;
+}
+
+.contrary-eval-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.contrary-eval-legend i {
+  display: inline-block;
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+}
+
+.contrary-eval-note {
+  margin: 0.55rem 0 0;
+  max-width: 52rem;
+  color: rgba(203, 213, 225, 0.72);
+  font: 0.68rem/1.45 var(--font-inter), system-ui, sans-serif;
+}
+
+.contrary-eval-callout {
+  margin-top: 0.35rem;
+  padding: 0.55rem 0.7rem;
+  border-left: 3px solid #14b8a6;
+  background: rgba(20, 184, 166, 0.08);
+  color: #dbeafe;
+  font: 0.76rem/1.4 var(--font-inter), system-ui, sans-serif;
+}
+
 .sense-pad-field--wide {
   grid-column: 1 / -1;
 }

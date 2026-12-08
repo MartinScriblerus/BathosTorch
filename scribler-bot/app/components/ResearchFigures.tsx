@@ -7,10 +7,17 @@ import SoundSenseFigure from "./SoundSenseFigure";
 import SearchLatencyFigure, {
     type SearchLatencySnapshot,
 } from "./SearchLatencyFigure";
+import ContraryEvaluationFigure, {
+    type ContraryEvaluationFigureId,
+} from "./ContraryEvaluationFigures";
 import { loadLastSenseCheck } from "./SenseCheck";
 import { loadTrainPrefs } from "./trainPrefs";
 
-export type FigureId = "sound-sense" | "sound-k" | "search-latency";
+export type FigureId =
+    | "sound-sense"
+    | "sound-k"
+    | "search-latency"
+    | ContraryEvaluationFigureId;
 
 function FiguresChannelNote() {
     const [note, setNote] = useState("");
@@ -47,10 +54,44 @@ type FigureDef = {
     title: string;
     blurb: string;
     detail: string[];
+    pill?: string;
 };
 
 /** Research desk figures — live Sense scores (+ Sound after Explore). */
 const FIGURES: FigureDef[] = [
+    {
+        id: "contrary-pareto",
+        kicker: "Contrary evaluation · 26 Ask / 98 passage",
+        title: "Reranker Pareto frontier",
+        blurb: "Compares local rerankers and frontier LLMs on quality, net latency, and known parameter footprint.",
+        detail: [
+            "All local rows score the same frozen candidate pool. API latency subtracts the 1500 ms pacing delay; API parameter counts remain undisclosed.",
+            "Row 3 is the fastest measured quality leader: MRR 0.3635 and Hit@1 0.3077 at approximately 28 ms net rerank time.",
+        ],
+        pill: "frozen",
+    },
+    {
+        id: "contrary-slices",
+        kicker: "Contrary evaluation · diagnostics",
+        title: "Contrary slice breakdown",
+        blurb: "Compares satiric, monosemous, polysemous, and anachronism performance.",
+        detail: [
+            "Row 3 leads satiric Hit@1 at 0.3571 and monosemous Hit@1 at 0.4167.",
+            "Claude Opus 5.5 is strongest on the anachronism slice (MRR 0.3125); gpt-4o uses its saved n=23 completed-query denominator.",
+        ],
+        pill: "slices",
+    },
+    {
+        id: "contrary-progression",
+        kicker: "Contrary evaluation · same pool",
+        title: "Ablation step progression",
+        blurb: "Shows the lift from baseline graph to bi-encoder to repaired cross-encoder.",
+        detail: [
+            "Every row keeps 98 passages across 26 queries, mean 3.8 returned passages, three zero-result queries, and zero errors.",
+            "MRR rises 25.5%, Hit@1 doubles, and nDCG@10 rises 16.5% from the baseline graph to the full local reranker.",
+        ],
+        pill: "ablation",
+    },
     {
         id: "sound-sense",
         kicker: "Archive · verse",
@@ -186,7 +227,7 @@ export default function ResearchFiguresDialog({
                                     >
                                         <span className="research-figure-card-kicker">
                                             {f.kicker}
-                                            <span className="research-figure-pill on">run</span>
+                                            <span className="research-figure-pill on">{f.pill || "run"}</span>
                                         </span>
                                         <span className="research-figure-card-title">
                                             {f.title}
@@ -223,7 +264,10 @@ export default function ResearchFiguresDialog({
                     className={
                         fig.id === "sound-sense" ||
                         fig.id === "sound-k" ||
-                        fig.id === "search-latency"
+                        fig.id === "search-latency" ||
+                        fig.id === "contrary-pareto" ||
+                        fig.id === "contrary-slices" ||
+                        fig.id === "contrary-progression"
                             ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
                             : "research-figures-popup research-figures-popup--figure"
                     }
@@ -277,6 +321,10 @@ export default function ResearchFiguresDialog({
                                     <SoundSenseFigure />
                                 ) : fig.id === "search-latency" ? (
                                     <SearchLatencyFigure live={latency} />
+                                ) : fig.id === "contrary-pareto" ||
+                                  fig.id === "contrary-slices" ||
+                                  fig.id === "contrary-progression" ? (
+                                    <ContraryEvaluationFigure figure={fig.id} />
                                 ) : (
                                     <SoundAtKFigure />
                                 )}

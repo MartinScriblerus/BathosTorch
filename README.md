@@ -51,6 +51,14 @@ python backend/backfill_embeddings.py
 cd scribler-bot && npm install && npm run dev
 ```
 
+The public application repository does not ship private hand-labeled Sense /
+Sound pads. For a full local Create Data workspace, authorized contributors
+restore the ignored files from the private
+[`MartinScriblerus/ScriblerBot-data`](https://github.com/MartinScriblerus/ScriblerBot-data)
+repository into the repo root and `scribler-bot/public/`. Without those files,
+Research still builds and runs, while SensePad hydrates an empty local overlay
+and the Sound desk falls back to the file picker.
+
 **After the first restore:** `git pull` then `./run_api.sh` is enough for Ask. DNB aliases and ECCO period-vocab JSON are committed so non-techies never crawl Wikisource or fetch HF by hand. (UI is still `npm run dev` in `scribler-bot/` until a Docker one-shot wraps both.)
 
 `.env` should contain:
@@ -656,9 +664,9 @@ In the app: **Create Data** has two tabs. Method detail lives in [`TOOL_METHODS.
 | **Sound desk** | `ScansionDesk` | `corpus.jsonl` | Hand-marked meter, links, intensity → Calibrate Sound → Try quiz → Save mix |
 | **Sense pad** | `SensePad` | `sense_pad.jsonl` | Hermetic Ask↔passage gold on Greimas **Similar / Contrary / Orthogonal**; stance × register spaces; train/dev/test |
 
-**Sound desk defaults to the shared file too.** `sound_corpus.jsonl` (repo root, with a copy in `scribler-bot/public/`) holds the hand-marked Sound corpus: 6 poems, 976 lines, 967 links. The desk keeps its work in the browser's `localStorage`, so a new browser profile, cleared site data, or a different address (another port, or `127.0.0.1` instead of `localhost`) used to give an empty Corpus bag. Now the first visit in a browser seeds the bag from the shared file. After that the bag is yours and is never re-seeded, even if you empty it on purpose. **Load shared corpus** (Corpus bag panel) adds any shared poems your bag lacks and never overwrites a poem you already have. **Open** puts one bag poem on the desk. Like the Sense pad, commit both copies when you promote new shared marks.
+**Sound desk shared-file bootstrap.** Authorized local work may restore `sound_corpus.jsonl` to the repo root and `scribler-bot/public/sound_corpus.jsonl` from the private data repository. The desk keeps its work in browser `localStorage`; the first visit seeds from the shared file when present. After that the bag is local and is never re-seeded, even if emptied deliberately. **Load shared corpus** adds any shared poems your bag lacks and never overwrites a poem you already have. If the shared file is absent, use the file picker; Research itself is unaffected. Do not commit newly restored private pads to this public application repository.
 
-**Sense pad defaults to the shared file** `sense_pad.jsonl` (repo root + `scribler-bot/public/sense_pad.jsonl` for the UI fetch). Marks in the browser grow a **local overlay** on top of that baseline — research origin can expand without a server write path. Download the full bag and commit both copies when promoting shared gold. Quality gates in the UI light when Method thresholds are met (distinct Asks, per-axis counts, hermetic test holdout, reportable space, figurative).
+**Sense pad shared-file bootstrap.** Authorized local work may restore `sense_pad.jsonl` and `scribler-bot/public/sense_pad.jsonl` from the private data repository. Browser marks grow as a local overlay on top of that baseline. If the shared file is absent, the pad starts empty and imports through the file picker. Download the full bag to the private data repository when promoting gold; do not add the private labels to this public application repository. Quality gates still report distinct Asks, per-axis counts, hermetic holdout, reportable space, and figurative coverage.
 
 Sense pad does **not** change live gte-small (Sense SLM) ranking, claim bars, or Sound Save-mix. Sound and Sense bags stay separate.
 
