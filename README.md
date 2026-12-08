@@ -51,6 +51,14 @@ python backend/backfill_embeddings.py
 cd scribler-bot && npm install && npm run dev
 ```
 
+The public application repository does not ship private hand-labeled Sense /
+Sound pads. For a full local Create Data workspace, authorized contributors
+restore the ignored files from the private
+[`MartinScriblerus/ScriblerBot-data`](https://github.com/MartinScriblerus/ScriblerBot-data)
+repository into the repo root and `scribler-bot/public/`. Without those files,
+Research still builds and runs, while SensePad hydrates an empty local overlay
+and the Sound desk falls back to the file picker.
+
 **After the first restore:** `git pull` then `./run_api.sh` is enough for Ask. DNB aliases and ECCO period-vocab JSON are committed so non-techies never crawl Wikisource or fetch HF by hand. (UI is still `npm run dev` in `scribler-bot/` until a Docker one-shot wraps both.)
 
 `.env` should contain:
@@ -381,6 +389,76 @@ All three summaries contain 26 `split=test` Contrary queries and 98 returned pas
 
 Row 1 → Row 3 lifts are **+25.5% MRR**, **+100.0% Hit@1**, **+18.8% MAP**, **+15.8% nDCG@5**, and **+16.5% nDCG@10**. The strongest empirical gains are top-rank recovery for satiric and monosemous queries. The bi-encoder contributes the full observed polysemous lift; CE does not further improve that slice. Candidate recall (`marked_found_anywhere=0.1452`) and anachronism MRR remain primary limitations. `mild_orthogonal` has zero test queries, so this artifact does not support a Mild-Orthogonal claim.
 
+### Frontier LLM Pareto comparison
+
+`training/pareto_llm_eval.py` reranks the same saved Row 2 candidate pool without re-entering graph retrieval or invoking Ollama. Before each model prompt, it shuffles the candidate list with `random.Random(42)`; returned indices are repaired to a permutation so reranking cannot drop candidates. LLM telemetry subtracts the 1500 ms pacing delay from reported mean latency to show net inference time.
+
+| Model | Rerank latency, net | Parameters | Queries | MRR | Hit@1 | MAP | nDCG@5 | nDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Row 1 — baseline graph | 0 ms / <1 ms | 33.36M base encoder | 26 | 0.2897 | 0.1538 | 0.0764 | 0.1179 | 0.1220 |
+| Row 2 — + bi-encoder | ~12 ms | +33.36M reranker | 26 | 0.3122 | 0.1923 | 0.0801 | 0.1213 | 0.1261 |
+| Row 3 — + cross-encoder | ~28 ms | +22.7M CE | 26 | **0.3635** | **0.3077** | 0.0908 | **0.1365** | **0.1421** |
+| `openai/gpt-4o` | ~715 ms | provider undisclosed | 23 | 0.2891 | 0.1739 | 0.0657 | 0.1247 | 0.1248 |
+| `anthropic/claude-opus-5.5` | ~3582 ms | provider undisclosed | 26 | 0.3397 | 0.2308 | **0.0904** | 0.1346 | 0.1313 |
+
+The GPT-4o artifact has 23 scored queries after three provider errors; its metric denominator is therefore `n=23`, not 26. Its reported `mean_returned=4.0` is the mean for those 23 completed rows. The Claude artifact was routed through the compatible OpenAI-style endpoint but retains the provider model identifier in `pareto_meta.model`.
+
+| Slice | Row 1 MRR / Hit@1 | Row 2 MRR / Hit@1 | Row 3 MRR / Hit@1 | gpt-4o | Claude Opus 5.5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| satiric | 0.3452 / 0.2143 | 0.3119 / 0.1429 | **0.4190 / 0.3571** | 0.2208 / 0.0833 | 0.3214 / 0.1429 |
+| monosemous | 0.4028 / 0.2500 | 0.3431 / 0.1667 | **0.4681 / 0.4167** | 0.3288 / 0.1818 | 0.4167 / 0.2500 |
+| polysemous | 0.2200 / 0.1000 | **0.3500 / 0.3000** | 0.3333 / **0.3000** | 0.3148 / 0.2222 | 0.2833 / 0.2000 |
+| anachronism | 0.2500 / 0.1250 | 0.2500 / 0.1250 | 0.2292 / 0.1250 | 0.2190 / 0.1429 | **0.3125 / 0.2500** |
+
+**Interpretation.** The local Row 3 reranker is the best observed overall MRR/Hit@1 point and is over an order of magnitude faster than either frontier endpoint. Claude Opus 5.5 is the strongest anachronism point in this artifact, while Row 3 has the strongest satiric and monosemous results. No claim is made for public API parameter counts; those footprints are undisclosed.
+
+Figures:
+
+- [Pareto frontier](docs/figures/contrary_pareto_frontier.svg)
+- [Diagnostic slice breakdown](docs/figures/contrary_diagnostic_slices.svg)
+- [Frozen-pool ablation progression](docs/figures/contrary_ablation_progression.svg)
+
+Reproduce the vector figures without API calls:
+
+```bash
+python training/pareto_figures.py
+```
+
+Run the search interface locally:
+
+```bash
+./run_api.sh --no-reload
+cd scribler-bot && npm install && npm run dev
+```
+
+Run the frozen-pool LLM harness only when explicitly evaluating a provider:
+
+```bash
+python training/pareto_llm_eval.py \
+  --provider ollama \
+  --model qwen2.5:7b
+```
+
+OpenAI and Anthropic runs use `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`; the harness never calls a provider until it is executed and always scores the saved 98-passage pool.
+
+### Setup & Local Artifact Note
+
+A fresh clone of this public repository includes all source code, evaluation harnesses, and interactive Pareto/ablation figures. It can run baseline retrieval out of the box; the fine-tuned Contrary bi-encoder fails open safely when `training/out/contrary_embedder` is absent. Reproducing the live **Row 3 neural-reranking configuration** (`MRR 0.3635`) requires restoring the fine-tuned bi-encoder checkpoint, Cross-Encoder weights, shared Sense/Sound pads, and corpus dump from `MartinScriblerus/ScriblerBot-data` (or producing equivalent artifacts through `training/`).
+
+## Discussion
+
+*Initial v0.1 methodological boundaries; this section is a results discussion, not a completed theoretical or historical argument.*
+
+**Domain-supervised small models vs. zero-shot generalists.** The comparison is intentionally asymmetric: the local bi-encoder is trained on the repository's Contrary judgments, while `gpt-4o` and `claude-opus-5.5` rerank the saved pool without domain fine-tuning. That setup tests a practical Pareto question rather than model scale in isolation: whether compact, domain-grounded supervision improves retrieval enough to justify its training cost over direct use of a frontier endpoint. On this frozen sample, the local Row 3 pipeline has the best overall MRR (`0.3635` versus `0.3397` for Claude and `0.2891` for GPT-4o) and the best Hit@1 (`0.3077` versus `0.2308` and `0.1739`). Its satiric Hit@1 (`0.3571`) is 2.5× Claude's (`0.1429`) and 4.3× GPT-4o's (`0.0833`). These results are consistent with a specialist advantage on rhetorical inversion, but do not identify which model component or training signal caused the gain.
+
+The cost comparison also favors the specialist on this workload. The final local cross-encoder requires approximately 28 ms of measured warm reranking on CPU and no per-query token charge, versus 715 ms net for GPT-4o and 3,582 ms net for Claude after subtracting the 1,500 ms pacing interval. Provider parameter counts are undisclosed, and local vs. cloud latency includes different serving environments, so this is an operational comparison rather than a controlled hardware benchmark.
+
+**Candidate-pool parity and sample size.** All three local rows evaluate 26 test queries and 98 returned passages, with `mean_returned=3.8`, three zero-result queries, no errors, and fixed `marked_found_anywhere=0.1452`. Row 3 strictly reorders the full Row 2 pool and adds or drops no candidates. Claude evaluates the same 26-query set. GPT-4o completed 23 queries; its reported MRR (`0.2891`) therefore uses `n=23`. If its three failed queries are counted as zero instead of excluded, the 26-query normalized MRR is approximately `0.2557`. The GPT-4o result should consequently not be read as a complete 26-query paired comparison.
+
+Doubling Hit@1 from 0.1538 to 0.3077 and improving MRR from 0.2897 to 0.3635 are descriptive gains on a small, single-curator test set. They are not yet evidence of statistical significance or broad generalization. Bootstrap intervals are preserved in the saved summaries; a multi-annotator replication with inter-annotator reliability, query-level paired tests, and a larger held-out collection is required before stronger claims.
+
+**Reranking precision is bounded by upstream recall.** The rerankers operate after candidate discovery. Overall `Recall@10` remains `0.1322` and `marked_found_anywhere` is `0.1452`; therefore, roughly 85% of marked passages never enter the evaluated ranking. This is why the ablation establishes only the contribution of post-graph ordering to the fixed pool. It does not establish recall gains, and it cannot recover a gold passage absent from the 98 candidates. The next retrieval-stage targets are broader contrary recall, period-vocabulary expansion, and prosody-aware indexing; anachronism remains a separate weakness, where Claude's slice MRR (`0.3125`) exceeds Row 3 (`0.2292`).
+
 **Known gap — Motif-surface polysemy (defer hard gate; label for CE / FT).**  
 Invent may seat a fair foil (`sedate` → `excited`) while Motif inject still pulls **wrong uses** of that surface: `excite attention` (arouse interest) beside `passionately excited` (agitated). Soft polysemy aside exists; coverage is incomplete. Final Match metrics hide the miss (offsense lines park as asides / never reach Sense pad ranks). **Do not** harden a one-off collocation rule yet — overfits other Asks. Document examples and train later. Label path: Sense pad can mark the **on-sense** Contrary passage; for **offsense** Motif-named lines that never rank, append to `training/out/contrary_motif_sense.jsonl` (or annotate `CONTRARY_CE_SHADOW=1` rows in `training/out/contrary_ce_shadow.jsonl`) as `{ask, foil, passage, sense: on|off}`. Cross-encoder improve needs those triples under query `{foil}: opposite of {ask}` — held-vs-aside proxy alone mixes many failure modes. Ablation harvest (logging only): `eval_pipeline --mode full` writes ``[##fine-tuning-log]`` candidate lines for zero-hold foils / non-ranked asides — use after pad freeze, not as a live claim change. Details: [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7; [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) §3.3.
 
@@ -604,9 +682,9 @@ In the app: **Create Data** has two tabs. Method detail lives in [`TOOL_METHODS.
 | **Sound desk** | `ScansionDesk` | `corpus.jsonl` | Hand-marked meter, links, intensity → Calibrate Sound → Try quiz → Save mix |
 | **Sense pad** | `SensePad` | `sense_pad.jsonl` | Hermetic Ask↔passage gold on Greimas **Similar / Contrary / Orthogonal**; stance × register spaces; train/dev/test |
 
-**Sound desk defaults to the shared file too.** `sound_corpus.jsonl` (repo root, with a copy in `scribler-bot/public/`) holds the hand-marked Sound corpus: 6 poems, 976 lines, 967 links. The desk keeps its work in the browser's `localStorage`, so a new browser profile, cleared site data, or a different address (another port, or `127.0.0.1` instead of `localhost`) used to give an empty Corpus bag. Now the first visit in a browser seeds the bag from the shared file. After that the bag is yours and is never re-seeded, even if you empty it on purpose. **Load shared corpus** (Corpus bag panel) adds any shared poems your bag lacks and never overwrites a poem you already have. **Open** puts one bag poem on the desk. Like the Sense pad, commit both copies when you promote new shared marks.
+**Sound desk shared-file bootstrap.** Authorized local work may restore `sound_corpus.jsonl` to the repo root and `scribler-bot/public/sound_corpus.jsonl` from the private data repository. The desk keeps its work in browser `localStorage`; the first visit seeds from the shared file when present. After that the bag is local and is never re-seeded, even if emptied deliberately. **Load shared corpus** adds any shared poems your bag lacks and never overwrites a poem you already have. If the shared file is absent, use the file picker; Research itself is unaffected. Do not commit newly restored private pads to this public application repository.
 
-**Sense pad defaults to the shared file** `sense_pad.jsonl` (repo root + `scribler-bot/public/sense_pad.jsonl` for the UI fetch). Marks in the browser grow a **local overlay** on top of that baseline — research origin can expand without a server write path. Download the full bag and commit both copies when promoting shared gold. Quality gates in the UI light when Method thresholds are met (distinct Asks, per-axis counts, hermetic test holdout, reportable space, figurative).
+**Sense pad shared-file bootstrap.** Authorized local work may restore `sense_pad.jsonl` and `scribler-bot/public/sense_pad.jsonl` from the private data repository. Browser marks grow as a local overlay on top of that baseline. If the shared file is absent, the pad starts empty and imports through the file picker. Download the full bag to the private data repository when promoting gold; do not add the private labels to this public application repository. Quality gates still report distinct Asks, per-axis counts, hermetic holdout, reportable space, and figurative coverage.
 
 Sense pad does **not** change live gte-small (Sense SLM) ranking, claim bars, or Sound Save-mix. Sound and Sense bags stay separate.
 
@@ -672,6 +750,14 @@ Self-consistency compares live gte-small (Sense SLM) to Postgres FLOAT[] (should
 
 6. What this is not
 Not a substitute for critical editions; not a claim of SOTA retrieval; not an evaluation bake-off against nonexistent poetry-prosody baselines. Success = whether the instrument supports interpretive moves a concordance or chat interface discourages.
+
+## Copyright, Academic Use & Intellectual Property Notice
+
+**Copyright:** © 2026 Matthew Reilly. All Rights Reserved.
+
+**Permitted Non-Commercial & Review Use:** Individual literary scholars, researchers, reviewers, and prospective employers are expressly permitted to clone, inspect, and execute this software locally on their own machines for non-commercial humanities research, scholarly citation, and technical evaluation.
+
+**Reserved Commercial & Derivative Rights:** No license is granted to redistribute, sublicense, host as a service, fork into commercial or derivative software products, extract proprietary annotation schemas/rubrics, or use any code, weights, datasets, or written materials in this repository for training, fine-tuning, or evaluating third-party machine learning models without explicit prior written permission from the author.
 
 7. Status
 Early public demo. Corpus and UI will change; method commitments above are the stable core. -->

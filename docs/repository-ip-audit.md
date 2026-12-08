@@ -1,0 +1,111 @@
+# Repository IP and training-data audit
+
+- Audit date: 2026-12-08
+- `.env` remains ignored and was not modified.
+- Private Contrary gold, prosody labels, Sense/Sound pads, foil cache, and HITL event/held-out data are ignored and absent from the Git index.
+- Aggregate evaluation summaries remain generated under ignored `training/out/`; publication figures and their generator are tracked.
+
+## Exact tracked data/training files
+
+- `.vscode/settings.json`
+- `data/dnb_aliases/aliases.json`
+- `data/dnb_aliases/build_meta.json`
+- `data/period_vocab/words-v2/words-ECCO.json`
+- `data/period_vocab/words-v2/words-EEBO.json`
+- `embed_calibration.json`
+- `embed_calibration.prev.json`
+- `pyrightconfig.json`
+- `scribler-bot/package-lock.json`
+- `scribler-bot/package.json`
+- `scribler-bot/public/high_couplet_pairs.json`
+- `scribler-bot/tsconfig.json`
+- `training/__init__.py`
+- `training/adapt_embedder.py`
+- `training/backfill_sense_pad_match_kind.py`
+- `training/chicago_rhyme.py`
+- `training/compare_embedders.py`
+- `training/couplet_bar_sweep.py`
+- `training/couplet_overlap.py`
+- `training/couplet_pair_sense.py`
+- `training/couplet_sense_note.txt`
+- `training/cross_couplet_rhyme.py`
+- `training/desk_jsonl.py`
+- `training/dnb_aliases.py`
+- `training/dual_space.py`
+- `training/end_rhyme_structure.py`
+- `training/eval_contrary_poles.py`
+- `training/eval_cross.py`
+- `training/eval_design.py`
+- `training/eval_pipeline.py`
+- `training/eval_sense.py`
+- `training/eval_sense_pad.py`
+- `training/eval_sound.py`
+- `training/exploratory_sound_sense.py`
+- `training/export_high_pairs.py`
+- `training/fixtures/pope_chicago_sample.pgold`
+- `training/heal_corpus.py`
+- `training/hitl_contrary.py`
+- `training/hitl_contrary_export.py`
+- `training/hitl_contrary_summary.py`
+- `training/holdout_leak.py`
+- `training/inspect.py`
+- `training/interior_phone_sense.py`
+- `training/pareto_figures.py`
+- `training/pareto_llm_eval.py`
+- `training/period_vocab.py`
+- `training/pipeline.py`
+- `training/registry.py`
+- `training/rhyme_kinds.py`
+- `training/rhyme_pair_sense.py`
+- `training/round.py`
+- `training/scansion.py`
+- `training/sense_ablation_markers.py`
+- `training/sense_feedback.py`
+- `training/sense_ir_figures.py`
+- `training/sense_ir_metrics.py`
+- `training/sound_passes.py`
+- `training/sound_ranker.py`
+- `training/sound_sense_hypothesis.py`
+- `training/sound_tape.py`
+- `training/test_adapt_embedder.py`
+- `training/test_ask_bars.py`
+- `training/test_compare_embedders.py`
+- `training/test_contrary_concepts.py`
+- `training/test_contrary_poles.py`
+- `training/test_couplet_bar_sweep.py`
+- `training/test_couplet_overlap.py`
+- `training/test_couplet_pair_sense.py`
+- `training/test_cross_couplet_rhyme.py`
+- `training/test_design_invariants.py`
+- `training/test_desk_jsonl.py`
+- `training/test_dnb_aliases.py`
+- `training/test_dunciad_notes.py`
+- `training/test_embed_calibration.py`
+- `training/test_end_rhyme_structure.py`
+- `training/test_eval_design.py`
+- `training/test_eval_pipeline.py`
+- `training/test_eval_sense_pad.py`
+- `training/test_eval_sound.py`
+- `training/test_hitl_contrary.py`
+- `training/test_holdout_leak.py`
+- `training/test_interior_phone_sense.py`
+- `training/test_literary_works.py`
+- `training/test_period_vocab.py`
+- `training/test_probe_sentence.py`
+- `training/test_rhyme_kinds.py`
+- `training/test_rhyme_pair_sense.py`
+- `training/test_scansion.py`
+- `training/test_sense_claim.py`
+- `training/test_sense_ir_metrics.py`
+- `training/test_similar_period_search.py`
+- `training/test_sound_passes.py`
+- `training/test_sound_sense_hypothesis.py`
+- `training/test_sound_tape.py`
+- `training/test_text_clean.py`
+- `training/test_verse_abbrev_stop.py`
+- `training/test_wrapped_prose.py`
+- `training/train_contrary_embedder.py`
+
+## Private data files remaining in the index
+
+- None.

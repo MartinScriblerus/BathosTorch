@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800" role="img">
+<title>Frozen-pool Contrary ablation progression</title>
+<desc>MRR, Hit at 1, and nDCG at 10 for baseline, bi-encoder, and cross-encoder rows.</desc>
+<rect x="0.0" y="0.0" width="1200.0" height="800.0" rx="0.0" fill="#ffffff"/>
+<text x="55.0" y="45.0" font-size="26" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">Frozen-pool ablation progression</text>
+<text x="55.0" y="70.0" font-size="14" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Only post-graph ordering changes; 98 candidates / 26 queries stay fixed</text>
+<line x1="115.0" y1="600.0" x2="1110.0" y2="600.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="97.0" y="605.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.0</text>
+<line x1="115.0" y1="475.0" x2="1110.0" y2="475.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="97.0" y="480.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.1</text>
+<line x1="115.0" y1="350.0" x2="1110.0" y2="350.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="97.0" y="355.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.2</text>
+<line x1="115.0" y1="225.0" x2="1110.0" y2="225.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="97.0" y="230.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.3</text>
+<line x1="115.0" y1="100.0" x2="1110.0" y2="100.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="97.0" y="105.0" font-size="12" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#64748b">0.4</text>
+<circle cx="115.0" cy="237.9" r="7.0" fill="#2563eb" fill-opacity="0.9" stroke="#2563eb" stroke-width="2"/>
+<text x="115.0" y="223.9" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">0.2897</text>
+<circle cx="612.5" cy="209.8" r="7.0" fill="#2563eb" fill-opacity="0.9" stroke="#2563eb" stroke-width="2"/>
+<text x="612.5" y="195.8" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">0.3122</text>
+<circle cx="1110.0" cy="145.6" r="7.0" fill="#2563eb" fill-opacity="0.9" stroke="#2563eb" stroke-width="2"/>
+<text x="1110.0" y="131.6" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">0.3635</text>
+<line x1="115.0" y1="237.9" x2="612.5" y2="209.8" stroke="#2563eb" stroke-width="4"/>
+<line x1="612.5" y1="209.8" x2="1110.0" y2="145.6" stroke="#2563eb" stroke-width="4"/>
+<circle cx="115.0" cy="407.8" r="7.0" fill="#b45309" fill-opacity="0.9" stroke="#b45309" stroke-width="2"/>
+<text x="115.0" y="393.8" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#b45309">0.1538</text>
+<circle cx="612.5" cy="359.6" r="7.0" fill="#b45309" fill-opacity="0.9" stroke="#b45309" stroke-width="2"/>
+<text x="612.5" y="345.6" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#b45309">0.1923</text>
+<circle cx="1110.0" cy="215.4" r="7.0" fill="#b45309" fill-opacity="0.9" stroke="#b45309" stroke-width="2"/>
+<text x="1110.0" y="201.4" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#b45309">0.3077</text>
+<line x1="115.0" y1="407.8" x2="612.5" y2="359.6" stroke="#b45309" stroke-width="4"/>
+<line x1="612.5" y1="359.6" x2="1110.0" y2="215.4" stroke="#b45309" stroke-width="4"/>
+<circle cx="115.0" cy="447.5" r="7.0" fill="#7c3aed" fill-opacity="0.9" stroke="#7c3aed" stroke-width="2"/>
+<text x="115.0" y="433.5" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">0.1220</text>
+<circle cx="612.5" cy="442.4" r="7.0" fill="#7c3aed" fill-opacity="0.9" stroke="#7c3aed" stroke-width="2"/>
+<text x="612.5" y="428.4" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">0.1261</text>
+<circle cx="1110.0" cy="422.4" r="7.0" fill="#7c3aed" fill-opacity="0.9" stroke="#7c3aed" stroke-width="2"/>
+<text x="1110.0" y="408.4" font-size="12" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">0.1421</text>
+<line x1="115.0" y1="447.5" x2="612.5" y2="442.4" stroke="#7c3aed" stroke-width="4"/>
+<line x1="612.5" y1="442.4" x2="1110.0" y2="422.4" stroke="#7c3aed" stroke-width="4"/>
+<text x="115.0" y="630.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Baseline</text>
+<text x="612.5" y="630.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Bi-Encoder</text>
+<text x="1110.0" y="630.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Cross-Encoder</text>
+<line x1="390.0" y1="675.0" x2="424.0" y2="675.0" stroke="#2563eb" stroke-width="4"/>
+<text x="432.0" y="680.0" font-size="13" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">MRR</text>
+<line x1="610.0" y1="675.0" x2="644.0" y2="675.0" stroke="#b45309" stroke-width="4"/>
+<text x="652.0" y="680.0" font-size="13" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#b45309">Hit@1</text>
+<line x1="830.0" y1="675.0" x2="864.0" y2="675.0" stroke="#7c3aed" stroke-width="4"/>
+<text x="872.0" y="680.0" font-size="13" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">nDCG@10</text>
+<text x="55.0" y="735.0" font-size="15" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">Row 1 -&gt; Row 3: MRR +25.5%, Hit@1 +100.0%, nDCG@10 +16.5%.</text>
+<text x="55.0" y="765.0" font-size="13" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">marked_found_anywhere=0.1452; mean_returned=3.8; zero-result queries=3; errors=0.</text>
+</svg>
