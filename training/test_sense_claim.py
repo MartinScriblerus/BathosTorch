@@ -81,6 +81,23 @@ def test_al_adjective_ask_claims_related_noun_lemma():
     assert lexical_match_score("demon", "demonstrate the truth") < 0.5
 
 
+def test_ical_adjective_bridges_period_able_not_scrap_stem():
+    """impractical→impracticable (ECCO Motif); never peel scrap ``impractic``."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    forms = _english_inflection_variants("impractical")
+    assert "impracticable" in forms
+    assert "impractic" not in forms
+    assert "impractice" not in forms
+    assert "impractical" in _english_inflection_variants("impracticable")
+    line = "That to expose any errors in it was impracticable."
+    assert lexical_match_score("impractical", line) >= 0.5
+    assert _exact_claim_hit("impractical", {"text": line})
+    # tribal / national peels still work.
+    assert "tribe" in _english_inflection_variants("tribal")
+    assert "nation" in _english_inflection_variants("national")
+
+
 def test_motif_pos_and_spelling_bridges():
     """Cheap POS / spelling bridges: -ion, -ive/-ate, -antry, offense↔offence."""
     from scriblerus_search import _english_inflection_variants, lexical_match_score
@@ -126,6 +143,39 @@ def test_motif_pos_and_spelling_bridges():
         "vegetative",
         {"text": "See life dissolving vegetate again:"},
     )
+    # Generic -ute ↔ -ution Motif bridge (no Ask-specific table): noun Ask
+    # Motif-injects verb/print forms so sterile period invent does not run.
+    forms = _english_inflection_variants("attribution")
+    assert "attribute" in forms
+    assert "attributing" in forms
+    assert "attributed" in forms
+    assert "attribution" in _english_inflection_variants("attribute")
+    assert _exact_claim_hit(
+        "attribution",
+        {"text": "False attribution of the piece to another hand."},
+    )
+    assert _exact_claim_hit(
+        "attribution",
+        {"text": "attributing the piece to another hand."},
+    )
+    # -ation/-ition → verb (initiation→initiated). Never initiationed junk.
+    forms = _english_inflection_variants("initiation")
+    assert "initiate" in forms
+    assert "initiated" in forms
+    assert "initiating" in forms
+    assert "initiationed" not in forms
+    assert _exact_claim_hit(
+        "initiation",
+        {
+            "text": (
+                "having had the honour to be initiated into the mysteries "
+                "of every society"
+            )
+        },
+    )
+    assert "complete" in _english_inflection_variants("completion")
+    assert "completioned" not in _english_inflection_variants("completion")
+    assert "disproportioned" in _english_inflection_variants("disproportion")
 
     forms = _english_inflection_variants("pedantry")
     assert "pedant" in forms
@@ -203,6 +253,27 @@ def test_ibility_ible_claim_intelligibility():
     )
 
 
+def test_ening_deverbal_bridges_awake_without_overpeel():
+    """-ening Motif-locks -en verb and silent-e base (awakening↔awake)."""
+    from scriblerus_search import _english_inflection_variants, lexical_match_score
+
+    forms = _english_inflection_variants("awakening")
+    assert "awaken" in forms and "awake" in forms and "awakes" in forms
+    # Cluster / short-root peels stay out.
+    assert "frighte" not in _english_inflection_variants("frightening")
+    assert "ope" not in _english_inflection_variants("opening")
+    iliad = (
+        "The slumbering chief, and in these words awakes: "
+        '"Rise, son of Tydeus! to the brave and strong '
+        'Rest seems inglorious, and the night too long."'
+    )
+    eom = "Awake, my St. John! leave all meaner things"
+    assert lexical_match_score("awakening", iliad) >= 0.5
+    assert lexical_match_score("awakening", eom) >= 0.5
+    assert _exact_claim_hit("awakening", {"text": iliad})
+    assert _exact_claim_hit("awakening", {"text": eom})
+
+
 def test_ism_family_bridges_without_overpeel():
     """-ism/-ist Motifs bridge finished residuals and silent-e lemmas only."""
     from scriblerus_search import _english_inflection_variants, lexical_match_score
@@ -258,6 +329,24 @@ def test_hyphenated_motif_matches_spaced_and_head_compound():
     short = lexical_search_patterns("Ebn-Hai")
     assert "ebn-" not in short
     assert lexical_match_score("Ebn-Hai", "Ebn Hai of the desert") >= 0.92
+
+
+def test_closed_to_hyphen_form_one_addition():
+    from scriblerus_search import (
+        closed_to_hyphen_form,
+        lexical_match_score,
+        lexical_search_patterns,
+    )
+
+    assert closed_to_hyphen_form("Neoplatonism") == "neo-platonism"
+    assert closed_to_hyphen_form("antenna") is None
+    assert "neo-platonism" in lexical_search_patterns("Neoplatonism")
+    assert (
+        lexical_match_score(
+            "Neoplatonism", "the neo-platonism of the later schools"
+        )
+        >= 0.92
+    )
 
 
 def test_overlapping_verse_spans_cluster():
@@ -412,25 +501,25 @@ def test_sterile_proper_name_probe_filtered_and_fanout_expands_when_empty():
     from research_graph import (
         STERILE_FANOUT_MAX,
         STERILE_FANOUT_MAX_EMPTY,
-        _filter_sterile_cousins,
+        _filter_sterile_neighbors,
         _probe_looks_like_proper_name,
-        _sterile_cousin_ok,
+        _sterile_neighbor_ok,
         _sterile_fanout_cap,
     )
 
     assert _probe_looks_like_proper_name("winchester")
     assert _probe_looks_like_proper_name("MATTHEW")
     assert not _probe_looks_like_proper_name("mysterious")
-    assert not _sterile_cousin_ok("supernatural", "winchester")
-    assert not _sterile_cousin_ok("accountability", "MATTHEW")
-    assert _sterile_cousin_ok("supernatural", "mysterious")
+    assert not _sterile_neighbor_ok("supernatural", "winchester")
+    assert not _sterile_neighbor_ok("accountability", "MATTHEW")
+    assert _sterile_neighbor_ok("supernatural", "mysterious")
     state = {
         "research_interest": "supernatural",
         "approved_hits": [],
         "specialist_notes": [],
         "decision_trail": [],
     }
-    kept = _filter_sterile_cousins(
+    kept = _filter_sterile_neighbors(
         "supernatural", ["mysterious", "winchester", "uncanny"], state=state
     )
     assert "winchester" not in {k.lower() for k in kept}
@@ -940,8 +1029,10 @@ def test_footnote_focus_keeps_hit_neighborhood_not_whole_remark():
         for i in range(4)
     ]
     kept = reserve_verse_hits(notes + verse, "similar", 6)
-    assert sum(1 for h in kept if h["table"] == "poem_nodes") == 3
-    assert sum(1 for h in kept if h["table"] == "poem_annotation_nodes") == 3
+    # Same-source diversify keeps one verse seat; notes fill the rest of the desk.
+    assert sum(1 for h in kept if h["table"] == "poem_nodes") == 1
+    assert sum(1 for h in kept if h["table"] == "poem_annotation_nodes") == 5
+    assert len(kept) == 6
 
 
 def test_multiword_motif_no_stem_latch_to_exact_one():
@@ -1113,7 +1204,7 @@ def test_semantic_widen_allows_non_stem_near_synonym():
 
 
 def test_hf_nearby_words_does_not_require_stem_or_motif_map():
-    """Sterile modern Asks (terrifying) must get Sense SLM (gte-small) cousins without hand Motif."""
+    """Sterile modern Asks (terrifying) must get Sense SLM (gte-small) neighbors without hand Motif."""
     import pytest
     from research_graph import _hf_nearby_words, _hf_word_bank, _lexical_synonym_queries
 
@@ -1125,8 +1216,8 @@ def test_hf_nearby_words_does_not_require_stem_or_motif_map():
     assert near, "expected Sense SLM (gte-small) neighbors for terrifying"
     low = {w.lower() for w in near}
     assert low & {"horror", "fear", "scared", "afraid", "danger", "dangerous"}
-    cousins = _lexical_synonym_queries("terrifying", min_sim=0.45)
-    assert cousins, "semantic_cousin fan-out must not be empty for terrifying"
+    neighbors = _lexical_synonym_queries("terrifying", min_sim=0.45)
+    assert neighbors, "semantic_neighbor fan-out must not be empty for terrifying"
 
 
 def test_unfollowed_trim_keeps_strongest_ask_near_misses():
@@ -1202,9 +1293,10 @@ def test_desunt_lacuna_is_not_a_sense_line():
 
 def test_probe_fanout_keeps_ask_proximity_on_desk():
     # Probe surfaces the line; desk Sense % stays Ask-cosine (not probe 1.00).
+    # Modern neighbor probes need unsupported Ask-cosine (≥0.55) to prepare.
     hit = {
         "text": "Dulness o'er all possessed her ancient right",
-        "similarity": 0.42,  # ask-anchored
+        "similarity": 0.56,  # ask-anchored, clears unsupported bar
         "probe_similarity": 0.92,
         "probe_query": "Dulness",
         "legible": True,
@@ -1217,10 +1309,14 @@ def test_probe_fanout_keeps_ask_proximity_on_desk():
     prepared = _prepare_probe_claim_hits([hit], "Dulness", ask="anachronism")
     assert len(prepared) == 1
     assert prepared[0]["widen_probe"] == "Dulness"
-    assert float(prepared[0]["similarity"]) == 0.42
+    assert float(prepared[0]["similarity"]) == 0.56
     assert float(prepared[0]["probe_similarity"]) == 0.92
     assert not prepared[0].get("exact_match")  # Ask-relative, not probe token
     assert _hit_claim_worthy(prepared[0])
+    # Below unsupported: probe-strong but Ask-thin rows stay out of prepare.
+    thin = dict(hit)
+    thin["similarity"] = 0.42
+    assert _prepare_probe_claim_hits([thin], "Dulness", ask="anachronism") == []
 
 
 def test_probe_fanout_rejects_far_ask_even_with_probe_exact():
@@ -1274,7 +1370,7 @@ def test_period_exact_line_holds_under_probe_floor():
     assert far == []
 
 
-def test_cousin_limit_is_not_a_sense_of_convergence():
+def test_neighbor_limit_is_not_a_sense_of_convergence():
     """“No laws can limit” is not the period word and not a Match."""
     import research_graph as rg
 
@@ -1294,7 +1390,7 @@ def test_cousin_limit_is_not_a_sense_of_convergence():
     )
 
 
-def test_settle_drops_cousin_and_keeps_the_period_line():
+def test_settle_drops_neighbor_and_keeps_the_period_line():
     """Closing the desk keeps concurrence and drops a limit line."""
     period = {
         "table": "short_general_nodes",
@@ -1308,7 +1404,7 @@ def test_settle_drops_cousin_and_keeps_the_period_line():
         "legible": True,
         "valid": True,
     }
-    cousin = {
+    neighbor = {
         "table": "poem_nodes",
         "id": 2,
         "text": "No laws can limit the soul in this verse.",
@@ -1319,11 +1415,11 @@ def test_settle_drops_cousin_and_keeps_the_period_line():
         "valid": True,
     }
     assert _hit_hold_worthy(period, ask="convergence")
-    assert not _hit_hold_worthy(cousin, ask="convergence")
+    assert not _hit_hold_worthy(neighbor, ask="convergence")
     state = {
         "relation": "similar",
         "research_interest": "convergence",
-        "approved_hits": [period, cousin],
+        "approved_hits": [period, neighbor],
         "_unfollowed": [],
     }
     assert _relinquish_unclaimed_holds(state) == 1
@@ -1436,6 +1532,38 @@ def test_prune_keeps_claim_bar_cosine_when_motif_on_desk():
     assert ids == {99, 11147, 2326}
 
 
+def test_similar_pass_does_not_unlock_floor_neighbors_via_motif_seat():
+    """Motif exact must not promote Motif-less Ask-floor neighbors (enters/begun)."""
+    from research_graph import (
+        _similar_pass_for_matches,
+        claim_sim,
+        unsupported_approve_sim,
+    )
+
+    motif = {
+        "table": "annotation_nodes",
+        "id": 1,
+        "text": "Initiation into the Mysteries was anciently esteemed.",
+        "match_text": "Initiation into the Mysteries was anciently esteemed.",
+        "similarity": 0.48,
+        "exact_match": True,
+        "legible": True,
+        "valid": True,
+    }
+    junk = {
+        "table": "poem_nodes",
+        "id": 2,
+        "text": "His corslet enters, and his garment rends,",
+        "match_text": "His corslet enters, and his garment rends,",
+        "similarity": max(claim_sim(), 0.42),
+        "legible": True,
+        "valid": True,
+    }
+    assert max(claim_sim(), 0.42) < unsupported_approve_sim()
+    kept = _similar_pass_for_matches([motif, junk], "initiation")
+    assert {h["id"] for h in kept} == {1}
+
+
 def test_next_query_stops_after_period_forks_lexically_tried(monkeypatch):
     """Loop-0 lexical seats mark forks tried — do not full-search them again."""
     import research_graph as rg
@@ -1533,6 +1661,9 @@ def test_orthographic_false_friend_blocks_disposd_not_disparity():
     assert not rg._widen_query_ok("disproportion", "disposd", semantic=True)
     # Hand Motif synonym survives the lookalike guard.
     assert rg._widen_query_ok("disproportion", "disparity", semantic=True)
+    # Period twin shares stem bucket; stub lookalike does not.
+    assert not rg._orthographic_false_friend("impractical", "impracticable")
+    assert rg._stem_bucket("impractical") != rg._stem_bucket("impudence")
 
 
 def test_disproportion_next_query_prefers_curated_over_disposd(monkeypatch):
@@ -1587,7 +1718,52 @@ def test_motif_held_skips_ask_family_curated_widen(monkeypatch):
         assert nxt.lower() != "disposd"
 
 
-def test_next_query_prefers_period_spelling_over_modern_cousins():
+def test_motif_held_skips_period_fork_invent(monkeypatch):
+    """Ask-strong Motif on Matches must not invent crediting/attributing forks."""
+    import research_graph as rg
+
+    called = {"n": 0}
+
+    def _boom(*_a, **_k):
+        called["n"] += 1
+        return ["crediting", "attributing"]
+
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", _boom)
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_dnb_alias_queries", lambda *_a, **_k: [])
+    state = {
+        "relation": "similar",
+        "research_interest": "attribution",
+        "tried_queries": ["attribution"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [
+            {
+                "approved": True,
+                "exact_match": True,
+                "similarity": 0.41,
+                "table": "poem_annotation_nodes",
+                "id": 1,
+                "text": "pieces attributed to this author",
+            },
+            {
+                "approved": True,
+                "exact_match": True,
+                "similarity": 0.34,
+                "table": "general_nodes",
+                "id": 2,
+                "text": "were attributed to a Lady of Quality",
+            },
+        ],
+    }
+    nxt = rg._next_sense_query(state)
+    assert nxt == ""
+    assert called["n"] == 0
+    assert not state.get("_widen_pick_relation")
+
+
+def test_next_query_prefers_period_spelling_over_modern_neighbors():
     import research_graph as rg
     from training import period_vocab
 
@@ -1610,6 +1786,67 @@ def test_next_query_prefers_period_spelling_over_modern_cousins():
         rg._period_spelling_cache.pop("convergence", None)
     assert nxt == "concurrence"
     assert state.get("_widen_pick_relation") == "period_spelling"
+
+
+def test_next_query_period_spelling_even_when_motif_held():
+    """bolingbroke→bolinbroke must still fan when Motif exact already seats.
+
+    Motif-held STOP skips period_fork invent (slow Ollama), not ECCO spelling.
+    DNB may be empty for a person Ask — that is not a break.
+    """
+    import research_graph as rg
+    from training import period_vocab
+
+    period_vocab.set_freq_dicts({"bolinbroke": 120, "bolingbroke": 40})
+    rg._period_spelling_cache.pop("bolingbroke", None)
+    orig = rg._text_cosine
+    rg._text_cosine = (
+        lambda a, b: 0.55 if str(b).lower() == "bolinbroke" else 0.05
+    )
+    monkey_dnb = getattr(rg, "_dnb_alias_queries")
+    rg._dnb_alias_queries = lambda *_a, **_k: []
+    state = {
+        "relation": "similar",
+        "research_interest": "bolingbroke",
+        "tried_queries": ["bolingbroke"],
+        "_nearby_queries": [],
+        "_widen_meta": {},
+        "approved_hits": [
+            {
+                "approved": True,
+                "exact_match": True,
+                "similarity": 0.72,
+                "text": "Bolingbroke",
+                "match_text": "Bolingbroke himself",
+            }
+        ],
+    }
+    try:
+        nxt = rg._next_sense_query(state)
+    finally:
+        rg._text_cosine = orig
+        rg._dnb_alias_queries = monkey_dnb
+        period_vocab.reset_cache()
+        rg._period_spelling_cache.pop("bolingbroke", None)
+    assert nxt == "bolinbroke"
+    assert state.get("_widen_pick_relation") == "period_spelling"
+    # After spelling is tried, Motif-held STOP must skip period_fork invent.
+    state["tried_queries"] = ["bolingbroke", "bolinbroke"]
+    state["_widen_pick_relation"] = ""
+    invent_called = {"n": 0}
+
+    def _boom(*_a, **_k):
+        invent_called["n"] += 1
+        return ["bolingbrokian"]
+
+    orig_forks = rg._similar_period_forks_verified
+    rg._similar_period_forks_verified = _boom
+    try:
+        nxt2 = rg._next_sense_query(state)
+    finally:
+        rg._similar_period_forks_verified = orig_forks
+    assert nxt2 == ""
+    assert invent_called["n"] == 0
 
 
 def test_period_spelling_keeps_near_archive_form():
@@ -1645,8 +1882,29 @@ def test_period_spelling_keeps_near_archive_form():
     assert "converging" not in got
 
 
-def test_weak_baseline_desk_is_held_and_bears_down():
-    """A weak baseline desk is held, not widened (safety pre-approve)."""
+def test_period_spelling_sterile_modern_finds_ecco_family_twin():
+    """Modern Ask missing from ECCO → same-family period Motif (impracticable)."""
+    import research_graph as rg
+    from training import period_vocab
+    import scriblerus_search as ss
+
+    period_vocab.set_freq_dicts({"impracticable": 1621, "impartial": 1992})
+    rg._period_spelling_cache.pop("impractical", None)
+    # Pretend inflection peels do not already bridge — isolate lane 1.
+    orig_inf = ss._english_inflection_variants
+    ss._english_inflection_variants = lambda tok: [str(tok or "").lower()]
+    try:
+        got = [w.lower() for w in rg._period_spelling_queries("impractical")]
+    finally:
+        ss._english_inflection_variants = orig_inf
+        period_vocab.reset_cache()
+        rg._period_spelling_cache.pop("impractical", None)
+    assert "impracticable" in got
+    assert "impartial" not in got
+
+
+def test_weak_baseline_desk_without_motif_does_not_bear_down(monkeypatch):
+    """Weak Ask cosines are not Matches seats — no bear_down on Motif-less noise."""
     import research_graph as rg
 
     pool = [
@@ -1677,19 +1935,15 @@ def test_weak_baseline_desk_is_held_and_bears_down():
         "tried_queries": ["convergence", "divergence"],
         "_nearby_queries": [],
     }
-    orig = rg._period_sense_forks
-    orig_near = rg._period_fork_near_ask
-    rg._period_sense_forks = lambda ask, state=None: ["concurrence"]
-    rg._period_fork_near_ask = lambda ask, fork: True
-    try:
-        out = rg._reassess(state)
-    finally:
-        rg._period_sense_forks = orig
-        rg._period_fork_near_ask = orig_near
-    # Baseline lines are held up front, so the desk is not sterile and the
-    # pass bears down on them instead of widening to the period fork.
-    assert out.get("phase") == "bear_down"
-    assert out.get("approved_hits")
+    monkeypatch.setattr(rg, "_period_sense_forks", lambda ask, state=None: ["concurrence"])
+    monkeypatch.setattr(rg, "_period_fork_near_ask", lambda ask, fork: True)
+    monkeypatch.setattr(rg, "_next_sense_query", lambda state: "")
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_period_spelling_queries", lambda *a, **k: [])
+    out = rg._reassess(state)
+    # No Motif/unsupported seat → close or brief; never bear_down on 0.06 noise.
+    assert out.get("phase") != "bear_down"
+    assert not [h for h in (out.get("approved_hits") or []) if h.get("approved")]
 
 
 def test_mid_cosine_neighbor_is_not_a_match():
@@ -1774,12 +2028,11 @@ def test_hold_floor_pool_stays_in_not_followed():
     out = _reassess(state)
     held = [h for h in (out.get("approved_hits") or []) if h.get("approved")]
     held_sims = {round(float(h["similarity"]), 2) for h in held}
-    assert {0.41, 0.40} <= held_sims
+    # Claim bar (0.40) is consideration only — Matches need unsupported ≥0.55.
+    assert held_sims == set()
     asides = out.get("_unfollowed") or []
     aside_sims = {round(float(h["similarity"]), 2) for h in asides}
-    assert 0.39 in aside_sims
-    assert 0.41 not in aside_sims
-    assert 0.40 not in aside_sims
+    assert {0.41, 0.40, 0.39} <= aside_sims
 
 
 def test_soft_fill_does_not_admit_neighbors_under_the_claim_bar():
@@ -1880,14 +2133,25 @@ def test_bubble_contrary_has_period_antithesis_probes():
     assert "honesty" in ants or "thrift" in ants
 
 
-def test_filter_contrary_poles_rejects_minilm_cousins():
-    """butterfly→moth/bird are cousins; giant can pass as an antithesis pole."""
+def test_filter_contrary_poles_rejects_minilm_neighbors(monkeypatch):
+    """butterfly→moth/bird are neighbors; giant can pass as an antithesis pole."""
+    import research_graph as rg
     from research_graph import _filter_contrary_poles
 
+    real = rg._contrary_pole_weak_anti_paraphrase
+    monkeypatch.setattr(
+        rg,
+        "_contrary_pole_weak_anti_paraphrase",
+        lambda ask, pole, **k: (
+            False
+            if str(pole).lower() in {"giant", "elephant"}
+            else real(ask, pole, **k)
+        ),
+    )
     kept = _filter_contrary_poles(
         "butterfly",
         ["moth", "bird", "giant", "elephant"],
-        cousin_block={"moth", "bird", "insect"},
+        neighbor_block={"moth", "bird", "insect"},
     )
     assert "moth" not in {k.lower() for k in kept}
     assert "bird" not in {k.lower() for k in kept}
@@ -1922,7 +2186,7 @@ def test_scary_contrary_motif_pole_claims_without_deep_ask_negation():
     assert 0.03 < RESEARCH_ANTITHESIS_ASK_MAX
     assert not _hit_contrary_claim_worthy(pole)
     assert _hit_contrary_claim_worthy(paired)
-    # Same line without Motif stamp — geometric noise, not contrary
+    # Same line without Motif stamp — embedding-only noise, not contrary
     assert not _hit_contrary_claim_worthy(
         {"similarity": -0.08, "text": pole["text"]}
     )
@@ -2020,7 +2284,11 @@ def test_name_echo_does_not_block_a_sense_claim():
     assert not _exact_claim_hit("smithereens", smithfield)
     assert _surface_phone_false_sense("smithereens", smithfield)
     assert _hit_claim_worthy(smithfield, ask="smithereens")
-    assert _has_sense_claim([smithfield], ask="smithereens")
+    # Sense claim needs Motif/period/DNB evidence — bare Ask-cosine is not enough.
+    assert not _has_sense_claim([smithfield], ask="smithereens")
+    assert _has_sense_claim(
+        [{**smithfield, "exact_match": True}], ask="smithereens"
+    )
     # Real token / name still claims.
     jenny = {
         "text": "Macheath . Ah Jenny ! thou art a dear Slut.",

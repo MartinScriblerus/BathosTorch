@@ -52,6 +52,70 @@ def test_load_skips_orthogonal(tmp_path: Path):
     assert len(loaded) == 3
     assert {r["relation"] for r in loaded} == {"similar", "opposite"}
     assert all(r["ask_norm"] for r in loaded)
+    # Legacy rows without ask-meta default cleanly.
+    assert all(r["polysemous"] is False for r in loaded)
+    assert all(r["anachronism"] is False for r in loaded)
+    assert all(r["gloss"] == "" for r in loaded)
+    assert all(r["mild_orthogonal"] is False for r in loaded)
+
+
+def test_load_ask_meta_defaults_and_legacy_polysemy(tmp_path: Path):
+    from training.eval_sense_pad import ask_annotation_meta, score_annotation_slices
+
+    p = tmp_path / "pad.jsonl"
+    rows = [
+        {
+            **_row(1, "Impractical", "similar", "impracticable schemes of empire"),
+            "polysemy": True,  # legacy key
+            "anachronism": True,
+            "gloss": "18c: impracticable",
+            "satiric": False,
+        },
+        {
+            **_row(2, "Wit", "similar", "True wit is nature to advantage dressed"),
+            "satiric": True,
+            "mild_orthogonal": True,
+        },
+        {
+            **_row(3, "Wit", "similar", "A flash of satire without Motif naming"),
+            "satiric": True,
+        },
+    ]
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    loaded = load_sense_pad(p)
+    by_ask = {r["ask_norm"]: r for r in loaded}
+    assert by_ask["impractical"]["polysemous"] is True
+    assert by_ask["impractical"]["anachronism"] is True
+    assert by_ask["impractical"]["gloss"] == "18c: impracticable"
+    assert by_ask["wit"]["polysemous"] is False
+    assert by_ask["wit"]["anachronism"] is False
+    assert by_ask["wit"]["gloss"] == ""
+
+    meta = ask_annotation_meta(loaded)
+    assert meta["impractical"]["polysemous"] and meta["impractical"]["anachronism"]
+    assert meta["wit"]["gloss"] == ""
+
+    def rank_fn(ask_text, pool):
+        order = [str(c["id"]) for c in pool]
+        return [(i, 1.0 - 0.05 * n) for n, i in enumerate(order)]
+
+    slices = score_annotation_slices(
+        loaded,
+        ["impractical", "wit"],
+        {"impractical": "Impractical", "wit": "Wit"},
+        loaded,
+        rank_fn,
+        relation="similar",
+        ks=(1, 5),
+        ndcg_ready=False,
+    )
+    assert slices["polysemous"]["n_scored"] >= 1
+    assert slices["anachronism"]["n_scored"] >= 1
+    assert slices["monosemous"]["n_scored"] >= 1  # Wit
+    assert slices["satiric"]["n_scored"] >= 1
+    assert slices["mild_orthogonal"]["n_scored"] >= 1
+    # Gloss must not be required for ranking — Ask display text only.
+    assert "gloss" not in (rank_fn.__code__.co_varnames)
 
 
 def test_holdout_asks_keeps_train_and_test():

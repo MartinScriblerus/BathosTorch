@@ -1,0 +1,4 @@
+[tool.pytest.ini_options]
+pythonpath = ["backend", "."]
+testpaths = ["training"]
+markers = ["real_gates: run the pipeline with the embedding/WordNet Contrary gates live (default stubs them)"]

@@ -153,6 +153,9 @@ def test_motif_named_sentence_holds_when_residue_collapses():
 def test_next_query_follows_the_sentence_order(monkeypatch):
     monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_dnb_alias_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_period_vocab_queries", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_judged_neighbor_words", lambda *_a, **_k: ["gamma", "beta"])
     monkeypatch.setattr(rg, "_judged_relation", lambda _word: "period_vocab")
     state = {
@@ -220,22 +223,20 @@ def test_bare_cosine_hit_does_not_cancel_the_sentence_judge(monkeypatch):
     monkeypatch.setattr(rg, "_period_spelling_queries", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_surface_phone_false_sense", lambda *_a, **_k: False)
     monkeypatch.setattr(rg, "_judged_neighbor_words", lambda *_a, **_k: ["gamma"])
-    monkeypatch.setattr(rg, "_judged_relation", lambda _word: "semantic_cousin")
+    monkeypatch.setattr(rg, "_judged_relation", lambda _word: "semantic_neighbor")
+    # Period-fork invent runs before the sentence-judge neighbor pick.
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_period_vocab_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_dnb_alias_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_motif_synonym_queries", lambda *_a, **_k: [])
     state = {
         "relation": "similar",
         "research_interest": "alpha",
         "tried_queries": ["alpha"],
         "_nearby_queries": [],
         "_widen_meta": {},
-        "approved_hits": [
-            {
-                "approved": True,
-                "table": "poem_nodes",
-                "id": 1,
-                "text": "Headlong deep echoing groan the thickets brown",
-                "similarity": 0.41,
-            }
-        ],
+        # Soft desk with no Motif exact — sentence judge may still run.
+        "approved_hits": [],
     }
     assert rg._next_sense_query(state) == "gamma"
 
@@ -373,6 +374,7 @@ def test_floor_clearing_line_stays_beside_a_concept_hit():
 
 
 def test_not_followed_line_is_boosted_by_its_sentence():
+    """Sentence lift stamps concept_similarity; Matches still need unsupported bar."""
     rg._sentence_clip_cache.clear()
     state = {
         "relation": "similar",
@@ -393,13 +395,14 @@ def test_not_followed_line_is_boosted_by_its_sentence():
         state, score_against=lambda _anchor, texts: [0.46 for _ in texts]
     )
     assert n == 1
-    held = [h for h in state["approved_hits"] if h.get("approved")]
-    assert [h["id"] for h in held] == [9]
-    assert held[0]["concept_similarity"] == 0.46
-    assert state["_unfollowed"] == []
+    assert state["approved_hits"] == []
+    aside = state["_unfollowed"]
+    assert [h["id"] for h in aside] == [9]
+    assert aside[0]["concept_similarity"] == 0.46
 
 
 def test_sentence_check_does_not_lower_a_line():
+    """Lower sentence scores never reduce Ask cosine; below unsupported stays aside."""
     rg._sentence_clip_cache.clear()
     state = {
         "relation": "similar",
@@ -427,19 +430,18 @@ def test_sentence_check_does_not_lower_a_line():
     n = rg._sentence_boost_considered(
         state, score_against=lambda _anchor, texts: [0.20 for _ in texts]
     )
-    assert n == 1
-    held = [h for h in state["approved_hits"] if h.get("approved")]
-    assert [h["id"] for h in held] == [4]
-    assert held[0]["similarity"] == 0.50
-    assert "concept_similarity" not in held[0]
+    assert n == 0
+    assert state["approved_hits"] == []
     aside = state["_unfollowed"]
-    assert [h["id"] for h in aside] == [5]
-    assert aside[0]["similarity"] == 0.30
+    assert [h["id"] for h in aside] == [4, 5]
+    assert aside[0]["similarity"] == 0.50
     assert "concept_similarity" not in aside[0]
+    assert aside[1]["similarity"] == 0.30
+    assert "concept_similarity" not in aside[1]
 
 
 def test_unsigned_floor_clear_moves_onto_matches():
-    """Not Followed never received the language stamp. The bar still counts."""
+    """Unsigned Not Followed promotes only at/above unsupported Ask-cosine bar."""
     rg._sentence_clip_cache.clear()
     state = {
         "relation": "similar",
@@ -450,7 +452,7 @@ def test_unsigned_floor_clear_moves_onto_matches():
                 "table": "poem_nodes",
                 "id": 8,
                 "text": "Headlong deep echoing groan the thickets brown and deep.",
-                "similarity": 0.42,
+                "similarity": 0.56,
             }
         ],
     }
@@ -545,8 +547,9 @@ def test_phrase_ask_floor_promotion_in_reassess(monkeypatch):
 
     rg._reassess(state)
 
-    assert {h["id"] for h in state["approved_hits"]} == {91, 92}
-    assert 92 not in {h["id"] for h in state["_unfollowed"]}
+    # Period concept_hold seats; Motif-less bare 0.63 is parked under it.
+    assert {h["id"] for h in state["approved_hits"]} == {91}
+    assert 92 in {h["id"] for h in state["_unfollowed"]}
 
 
 def test_period_fork_floor_and_ask_order_survive_reassess(monkeypatch):
@@ -712,6 +715,7 @@ def test_sound_revision_skips_cache_for_non_json_hit_data(monkeypatch, caplog):
 
 
 def test_phrase_drift_still_rejects_below_ask_floor_despite_sentence_score(monkeypatch):
+    """concept_hold may keep a thin Ask cosine; Motif-less bare under unsupported does not hold."""
     monkeypatch.setitem(rg._bar_override, "similar", 0.5)
     state = {"relation": "similar", "research_interest": "courage and wisdom"}
     hit = {
@@ -720,13 +724,26 @@ def test_phrase_drift_still_rejects_below_ask_floor_despite_sentence_score(monke
         "text": "Her courage carried her through the long night.",
         "similarity": 0.49,
         "concept_similarity": 0.7,
+        "concept_hold": True,
+        "legible": True,
+        "valid": True,
     }
-    assert rg._approve_hits(state, [hit]) == []
-    hit["similarity"] = 0.5
     assert len(rg._approve_hits(state, [hit])) == 1
+    assert rg._hit_hold_worthy(hit, ask="courage and wisdom")
+    bare = {
+        "table": "poem_nodes",
+        "id": 94,
+        "text": "A quiet meadow after rain with no Ask tokens here.",
+        "similarity": 0.49,
+        "legible": True,
+        "valid": True,
+    }
+    # Matches credential (not soft _approve_hits stamp) requires unsupported bar.
+    assert not rg._hit_hold_worthy(bare, ask="courage and wisdom")
 
 
 def test_unsigned_sentence_clear_moves_onto_matches():
+    """Sentence lift may stamp concept_hold; Matches still need unsupported bar."""
     rg._sentence_clip_cache.clear()
     state = {
         "relation": "similar",
@@ -745,11 +762,10 @@ def test_unsigned_sentence_clear_moves_onto_matches():
         state, score_against=lambda _anchor, texts: [0.46 for _ in texts]
     )
     assert n == 1
-    held = [h for h in state["approved_hits"] if h.get("approved")]
-    assert held[0]["id"] == 12
-    assert held[0]["concept_hold"] is True
-    assert held[0]["concept_similarity"] == 0.46
-    assert state["_unfollowed"] == []
+    assert state["approved_hits"] == []
+    aside = state["_unfollowed"]
+    assert aside[0]["id"] == 12
+    assert aside[0].get("concept_similarity") == 0.46
 
 
 def test_illegible_line_stays_aside_even_above_the_bar():
@@ -848,13 +864,13 @@ def test_line_keeps_its_own_cosine_to_the_conceptual_sentence():
     finally:
         rg._probe_sentence_cache.pop("alpha", None)
         rg._sentence_clip_cache.clear()
-    held = [h for h in state["approved_hits"] if h.get("approved")]
+    # Lift stamps concept_similarity; Ask 0.31 is below unsupported Matches bar.
     assert n == 1
-    assert [h["id"] for h in held] == [11]
-    assert held[0]["concept_similarity"] == 0.55
-    aside = state["_unfollowed"]
-    assert [h["id"] for h in aside] == [12]
-    assert aside[0].get("concept_similarity") != 0.47
+    assert state["approved_hits"] == []
+    aside = {h["id"]: h for h in state["_unfollowed"]}
+    assert 11 in aside and 12 in aside
+    assert aside[11]["concept_similarity"] == 0.55
+    assert aside[12].get("concept_similarity") != 0.47
 
 
 def test_cut_sentence_does_not_become_a_concept_match():

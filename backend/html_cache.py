@@ -16,7 +16,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 HTML_SOURCES = ROOT / "html_sources"
 
 _UA = "ScriblerBot/1.0 (local corpus rebuild; +https://www.gutenberg.org/policy/robot_access.html)"
@@ -58,6 +58,23 @@ class SoupNode:
 
     def __init__(self, tag):
         self._tag = tag
+
+    def select(self, selector: str) -> list["SoupNode"]:
+        return [SoupNode(tag) for tag in self._tag.select(selector)]
+
+    def get_text(self, separator: str = "", strip: bool = False) -> str:
+        return self._tag.get_text(separator, strip=strip)
+
+    def find_all(self, *args, **kwargs):
+        return [SoupNode(tag) for tag in self._tag.find_all(*args, **kwargs)]
+
+    def find(self, *args, **kwargs):
+        tag = self._tag.find(*args, **kwargs)
+        return SoupNode(tag) if tag is not None else None
+
+    @property
+    def tag(self):
+        return self._tag
 
     async def inner_text(self) -> str:
         return self._tag.get_text("\n")

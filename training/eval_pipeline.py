@@ -12,17 +12,26 @@ Metrics (per query, then mean + Ask-bootstrap 95% ranges):
   nDCG@5 / nDCG@10 — only when Motif-fit ranks 1–5 exist on the pad; else blocked
 
 Modes:
-  retrieval  search_literature only (Sense SLM + Motif lexical). Fast; Similar default.
-  full       LangGraph Matches the reader sees — real Contrary test.
+  retrieval  search_literature only (Sense SLM + Motif lexical). Fast.
+             Defaults to Similar. For opposite this is Ask-corpus opposition —
+             NOT the live Motif-only Contrary path (invent→probe→evidence).
+  full       LangGraph Matches the reader sees — real Contrary / A5 test.
 
 Outputs:
   training/out/pipeline_eval/<run>/   per_query.jsonl, summary.json, report.html
+  training/out/pipeline_eval/<run>/fine_tuning_candidates.txt
+      Human lines stamped ``[##fine-tuning-log] <label> …`` (Contrary full only).
+      Non-ranked asides / zero-hold foils for C7 Motif-sense CE annotation —
+      does **not** change Matches or claim.
   training/out/sense_ir/<run>/        NEW Sense IR figures.html + summary.json
 
 Commands:
   python -m training.eval_pipeline --mode retrieval
   python -m training.eval_pipeline --mode full --relations opposite --sample 40
   python -m training.eval_pipeline --report training/out/pipeline_eval/<run>
+
+Ablation honesty: SENSE_IR_ABLATIONS.md §2 (A1 ≠ live Contrary); markers in
+training/sense_ablation_markers.py. Do not wire leave-one-out A3–A6 until pad freeze.
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ import argparse
 import html
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -52,6 +62,11 @@ from training.sense_ir_metrics import (
 )
 
 OUT_ROOT = Path("training/out/pipeline_eval")
+os.environ.setdefault(
+    "SCRIBLER_OLLAMA_CACHE",
+    str(Path(__file__).resolve().parents[1] / "foil_cache.json"),
+)
+os.environ.setdefault("OLLAMA_SEED", "42")
 KS = SENSE_IR_KS
 CURVE_KS = (1, 2, 3, 5, 10, 20, 40, 80)
 EMBEDDER_NOTE = (
@@ -218,17 +233,33 @@ def build_groups(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "ask": r["ask"],
                 "ask_norm": r["ask_norm"],
                 "relation": r["relation"],
+                "split": r.get("split") or "train",
+                # Ask-level pad meta (eval / FT only — never passed to retrieve).
+                "polysemous": False,
+                "anachronism": False,
+                "gloss": "",
                 "gold": [],
                 "gold_ids": [],
                 "gold_motif_fit": [],
+                "gold_satiric": [],
+                "gold_mild_orthogonal": [],
                 "units": [],
                 "sources": [],
                 "other_pole": [],
             },
         )
+        if r.get("polysemous"):
+            g["polysemous"] = True
+        if r.get("anachronism"):
+            g["anachronism"] = True
+        gloss = str(r.get("gloss") or "").strip()
+        if gloss and not g["gloss"]:
+            g["gloss"] = gloss
         g["gold"].append(r["line_text"])
         g["gold_ids"].append(str(r.get("id") or f"{key[0]}:{len(g['gold'])}"))
         g["gold_motif_fit"].append(parse_motif_fit_rank(r.get("rank")))
+        g["gold_satiric"].append(bool(r.get("satiric")))
+        g["gold_mild_orthogonal"].append(bool(r.get("mild_orthogonal")))
         g["units"].append(r.get("unit") or "line")
         g["sources"].append(r.get("source") or "")
     for (ask, rel), g in by.items():
@@ -301,12 +332,18 @@ def score_group(
         )
     return {
         "ask": group["ask"],
+        "ask_norm": group.get("ask_norm") or "",
         "relation": group["relation"],
+        # Pad meta for FT / hard-negative mining (gloss never used in retrieve).
+        "polysemous": bool(group.get("polysemous")),
+        "anachronism": bool(group.get("anachronism")),
+        "gloss": str(group.get("gloss") or ""),
         "n_gold": len(gold),
         "n_returned": len(hits),
         "gold_ranks": ranks,
         "gold_ids": gold_ids,
         "gold_motif_fit": motif_fits,
+        "gold_satiric": list(group.get("gold_satiric") or [False] * len(gold)),
         "gold_units": list(group.get("units") or []),
         "gold_sources": list(group.get("sources") or []),
         "gold_best_overlap": best,
@@ -315,7 +352,7 @@ def score_group(
         "metrics": {k: round(float(v), 4) for k, v in metrics.items()},
         "top_hits": [
             {"source": h.get("source"), "text": (hit_texts(h) or [""])[0][:160]}
-            for h in hits[:5]
+            for h in hits
         ],
     }
 
@@ -387,6 +424,42 @@ def summarize(
         if rs:
             summary[rel] = _agg(rs)
     summary["errors"] = sum(1 for r in results if r.get("error"))
+    # Annotation slices (diagnostic; may overlap except monosemous).
+    scored = [r for r in results if not r.get("error")]
+    slices: dict[str, Any] = {}
+    mono = [
+        r
+        for r in scored
+        if not r.get("polysemous") and not r.get("anachronism")
+    ]
+    poly = [r for r in scored if r.get("polysemous")]
+    ana = [r for r in scored if r.get("anachronism")]
+    sat = [
+        r
+        for r in scored
+        if any(r.get("gold_satiric") or [])
+    ]
+    mild = [
+        r
+        for r in scored
+        if any(r.get("gold_mild_orthogonal") or [])
+    ]
+    for name, subset in (
+        ("monosemous", mono),
+        ("polysemous", poly),
+        ("anachronism", ana),
+        ("satiric", sat),
+        ("mild_orthogonal", mild),
+    ):
+        slices[name] = _agg(subset) if subset else {"queries": 0, "metrics": {}}
+    summary["annotation_slices"] = slices
+    summary["annotation_slices_note"] = (
+        "monosemous = ¬polysemous ∧ ¬anachronism; "
+        "polysemous / anachronism may overlap; "
+        "satiric = any gold_satiric passage on the Ask; "
+        "mild_orthogonal = any gold_mild_orthogonal passage on the Ask. "
+        "Gloss is preserved on per_query rows but never passed to retrieve."
+    )
     return summary
 
 
@@ -548,20 +621,35 @@ good passages per Ask are marked.</small></p>
 # Running
 
 
-def run_retrieval(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
+# Stamp for human / FT harvest. Ablation eval only — never gates claim or rank.
+FT_LOG_STAMP = "[##fine-tuning-log]"
+
+
+def run_retrieval(
+    group: Mapping[str, Any], *, limit: int
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """A1 baseline: Ask corpus scan only — not live Motif Contrary probes."""
     from database import SessionLocal
     import scriblerus_search
 
     db = SessionLocal()
     try:
-        return scriblerus_search.search_literature(
+        hits = scriblerus_search.search_literature(
             db, group["ask"], limit=limit, relation=group["relation"]
         )
+        return hits, None
     finally:
         db.close()
 
 
-def run_full(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
+def run_full(
+    group: Mapping[str, Any], *, limit: int
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """A2 baseline: full desk (Contrary = invent→Motif probe→evidence).
+
+    Returns (Matches, snapshot). Snapshot is for ``[##fine-tuning-log]`` only —
+    scoring still uses citations alone (no rank / claim change).
+    """
     import research_graph
 
     research_graph.reset_search_caches()
@@ -571,7 +659,202 @@ def run_full(group: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
     citations = list(snap.get("citations") or [])
     if group["relation"] == "similar":
         citations.sort(key=research_graph.similar_rank_score, reverse=True)
-    return citations
+    return citations, snap if isinstance(snap, dict) else None
+
+
+def _ft_aside_label(reason: str) -> str:
+    """Map desk aside_reason → stable ``[##fine-tuning-log]`` harvest label."""
+    r = (reason or "").strip().lower()
+    if "polysemy" in r:
+        return "motif_surface_polysemy"
+    if "motif_claim" in r or r == "thin" or "thin" in r:
+        return "foil_thin_evidence"
+    if "ask_lemma" in r or "restates" in r:
+        return "foil_ask_overlap_aside"
+    if "ask_band" in r:
+        return "ask_band_aside"
+    if "motif_sense" in r:
+        return "motif_sense_aside"
+    if "pole_bound" in r:
+        return "pole_bound_aside"
+    if "no_motif" in r:
+        return "no_motif_evidence_aside"
+    if "ce_" in r or r.startswith("ce") or "ce_unavailable" in r:
+        return "ce_aside_candidate"
+    if "weak_motif" in r:
+        return "weak_motif_cap_aside"
+    if "illegible" in r or "unsigned" in r:
+        return "desk_hygiene_aside"
+    return "non_ranked_aside"
+
+
+def fine_tuning_log_lines(
+    *,
+    ask: str,
+    relation: str,
+    snap: Mapping[str, Any] | None,
+) -> list[str]:
+    """Human-readable FT candidates from non-ranked Contrary space.
+
+    Sense pad never sees Motif-named asides / zero-hold foils. Ablation runs
+    harvest them here for a later CE / Motif-sense annotation pass (C7).
+    Labels after the stamp are stable harvest keys — not live desk gates.
+
+    Stable labels (after ``[##fine-tuning-log]``):
+      foil_held · foil_zero_hold · foil_dropped · motif_surface_polysemy ·
+      foil_thin_evidence · foil_ask_overlap_aside · ask_band_aside ·
+      motif_sense_aside · pole_bound_aside · no_motif_evidence_aside ·
+      ce_aside_candidate · weak_motif_cap_aside · desk_hygiene_aside ·
+      non_ranked_aside · aside_reason_tally
+    """
+    rel = (relation or "").lower()
+    if rel not in {"opposite", "contrary"} or not isinstance(snap, Mapping):
+        return []
+    ask0 = " ".join(str(ask or "").split()).strip() or "?"
+    out: list[str] = []
+    reason_tally: dict[str, int] = {}
+
+    fan = snap.get("contrary_fan") if isinstance(snap.get("contrary_fan"), dict) else {}
+    held_foils: list[str] = []
+    zero_hold: list[str] = []
+
+    # Foil roster: which Motif paths held vs burned retrieve without Matches.
+    for path in fan.get("paths") or []:
+        if not isinstance(path, Mapping):
+            continue
+        foil = str(path.get("pole") or path.get("concept") or "").strip()
+        if not foil:
+            continue
+        held = int(path.get("held") or 0)
+        found = int(path.get("found") or 0)
+        why = str(path.get("why") or "").strip()
+        flag = str(path.get("flag") or "").strip()
+        axis = str(path.get("contrast_axis") or "").strip()
+        if held > 0:
+            held_foils.append(foil)
+            bits = [
+                FT_LOG_STAMP,
+                "foil_held",
+                f"ask={ask0!r}",
+                f"foil={foil!r}",
+                f"held={held}",
+                f"found={found}",
+            ]
+            if axis:
+                bits.append(f"axis={axis[:80]!r}")
+            out.append(" ".join(bits))
+            continue
+        zero_hold.append(foil)
+        label = "foil_zero_hold"
+        why_l = why.lower()
+        if "polysemy" in why_l or "different sense" in why_l:
+            label = "motif_surface_polysemy"
+        elif "thin" in why_l:
+            label = "foil_thin_evidence"
+        elif "restates the ask" in why_l or "ask_lemma" in why_l:
+            label = "foil_ask_overlap_aside"
+        bits = [
+            FT_LOG_STAMP,
+            label,
+            f"ask={ask0!r}",
+            f"foil={foil!r}",
+            f"held={held}",
+            f"found={found}",
+        ]
+        if why:
+            bits.append(f"why={why[:160]!r}")
+        if flag:
+            bits.append(f"flag={flag[:120]!r}")
+        if axis:
+            bits.append(f"axis={axis[:80]!r}")
+        out.append(" ".join(bits))
+
+    # Invent/verify rejects that never became probe paths (space in invent budget).
+    dropped_why = (
+        fan.get("dropped_why") if isinstance(fan.get("dropped_why"), dict) else {}
+    )
+    for name in fan.get("dropped") or []:
+        foil = str(name or "").strip()
+        if not foil:
+            continue
+        why = str(dropped_why.get(foil) or dropped_why.get(foil.lower()) or "").strip()
+        bits = [
+            FT_LOG_STAMP,
+            "foil_dropped",
+            f"ask={ask0!r}",
+            f"foil={foil!r}",
+        ]
+        if why:
+            bits.append(f"why={why[:160]!r}")
+        out.append(" ".join(bits))
+
+    # Desk asides: Motif-named (or scored) lines that never became Matches.
+    # Glance rows may omit foil — pair with foil_held / foil_zero_hold + Shadow CE
+    # when promoting to contrary_motif_sense.jsonl (refinement pass).
+    for row in snap.get("unfollowed") or []:
+        if not isinstance(row, Mapping):
+            continue
+        text = " ".join(str(row.get("text") or "").split()).strip()
+        if not text:
+            continue
+        reason = str(row.get("reason") or "").strip().lower() or "not_held"
+        label = _ft_aside_label(reason)
+        reason_tally[reason] = reason_tally.get(reason, 0) + 1
+        work = str(row.get("work") or "").strip()
+        sim = row.get("similarity")
+        bits = [
+            FT_LOG_STAMP,
+            label,
+            f"ask={ask0!r}",
+            f"reason={reason!r}",
+            f"sim={sim}",
+        ]
+        # Context: foils that did / did not hold this Ask (for C7 on|off tagging).
+        if held_foils:
+            bits.append(f"foils_held={','.join(held_foils[:6])!r}")
+        if zero_hold:
+            bits.append(f"foils_zero={','.join(zero_hold[:6])!r}")
+        if work:
+            bits.append(f"work={work!r}")
+        csim = row.get("concept_similarity")
+        if csim is not None:
+            bits.append(f"concept_sim={csim}")
+        bits.append(f"text={text[:200]!r}")
+        out.append(" ".join(bits))
+
+    if reason_tally:
+        tallies = ",".join(f"{k}:{v}" for k, v in sorted(reason_tally.items()))
+        out.append(
+            " ".join(
+                [
+                    FT_LOG_STAMP,
+                    "aside_reason_tally",
+                    f"ask={ask0!r}",
+                    f"n_asides={sum(reason_tally.values())}",
+                    f"n_foil_held={len(held_foils)}",
+                    f"n_foil_zero={len(zero_hold)}",
+                    f"tallies={tallies}",
+                ]
+            )
+        )
+
+    return out
+
+
+def write_fine_tuning_log(
+    run_dir: Path, lines: Sequence[str], *, also_stderr: bool = True
+) -> Path | None:
+    """Append FT harvest lines to the run folder (and optionally stderr)."""
+    rows = [str(x).strip() for x in lines if str(x).strip()]
+    if not rows:
+        return None
+    path = run_dir / "fine_tuning_candidates.txt"
+    with path.open("a", encoding="utf-8") as fh:
+        for line in rows:
+            fh.write(line + "\n")
+            if also_stderr:
+                print(line, file=sys.stderr, flush=True)
+    return path
 
 
 def load_results(path: Path) -> list[dict[str, Any]]:
@@ -597,6 +880,35 @@ def write_outputs(
     summary["ndcg_gate"] = gate
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     (run_dir / "report.html").write_text(render_report(summary, results), encoding="utf-8")
+
+    # FT / hard-negative miner export: pad meta preserved; gloss never used in retrieve.
+    ft_path = run_dir / "ft_gold.jsonl"
+    with ft_path.open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(
+                json.dumps(
+                    {
+                        "id": r.get("id"),
+                        "ask": r.get("ask"),
+                        "ask_norm": r.get("ask_norm"),
+                        "relation": r.get("relation"),
+                        "line_text": r.get("line_text"),
+                        "rank": r.get("rank"),
+                        "polysemous": bool(r.get("polysemous")),
+                        "anachronism": bool(r.get("anachronism")),
+                        "gloss": str(r.get("gloss") or ""),
+                        "satiric": bool(r.get("satiric")),
+                        "mild_orthogonal": bool(r.get("mild_orthogonal")),
+                        "persona": bool(r.get("persona")),
+                        "source": r.get("source"),
+                        "work_title": r.get("work_title"),
+                        "unit": r.get("unit"),
+                        "split": r.get("split"),
+                    }
+                )
+                + "\n"
+            )
+    summary["ft_gold"] = str(ft_path)
 
     # NEW Sense IR figures (separate from Sound; separate from legacy report.html).
     blocks = {}
@@ -649,6 +961,11 @@ def write_outputs(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # ABLATION: baselines A1_retrieval / A2_full live here today.
+    # Planned stage cuts A3–A6 (synonym invent · period pull · concept poles ·
+    # window gen) + subphase notes: training.sense_ablation_markers /
+    # SENSE_IR_ABLATIONS.md. Leave-one-out vs A2 when wired; do not add flags
+    # that change desk behavior until the pad is frozen and Asks are sampled.
     ap = argparse.ArgumentParser(description="Pipeline eval against the Sense pad")
     ap.add_argument("--pad", default=str(DEFAULT_PAD))
     ap.add_argument("--mode", choices=["retrieval", "full"], default="retrieval")
@@ -660,6 +977,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--limit", type=int, default=80)
     ap.add_argument("--sample", type=int, default=0, help="random queries per relation (0 = all)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument(
+        "--split",
+        choices=["train", "val", "test"],
+        default="",
+        help="Evaluate only groups assigned to this gold split",
+    )
     ap.add_argument("--overlap", type=float, default=0.85)
     ap.add_argument("--run", default="", help="run name; an existing run is resumed")
     ap.add_argument("--report", default="", help="rebuild summary and report for a run folder")
@@ -677,9 +1000,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "opposite": ["opposite"],
         "both": ["similar", "opposite"],
     }[args.relations or ("similar" if args.mode == "retrieval" else "both")]
+    if args.mode == "retrieval" and "opposite" in rels:
+        print(
+            "NOTE: --mode retrieval + opposite scores Ask-corpus "
+            "search_literature, not live Motif-only Contrary "
+            "(invent→probe→evidence). Use --mode full --relations opposite "
+            "for desk Contraries. See SENSE_IR_ABLATIONS.md §2.",
+            file=sys.stderr,
+            flush=True,
+        )
     pad_rows = load_sense_pad(args.pad)
     ndcg_ready = motif_fit_grades_ready(pad_rows)
     groups = build_groups(pad_rows)
+    if args.split:
+        groups = [g for g in groups if g.get("split") == args.split]
     chosen: list[dict[str, Any]] = []
     for rel in rels:
         gs = sorted((g for g in groups if g["relation"] == rel), key=lambda g: g["ask_norm"])
@@ -694,6 +1028,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     out_path = run_dir / "per_query.jsonl"
     done = {(r["ask"], r["relation"]) for r in load_results(out_path)}
+    contrary_candidate_set = (
+        "ask_corpus_search_literature"
+        if args.mode == "retrieval"
+        else "live_motif_contrary_desk"
+    )
     meta = {
         "mode": args.mode,
         "run": name,
@@ -703,6 +1042,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "limit": args.limit,
         "embedder": "gte-small (Sense SLM)",
         "ndcg_ready": ndcg_ready,
+        "relations": list(rels),
+        "split": args.split or "all",
+        "contrary_candidate_set": contrary_candidate_set,
+        "ablation_note": (
+            "A1 retrieval opposite ≠ Motif Contrary; A2 full = live A5 path. "
+            "Leave-one-out A3–A6 unwired until pad freeze. "
+            "FT harvest: [##fine-tuning-log] lines in fine_tuning_candidates.txt "
+            "(non-ranked asides / zero-hold foils; no claim change)."
+        ),
     }
     run = run_retrieval if args.mode == "retrieval" else run_full
     with out_path.open("a", encoding="utf-8") as fh:
@@ -710,10 +1058,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if (g["ask"], g["relation"]) in done:
                 continue
             t0 = time.time()
+            snap: dict[str, Any] | None = None
             try:
+                hits, snap = run(g, limit=args.limit)
                 row = score_group(
                     g,
-                    run(g, limit=args.limit),
+                    hits,
                     overlap=args.overlap,
                     ndcg_ready=ndcg_ready,
                 )
@@ -723,6 +1073,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             row["seconds"] = round(time.time() - t0, 1)
+            # FT harvest only — does not alter metrics / Matches.
+            ft_lines = fine_tuning_log_lines(
+                ask=str(g.get("ask") or ""),
+                relation=str(g.get("relation") or ""),
+                snap=snap,
+            )
+            if ft_lines:
+                row["fine_tuning_log_n"] = len(ft_lines)
+                write_fine_tuning_log(run_dir, ft_lines, also_stderr=True)
             fh.write(json.dumps(row) + "\n")
             fh.flush()
             print(
@@ -734,9 +1093,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if i % 10 == 0:
                 write_outputs(run_dir, meta, pad_rows=pad_rows)
     summary = write_outputs(run_dir, meta, pad_rows=pad_rows)
+    ft_path = run_dir / "fine_tuning_candidates.txt"
+    if ft_path.is_file():
+        summary["fine_tuning_candidates"] = str(ft_path)
     print(json.dumps({k: v for k, v in summary.items() if k != "meta"}, indent=2))
     print(f"\nReport: {run_dir / 'report.html'}")
     print(f"Sense IR figures: {summary.get('sense_ir_figures')}")
+    if ft_path.is_file():
+        print(
+            f"Fine-tuning harvest (non-ranked): {ft_path} "
+            f"(lines stamped {FT_LOG_STAMP})"
+        )
     return 0
 
 

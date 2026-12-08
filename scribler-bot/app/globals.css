@@ -541,6 +541,14 @@ body {
   margin: 0 0 0.65rem;
 }
 
+.sense-pad-mark-legend {
+  margin: -0.35rem 0 0.75rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: rgba(200, 214, 230, 0.78);
+}
+
 .sense-pad-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -682,13 +690,22 @@ body {
   padding-bottom: 0.05rem;
 }
 
+.sense-pad-ask-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  width: 100%;
+}
+
 .sense-pad-ask-heading {
   margin: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 0.45rem 0.65rem;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 0.15rem 0.1rem;
   border: none;
   background: transparent;
@@ -907,6 +924,13 @@ body {
   color: #fbcfe8;
 }
 
+.sense-pad-voice-btn.is-active.is-mild-orthogonal {
+  opacity: 1;
+  border-color: rgba(45, 212, 191, 0.8);
+  background: rgba(45, 212, 191, 0.16);
+  color: #99f6e4;
+}
+
 .sense-pad-voice-btn.is-active.is-persona {
   opacity: 1;
   border-color: rgba(129, 140, 248, 0.8);
@@ -914,9 +938,68 @@ body {
   color: #c7d2fe;
 }
 
+.sense-pad-voice-btn.is-active.is-polysemy {
+  opacity: 1;
+  border-color: rgba(30, 176, 185, 0.85);
+  background: rgba(30, 176, 185, 0.16);
+  color: #99f6e4;
+}
+
+.sense-pad-ask-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+  margin-left: auto;
+  flex: 1 1 14rem;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.sense-pad-ask-meta .sense-pad-voice-btn {
+  flex: 0 0 auto;
+  margin-left: 0;
+}
+
+.sense-pad-ask-gloss {
+  flex: 1 1 10rem;
+  min-width: 8rem;
+  max-width: 18rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  padding: 0.28rem 0.45rem;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.45);
+  color: rgba(226, 232, 240, 0.95);
+}
+
+.sense-pad-ask-gloss::placeholder {
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.sense-pad-ask-gloss:focus {
+  outline: 1px solid rgba(30, 176, 185, 0.55);
+  outline-offset: 1px;
+  border-color: rgba(30, 176, 185, 0.55);
+}
+
+.sense-pad-voice-btn.is-active.is-anachronism {
+  opacity: 1;
+  border-color: rgba(251, 191, 36, 0.8);
+  background: rgba(251, 191, 36, 0.14);
+  color: #fde68a;
+}
+
 .sense-pad-chip--satiric {
   border-color: rgba(232, 121, 149, 0.55);
   color: #f9a8d4;
+}
+
+.sense-pad-chip--mild-orthogonal {
+  border-color: rgba(45, 212, 191, 0.55);
+  color: #5eead4;
 }
 
 .sense-pad-chip--persona {
@@ -1447,8 +1530,8 @@ body {
     font-family: "libre caslon text", var(--font-caslon), serif;
     font-size: 32px;
     background: rgba(59, 100, 200, 0.58);
-    border-radius: 10px;
-    margin-left: 8px !important;
+    /* border-radius: 10px; */
+    margin-left: 0px !important;
     box-shadow: 0 30px 40px -20px rgba(0, 0, 0, 0.6);
     overflow: hidden;
     display: flex;
@@ -3151,7 +3234,7 @@ body {
   text-underline-offset: 2px;
 }
 
-/* Dynamic band: ask + works (grid so mobile can put Works above Ask) */
+/* Wide: Ask (+ hits) left | sources/rail (+ Foils) right. */
 .research-desk {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(14.5rem, 32%);
@@ -3187,6 +3270,13 @@ body {
   /* Cap the rail so a tall Not Followed list does not stretch/clip Matches. */
   /* max-height: min(70vh, 36rem); */
   height: 100%;
+}
+
+/* Foils live in the right rail on wide; stay visible on narrow (not under
+   the hidden Not Followed pane). */
+.research-desk-foils {
+  min-width: 0;
+  width: 100%;
 }
 
 .research-desk-ask-row {
@@ -3570,11 +3660,26 @@ body {
   margin: 0;
   font-family: var(--font-garamond), Garamond, serif;
   font-size: 0.98rem;
-  line-height: 1.4;
+  line-height: 1.45;
   color: rgba(242, 244, 248, 0.96);
+  /* Settled desk: full aside text for debugging. Live window still clamps. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.not-followed-feed:not(.not-followed-feed--scoring) .not-followed-row-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
+}
+
+.not-followed-feed--scoring .not-followed-row-text,
+.not-followed-feed--live .not-followed-row-text {
   display: -webkit-box;
-  line-clamp: 3;
-  -webkit-line-clamp: 3;
+  line-clamp: 5;
+  -webkit-line-clamp: 5;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -3584,9 +3689,10 @@ body {
   font-family: var(--font-inter), system-ui, sans-serif;
   font-size: 0.72rem;
   opacity: 0.58;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
 }
 
 .not-followed-feed-empty {
@@ -3679,6 +3785,52 @@ body {
   opacity: 0.55;
 }
 
+.sources-load-banner,
+.ask-status-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.45rem 0.75rem;
+  margin: 0.35rem 0 0;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid rgba(220, 140, 90, 0.45);
+  border-radius: 2px;
+  background: rgba(60, 32, 12, 0.45);
+}
+
+/* Ask cut / stall: sit under Search status, above Matches (same band as sources banner). */
+.ask-status-banner {
+  margin: 0.5rem 0.75rem 0.35rem;
+}
+
+.sources-load-banner-text,
+.ask-status-banner-text {
+  margin: 0;
+  flex: 1 1 12rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: rgba(255, 228, 200, 0.92);
+}
+
+.sources-load-retry,
+.ask-status-retry {
+  flex: 0 0 auto;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid rgba(255, 200, 140, 0.5);
+  border-radius: 2px;
+  background: transparent;
+  color: rgba(255, 228, 200, 0.95);
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+
+.sources-load-retry:hover,
+.ask-status-retry:hover {
+  background: rgba(255, 200, 140, 0.12);
+}
+
 .sources-panel-body {
   margin-top: 0.35rem;
   max-height: min(55vh, 28rem);
@@ -3737,10 +3889,26 @@ body {
     width: 100%;
   }
 
-  /* Not Followed traps page scroll on small screens — hide the pane. */
+  /* Not Followed traps page scroll on small screens — hide that pane only.
+     Foils (.research-desk-foils) stay visible in the rail. */
   .research-desk-works,
   .research-desk-aside-feed {
     display: none !important;
+  }
+
+  .research-desk-foils {
+    display: block;
+    width: 100%;
+    order: 3;
+  }
+
+  .research-desk-ask {
+    order: 2;
+  }
+
+  .research-desk-rail,
+  .research-desk-sources {
+    order: 1;
   }
 
   .hit-sound-panel {
@@ -4440,21 +4608,285 @@ body {
   gap: 0.55rem;
 }
 
+.search-latency-lead strong {
+  font-weight: 600;
+}
+
+.search-latency-at,
+.search-latency-hint {
+  opacity: 0.72;
+}
+
+.search-latency-hint {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.search-latency-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.15rem;
+}
+
+.search-latency-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  width: 100%;
+  margin: 0;
+  padding: 0.4rem 0.5rem;
+  text-align: left;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.18);
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.search-latency-row:hover,
+.search-latency-row.is-active {
+  border-color: rgba(30, 176, 185, 0.45);
+  background: rgba(30, 176, 185, 0.08);
+}
+
+.search-latency-row.is-ask-term {
+  border-color: rgba(226, 232, 240, 0.28);
+}
+
+.search-latency-row-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  gap: 0.45rem;
+  align-items: baseline;
+  font-size: 0.72rem;
+}
+
+.search-latency-term {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+
+/* Ask labels — same capped train-kicker voice as HeldAsk chart titles. */
+.search-latency-row.is-ask-compare .search-latency-term {
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #1eb0b9;
+}
+
+.search-latency-ask-tag {
+  flex: none;
+  padding: 0.05rem 0.28rem;
+  font-size: 0.58rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: rgba(226, 232, 240, 0.85);
+}
+
+.search-latency-kind {
+  opacity: 0.7;
+  font-size: 0.65rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.search-latency-dt {
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.search-latency-share {
+  opacity: 0.55;
+  font-weight: 400;
+}
+
+.search-latency-n {
+  opacity: 0.55;
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 .search-latency-bar-track {
-  width: 7rem;
-  height: 0.35rem;
+  width: 100%;
+  height: 0.62rem;
   border-radius: 1px;
-  background: rgba(148, 163, 184, 0.18);
+  background: rgba(148, 163, 184, 0.14);
   overflow: hidden;
 }
 
 .search-latency-bar {
+  display: block;
   height: 100%;
-  background: rgba(30, 176, 185, 0.75);
+  background: #1eb0b9;
+  opacity: 0.9;
+  transition: width 0.25s ease;
+}
+
+/* HeldAsk-chart palette: teal Ask, navy Motif, brass Period, slate rest. */
+.search-latency-bar.is-ask {
+  background: #1eb0b9;
+  opacity: 0.92;
+}
+
+.search-latency-bar.is-widen {
+  background: #4d6a9e;
+  opacity: 0.85;
+}
+
+.search-latency-bar.is-motif {
+  background: #233b74;
+  opacity: 0.9;
+}
+
+.search-latency-bar.is-dnb {
+  background: #38bdf8;
+  opacity: 0.88;
+}
+
+.search-latency-bar.is-period {
+  background: #c4a574;
+  opacity: 0.9;
+}
+
+.search-latency-bar.is-contrary {
+  background: #e8a0bf;
+  opacity: 0.88;
+}
+
+.search-latency-bar.is-other {
+  background: #64748b;
+  opacity: 0.75;
+}
+
+.search-latency-term-bars {
+  margin-top: 0.45rem;
+}
+
+.search-latency-term-bars .search-latency-term {
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.search-latency-drill {
+  margin-top: 0.35rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid rgba(30, 176, 185, 0.28);
+  border-radius: 2px;
+  background: rgba(30, 176, 185, 0.06);
+}
+
+.search-latency-drill-head {
+  display: flex;
+  gap: 0.55rem;
+  align-items: baseline;
+  margin-bottom: 0.25rem;
+  font-size: 0.82rem;
+}
+
+.search-latency-drill-head strong {
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #1eb0b9;
+}
+
+.search-latency-drill-head span {
+  opacity: 0.65;
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.search-latency-drill-marks {
+  margin: 0.4rem 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.68rem;
+}
+
+.search-latency-drill-marks li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0.5rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.search-latency-history {
+  margin-top: 0.25rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.search-latency-history-label {
+  margin-bottom: 0.35rem;
+  font-size: 0.62rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+
+.search-latency-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 9rem;
+  overflow: auto;
+}
+
+.search-latency-history-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  width: 100%;
+  margin: 0;
+  padding: 0.35rem 0.45rem;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.search-latency-history-item:hover,
+.search-latency-history-item.is-active {
+  border-color: rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.search-latency-history-ask {
+  font-size: 0.74rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-latency-history-meta {
+  font-size: 0.62rem;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
 }
 
 .search-latency-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-top: 0.35rem;
 }
@@ -4616,11 +5048,23 @@ body {
   align-items: start;
 }
 
+.ask-desk-charts-grid--triple {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
 .ask-desk-hist {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
   min-width: 0;
+}
+
+.ask-desk-floor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  width: fit-content;
+  max-width: 14rem;
 }
 
 .ask-desk-hist-caption {
@@ -4637,8 +5081,15 @@ body {
   margin-top: 0.15rem;
 }
 
+@media (max-width: 900px) {
+  .ask-desk-charts-grid--triple {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
 @media (max-width: 640px) {
-  .ask-desk-charts-grid {
+  .ask-desk-charts-grid,
+  .ask-desk-charts-grid--triple {
     grid-template-columns: 1fr;
   }
 }
@@ -4678,3 +5129,225 @@ body {
 .research-figures-panel {
   margin: 0;
 }
+
+/* ---- Contrary foil steering (FoilDesk.tsx) ------------------------------ */
+.foil-desk {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 2px;
+  background: rgba(8, 12, 22, 0.55);
+  padding: 0.4rem 0.6rem;
+  margin-bottom: 0.5rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.78rem;
+  color: rgba(226, 232, 240, 0.9);
+}
+
+.foil-desk__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.foil-desk__label {
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: 0.66rem;
+  color: rgba(148, 163, 184, 0.9);
+}
+
+.foil-desk__ask {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-garamond), Garamond, serif;
+  font-size: 1rem;
+  color: #7fe0e6;
+}
+
+.foil-desk__count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: rgba(148, 163, 184, 0.9);
+}
+
+.foil-desk__go {
+  border: 1px solid #1eb0b9;
+  background: transparent;
+  color: #7fe0e6;
+  border-radius: 2px;
+  padding: 0.1rem 0.5rem;
+  cursor: pointer;
+}
+.foil-desk__go:hover {
+  background: rgba(30, 176, 185, 0.18);
+}
+
+.foil-desk__link {
+  background: none;
+  border: none;
+  color: rgba(148, 163, 184, 0.9);
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* Table: left-aligned columns, scrolls when the roster is long. */
+.foil-desk__scroll {
+  margin-top: 0.35rem;
+  max-height: 13.5rem;
+  overflow-y: auto;
+}
+
+.foil-desk__table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.foil-desk__table th,
+.foil-desk__table td {
+  text-align: left;
+  padding: 0.14rem 0.5rem 0.14rem 0;
+  vertical-align: middle;
+}
+.foil-desk__table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: rgb(10, 14, 25);
+  font-weight: 500;
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(148, 163, 184, 0.9);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+.foil-desk__table thead th:nth-child(1) {
+  width: 100%;
+}
+
+.foil-desk__group th {
+  padding-top: 0.4rem;
+  font-weight: 500;
+  font-size: 0.66rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(127, 224, 230, 0.8);
+}
+
+.foil-desk__row.is-dropped .foil-desk__pole {
+  text-decoration: line-through;
+  opacity: 0.55;
+}
+
+.foil-desk__pole {
+  font-family: var(--font-garamond), Garamond, serif;
+  font-size: 1.05rem;
+  color: rgba(242, 244, 248, 0.96);
+}
+
+.foil-desk__word {
+  display: block;
+}
+/* Soft Motif-name-only dominance watch — walk-back hint, not a hard drop. */
+.foil-desk__watch {
+  margin: 0.35rem 0 0.15rem;
+  padding: 0.35rem 0.5rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.7rem;
+  line-height: 1.35;
+  color: rgba(180, 140, 40, 0.98);
+  background: rgba(180, 140, 40, 0.08);
+  border-left: 2px solid rgba(180, 140, 40, 0.55);
+}
+
+/* Why a foil was rejected or held nothing. Small, under the word. */
+.foil-desk__note {
+  display: block;
+  margin-top: 0.05rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  line-height: 1.25;
+  color: rgba(148, 163, 184, 0.95);
+}
+
+.foil-desk__act {
+  white-space: nowrap;
+  padding-right: 0;
+}
+
+/* One connected button: [ Keep | Drop ]. The chosen side lights up. */
+.foil-desk__seg {
+  display: inline-flex;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.foil-desk__opt {
+  border: none;
+  background: transparent;
+  color: rgba(226, 232, 240, 0.75);
+  padding: 0.12rem 0.6rem;
+  cursor: pointer;
+  font-size: inherit;
+  line-height: 1.3;
+}
+.foil-desk__opt + .foil-desk__opt {
+  border-left: 1px solid rgba(148, 163, 184, 0.35);
+}
+.foil-desk__opt:hover {
+  background: rgba(148, 163, 184, 0.14);
+}
+.foil-desk__opt--keep.is-on {
+  background: rgba(30, 176, 185, 0.32);
+  color: #c9f6f8;
+}
+.foil-desk__opt--drop.is-on {
+  background: rgba(244, 114, 128, 0.28);
+  color: #ffd6da;
+}
+
+.foil-desk__why {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.4rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+}
+.foil-desk__whylabel {
+  color: rgba(148, 163, 184, 0.9);
+}
+.foil-desk__chip {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: transparent;
+  color: rgba(226, 232, 240, 0.85);
+  border-radius: 999px;
+  padding: 0 0.5rem;
+  cursor: pointer;
+  font-size: inherit;
+}
+.foil-desk__chip:hover {
+  background: rgba(148, 163, 184, 0.16);
+}
+.foil-desk__input {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(8, 12, 22, 0.6);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 0.4rem;
+  width: 9rem;
+  font-size: inherit;
+}
+
+/* Candidates the search dropped: dim until you decide. */
+.foil-desk__row.is-rejected:not(.is-dropped) .foil-desk__pole {
+  opacity: 0.6;
+  font-style: italic;
+}
+

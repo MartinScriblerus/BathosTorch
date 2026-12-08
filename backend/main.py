@@ -1,6 +1,11 @@
 import datetime
-
 import json
+from pathlib import Path
+import sys
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
 from typing import Optional
@@ -127,8 +132,23 @@ def find_similar(post_id: int, db: Session = Depends(get_db)):
     if target_idx is None:
         raise HTTPException(status_code=404, detail="Post Not Found!")
     ranked_idx = ml.cosine_sim_ranked(embeddings[target_idx], embeddings)
-    top_matches = [posts[i] for i in ranked_idx.tolist() if i != target_idx][:5]
-    return [{"id": p.id, "text": p.text, "score": p.score} for p in top_matches]
+    target_vec = embeddings[target_idx]
+    scores = ml.cosine_similarity(
+        target_vec.unsqueeze(0), embeddings
+    ).detach().cpu().tolist()
+    top_matches: list[tuple[models.Post, float]] = []
+    ranked_indices = ranked_idx.detach().cpu().tolist()
+    for raw_index in ranked_indices:
+        index = int(raw_index)
+        if index == target_idx:
+            continue
+        top_matches.append((posts[index], float(scores[index])))
+        if len(top_matches) >= 5:
+            break
+    return [
+        {"id": post.id, "text": post.text, "score": score}
+        for post, score in top_matches
+    ]
 
 @app.patch("/users/{user_id}")
 def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends(get_db)):
@@ -213,25 +233,22 @@ def search_scriblerus(
     Returns ranked results with similarity scores and metadata.
     """
     try:
-        kwargs: dict = {
-            "db": db,
-            "query": req.query,
-            "sources": req.sources,
-            "categories": req.categories,
-            "works": req.works,
-            "limit": req.limit,
-            "include_vectors": req.include_vectors,
-            "relation": req.relation,
-            "max_syllables": req.max_syllables,
-            "exclude_table": req.exclude_table,
-            "exclude_id": req.exclude_id,
-            "drop_near_query": req.drop_near_query,
-        }
-        if req.name_lock is not None:
-            kwargs["name_lock"] = req.name_lock
-        if req.lexical_strict is not None:
-            kwargs["lexical_strict"] = req.lexical_strict
-        results = scriblerus_search.search_literature(**kwargs)
+        results = scriblerus_search.search_literature(
+            db=db,
+            query=req.query,
+            sources=req.sources,
+            categories=req.categories,
+            works=req.works,
+            limit=req.limit,
+            include_vectors=req.include_vectors,
+            relation=req.relation,
+            max_syllables=req.max_syllables,
+            exclude_table=req.exclude_table,
+            exclude_id=req.exclude_id,
+            drop_near_query=req.drop_near_query,
+            name_lock=req.name_lock if req.name_lock is not None else True,
+            lexical_strict=req.lexical_strict,
+        )
         return {
             "query": req.query,
             "results": results,
@@ -342,12 +359,20 @@ class AskRequest(BaseModel):
     min_syllables: int | None = None
     max_syllables: int | None = None
     limit: int | None = None
-    # Tune popout. None keeps 0.40, −0.14, and no result cap.
+    # Tune popout. None keeps 0.40, −0.14, Motif foils 3, and no result cap.
     similar_min: float | None = None
     contrary_max: float | None = None
+    # Contrary Motif-foil target (default `_CONTRARY_POLE_MIN` = 3).
+    contrary_pole_min: int | None = None
     result_limit: int | None = None
     # Session-only Contrary steering. Not stored as gold.
     contrary_ignore: list[str] | None = None
+    # Foils the reader kicked out for this Ask. Whole-phrase, hard filter.
+    contrary_banned: list[str] | None = None
+    # Browser tab id. Lets live Keep/Drop reach this run (see live_steering).
+    hitl_window: str | None = None
+    # With contrary_poles: also propose replacements for the empty slots.
+    contrary_fill: bool | None = None
     contrary_caps: dict[str, int] | None = None
     # Poles already on this rendering. Searched as-is; not a new invent.
     contrary_poles: list[str] | None = None
@@ -458,8 +483,26 @@ def line_context(req: ContextRequest):
     return payload
 
 
+def _json_safe(value):
+    """Replace NaN/Inf so SSE payloads stay JSON.parse-able in the browser.
+
+    Python json.dumps(allow_nan=True) emits bare NaN tokens; that kills the
+    Ask stream mid-partial and the desk shows “Search stream cut” with 0 Matches
+    even when the graph finished with held lines.
+    """
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):  # NaN / Inf
+            return None
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _sse(obj: dict) -> str:
-    return f"data: {json.dumps(obj, default=str)}\n\n"
+    return f"data: {json.dumps(_json_safe(obj), default=str, allow_nan=False)}\n\n"
 
 
 class EchoLensRequest(BaseModel):
@@ -500,14 +543,12 @@ def sound_sense_bridges(req: SoundSenseBridgeRequest):
     """
     from training import dual_space
 
-    kwargs = {
-        "ask": req.ask or "",
-        "hits": req.hits or [],
-        "relation": req.relation or "orthogonal",
-    }
-    if req.sound_min is not None:
-        kwargs["sound_min"] = req.sound_min
-    return dual_space.score_sound_sense_bridges(**kwargs)
+    return dual_space.score_sound_sense_bridges(
+        ask=req.ask or "",
+        hits=req.hits or [],
+        relation=req.relation or "orthogonal",
+        sound_min=req.sound_min if req.sound_min is not None else 0.42,
+    )
 
 
 class TrainTestRequest(BaseModel):
@@ -807,7 +848,7 @@ async def sense_pad_eval(
     rows: list = []
     if use_baseline or file is None or not (file.filename or "").strip():
         public = (
-            Path(__file__).resolve().parent
+            Path(__file__).resolve().parents[1]
             / "scribler-bot"
             / "public"
             / "sense_pad.jsonl"
@@ -1025,6 +1066,73 @@ def sense_feedback(req: SenseFeedbackRequest):
         return fb.record_sense_feedback(req.model_dump())
     except Exception as e:
         raise HTTPException(500, f"Feedback failed: {e}") from e
+
+
+class ContraryHitlEvent(BaseModel):
+    """One human steering action on a Contrary foil. Contrary only."""
+
+    action: str  # lock_in | kick_out | zero_held_fallback | propose | final_retrieve | annotate
+    ask: str
+    relation: str | None = "opposite"
+    ref_event_id: str | None = None  # annotate: the event this reason belongs to
+    thread_id: str | None = None
+    window_id: str | None = None
+    proposal_id: str | None = None
+    slot_index: int | None = None
+    foils_target: int | None = None
+    held_count: int | None = None
+    concept: str | None = None
+    contrast_axis: str | None = None
+    rationale: str | None = None
+    cues: list[str] | None = None
+    source: str | None = None
+    via: str | None = None
+    period_from: str | None = None
+    banned_foils_snapshot: list[str] | None = None
+    locked_foils_snapshot: list[str] | None = None
+    reason: str | None = None
+    reason_tags: list[str] | None = None
+    pipeline: str | None = None
+    decide_ms: int | None = None
+    paths: list[dict] | None = None
+
+
+@app.post("/scriblerus/feedback/contrary")
+def contrary_hitl_event(req: ContraryHitlEvent):
+    """Append one Lock In / Kick Out / annotate event to the Contrary HITL log."""
+    from training import hitl_contrary as hitl
+
+    try:
+        return hitl.record_event(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        raise HTTPException(500, f"HITL log failed: {e}") from e
+
+
+class ContrarySteer(BaseModel):
+    """Full Keep/Drop snapshot for one window + Ask. Replaces the last one."""
+
+    window_id: str
+    ask: str
+    banned: list[str] | None = None
+    locked: list[str] | None = None
+
+
+@app.post("/scriblerus/steer/contrary")
+def contrary_live_steer(req: ContrarySteer):
+    """Live view for a search that is already running. Contrary only."""
+    import live_steering
+
+    return live_steering.set_steer(req.window_id, req.ask, req.banned, req.locked)
+
+
+@app.get("/scriblerus/feedback/contrary")
+def contrary_hitl_stats():
+    """Counts of logged Contrary steering events. Not read by search."""
+    from training import hitl_contrary as hitl
+
+    return hitl.event_stats()
 
 
 @app.post("/scriblerus/feedback/sense/export-pairs")

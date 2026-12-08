@@ -11,9 +11,9 @@ const nextConfig: NextConfig = {
     ],
   },
   experimental: {
-    // Default rewrite proxy timeout is 30s; sound search can exceed that
-    // while the backend is scoring candidates.
-    proxyTimeout: 120_000,
+    // Default rewrite proxy timeout is 30s; sound/sense can exceed that
+    // while Ollama invents or the corpus scores candidates.
+    proxyTimeout: 300_000,
   },
   async rewrites() {
     return [

@@ -1,12 +1,17 @@
 "use client"
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { Post, User, GENERATE_STORY, POST, USERS, GET, POSTS, API_BASE_URL, SIMILAR, SoundQuery, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame } from "../constants";
+import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath } from "../constants";
+import { getBans, hitlWindowId, logHitlEvent } from "../utils/hitlContrary";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
-import {fetchData, streamAsk, AskProgressEvent} from "../utils/utils";
+import {
+    fetchData,
+    streamAsk,
+    AskProgressEvent,
+    ASK_STALL_MS,
+    askStallHint as formatAskStallHint,
+} from "../utils/utils";
 import InputArea from "./InputArea";
-import PreviewArea from "./PreviewArea";
-import PostsArea from "./PostsArea";
 import ScansionDesk from "./ScansionDesk";
 import SensePad from "./SensePad";
 import SenseCheck from "./SenseCheck";
@@ -22,19 +27,19 @@ const HERO_IMAGE = "/research/st-james-palace.jpg";
 
 // The backend stamps rank_score (research_graph.similar_rank_score); the
 // fallback mirrors it for hits that arrive without one.
-const rankScore = (h: any): number =>
+const rankScore = (h: SearchHit): number =>
     typeof h?.rank_score === "number"
         ? h.rank_score
         : Number(h?.similarity) || 0;
 
-const sentenceEvidence = (h: any): number => {
+const sentenceEvidence = (h: SearchHit): number => {
     if (typeof h?.concept_similarity === "number") return h.concept_similarity;
     if (typeof h?.sentence_similarity === "number") return h.sentence_similarity;
     return 0;
 };
 
 /** Similar Matches: Motif exact first, then rank_score, then sentence evidence. */
-const compareSimilarHits = (a: any, b: any): number => {
+const compareSimilarHits = (a: SearchHit, b: SearchHit): number => {
     const ea = a?.exact_match === true ? 1 : 0;
     const eb = b?.exact_match === true ? 1 : 0;
     if (eb !== ea) return eb - ea;
@@ -45,9 +50,9 @@ const compareSimilarHits = (a: any, b: any): number => {
 
 export default function UIContainer() {
 
-    const [currentUser, setCurrentUser] = useState<User | undefined>(undefined);
-    const [users, setUsers] = useState<User[]>([]);
-    const [posts, setPosts] = useState<Post[]>([]);    
+    const [currentUser] = useState<User | undefined>(undefined);
+    const [users] = useState<User[]>([]);
+    const [posts] = useState<Post[]>([]);
     // const [sources,setSources] = useState<string[]>([]);
     const [appMode, setAppMode] = useState<AppMode>("research");
     const [createDataTab, setCreateDataTab] = useState<CreateDataTab>("sound");
@@ -58,10 +63,10 @@ export default function UIContainer() {
 
     const [currentSoundText, setCurrentSoundText] = useState<string>("");
     const [currentAskText, setCurrentAskText] = useState<string>("");
-    const [currentSound, setSoundQuery] = useState<SoundQuery>({
+    const [, setSoundQuery] = useState<SoundQuery>({
         query: "",
     });
-    const [searchHits, setSearchHits] = useState<{ query: string; results: any[] }>({
+    const [searchHits, setSearchHits] = useState<{ query: string; results: SearchHit[] }>({
         query: "",
         results: [],
     });
@@ -72,8 +77,15 @@ export default function UIContainer() {
         () => new Map(DEFAULT_COLLECTION_IDS.map((id) => [id, false]))
     );
     const [selectedWorks, setSelectedWorks] = useState<Map<string, boolean>>(new Map());
+    const [sourcesLoadState, setSourcesLoadState] = useState<"loading" | "ok" | "error">(
+        "loading"
+    );
+    const [sourcesLoadError, setSourcesLoadError] = useState<string | null>(null);
     const [showSpinner, setShowSpinner] = useState(false);
     const [searchPreview, setSearchPreview] = useState("");
+    const [askStallHint, setAskStallHint] = useState<string | null>(null);
+    const askProgressAtRef = useRef(0);
+    const askPreviewKeyRef = useRef("");
     const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
     const [figuresOpen, setFiguresOpen] = useState(false);
     const [figuresInitial, setFiguresInitial] = useState<FigureId | null>(null);
@@ -96,18 +108,30 @@ export default function UIContainer() {
     const startSpinner = () => {
         setSearchPreview("");
         setSearchProgress({ preview: "", phase: "intent", log: [], glances: [] });
+        setAskStallHint(null);
+        askProgressAtRef.current = Date.now();
+        askPreviewKeyRef.current = "";
         setShowSpinner(true);
     }
     const stopSpinner = () => {
         setShowSpinner(false);
         setSearchPreview("");
         setSearchProgress(null);
+        setAskStallHint(null);
     }
 
     const applyAskProgress = (ev: AskProgressEvent, gen: number) => {
         if (askGenRef.current !== gen) return;
         const preview = (ev.preview || "").trim();
         if (preview) setSearchPreview(preview);
+        const progressKey = `${ev.type || ""}|${ev.phase || ""}|${preview}|${ev.step ?? ""}`;
+        // Any SSE tick (incl. proxy keepalives) proves the Ask is alive —
+        // bump the stall clock even when the preview string repeats.
+        askProgressAtRef.current = Date.now();
+        if (progressKey !== askPreviewKeyRef.current) {
+            askPreviewKeyRef.current = progressKey;
+            setAskStallHint(null);
+        }
         setSearchProgress((prev) => {
             if (askGenRef.current !== gen) return prev;
             const nextLog = [...(prev?.log || [])];
@@ -197,38 +221,49 @@ export default function UIContainer() {
         });
         if (
             (ev.type === "partial" || ev.type === "preview") &&
-            Array.isArray(ev.citations) &&
-            ev.citations.length
+            Array.isArray(ev.citations)
         ) {
             if (askGenRef.current !== gen) return;
-            const ranked = [...(ev.citations as any[])].sort(compareSimilarHits);
+            const step = String(ev.step ?? "");
+            // Drop must replace (purged foil Matches leave the desk).
+            // Keep / ordinary partials MERGE — a shorter Keep shortlist used
+            // to wipe fine provisional Results already on the desk.
+            // contrary-matches merges the same way.
+            const liveContraryDrop = step === "contrary-drop";
+            if (!ev.citations.length && !liveContraryDrop) return;
+            const ranked = [...(ev.citations as SearchHit[])].sort(compareSimilarHits);
             setSearchHits((prev) => {
                 if (askGenRef.current !== gen) return prev;
-                const prevResults = (prev.results || []) as any[];
-                // Later passes add lines. A shorter snapshot must not wipe
-                // matches the desk already kept.
-                const byKey = new Map<string, any>();
-                const keyOf = (h: any) =>
+                const prevResults = prev.results || [];
+                const keyOf = (h: SearchHit) =>
                     h?.table != null && h?.id != null
                         ? `${h.table}-${h.id}`
                         : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
-                for (const h of prevResults) byKey.set(keyOf(h), h);
-                for (const h of ranked) {
-                    const k = keyOf(h);
-                    const old = byKey.get(k);
-                    if (
-                        !old ||
-                        rankScore(h) > rankScore(old) ||
-                        (rankScore(h) === rankScore(old) &&
-                            sentenceEvidence(h) >= sentenceEvidence(old))
-                    ) {
-                        byKey.set(k, { ...old, ...h });
+                let merged: SearchHit[];
+                if (liveContraryDrop) {
+                    merged = ranked;
+                } else {
+                    // Later passes add lines. A shorter snapshot must not wipe
+                    // matches the desk already kept (Similar / ordinary partials).
+                    const byKey = new Map<string, SearchHit>();
+                    for (const h of prevResults) byKey.set(keyOf(h), h);
+                    for (const h of ranked) {
+                        const k = keyOf(h);
+                        const old = byKey.get(k);
+                        if (
+                            !old ||
+                            rankScore(h) > rankScore(old) ||
+                            (rankScore(h) === rankScore(old) &&
+                                sentenceEvidence(h) >= sentenceEvidence(old))
+                        ) {
+                            byKey.set(k, { ...old, ...h });
+                        }
                     }
+                    // Backend already clusters overlaps — do not O(n²) re-cluster
+                    // long prose on every SSE tick (that froze Similar).
+                    merged = [...byKey.values()].sort(compareSimilarHits);
                 }
-                // Backend already clusters overlaps — do not O(n²) re-cluster
-                // long prose on every SSE tick (that froze Similar).
-                const merged = [...byKey.values()].sort(compareSimilarHits);
-                const hitKey = (h: any) =>
+                const hitKey = (h: SearchHit) =>
                     `${keyOf(h)}:${rankScore(h)}:${sentenceEvidence(h)}`;
                 const nextKey = merged.slice(0, 12).map(hitKey).join("|");
                 const prevKey = prevResults.slice(0, 12).map(hitKey).join("|");
@@ -241,52 +276,68 @@ export default function UIContainer() {
         }
     };
 
+    // Soft stall banner under Search when SSE stays quiet (Ollama/long probe).
+    // Does not abort — same desk band as stream-cut / sources inventory errors.
+    const [showSpinnerPrev, setShowSpinnerPrev] = useState(showSpinner);
+    if (showSpinner !== showSpinnerPrev) {
+        setShowSpinnerPrev(showSpinner);
+        if (!showSpinner) setAskStallHint(null);
+    }
     useEffect(() => {
-        (async() => {
-            try {
-                const getSources = await fetchData(SCRB_SRCS, GET);
-                setAvailableSources((prev) => {
-                    const newMap = new Map(prev);
-                    getSources.sources.forEach((src: { name: string }) => {
-                        if (!newMap.has(src.name)) {
-                            newMap.set(src.name, false);
-                        }
-                    });
-                    return newMap;
+        if (!showSpinner) return;
+        const tick = () => {
+            if (!askProgressAtRef.current) return;
+            if (Date.now() - askProgressAtRef.current < ASK_STALL_MS) return;
+            setAskStallHint(
+                formatAskStallHint(
+                    askPreviewKeyRef.current.split("|")[2] || searchPreview
+                )
+            );
+        };
+        tick();
+        const id = window.setInterval(tick, 5_000);
+        return () => window.clearInterval(id);
+    }, [showSpinner, searchPreview]);
+
+    const loadWorksSources = useCallback(async () => {
+        setSourcesLoadState("loading");
+        setSourcesLoadError(null);
+        try {
+            const getSources = await fetchData(SCRB_SRCS, GET);
+            const list = Array.isArray(getSources?.sources) ? getSources.sources : [];
+            setAvailableSources((prev) => {
+                const newMap = new Map(prev);
+                list.forEach((src: { name: string }) => {
+                    if (src?.name && !newMap.has(src.name)) {
+                        newMap.set(src.name, false);
+                    }
                 });
-            } catch (e) {
-                console.error("failed to load works/sources", e);
-            }
-        })();
+                return newMap;
+            });
+            setSourcesLoadState("ok");
+        } catch (e) {
+            const msg =
+                e instanceof Error && e.message
+                    ? e.message
+                    : "Could not reach the Sense API for the live works inventory.";
+            setSourcesLoadState("error");
+            setSourcesLoadError(msg);
+            console.error("failed to load works/sources", e);
+        }
     }, []);
+
+    useEffect(() => {
+        const id = window.setTimeout(() => {
+            void loadWorksSources();
+        }, 0);
+        return () => window.clearTimeout(id);
+    }, [loadWorksSources]);
 
     useEffect(() => {
         if (hasFetched.current) return;
         hasFetched.current = true; // set this synchronously, immediately, before any await
-
-        if (currentUser) return;
-        (async () => {
-            try {
-                // const usersFetch = await fetchData(USERS, GET);
-                // const postsFetch = await fetchData(POSTS, GET);
-                // const rand = Math.random();
-                // if (usersFetch && usersFetch.length < 1) {
-                //     const newUser = await fetchData(USERS, POST, { name: "Matt" });
-                //     setCurrentUser(newUser);
-                //     setUsers([newUser]);
-                // } else {
-                //     console.log("OOF!! ", Object.keys(usersFetch).length > 1, usersFetch)
-                //     const random = Math.round(rand);
-                //     setCurrentUser(usersFetch[random]);
-                //     setUsers(usersFetch);
-                // }
-                // console.log("CURR USER IS???? ", rand, currentUser);
-                // setPosts(Object.values(postsFetch));
-            } catch (e) {
-                console.error("failed to get/create user", e);
-            }
-        })();
-    }, []);
+        void currentUser;
+    }, [currentUser]);
 
     const getStory = async(prompt: string) => {
         const promptExpanded = 'Convert the following statement into a heroic couplet in the style of Alexander Pope: """' + prompt + '""" '
@@ -294,7 +345,7 @@ export default function UIContainer() {
         try {
             const result = await fetchData(GENERATE_STORY, POST, {prompt: promptExpanded});
             setCurrentStory(result?.result?.choices[0]?.message?.content || currentStory);
-        } catch (e: any) {
+        } catch (e: unknown) {
             console.error("error message: ", e);
         }
     }
@@ -308,12 +359,12 @@ export default function UIContainer() {
     }
 
     const dismissHit = useCallback(
-        async (hit: any) => {
+        async (hit: SearchHit) => {
             const key = `${hit?.table ?? "hit"}-${hit?.id}`;
             setSearchHits((prev) => ({
                 ...prev,
                 results: (prev.results || []).filter(
-                    (h: any) => `${h?.table ?? "hit"}-${h?.id}` !== key
+                    (h: SearchHit) => `${h?.table ?? "hit"}-${h?.id}` !== key
                 ),
             }));
             setAskResult((prev) => {
@@ -321,7 +372,7 @@ export default function UIContainer() {
                 return {
                     ...prev,
                     citations: prev.citations.filter(
-                        (h: any) => `${h?.table ?? "hit"}-${h?.id}` !== key
+                        (h: SearchHit) => `${h?.table ?? "hit"}-${h?.id}` !== key
                     ),
                 };
             });
@@ -342,7 +393,7 @@ export default function UIContainer() {
                 console.error("sense feedback failed", e);
             }
         },
-        [searchHits.query, askResult?.research_interest, currentAskText]
+        [searchHits.query, askResult, currentAskText]
     );
 
     /** Swap adjacent ranks + record preference for a future re-ranker. */
@@ -414,13 +465,7 @@ export default function UIContainer() {
                 console.error("sense rank feedback failed", e);
             }
         },
-        [
-            searchHits.results,
-            searchHits.query,
-            askResult?.citations,
-            askResult?.research_interest,
-            currentAskText,
-        ]
+        [searchHits.results, searchHits.query, askResult, currentAskText]
     );
 
     /** Attach Sound neighbors from Explore so Figures → dual nearness can plot ♪. */
@@ -471,7 +516,7 @@ export default function UIContainer() {
                       : f
             );
         });
-    }, [searchHits.results]);
+    }, [searchHits]);
 
     const snapshotAskFrame = useCallback((): HopFrame => {
         const askText =
@@ -491,15 +536,7 @@ export default function UIContainer() {
             results: [...results],
             unfollowed: askResult?.unfollowed ? [...askResult.unfollowed] : [],
         };
-    }, [
-        askResult?.research_interest,
-        askResult?.relation,
-        askResult?.citations,
-        askResult?.unfollowed,
-        searchHits.query,
-        searchHits.results,
-        currentAskText,
-    ]);
+    }, [askResult, searchHits, currentAskText]);
 
     /**
      * Bridge only: new Ask from a Sound neighbor’s meaning.
@@ -645,6 +682,9 @@ export default function UIContainer() {
         setHopStack([]);
         setHopIndex(0);
         setAskResult(null);
+        setAskStallHint(null);
+        askProgressAtRef.current = Date.now();
+        askPreviewKeyRef.current = "||Starting…|";
         setSearchHits({ query: data.question, results: [] });
         setSearchPreview("");
         setSearchProgress({
@@ -678,12 +718,16 @@ export default function UIContainer() {
                     max_syllables: data.max_syllables,
                     similar_min: data.similar_min,
                     contrary_max: data.contrary_max,
+                    contrary_pole_min: data.contrary_pole_min,
                     result_limit: data.result_limit ?? null,
                     ...(data.relation === "opposite"
                         ? {
                               contrary_ignore: data.contrary_ignore || [],
+                              contrary_banned: getBans(data.question),
+                              hitl_window: hitlWindowId(),
                               contrary_caps: data.contrary_caps || {},
                               contrary_poles: data.contrary_poles || [],
+                              ...(data.contrary_fill ? { contrary_fill: true } : {}),
                           }
                         : {}),
                 },
@@ -692,6 +736,28 @@ export default function UIContainer() {
             );
             if (ac.signal.aborted || askGenRef.current !== gen) return;
             setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
+            if (data.relation === "opposite") {
+                // Passive record of what this Contrary run seated and held.
+                // Foils nobody touched count as implicit accepts in export.
+                const fanPaths = result?.contrary_fan?.paths ?? [];
+                if (fanPaths.length) {
+                    void logHitlEvent({
+                        action: "final_retrieve",
+                        ask: data.question,
+                        thread_id: result?.thread_id,
+                        foils_target: data.contrary_pole_min,
+                        banned_foils_snapshot: getBans(data.question),
+                        paths: fanPaths.map((p: ContraryFanPath) => ({
+                            pole: p.pole,
+                            held: p.held,
+                            origin: p.origin,
+                            via: p.via,
+                            contrast_axis: p.contrast_axis,
+                            state: "untouched",
+                        })),
+                    });
+                }
+            }
             // Contrary order is verse-first and more-opposite first. Sorting
             // by raw cosine puts a high-scoring prose neighbor above that line.
             const rankedCitations =
@@ -738,7 +804,12 @@ export default function UIContainer() {
                 contrary_fan: result?.contrary_fan ?? null,
                 latency: result?.latency ?? undefined,
             });
-            if (result?.latency && (result.latency.marks?.length || result.latency.total_ms)) {
+            if (
+                result?.latency &&
+                (result.latency.marks?.length ||
+                    result.latency.retrieves?.length ||
+                    result.latency.total_ms)
+            ) {
                 saveLastSearchLatency({
                     ask: String(
                         result.latency.ask ||
@@ -750,8 +821,17 @@ export default function UIContainer() {
                         result.latency.relation || data.relation || "similar"
                     ),
                     total_ms: Number(result.latency.total_ms) || 0,
+                    hits:
+                        typeof result.latency.hits === "number"
+                            ? result.latency.hits
+                            : Array.isArray(result?.citations)
+                              ? result.citations.length
+                              : undefined,
                     marks: Array.isArray(result.latency.marks)
                         ? result.latency.marks
+                        : [],
+                    retrieves: Array.isArray(result.latency.retrieves)
+                        ? result.latency.retrieves
                         : [],
                 });
             }
@@ -762,16 +842,18 @@ export default function UIContainer() {
             setHopStack([]);
             setHopIndex(0);
             return result;
-        } catch (e: any) {
-            if (e?.name === "AbortError" || ac.signal.aborted || askGenRef.current !== gen) {
+        } catch (e: unknown) {
+            const err = e as { name?: string; message?: string };
+            if (err?.name === "AbortError" || ac.signal.aborted || askGenRef.current !== gen) {
                 return;
             }
             console.error("ask failed:", e);
+            // Do not wipe searchHits — partial SSE may already have Matches on
+            // the desk; clearing them made a finished Ask look like 0 matches.
             setAskResult({
                 answer: "",
-                error: e?.message || "Ask failed. Is the API running?",
+                error: err?.message || "Ask failed. Is the API running?",
             });
-            setSearchHits({ query: data.question, results: [] });
         } finally {
             if (askAbortRef.current === ac && askGenRef.current === gen) {
                 askAbortRef.current = null;
@@ -780,14 +862,8 @@ export default function UIContainer() {
         }
     }
 
-    const authorIds = new Set(posts.map(post => post.author_id));
-
-    const userMap: Record<number, string> = users.reduce((acc, user) => {
-        if (authorIds.has(user.id)) {
-            acc[user.id] = user.name;
-        }
-        return acc;
-    }, {} as Record<string, string>);
+    void posts;
+    void users;
 
     return (
         <div
@@ -879,7 +955,11 @@ export default function UIContainer() {
                             showSpinner={showSpinner}
                             searchPreview={searchPreview}
                             updateSelectedWorks={updateSelectedWorks}
+                            sourcesLoadState={sourcesLoadState}
+                            sourcesLoadError={sourcesLoadError}
+                            onRetrySources={() => void loadWorksSources()}
                             searchProgress={searchProgress}
+                            askStallHint={askStallHint}
                             askResult={askResult}
                             liveResults={searchHits.results}
                             onOpenFigures={() => {
@@ -911,7 +991,7 @@ export default function UIContainer() {
                         hits={
                             searchHits.results.length
                                 ? searchHits.results
-                                : (askResult?.citations as any[]) || []
+                                : (askResult?.citations as SearchHit[]) || []
                         }
                         unfollowed={askResult?.unfollowed || []}
                         query={

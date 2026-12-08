@@ -8,12 +8,15 @@ import {
 } from "../constants";
 import { buildSearchScope } from "../utils/utils";
 import SourcesArea from "./SourcesArea";
+import FoilDesk from "./FoilDesk";
+import { getBans } from "../utils/hitlContrary";
 import { MotifHud, NotFollowedFeed, ResearchLiveDesk } from "./SimilarsArea";
 
 type RelationMode = "similar" | "opposite" | "orthogonal";
 
 const SIMILAR_DEFAULT = 0.40;
-const CONTRARY_DEFAULT = 0.14;
+/** Motif foils Contrary aims to seat — matches backend `_CONTRARY_POLE_MIN`. */
+const FOILS_DEFAULT = 3;
 
 const RELATION_LABEL: Record<RelationMode, string> = {
     similar: "Similar",
@@ -50,12 +53,15 @@ export default function InputArea(props: InputAreaProps) {
         hopStack,
         hopIndex,
         onHopSelect,
+        askStallHint = null,
     } = props;
 
     const textRef = useRef<HTMLInputElement>(null);
     const [relation, setRelation] = useState<RelationMode>("similar");
     const [similarMin, setSimilarMin] = useState(SIMILAR_DEFAULT);
-    const [contraryMax, setContraryMax] = useState(CONTRARY_DEFAULT);
+    const [foilMin, setFoilMin] = useState(FOILS_DEFAULT);
+    /** Foils dropped for the current Ask (Contrary). Owned by FoilDesk. */
+    const [bannedFoils, setBannedFoils] = useState<string[]>([]);
     const [resultLimit, setResultLimit] = useState(0);
     /** Last submitted Ask. Shown in the empty box until a character replaces it. */
     const [pendingAsk, setPendingAsk] = useState<{
@@ -136,15 +142,16 @@ export default function InputArea(props: InputAreaProps) {
         currentAskText ||
         "";
 
-    useEffect(() => {
+    const [showSpinnerPrev, setShowSpinnerPrev] = useState(showSpinner);
+    if (showSpinner !== showSpinnerPrev) {
+        setShowSpinnerPrev(showSpinner);
         if (showSpinner) setSoundActivity(null);
-    }, [showSpinner]);
-
-    useEffect(() => {
-        if (liveSearching) {
-            setAboutOpen(false);
-        }
-    }, [liveSearching]);
+    }
+    const [liveSearchingPrev, setLiveSearchingPrev] = useState(liveSearching);
+    if (liveSearching !== liveSearchingPrev) {
+        setLiveSearchingPrev(liveSearching);
+        if (liveSearching) setAboutOpen(false);
+    }
 
     useEffect(() => {
         textRef.current?.focus();
@@ -167,6 +174,9 @@ export default function InputArea(props: InputAreaProps) {
                 selectedWorks={selectedWorks}
                 updateAvailableSources={updateAvailableSources}
                 updateSelectedWorks={updateSelectedWorks}
+                sourcesLoadState={props.sourcesLoadState}
+                sourcesLoadError={props.sourcesLoadError}
+                onRetrySources={props.onRetrySources}
             />
         </div>
     );
@@ -188,22 +198,35 @@ export default function InputArea(props: InputAreaProps) {
 
     const testNoDoubleAsk = useRef(false);
 
-    const runAsk = () => {
-        const question = currentAskText.trim();
+    const runAsk = (
+        overrideQuestion?: string,
+        overrideRelation?: RelationMode,
+        lockedPoles?: string[]
+    ) => {
+        // Do not pass runAsk directly to onClick — React would send the event
+        // as overrideQuestion (.trim is not a function).
+        const raw =
+            typeof overrideQuestion === "string" ? overrideQuestion : currentAskText;
+        const question = String(raw ?? "").trim();
         if (!question) return;
-        setPendingAsk({ text: question, relation });
+        const rel = overrideRelation ?? relation;
+        setPendingAsk({ text: question, relation: rel });
         handleAskText("");
         const data: AskQuery = {
             question,
             sense_query: question,
-            relation,
+            relation: rel,
             similar_min: similarMin,
-            contrary_max: contraryMax === 0 ? 0 : -contraryMax,
+            contrary_pole_min: foilMin,
             result_limit: resultLimit > 0 ? resultLimit : null,
             sources: scope.sources,
             works: scope.works,
             // Always a new Search — never continue the prior thread (no stale holds).
             continue_thread: false,
+            // Foils the reader kept: searched as given, not re-invented.
+            ...(rel === "opposite" && lockedPoles?.length
+                ? { contrary_poles: lockedPoles, contrary_fill: true }
+                : {}),
         };
         if (testNoDoubleAsk.current === false) {
             console.log("getting by ask!")
@@ -215,6 +238,99 @@ export default function InputArea(props: InputAreaProps) {
         }
         requestAnimationFrame(focusTextarea);
     };
+
+    /** Banner Re-run — restore cleared Ask box from pending / last result. */
+    const retryAsk = () => {
+        const question = (
+            pendingAsk?.text ||
+            askResult?.research_interest ||
+            askResult?.sense_query ||
+            currentAskText
+        )?.toString().trim();
+        if (!question) return;
+        const rel =
+            pendingAsk?.relation ||
+            (askResult?.relation === "opposite" ||
+            askResult?.relation === "orthogonal"
+                ? askResult.relation
+                : "similar");
+        setRelation(rel);
+        runAsk(question, rel);
+    };
+
+    // ---- Contrary foil steering (never rendered or applied for Similar) ----
+    const deskRel = pendingAsk?.relation || relation;
+    const foilAsk = (
+        pendingAsk?.text ||
+        askResult?.research_interest ||
+        searchProgress?.research_interest ||
+        ""
+    )
+        .toString()
+        .trim();
+    const foilFan =
+        deskRel === "opposite" && foilAsk
+            ? (searchProgress?.contrary_fan ?? askResult?.contrary_fan) ?? null
+            : null;
+    const foilPaths = foilFan?.paths ?? [];
+    // Keep FoilDesk mounted once this Ask has shown foils — a brief empty
+    // fan used to unmount and wipe mid-Ask Keep pins.
+    const foilDeskAskRef = useRef("");
+    if (deskRel !== "opposite" || !foilAsk) {
+        foilDeskAskRef.current = "";
+    } else if (foilPaths.length > 0 || (foilFan?.dropped?.length ?? 0) > 0) {
+        foilDeskAskRef.current = foilAsk;
+    } else if (foilDeskAskRef.current && foilDeskAskRef.current !== foilAsk) {
+        // Switched Ask text before the new fan arrived — hide old desk.
+        foilDeskAskRef.current = "";
+    }
+    // Read this Ask's own bans each render (bannedFoils only triggers the
+    // re-render), so a previous Ask's bans can never hide this Ask's lines.
+    void bannedFoils;
+    const bannedKeys = new Set(
+        (deskRel === "opposite" && foilAsk ? getBans(foilAsk) : []).map((w) =>
+            w.trim().replace(/[_\-/]+/g, " ").replace(/\s+/g, " ").toLowerCase()
+        )
+    );
+    const poleKey = (w: unknown) =>
+        String(w ?? "").trim().replace(/[_\-/]+/g, " ").replace(/\s+/g, " ").toLowerCase();
+    /** Hide lines whose only foils were dropped. Whole-phrase match, Contrary only. */
+    const hideBanned = (hits: SearchHit[]): SearchHit[] => {
+        if (deskRel !== "opposite" || !bannedKeys.size) return hits;
+        return hits.filter((h) => {
+            const hh = h as unknown as {
+                contrary_concepts?: unknown[];
+                contrary_concept?: unknown;
+                probe_query?: unknown;
+            };
+            const poles = [
+                ...(Array.isArray(hh.contrary_concepts) ? hh.contrary_concepts : []),
+                hh.contrary_concept,
+            ]
+                .map(poleKey)
+                .filter(Boolean);
+            const names = poles.length ? poles : [poleKey(hh.probe_query)].filter(Boolean);
+            return !(names.length && names.every((n) => bannedKeys.has(n)));
+        });
+    };
+    const showFoilDesk =
+        deskRel === "opposite" && !!foilAsk && foilDeskAskRef.current === foilAsk;
+    const foilDesk = showFoilDesk ? (
+            <FoilDesk
+                ask={foilAsk}
+                paths={foilPaths}
+                rejected={foilFan?.dropped ?? []}
+                rejectedWhy={foilFan?.dropped_why ?? {}}
+                watch={foilFan?.watch ?? null}
+                foilsTarget={foilMin}
+                threadId={askResult?.thread_id}
+                onBansChange={setBannedFoils}
+                onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
+            />
+        ) : null;
+    const deskResults = hideBanned(
+        liveResults.length ? liveResults : ((askResult?.citations as SearchHit[] | undefined) || [])
+    );
 
     const sendEmail = () => {
         window.location.href = "mailto:matthewfreilly@gmail.com";
@@ -228,7 +344,7 @@ export default function InputArea(props: InputAreaProps) {
                 // Don't steal focus while selecting/copying held lines or using the aside.
                 if (
                     el.closest(
-                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
+                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .foil-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
                     )
                 ) {
                     return;
@@ -352,9 +468,6 @@ export default function InputArea(props: InputAreaProps) {
                                     <option value="opposite">
                                         Contrary — antithesis of the motif
                                     </option>
-                                    {/* <option value="orthogonal">
-                                        Orthogonal — neither motif nor antithesis
-                                    </option> */}
                                 </select>
                             </label>
                             <details className="ask-tune" ref={tuneRef}>
@@ -365,13 +478,13 @@ export default function InputArea(props: InputAreaProps) {
                                         similarMin !== SIMILAR_DEFAULT
                                             ? " ask-tune-summary-set"
                                             : relation === "opposite" &&
-                                                contraryMax !== CONTRARY_DEFAULT
+                                                foilMin !== FOILS_DEFAULT
                                               ? " ask-tune-summary-set"
                                               : "")
                                     }
                                 >
                                     {relation === "opposite"
-                                        ? `Contrary −${contraryMax.toFixed(2)}`
+                                        ? `Foils ${foilMin}`
                                         : relation === "orthogonal"
                                           ? "Tune"
                                           : `Floor ${similarMin.toFixed(2)}`}
@@ -379,37 +492,40 @@ export default function InputArea(props: InputAreaProps) {
                                 <div className="ask-tune-panel">
                                     <p className="ask-tune-note">
                                         {relation === "opposite"
-                                            ? "The number is how far below zero a line must sit. 0.14 means cosine −0.14 or lower. A line kept by its cue words stays."
+                                            ? "How many Motif foils Contrary aims to seat before the desk is full. Default 3. Mean Ask on the status line is diagnostic shape — Motif naming is the claim path."
                                             : relation === "orthogonal"
                                               ? "Orthogonal ignores both bars."
                                               : "This search uses the Similar bar as a floor. A line at 0.99 still clears 0.40 or 0.70. An exact wording still counts."}
                                     </p>
-                                    <label className="ask-tune-row">
-                                        <span>Similar bar</span>
-                                        <input
-                                            type="range"
-                                            min={0.25}
-                                            max={0.7}
-                                            step={0.01}
-                                            value={similarMin}
-                                            aria-label="Similar bar"
-                                            onChange={(e) => setSimilarMin(Number(e.target.value))}
-                                        />
-                                        <span className="ask-tune-value">{similarMin.toFixed(2)}</span>
-                                    </label>
-                                    <label className="ask-tune-row">
-                                        <span>Contrary bar</span>
-                                        <input
-                                            type="range"
-                                            min={0}
-                                            max={0.4}
-                                            step={0.01}
-                                            value={contraryMax}
-                                            aria-label="Contrary bar"
-                                            onChange={(e) => setContraryMax(Number(e.target.value))}
-                                        />
-                                        <span className="ask-tune-value">{contraryMax.toFixed(2)}</span>
-                                    </label>
+                                    {relation === "similar" || relation === "orthogonal" ? (
+                                        <label className="ask-tune-row">
+                                            <span>Similar bar</span>
+                                            <input
+                                                type="range"
+                                                min={0.25}
+                                                max={0.7}
+                                                step={0.01}
+                                                value={similarMin}
+                                                aria-label="Similar bar"
+                                                onChange={(e) => setSimilarMin(Number(e.target.value))}
+                                            />
+                                            <span className="ask-tune-value">{similarMin.toFixed(2)}</span>
+                                        </label>
+                                    ) : (
+                                        <label className="ask-tune-row">
+                                            <span>Motif foils</span>
+                                            <input
+                                                type="range"
+                                                min={2}
+                                                max={6}
+                                                step={1}
+                                                value={foilMin}
+                                                aria-label="Motif foils"
+                                                onChange={(e) => setFoilMin(Number(e.target.value))}
+                                            />
+                                            <span className="ask-tune-value">{foilMin}</span>
+                                        </label>
+                                    )}
                                     <label className="ask-tune-row">
                                         <span>Max results</span>
                                         <input
@@ -436,18 +552,20 @@ export default function InputArea(props: InputAreaProps) {
                                             if (tuneRef.current) tuneRef.current.open = false;
                                         }}
                                     >
-                                        Set floor
+                                        {relation === "opposite" ? "Set foils" : "Set floor"}
                                     </button>
                                     <button
                                         type="button"
                                         className="ask-tune-reset"
                                         onClick={() => {
                                             setSimilarMin(SIMILAR_DEFAULT);
-                                            setContraryMax(CONTRARY_DEFAULT);
+                                            setFoilMin(FOILS_DEFAULT);
                                             setResultLimit(0);
                                         }}
                                     >
-                                        Reset to 0.40, 0.14, no max
+                                        {relation === "opposite"
+                                            ? "Reset to 3 foils, no max"
+                                            : "Reset to 0.40, no max"}
                                     </button>
                                 </div>
                             </details>
@@ -455,7 +573,7 @@ export default function InputArea(props: InputAreaProps) {
                                 type="button"
                                 className="research-ask-btn px-4 min-h-[34px] shrink-0"
                                 disabled={showSpinner && !currentAskText.trim()}
-                                onClick={runAsk}
+                                onClick={() => runAsk()}
                             >
                                 {askButton}
                             </button>
@@ -474,11 +592,7 @@ export default function InputArea(props: InputAreaProps) {
                             live={liveSearching}
                             progress={searchProgress}
                             preview={searchPreview || ""}
-                            results={
-                                liveResults.length
-                                    ? liveResults
-                                    : (askResult?.citations as SearchHit[] | undefined) || []
-                            }
+                            results={deskResults}
                             query={
                                 searchProgress?.sense_query ||
                                 askResult?.research_interest ||
@@ -496,6 +610,9 @@ export default function InputArea(props: InputAreaProps) {
                             hopStack={hopStack}
                             hopIndex={hopIndex}
                             onHopSelect={onHopSelect}
+                            stallHint={askStallHint}
+                            onRetryAsk={retryAsk}
+                            deskRelation={pendingAsk?.relation || relation}
                         />
                     ) : null}
                 </div>
@@ -503,24 +620,31 @@ export default function InputArea(props: InputAreaProps) {
                 {showNotFollowedPane ? (
                     <aside className="research-desk-rail" aria-label="Works and not followed">
                         {sourcesPane}
+                        {/* Foils sit outside aside-feed — narrow CSS hides that
+                            pane (Not Followed), which was swallowing FoilDesk. */}
+                        {foilDesk ? (
+                            <div className="research-desk-foils">{foilDesk}</div>
+                        ) : null}
                         <div className="research-desk-works">
                             <div className="research-desk-aside-feed">
-                                <NotFollowedFeed
-                                    glances={feedGlances}
-                                    onTuneAsk={handleAskText}
-                                    paceMs={
-                                        feedMode === "sound"
-                                            ? 900
-                                            : liveSearching
-                                              ? 1200
-                                              : 2000
-                                    }
-                                    windowSize={
-                                        liveSearching || feedMode === "sound" ? 5 : 8
-                                    }
-                                    live={liveSearching || feedMode === "sound"}
-                                    mode={feedMode}
-                                />
+                                {deskRel !== "opposite" ? (
+                                    <NotFollowedFeed
+                                        glances={feedGlances}
+                                        onTuneAsk={handleAskText}
+                                        paceMs={
+                                            feedMode === "sound"
+                                                ? 900
+                                                : liveSearching
+                                                  ? 1200
+                                                  : 2000
+                                        }
+                                        windowSize={
+                                            liveSearching || feedMode === "sound" ? 5 : 8
+                                        }
+                                        live={liveSearching || feedMode === "sound"}
+                                        mode={feedMode}
+                                    />
+                                ) : null}
                                 {liveSearching || feedMode === "sound" ? (
                                     <MotifHud
                                         ask={asideSense}
@@ -539,7 +663,12 @@ export default function InputArea(props: InputAreaProps) {
                         </div>
                     </aside>
                 ) : (
-                    sourcesPane
+                    <>
+                        {sourcesPane}
+                        {foilDesk ? (
+                            <div className="research-desk-foils">{foilDesk}</div>
+                        ) : null}
+                    </>
                 )}
             </div>
         </div>

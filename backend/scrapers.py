@@ -61,7 +61,7 @@ from text_clean import (
     strip_annotator_attribution,
 )
 
-_HTML_SOURCES = Path(__file__).resolve().parent / "html_sources"
+_HTML_SOURCES = Path(__file__).resolve().parents[1] / "html_sources"
 
 _executor = ThreadPoolExecutor()
 
@@ -1526,14 +1526,17 @@ async def scraper_peri_bathous(divs, sent_tokenize):
     for idx, p_tag in enumerate(divs):
         content_text = await p_tag.inner_text()
         content_text = re.sub(r'\s+', ' ', content_text).strip()
+        # Wikisource editorial banner (authorship note + Motte letter). Strip
+        # before sentence-tokenize — otherwise fragments land as Sense rows.
         content_text = re.sub(
-            r'While this work is included within The Works of the Rev. Jonathan Swift and is not attributed '
-            r'to anyone other than Jonathan Swift, it may have been written by another member of the '
-            r'Scriblerus Club. The club, which was founded in 1714, included Jonathan Swift, Alexander Pope, '
-            r'John Gay, John Arbuthnot, Henry St John, and Thomas Parnell. See the note regarding this poem '
-            r'in a letter from Benjamin Motte to Jonathan Swift attributing this poem to Alexander Pope.',
-            '', content_text,
+            r'While this work is included within The Works of the Rev\.? Jonathan Swift.*?'
+            r'attributing this poem to Alexander Pope\.?',
+            '',
+            content_text,
+            flags=re.IGNORECASE | re.DOTALL,
         )
+        content_text = re.sub(r'https?://\S+', '', content_text)
+        content_text = re.sub(r'\s+', ' ', content_text).strip()
 
         if len(content_text) < 10:
             continue
@@ -1545,16 +1548,19 @@ async def scraper_peri_bathous(divs, sent_tokenize):
             continue
         
         # Tokenize and store sentences
-        from text_clean import strip_note_markers
+        from text_clean import strip_note_markers, is_scrape_metadata_line, is_title_or_contents_line
 
         sentences = sent_tokenize(strip_note_markers(content_text), "english")
         for sent in sentences:
             sent = sent.strip()
-            if len(sent) > 5:
-                results.append(nodes.ShortGeneralNode(
-                    title=current_chapter,
-                    text=sent
-                ))
+            if len(sent) <= 5:
+                continue
+            if is_scrape_metadata_line(sent) or is_title_or_contents_line(sent):
+                continue
+            results.append(nodes.ShortGeneralNode(
+                title=current_chapter,
+                text=sent
+            ))
     
     print(f"Elapsed time in Art of Sinking: {time.time() - start:.4f}s")
     return {'peri_bathous': results}
@@ -1577,37 +1583,56 @@ def _month_name_to_number(month: str):
 async def scraper_pope_letters(divs, sent_tokenize):
     start = time.time()
     print("in pope letters -> scrape")
+    from text_clean import is_broken_page_continuation, split_sentences
 
     results = []
+    pending_text: str | None = None
     
     for idx, div in enumerate(divs):
-        content_text = await div.inner_text()
-        # Clean up text
-        content_text = re.sub(r'\s+', ' ', content_text).strip()
-        content_text = re.sub(
-            r'To the extent possible under law, the Text Creation Partnership has waived all copyright and '
-            r'related or neighboring rights to this keyboarded and encoded edition of the work described '
-            r'above, according to the terms of the CC0 1.0 Public Domain Dedication '
-            r'\(http://creativecommons.org/publicdomain/zero/1.0/\). This waiver does not extend to any page '
-            r'images or other supplementary files associated with this work, which may be protected by '
-            r'copyright or other license restrictions. Please go to http://www.lib.umich.edu/tcp/ecco/ for '
-            r'more information',
-            '', content_text,
-        )
-        
-        if len(content_text) < 10:  # Skip tiny divs
-            continue
-        
-        # Tokenize into sentences
-        sentences = sent_tokenize(content_text, "english")
-        
-        for sent in sentences:
-            sent = sent.strip()
-            if len(sent) > 5:  # Skip very short sentences
+        paragraphs = div.select("p")
+        if paragraphs:
+            chunks = [
+                re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
+                for p in paragraphs
+            ]
+        else:
+            chunks = [re.sub(r"\s+", " ", await div.inner_text()).strip()]
+
+        for chunk in chunks:
+            if not chunk or len(chunk) < 10:
+                continue
+            chunk = re.sub(
+                r'To the extent possible under law, the Text Creation Partnership has waived all copyright and '
+                r'related or neighboring rights to this keyboarded and encoded edition of the work described '
+                r'above, according to the terms of the CC0 1.0 Public Domain Dedication '
+                r'\(http://creativecommons.org/publicdomain/zero/1.0/\). This waiver does not extend to any page '
+                r'images or other supplementary files associated with this work, which may be protected by '
+                r'copyright or other license restrictions. Please go to http://www.lib.umich.edu/tcp/ecco/ for '
+                r'more information',
+                '',
+                chunk,
+            )
+            if not chunk:
+                continue
+
+            if pending_text:
+                if is_broken_page_continuation(pending_text, chunk):
+                    chunk = f"{pending_text.rstrip()} {chunk.lstrip()}".strip()
+                    if results:
+                        results.pop()
+                pending_text = None
+
+            # Abbreviation-aware split — NLTK cuts on ``Mr.`` / ``Mrs.``.
+            for sent in split_sentences(chunk):
+                sent = sent.strip()
+                if len(sent) <= 5:
+                    continue
                 results.append(nodes.ShortGeneralNode(
                     title=f"Letter div {idx+1}",
-                    text=sent
+                    text=sent,
                 ))
+                if not re.search(r"[.!?…][\"'”’)\]]*\s*$", sent):
+                    pending_text = sent
 
     print(f"Elapsed time in Pope Letters: {time.time() - start:.4f}s")
     return {'pope_letters': results}
@@ -2218,18 +2243,14 @@ async def scraper_elwin_popeworks(divs, sent_tokenize):
                     ))
 
         if current_state == 'warburton_essay_on_eoc':
-            verse_matcher_line_nums = re.findall(r"Ver\.", sent)
-            line = re.sub(r"(Ver\. \d+)", '', sent)
+            verse_matcher_line_nums = re.findall(r"Ver\.\s*(\d+)", sent)
+            line = re.sub(r"\[Pg \d+\]", "", sent).strip()
             if re.findall(r'WRITTEN IN THE YEAR 1712.', sent):
                 current_state = "rol_elwin_intro"
             if verse_matcher_line_nums:
-                in_ftn_update = True
-                continue
-            if in_ftn_update:
-                sent_num = re.findall(r'\d+', sent)
-                current_line_ftn = sent_num
-                in_ftn_update = False
-                line = re.sub(r'^[^\]]*', '', line)
+                current_line_ftn = verse_matcher_line_nums
+                # Keep the printed `Ver. N` and its quoted lemma with the
+                # note; store N in identifier too, preserving the text link.
             scriblerus_data['warburton_essay_on_eoc'].append(nodes.GeneralNode(
                 title="Warburton Essay on Essay on Criticism",
                 identifier=int(current_line_ftn[0]) if current_line_ftn else None,
@@ -2828,9 +2849,15 @@ def _warburton_from_elwin() -> dict[str, list]:
             print(f"  [warburton] missing start for {key}")
             continue
         for i, text in enumerate(_warburton_paras_until(heading, stops), 1):
+            verse_numbers = re.findall(r"(?i)\bVer\.\s*(\d+)\b", text)
+            verse_number = verse_numbers[0] if verse_numbers else None
             data[key].append(nodes.GeneralNode(
                 title=key,
-                identifier=f"{key}_{i}",
+                identifier=(
+                    int(verse_number)
+                    if verse_number is not None
+                    else f"{key}_{i}"
+                ),
                 text=text,
             ))
     return data

@@ -24,6 +24,7 @@ from text_clean import (
     is_apparatus_line,
     is_editor_prose_in_verse,
     is_title_or_contents_line,
+    line_ends_dangling,
     should_join_verse_crumb,
     should_join_split_word,
     short_exclamation_head,
@@ -94,10 +95,53 @@ MIN_SOUND_CHARS = 4
 MAX_SOUND_WORDS = 36
 MIN_SENSE_SIMILARITY = 0.35
 # MIN_SENSE_SIMILARITY = 0.25
+# Opposite corpus search: drop near-Ask Sense neighbors. Without an upper
+# bound every row is kept, mid-scan sorts explode, and Next surfaces 500.
+MAX_SENSE_SIMILARITY_OPPOSITE = 0.22
+# Keep at most this many opposite/orthogonal Sense candidates while scanning.
+# Ceiling alone still admits most of the corpus (sim ≤ 0.22); a hard pool
+# cap is what stops hop /api-backend search from hanging into a Next 500.
+OPPOSITE_SCAN_POOL = 96
 # Result-result overlap: catches near-duplicate lines across editions/sources.
 TEXT_OVERLAP_THRESHOLD = 0.82
 # Cluster only a ranked pool so we never do O(n²) on the full corpus.
 CLUSTER_POOL = 80
+
+
+def _opposite_rank_key(similarity: float, relation: str) -> float:
+    """Lower is better for opposite (anti) and orthogonal (near-zero)."""
+    rel = (relation or "similar").lower()
+    if rel == "orthogonal":
+        return abs(float(similarity))
+    return float(similarity)
+
+
+def _push_opposite_pool(
+    pool: List[Dict[str, Any]],
+    hit: Dict[str, Any],
+    *,
+    relation: str,
+    limit: int,
+) -> None:
+    """Bounded opposite shortlist — O(limit) replace, never grows past ``limit``."""
+    if limit <= 0:
+        return
+    key = _opposite_rank_key(float(hit.get("similarity") or 0), relation)
+    if len(pool) < limit:
+        pool.append(hit)
+        return
+    # Evict the worst (highest key) when the new hit is strictly better.
+    worst_i = max(
+        range(len(pool)),
+        key=lambda i: _opposite_rank_key(
+            float(pool[i].get("similarity") or 0), relation
+        ),
+    )
+    worst_key = _opposite_rank_key(
+        float(pool[worst_i].get("similarity") or 0), relation
+    )
+    if key < worst_key:
+        pool[worst_i] = hit
 
 # A scribe's gap, not a sentence: "Desunt cœtera" means "the rest is missing."
 _LACUNA_TOKENS = frozenset({
@@ -404,6 +448,25 @@ def _looks_like_display_line(text: str, *, prose_crumb: bool = False) -> bool:
     return False
 
 
+def _prose_closing_title_crumb(prev: str, nxt: str) -> bool:
+    """True when ``nxt`` finishes a dangling prose seed (``…than`` + ``The DUNCIAD.``).
+
+    Ingest often parked the announced title on its own row. The crumb guard
+    rejects short stopped titles, so ``expand_to_period`` must allow this
+    join explicitly — not absorb the next full paragraph.
+    """
+    left = (prev or "").strip()
+    right = (nxt or "").strip()
+    if not left or not right:
+        return False
+    if ends_with_sentence_punct(left) or not line_ends_dangling(left):
+        return False
+    if not ends_with_sentence_punct(right) or not right[:1].isupper():
+        return False
+    words = re.findall(r"[A-Za-z']+", right)
+    return 1 <= len(words) <= 4 and len(right) <= 48
+
+
 def expand_to_period(
     db: Session,
     table: str,
@@ -442,19 +505,41 @@ def expand_to_period(
     }
 
     parts = [seed]
-    if prose_join and seed[:1].islower():
-        before_params: Dict[str, Any] = {
+    # Empty string from Sense items must not filter as category='' — that
+    # misses peri_bathous rows (category=source) and leaves mid-clause scrapes.
+    cat = str(category or "").strip() or None
+    if cat is None and prose_join:
+        try:
+            looked = db.execute(
+                text(
+                    f"SELECT category FROM {table} "
+                    "WHERE id = :id AND source = :source LIMIT 1"
+                ),
+                {"id": row_id, "source": source},
+            ).fetchone()
+            if looked is not None and looked[0] is not None:
+                cat = str(looked[0]).strip() or None
+        except Exception:
+            cat = None
+
+    def _neighbor_filters(direction: str) -> tuple[list[str], Dict[str, Any]]:
+        params: Dict[str, Any] = {
             "source": source,
             "id": row_id,
-            "lim": max(1, max_extra_lines),
+            "lim": max(1, max_extra_lines) if direction == "before" else max_extra_lines,
         }
-        before_filters = [
+        filters = [
             "source = :source",
-            "id < :id",
+            "id < :id" if direction == "before" else "id > :id",
             f"{text_field} IS NOT NULL",
-            "category IS NOT DISTINCT FROM :category",
         ]
-        before_params["category"] = category
+        if cat is not None:
+            filters.append("category IS NOT DISTINCT FROM :category")
+            params["category"] = cat
+        return filters, params
+
+    if prose_join and seed[:1].islower():
+        before_filters, before_params = _neighbor_filters("before")
         try:
             previous_rows = db.execute(
                 text(
@@ -471,27 +556,19 @@ def expand_to_period(
             prev = clean_display_text(row._mapping["text"] or "")
             if not prev or not _looks_like_display_line(prev, prose_crumb=True):
                 break
-            if re.search(r"[.!?…][\"'”’)\]]*\s*$", prev) and not ends_with_abbrev_period(prev):
-                break
+            # Absorb the prior chunk first. Stopping *before* insert left Pope
+            # letters mid-clause on the desk: ``…principle!`` / ``which gives…``
+            # — the ``!`` row is the sentence start we need, not a wall.
             parts.insert(0, prev)
+            if parts[0][:1].isupper():
+                break
 
     if ends_with_sentence_punct(seed):
         return (" " if prose_join else "\n").join(
             re.sub(r"\s+", " ", part).strip() if prose_join else part for part in parts
         )
 
-    params: Dict[str, Any] = {
-        "source": source,
-        "id": row_id,
-        "lim": max_extra_lines,
-    }
-    filters = [
-        "source = :source",
-        "id > :id",
-        f"{text_field} IS NOT NULL",
-        "category IS NOT DISTINCT FROM :category",
-    ]
-    params["category"] = category
+    filters, params = _neighbor_filters("after")
 
     sql = f"""
         SELECT id, {text_field} AS text
@@ -511,9 +588,12 @@ def expand_to_period(
         nxt = clean_display_text(row._mapping["text"] or "")
         if not nxt:
             continue
-        if not _looks_like_display_line(nxt, prose_crumb=prose_join):
-            break
         prev = parts[-1]
+        if not _looks_like_display_line(nxt, prose_crumb=prose_join):
+            # ``…no other than`` / ``The DUNCIAD.`` — title crumb finishes the
+            # cut sentence; crumb guard alone would leave the desk amputated.
+            if not (prose_join and _prose_closing_title_crumb(prev, nxt)):
+                break
         if prose_join and should_join_split_word(prev, nxt):
             parts[-1] = prev.rstrip("-\u00ad") + nxt.lstrip()
         else:
@@ -735,6 +815,9 @@ def score_window_for_ask(
 
     Display may keep ±1 neighbor for readability; scoring uses the Motif
     sentence alone so neighbor filler cannot re-swamp the cosine.
+
+    ABLATION A6_no_window_gen: prose/note Motif-sentence window (pair with
+    ``expand_verse_rhyme_unit``). SENSE_IR_ABLATIONS.md.
     """
     t = clean_display_text(text)
     q = (query or "").strip()
@@ -915,12 +998,19 @@ def _cosine_against_query(
         import ml
 
         tv = embed_text(t)
+        if tv is None:
+            return None
         if motif_vecs is not None and getattr(motif_vecs, "numel", lambda: 0)() > 0:
             if getattr(motif_vecs, "shape", (0,))[0] > 1:
-                return float(max_motif_cosine(motif_vecs, tv.unsqueeze(0))[0])
+                scored = max_motif_cosine(motif_vecs, tv.unsqueeze(0))
+                if scored is None:
+                    return None
+                return float(scored[0])
             qv = motif_vecs[0]
             return float(ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0])
         qv = query_embedding if query_embedding is not None else embed_text(q)
+        if qv is None:
+            return None
         return float(ml.cosine_similarity(qv.unsqueeze(0), tv.unsqueeze(0))[0])
     except Exception:
         return None
@@ -1636,6 +1726,10 @@ def expand_verse_rhyme_unit(
     drag Sir Plume in after ``perish all!"``. Only when the cell is still open
     (comma / enjambment) grow line-by-line to a strong stop (shepherd’s-dog
     simile → ``wood:``). Same-sound echo never crosses a strong stop.
+
+    ABLATION A6_no_window_gen: verse window — rhyme cell, strong-stop cut,
+    enjambment grow, crumb coalesce. Pair with Motif-sentence unswamp for
+    prose/notes. SENSE_IR_ABLATIONS.md §3.4.
     """
     seed = clean_display_text(seed_text)
     period, scheme = rhyme_unit_for_work(db, table, source, category)
@@ -1841,6 +1935,10 @@ def expand_play_speech_unit(
     if not text_field or not seed:
         return seed, empty_meta
 
+    # Local alias — module ``text`` is often shadowed by display-span locals
+    # elsewhere; keep SQLAlchemy ``text()`` bound for pyright.
+    from sqlalchemy import text as sql_text
+
     params: Dict[str, Any] = {"source": source, "id": row_id}
     filters = ["source = :source", "id = :id"]
     if category is not None:
@@ -1849,7 +1947,7 @@ def expand_play_speech_unit(
 
     try:
         seed_row = db.execute(
-            text(
+            sql_text(
                 f"SELECT id, {text_field} AS text, speaker, act_number, scene_number "
                 f"FROM {table} WHERE {' AND '.join(filters)}"
             ),
@@ -1883,7 +1981,7 @@ def expand_play_speech_unit(
 
     try:
         rows = db.execute(
-            text(
+            sql_text(
                 f"SELECT id, {text_field} AS text, speaker, act_number, scene_number "
                 f"FROM {table} WHERE {' AND '.join(fwd_filters)} "
                 f"ORDER BY id ASC LIMIT :lim"
@@ -2258,14 +2356,23 @@ def enrich_results_with_sentence_context(
         table = item.get("table") or ""
         row_id = item.get("id")
         source = item.get("source") or ""
-        # Period / probe seat: focus on the cue the line names (foresight),
-        # not the sterile Ask (foreknowledge) — Ask-focus misses the token and
-        # the client then hard-cuts the paragraph mid-clause.
+        # Period / probe / Motif-claim seat: focus on the cue the line names
+        # (foresight, Thomas More), not the sterile Ask (foreknowledge, Utopia)
+        # — Ask-focus misses the token and clips the swamp before the Motif.
         probe = (
             str(item.get("widen_probe") or item.get("probe_query") or "").strip()
             or None
         )
-        contain = probe or ask
+        claim_form = str(item.get("sense_claim_form") or "").strip() or None
+        claim_kind = str(item.get("sense_claim") or "")
+        if (
+            claim_kind in {"exact", "dnb_alias"}
+            and claim_form
+            and (" " in claim_form or "-" in claim_form)
+        ):
+            contain = claim_form
+        else:
+            contain = probe or ask
         if table and row_id is not None and source:
             expanded, meta = expand_display_unit(
                 db,
@@ -2281,13 +2388,23 @@ def enrich_results_with_sentence_context(
             item["display_unit"] = meta
             # Systemic: when the focused unit carries the Motif lock, that unit
             # is match_text — never leave the swamp head as the scored span.
+            prior_mt = str(item.get("match_text") or seed or "").strip()
+            healed_start = bool(
+                expanded
+                and prior_mt[:1].islower()
+                and str(expanded)[:1].isupper()
+            )
             if (
                 contain
                 and expanded
                 and lexical_match_score(contain, expanded) >= 0.5
             ):
                 item["match_text"] = expanded
-            elif not (item.get("match_text") or "").strip():
+            elif healed_start:
+                # Peri Bathous &c.: Motif lock was "durable" while contain was
+                # invent lemma "stability" — still promote the sentence start.
+                item["match_text"] = expanded
+            elif not prior_mt:
                 item["match_text"] = expanded
             if meta.get("speaker"):
                 item["speaker"] = meta["speaker"]
@@ -2333,7 +2450,15 @@ def enrich_results_with_sentence_context(
                 str(v.get("widen_probe") or v.get("probe_query") or probe or "").strip()
                 or None
             )
-            v_contain = v_probe or ask
+            v_claim = str(v.get("sense_claim_form") or claim_form or "").strip() or None
+            if (
+                str(v.get("sense_claim") or item.get("sense_claim") or "") == "exact"
+                and v_claim
+                and (" " in v_claim or "-" in v_claim)
+            ):
+                v_contain = v_claim
+            else:
+                v_contain = v_probe or ask
             if v_table and v_id is not None and v_source:
                 v_expanded, v_meta = expand_display_unit(
                     db,
@@ -2561,11 +2686,16 @@ def _token_is_name_like(token: str, *, first: bool = False, sole: bool = False) 
     A name is hyphenated (Ebn-Hai) or capitalized (Scriblerus).
     Ordinary lowercase English is not a name, even at 5+ letters.
     Leading title-case in a longer line is sentence case, not a name.
+    Capitalized stopwords in a multi-token Ask are surname material
+    (Thomas More) — not English ``more`` filler.
     """
     if not token:
         return False
     if token.lower() in _LEXICAL_STOP:
-        return False
+        # Bare stop alone is never a name; titled stop beside another token is.
+        if sole or not any(c.isupper() for c in token) or len(token) < 3:
+            return False
+        return True
     if "-" in token:
         return True
     if not any(c.isupper() for c in token):
@@ -2573,6 +2703,21 @@ def _token_is_name_like(token: str, *, first: bool = False, sole: bool = False) 
     if first and not sole and token[0].isupper() and token[1:].islower():
         return False
     return True
+
+
+def query_is_person_motif(query: str) -> bool:
+    """True when the Ask reads as a person name (two+ name-like chunks).
+
+    Person Motifs need the name as a name — adjacent phrase or literal
+    forename-surname hyphen — never composed-anywhere stems (``Sir Thomas``
+    + unrelated ``more``) and never forename-hyphen-anything.
+    """
+    chunks = _query_chunks_original(query)
+    if len(chunks) < 2:
+        return False
+    return all(
+        _token_is_name_like(c, first=False, sole=False) for c in chunks[:2]
+    )
 
 
 def name_spans_from_query(query: str) -> List[str]:
@@ -2609,16 +2754,21 @@ def content_keyword_spans(query: str) -> List[str]:
     Short motif / keyword Asks where the exact token matters more than Sense SLM (gte-small)
     neighborhood (\"dogs\" must not become Iliad feast/prey; \"automaton\" must
     not become \"train\"). Case-insensitive; 1–2 content words, little filler.
-    Length floor is 3 so dog / wit / art still lock; stopwords stay out.
+    Length floor is 3 so dog / wit / art still lock; lowercase stopwords stay out.
+    Capitalized stopwords in a multi-word Ask stay (Thomas More — not Thomas-only).
     """
     chunks = _query_chunks_original(query)
     if not chunks or len(chunks) > 3:
         return []
-    content = [
-        c.lower()
-        for c in chunks
-        if c.lower() not in _LEXICAL_STOP and len(c) >= 3
-    ]
+    multi = len(chunks) >= 2
+    content: List[str] = []
+    for c in chunks:
+        if len(c) < 3:
+            continue
+        cl = c.lower()
+        if cl in _LEXICAL_STOP and not (multi and c[0].isupper()):
+            continue
+        content.append(cl)
     if 1 <= len(content) <= 2:
         return content
     return []
@@ -2652,10 +2802,12 @@ def _english_inflection_variants(token: str) -> List[str]:
     """Surface forms for Motif lexical lock (plural ±s, light POS bridges).
 
     Whole-token only — not substring stemming (demon must not claim demonstrate).
-    Bridges: -al→noun, -ion↔verb stem, -ive↔-ate, -antry→-ant/-antic,
-    -ism/-ist family (finished residual or silent-e lemma; never a shorter
-    peel of a finished residual), and a small US/UK spelling map
-    (offense↔offence).
+    Bridges: -al→noun (tribal→tribe; never -ical scrap peels),
+    -ical↔period -icable (impractical↔impracticable), -ion↔verb stem,
+    -ive↔-ate, -antry→-ant/-antic, -ability↔-able, -ibility↔-ible,
+    -ency/-ancy↔-ent/-ant (not -ence/-ance), -ism/-ist family (finished
+    residual or silent-e lemma; never a shorter peel of a finished residual),
+    and a small US/UK spelling map (offense↔offence).
     """
     t = (token or "").lower().strip()
     if len(t) < 3 or not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", t):
@@ -2679,9 +2831,12 @@ def _english_inflection_variants(token: str) -> List[str]:
         if not base or not base.isascii() or base.endswith("s"):
             return
         # Participles / deverbal adjectives are not plural nouns
-        # (disproportioned↛disproportioneds). Do NOT block bare -ly/-ic/-al —
-        # that killed butterfly→butterflies and animal→animals.
-        if base.endswith(("ed", "ing", "ous", "ive", "ate", "ated", "ible", "able")):
+        # (disproportioned↛disproportioneds). Adverbs in -ently/-antly stay
+        # singular (transparently↛transparentlies). Do NOT block bare -ly/-ic/-al
+        # — that killed butterfly→butterflies and animal→animals.
+        if base.endswith(
+            ("ed", "ing", "ous", "ive", "ate", "ated", "ible", "able", "ently", "antly")
+        ):
             return
         if base.endswith("y") and len(base) > 3 and base[-2] not in "aeiou":
             add(base[:-1] + "ies")
@@ -2711,11 +2866,22 @@ def _english_inflection_variants(token: str) -> List[str]:
     for alt in _SPELLING_BRIDGES.get(t, ()):
         add(alt)
     # Adjective -al → noun stems (tribal→tribe / trib; national→nation).
+    # Do NOT peel -ical/-cial/-tial/… (impractical↛impractic scrap). Those
+    # keep a period -able twin instead (impractical→impracticable, ECCO Motif).
     if t.endswith("al") and len(t) >= 5:
-        stem = t[:-2]
-        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
-            add(stem)
-            add(stem + "e")
+        if t.endswith(("ical", "cial", "tial", "sial", "nial", "rial", "ual")):
+            if t.endswith("ical") and len(t) >= 10:
+                # impractical → impracticable (drop -al, add -able).
+                add(t[:-2] + "able")
+        else:
+            stem = t[:-2]
+            if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+                add(stem)
+                add(stem + "e")
+    # Period -icable → modern -ical (impracticable→impractical).
+    # Drop -able, then add -al onto the shared stem (impractic + al).
+    if t.endswith("icable") and len(t) >= 10:
+        add(t[:-4] + "al")
     # Noun -ion → verb stem (transgression→transgress). Only peel when the
     # stem looks like a finished verb; bare ``disproport`` from disproportion
     # is scrap. Stem must stay long so passion↛pass, nation↛nat.
@@ -2730,9 +2896,36 @@ def _english_inflection_variants(token: str) -> List[str]:
         ):
             add(stem)
             add(stem + "e")
-        # Participial period form: disproportion→disproportioned.
-        if len(t) >= 10:
+        # Participial period form: disproportion→disproportioned only.
+        # Never initiation→initiationed / completion→completioned.
+        if t.endswith("ortion") and len(t) >= 12:
             add(t + "ed")
+    # Noun -ation/-ition → verb stem (initiation→initiate; completion→complete).
+    # Parallel to -ution→-ute below. Motif-injects initiated / initiates so
+    # Similar does not miss inflection Motif (Mechanical Operation gold).
+    if (
+        t.endswith(("ation", "ition"))
+        and not t.endswith("ution")
+        and len(t) >= 9
+    ):
+        stem = t[:-3]  # initiation → initiat
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            verb = stem + "e"
+            add(verb)
+            add(stem + "ed")
+            add(stem + "ing")
+            if not verb.endswith("s"):
+                add(verb + "s")
+    # completion / deletion: -etion → -ete (complete / delete).
+    if t.endswith("etion") and len(t) >= 9:
+        stem = t[:-3]  # completion → complet
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            verb = stem + "e"
+            add(verb)
+            add(stem + "ed")
+            add(stem + "ing")
+            if not verb.endswith("s"):
+                add(verb + "s")
     # disproportioned → disproportion (period participle → Motif noun).
     if t.endswith("ioned") and len(t) >= 12:
         add(t[:-2])
@@ -2758,6 +2951,28 @@ def _english_inflection_variants(token: str) -> List[str]:
             add(root + "ative")
             add(root + "ation")
             add(root + "ations")
+    # Verb -ute → noun -ution (attribute→attribution). ``attribute`` ends in
+    # -ute, not -ate — without this, Ask “attribution” Motif-injects nothing
+    # and Similar falls into sterile period-fork invent (quitted / crediting).
+    if t.endswith("ute") and not t.endswith("uteute") and len(t) >= 7:
+        stem = t[:-1]  # attribute → attribut
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            add(stem + "ion")
+            add(stem + "ions")
+    if t.endswith("ution") and len(t) >= 9:
+        stem = t[:-3]  # attribution → attribut
+        ute = stem + "e"  # attribute
+        if (
+            len(ute) >= 7
+            and ute.endswith("ute")
+            and stem + "ion" == t
+            and re.search(r"[aeiouy]", stem)
+        ):
+            add(ute)
+            add(ute + "d")
+            add(stem + "ing")
+            if not ute.endswith("s"):
+                add(ute + "s")
     # Quality noun -antry → agent / adjective (pedantry→pedant / pedantic).
     if t.endswith("antry") and len(t) >= 8:
         agent = t[:-2]  # pedant
@@ -2808,6 +3023,70 @@ def _english_inflection_variants(token: str) -> List[str]:
             add(stem + "ibility")
             add(stem + "ibilities")
             add(stem + "ibly")
+    # Quality noun -ency/-ancy ↔ adjective -ent/-ant (transparency→transparent;
+    # pregnancy→pregnant). Parallel to -ability↔-able. Not -ence/-ance (sentence
+    # ↛ sentent; conference↛conferent). Stem floor keeps agency↛agent.
+    if t.endswith("ency") and len(t) >= 7:
+        stem = t[:-4]  # transparency → transpar
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ent")
+            add(stem + "ently")
+    elif t.endswith("ancies") and len(t) >= 10:
+        stem = t[:-7]
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ant")
+            add(stem + "antly")
+            add(stem + "ancy")
+    elif t.endswith("ancy") and len(t) >= 7:
+        stem = t[:-4]  # pregnancy → pregn
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ant")
+            add(stem + "antly")
+    elif t.endswith("encies") and len(t) >= 10:
+        stem = t[:-7]
+        if len(stem) >= 3 and re.search(r"[aeiouy]", stem):
+            add(stem + "ent")
+            add(stem + "ently")
+            add(stem + "ency")
+    if (
+        t.endswith("ent")
+        and not t.endswith("ment")
+        and len(t) >= 8
+    ):
+        stem = t[:-3]  # transparent → transpar
+        if len(stem) >= 5 and re.search(r"[aeiouy]", stem):
+            add(stem + "ency")
+            add(stem + "encies")
+            add(stem + "ently")
+    if (
+        t.endswith("ant")
+        and not t.endswith(("want", "plant", "grant", "chant", "meant"))
+        and len(t) >= 7
+    ):
+        stem = t[:-3]  # pregnant → pregn
+        if len(stem) >= 4 and re.search(r"[aeiouy]", stem):
+            add(stem + "ancy")
+            add(stem + "ancies")
+            add(stem + "antly")
+    # Deverbal -ening → -en verb (+ silent-e base when -en is causative on a
+    # finished vowel+consonant root). awakening→awaken/awake; not opening→ope
+    # (root < 4) or frightening→frighte (consonant cluster before -en).
+    if t.endswith("ening") and len(t) >= 9:
+        en_verb = t[:-3]  # awakening → awaken
+        if len(en_verb) >= 5 and re.search(r"[aeiouy]", en_verb):
+            add(en_verb)
+            add_plural(en_verb)
+            if en_verb.endswith("en") and len(en_verb) >= 6:
+                root = en_verb[:-2]  # awak / fright
+                if (
+                    len(root) >= 4
+                    and root[-1] not in "aeiou"
+                    and root[-2] in "aeiouy"
+                ):
+                    add(root + "e")
+                    add_plural(root + "e")
+                    add(root + "ed")
+                    add(root + "ing")
     # Doctrine -ism ↔ agent / finished residual / silent-e lemma.
     # Finished residuals stay whole; bare shorter peels are not generated.
     if t.endswith("ism") and len(t) >= 7:
@@ -2837,6 +3116,7 @@ def _english_inflection_variants(token: str) -> List[str]:
             add(stem + "istic")
     # Quality noun ↔ -ous adjective (rigor/rigour→rigorous; danger→dangerous).
     # Skip -ious/-eous reverse (curious↛curi). Skip short stems (fame↛fameous).
+    # Skip -ent/-ant adjectives (transparent↛transparentous).
     if t.endswith("our") and len(t) >= 6:
         add(t[:-3] + "orous")
     elif t.endswith("or") and not t.endswith(("oor", "ior")) and len(t) >= 5:
@@ -2846,7 +3126,7 @@ def _english_inflection_variants(token: str) -> List[str]:
         and not t.endswith(
             (
                 "ous", "ing", "ed", "ly", "ion", "ive", "ate", "al", "ic", "y",
-                "ism", "ist",
+                "ism", "ist", "ent", "ant", "ency", "ancy", "ence", "ance",
             )
         )
     ):
@@ -2873,8 +3153,9 @@ def _english_inflection_variants(token: str) -> List[str]:
         and not base.endswith(
             (
                 "ism", "ist", "ness", "ment", "ion", "ity", "ous", "ical",
-                "ance", "ence", "ship", "hood", "dom", "able", "ibility",
-                "ability", "abilities", "ibly", "ably",
+                "ance", "ence", "ancy", "ency", "ship", "hood", "dom", "able",
+                "ibility", "ability", "abilities", "ibly", "ably",
+                "ent", "ant", "ently", "antly",
                 "ed", "ing", "er", "ers", "ate", "ated", "ioned", "fly",
             )
         )
@@ -2904,6 +3185,67 @@ def add_derived_forms(base: str, add) -> None:
         if vowel_l:
             for suf in ("ling", "led", "ler", "lers"):
                 add(base + suf)
+
+
+# Combining prefixes that often take a hyphen (neo-/post-/proto-/ante-/anti-/…).
+_COMBINING_HYPHEN_PREFIXES = tuple(
+    sorted(
+        (
+            "counter",
+            "pseudo",
+            "proto",
+            "quasi",
+            "multi",
+            "trans",
+            "inter",
+            "intra",
+            "infra",
+            "supra",
+            "ultra",
+            "super",
+            "under",
+            "ante",
+            "anti",
+            "post",
+            "semi",
+            "meta",
+            "mono",
+            "poly",
+            "neo",
+            "pan",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def closed_to_hyphen_form(token: str) -> Optional[str]:
+    """If closed and a combining prefix + word-stem fit, return one ``prefix-stem``.
+
+    Mere addition beside existing hyphen→compact / inflection handling.
+    """
+    t = (token or "").strip().lower()
+    if len(t) < 8 or "-" in t or not re.fullmatch(r"[a-z]+", t):
+        return None
+    for pref in _COMBINING_HYPHEN_PREFIXES:
+        if not t.startswith(pref):
+            continue
+        rest = t[len(pref) :]
+        if len(rest) < 4 or not re.search(r"[aeiouy]", rest):
+            return None
+        try:
+            from training.period_vocab import ecco_freq
+
+            if int(ecco_freq(rest) or 0) > 0:
+                return f"{pref}-{rest}"
+            for form in _english_inflection_variants(rest)[:8]:
+                if int(ecco_freq(form) or 0) > 0:
+                    return f"{pref}-{rest}"
+        except Exception:
+            return f"{pref}-{rest}"
+        return None
+    return None
 
 
 def _hyphen_motif_parts(spans: List[str]) -> Optional[List[str]]:
@@ -3025,6 +3367,10 @@ def lexical_search_patterns(query: str) -> List[str]:
             compact = token.replace("-", "")
             if len(compact) >= 6:
                 patterns.append(compact)
+        if len(spans) == 1:
+            hyp = closed_to_hyphen_form(spans[0])
+            if hyp:
+                patterns.append(hyp)
     seen = set()
     out = []
     for p in patterns:
@@ -3032,6 +3378,17 @@ def lexical_search_patterns(query: str) -> List[str]:
             seen.add(p)
             out.append(p)
     return out
+
+
+def lexical_fetch_patterns(query: str) -> List[str]:
+    """Motif retrieve patterns — Ask + inflection (incl. shorter peels).
+
+    Shorter morphology bridges are required (awakening→awake). Substring
+    floods (accountable inside unaccountable) are stopped at SQL with
+    word-boundary match in ``fetch_lexical_hits``, not by dropping peels.
+    No Ask table.
+    """
+    return lexical_search_patterns(query)
 
 
 _KINSHIP_TAILS = frozenset(
@@ -3109,7 +3466,11 @@ def lone_word_drift(query: str, text: str) -> bool:
         return False
     # Full idiom — never drift. Do not use bare lexical_match_score here:
     # a common-word hyphen (free-born) used to score 1.0 and skip this filter.
-    if _adjacent_phrase_hit(query, hay) or all_content_stems_present(query, text):
+    # Person Motifs: composed-anywhere stems are not the name (Sir Thomas + more).
+    if _adjacent_phrase_hit(query, hay) or (
+        not query_is_person_motif(query)
+        and all_content_stems_present(query, text)
+    ):
         return False
     if phrase_named_by_hyphen_compound(query, text):
         return False
@@ -3136,6 +3497,10 @@ def _span_lexical_hit(
     """
     best = 0.0
     forms = _english_inflection_variants(span) if "-" not in span else [span]
+    if "-" not in span:
+        hyp = closed_to_hyphen_form(span)
+        if hyp:
+            forms = list(forms) + [hyp]
     for form in forms:
         compact = form.replace("-", "")
         spaced = form.replace("-", " ")
@@ -3232,6 +3597,10 @@ def phrase_named_by_hyphen_compound(query: str, text: str) -> bool:
     not that: ``free`` is the common word, so a free-* hyphen is not the
     idiom. ``brazen head`` / ``head-ache`` is not: a later prompt word as a
     hyphen head is a different compound.
+
+    Person Motifs (``Thomas More``): never lock on forename-hyphen-anything
+    (``Thomas-a-Kempis``). Only the literal ``thomas-more`` compound (or the
+    adjacent phrase) counts.
     """
     spans = content_keyword_spans(query)
     if len(spans) < 2:
@@ -3239,6 +3608,16 @@ def phrase_named_by_hyphen_compound(query: str, text: str) -> bool:
     hay = clean_display_text(text).lower()
     if _adjacent_phrase_hit(query, hay):
         return True
+    if query_is_person_motif(query):
+        a, b = spans[0], spans[1]
+        return bool(
+            re.search(
+                rf"(?<![a-z0-9]){re.escape(a)}-{re.escape(b)}(?![a-z0-9])", hay
+            )
+            or re.search(
+                rf"(?<![a-z0-9]){re.escape(b)}-{re.escape(a)}(?![a-z0-9])", hay
+            )
+        )
     # Only the distinctive Motif span may lock as a hyphen head. Common-word
     # heads (free-born for free speech) are single-word drift, not Motif.
     pole = rare_motif_pole(spans) or spans[0]
@@ -3498,6 +3877,10 @@ def motif_query_embeddings(query: str, query_embedding=None):
                 continue
             seen.add(key)
             vecs.append(embed_text(form))
+        hyp = closed_to_hyphen_form(content[0])
+        if hyp and hyp.lower() not in seen:
+            seen.add(hyp.lower())
+            vecs.append(embed_text(hyp))
     return torch.stack(vecs)
 
 
@@ -3613,28 +3996,51 @@ def fetch_lexical_hits(
     works: Optional[List[str]] = None,
     categories: Optional[List[str]] = None,
     limit_per_table: int = 80,
+    max_total: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Pull rows that actually contain the query's distinctive names/tokens."""
     import literary_works
 
-    patterns = lexical_search_patterns(query)
+    # Inflection peels + word-boundary SQL (not bare %stem% substring flood).
+    patterns = lexical_fetch_patterns(query)
     if not patterns:
         return []
     spans = content_keyword_spans(query)
+    # Cap per-table harder when many OR patterns (still no Ask hardcode).
+    lim = int(limit_per_table)
+    if len(patterns) >= 4:
+        lim = min(lim, 40)
+    stop_at = int(max_total) if max_total and max_total > 0 else None
 
     hits: List[Dict[str, Any]] = []
     for table_name, text_field in SOUND_TEXT_TABLES:
+        if stop_at is not None and len(hits) >= stop_at:
+            break
         filters = [f"{text_field} IS NOT NULL"]
         params: Dict[str, Any] = {}
         if len(spans) >= 2:
             where, order = _multiword_lexical_sql(text_field, query, params)
             filters.append(where)
         else:
+            # Word-boundary match for whole Motif tokens — ILIKE %able% also
+            # hits unaccountable and hung Motif inject. Hyphen heads stay ILIKE.
             like_clauses = []
             for i, pat in enumerate(patterns):
                 key = f"p{i}"
-                like_clauses.append(f"CAST({text_field} AS TEXT) ILIKE :{key}")
-                params[key] = f"%{pat}%"
+                raw_pat = (pat or "").strip()
+                if raw_pat.endswith("-") and " " not in raw_pat:
+                    like_clauses.append(
+                        f"CAST({text_field} AS TEXT) ILIKE :{key}"
+                    )
+                    params[key] = f"%{raw_pat}%"
+                else:
+                    # POSIX word boundaries (Postgres); case-insensitive.
+                    like_clauses.append(
+                        f"CAST({text_field} AS TEXT) ~* :{key}"
+                    )
+                    params[key] = (
+                        r"[[:<:]]" + re.escape(raw_pat) + r"[[:>:]]"
+                    )
             filters.append("(" + " OR ".join(like_clauses) + ")")
             hyphen_pats = [p for p in patterns if p.endswith("-") and " " not in p]
             order = "id"
@@ -3668,7 +4074,7 @@ def fetch_lexical_hits(
             ORDER BY {order}
             LIMIT :lim
         """
-        params["lim"] = limit_per_table
+        params["lim"] = lim
         try:
             rows = db.execute(text(sql), params).fetchall()
         except Exception:
@@ -3686,33 +4092,47 @@ def fetch_lexical_hits(
                 continue
             # Line-broken primary prose (Rape dedicatory, Bathos notes) scrapes
             # without a stop — Motif still lives on the shard. Stitch to a
-            # sentence instead of dropping the work.
+            # sentence instead of dropping the work. Skip stitch under Motif
+            # inject max_total — expand_to_period × flood rows hung Similar.
             if is_prose_fragment_or_heading(row_map["text"], table_name):
                 if (
                     table_name not in _PROSE_TABLES
                     or lexical_match_score(query, text_content) < 0.5
                 ):
                     continue
-                stitched = expand_to_period(
-                    db,
-                    table_name,
-                    int(row_map["id"]),
-                    str(row_map["source"] or ""),
-                    row_map.get("category"),
-                    text_content,
-                    max_extra_lines=8,
-                    max_chars=1200,
-                )
-                text_content = clean_display_text(stitched or "")
-                if not text_content or is_prose_fragment_or_heading(
-                    text_content, table_name
-                ):
-                    continue
+                if stop_at is None:
+                    stitched = expand_to_period(
+                        db,
+                        table_name,
+                        int(row_map["id"]),
+                        str(row_map["source"] or ""),
+                        row_map.get("category"),
+                        text_content,
+                        max_extra_lines=8,
+                        max_chars=1200,
+                    )
+                    text_content = clean_display_text(stitched or "")
+                    if not text_content or is_prose_fragment_or_heading(
+                        text_content, table_name
+                    ):
+                        continue
+                # Inject path: keep the shard; enrich stitches display later.
             # ILIKE %cat% also hits catch — require a real lexical score.
             # Multi-word Motifs: only the full AND Motif (every stem) injects /
             # crowns 1.00 — tribe-alone must not latch \"tribal horde\".
             if lexical_match_score(query, text_content) < 0.5:
                 continue
+            # Motif sentence, not chapter swamp. DNB alias / Motif inject both
+            # consume this path — shipping the blob made Utopia→Thomas More
+            # show the Brutus swamp while claiming exact.
+            locked = motif_lock_span(
+                text_content,
+                query,
+                table=table_name,
+                category=row_map.get("category"),
+            )
+            if locked and lexical_match_score(query, locked) >= 0.5:
+                text_content = locked
             hits.append({
                 "table": table_name,
                 "id": row_map["id"],
@@ -3723,6 +4143,8 @@ def fetch_lexical_hits(
                 "syllable_count": row_map["syllable_count"] if "syllable_count" in row_map else None,
                 "stress_notation": row_map["stress_notation"] if "stress_notation" in row_map else None,
             })
+            if stop_at is not None and len(hits) >= stop_at:
+                break
     return hits
 
 
@@ -3732,15 +4154,35 @@ def rank_by_relation(
     limit: int = 20,
     score_key: str = "similarity",
 ) -> List[Dict[str, Any]]:
-    """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0)."""
+    """Rank cosine scores: similar (high), opposite (low), orthogonal (near 0).
+
+    Bound the sort — ``reserve_verse_hits`` used to pass ``len(results)`` and
+    sort the whole corpus for opposite (no Sense floor). That hung
+    ``POST /scriblerus/search`` and Next rewrote the stall as HTTP 500.
+    """
+    import heapq
+
     rel = (relation or "similar").lower()
+    if limit <= 0 or not results:
+        return []
+    n = max(1, int(limit))
+    # Prefer linear-time select when the pool dwarfs the desk.
+    if len(results) > max(n * 4, 256):
+        if rel == "opposite":
+            return heapq.nsmallest(n, results, key=lambda x: float(x.get(score_key) or 0))
+        if rel == "orthogonal":
+            return heapq.nsmallest(
+                n, results, key=lambda x: abs(float(x.get(score_key) or 0))
+            )
+        return heapq.nlargest(n, results, key=lambda x: float(x.get(score_key) or 0))
+    ranked = list(results)
     if rel == "opposite":
-        results.sort(key=lambda x: x[score_key])
+        ranked.sort(key=lambda x: float(x.get(score_key) or 0))
     elif rel == "orthogonal":
-        results.sort(key=lambda x: abs(x[score_key]))
+        ranked.sort(key=lambda x: abs(float(x.get(score_key) or 0)))
     else:
-        results.sort(key=lambda x: x[score_key], reverse=True)
-    return results[:limit]
+        ranked.sort(key=lambda x: float(x.get(score_key) or 0), reverse=True)
+    return ranked[:n]
 
 
 def diversify_by_source(
@@ -3844,9 +4286,10 @@ def reserve_verse_hits(
     out = seated_v + seated_p
     if len(out) < limit:
         taken = {(r.get("table"), r.get("id")) for r in out}
+        # Bound the fill pass — never sort the full corpus (opposite flood).
         rest = [
             r
-            for r in rank_by_relation(list(results), relation, len(results))
+            for r in rank_by_relation(list(results), relation, max(limit * 4, limit))
             if (r.get("table"), r.get("id")) not in taken
         ]
         out.extend(rest[: limit - len(out)])
@@ -3920,11 +4363,13 @@ def search_literature(
     inject_lexical: Optional[bool] = None,
     lexical_limit: Optional[int] = None,
     retain: Optional[int] = None,
+    candidate_cap: Optional[int] = None,
     enrich_results: bool = True,
     exclude_table: Optional[str] = None,
     exclude_id: Optional[int] = None,
     drop_near_query: bool = False,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    motif_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Semantic search across all Scriblerus literature tables.
@@ -3947,11 +4392,15 @@ def search_literature(
             (Motif-pole antithesis probes — avoid flooding probe_sim to ~1.0 on "land")
         lexical_limit: per-table cap for that exact-text inject (default 80)
         retain: keep this many probe neighbors instead of ``limit`` (Contrary heap)
+        candidate_cap: optional pool size before diversify (Contrary probes pass a
+            thinner cap; default is retain*4 / limit*4 floored at CLUSTER_POOL)
         enrich_results: expand each hit to its display sentence. The Contrary
             heap turns this off and expands only the lines it keeps.
         exclude_table / exclude_id: drop this row (Sense · same seed)
         drop_near_query: drop hits that largely reprint the query text
         on_progress: optional callback with {table, offset, candidates, step, message}
+        motif_only: if True, never run the Sense corpus scan — Motif/lexical
+            hits only (Contrary Motif probes; avoids ~80s empty-Motif scans)
     
     Returns:
         List of search results with similarity scores, ranked by relation
@@ -3965,9 +4414,14 @@ def search_literature(
     # Contrary heap: scan a wider pool, then diversify down to ``retain``.
     # Cutting to ``retain`` by score alone lets chapter prose evict verse
     # before a poem source gets a seat.
-    candidate_cap = (
-        max(int(retain) * 4, CLUSTER_POOL) if retain else max(limit * 4, CLUSTER_POOL)
-    )
+    if candidate_cap is not None:
+        candidate_cap = max(int(candidate_cap), 1)
+    else:
+        candidate_cap = (
+            max(int(retain) * 4, CLUSTER_POOL)
+            if retain
+            else max(limit * 4, CLUSTER_POOL)
+        )
     
     # Verse, Club footnotes (poem_annotation_nodes), and the prose the reader
     # quotes. general_nodes holds Dunciad letter / Scriblerus / Aristarchus /
@@ -3982,6 +4436,15 @@ def search_literature(
     ]
     
     results = []
+    rel_scan = (relation or "similar").lower()
+    opposite_scan = rel_scan in {"opposite", "orthogonal"}
+    # Opposite/orthogonal: hard-cap the Sense pool while scanning. A cosine
+    # ceiling alone still keeps most of the corpus and hung the desk proxy.
+    opposite_pool_limit = max(
+        int(candidate_cap or OPPOSITE_SCAN_POOL),
+        OPPOSITE_SCAN_POOL,
+        int(limit) * 4,
+    )
     step = 0
 
     def _ping(table: str, offset: int, *, message: str | None = None) -> None:
@@ -4035,20 +4498,35 @@ def search_literature(
         )
     )
     motif_injected_early = False
+    motif_fetch_done = False
     if (
         do_inject
         and (relation or "similar").lower() == "similar"
         and lexical_search_patterns(query)
     ):
-        _ping("lexical", 0, message="Looking up Motif text hits")
+        _ping(
+            "lexical",
+            0,
+            message=f"Looking up Motif text · “{(query or '').strip()[:40]}”",
+        )
         before_n = len(results)
+        # Collect Motif rows first; score only a shortlist. Scoring every
+        # lexical hit (short-stem floods × prose × 80/table) made inject crawl
+        # for minutes before the corpus scan even started.
+        pre_score_cap = max(MOTIF_INJECT_CAP * 3, 48)
+        raw_hits: List[Dict[str, Any]] = []
+        fetch_lim = int(lexical_limit) if lexical_limit else 48
+        # Stop table walk once we have a Motif shortlist — do not OR-scan every
+        # SOUND_TEXT_TABLE for attribute-scale floods.
+        fetch_stop = pre_score_cap * 2
         for hit in fetch_lexical_hits(
             db,
             query,
             sources,
             works,
             categories,
-            limit_per_table=int(lexical_limit) if lexical_limit else 80,
+            limit_per_table=fetch_lim,
+            max_total=fetch_stop,
         ):
             if (
                 exclude_table
@@ -4059,6 +4537,32 @@ def search_literature(
                 continue
             if lexical_match_score(query, hit["text"]) < 0.5:
                 continue
+            raw_hits.append(hit)
+            if len(raw_hits) >= fetch_stop:
+                break
+        motif_fetch_done = True
+        if len(raw_hits) > pre_score_cap:
+            # Prefer Ask-surface Motif, then stronger match, then diversify.
+            ask_l = (query or "").strip().lower()
+
+            def _inject_pref(h: Dict[str, Any]) -> tuple:
+                t = (h.get("text") or "").lower()
+                ask_on = 1 if ask_l and ask_l in t else 0
+                return (ask_on, lexical_match_score(query, h.get("text") or ""))
+
+            raw_hits.sort(key=_inject_pref, reverse=True)
+            by_source: dict[str, int] = {}
+            trimmed: List[Dict[str, Any]] = []
+            for hit in raw_hits:
+                src = str(hit.get("source") or "")
+                if by_source.get(src, 0) >= max(2, pre_score_cap // 8):
+                    continue
+                by_source[src] = by_source.get(src, 0) + 1
+                trimmed.append(hit)
+                if len(trimmed) >= pre_score_cap:
+                    break
+            raw_hits = trimmed
+        for hit in raw_hits:
             # One Motif-focus embed per hit. prose_motif_rank_cosine re-embeds
             # focus + forms + residue and made common Motifs (Island × 80 prose
             # rows) crawl for tens of seconds. Enrich unswamps the shortlist.
@@ -4073,19 +4577,33 @@ def search_literature(
             )
             if ask_sim is None:
                 continue
+            # Ship the Motif sentence, not the chapter swamp head. Otherwise
+            # enrich may re-focus with a sterile Ask (Utopia) and clip before
+            # the Motif while claim still reads the full blob.
+            locked = motif_lock_span(
+                raw,
+                query,
+                table=hit.get("table"),
+                category=hit.get("category"),
+            )
+            display = (
+                locked
+                if locked and lexical_match_score(query, locked) >= 0.5
+                else raw
+            )
             is_exact = True
             results.append({
                 "table": hit["table"],
                 "id": hit["id"],
                 "source": hit["source"],
                 "category": hit["category"],
-                "text": raw,
-                "full_text": raw,
-                "match_text": raw,
+                "text": display,
+                "full_text": display,
+                "match_text": display,
                 "similarity": ask_sim,
                 "lexical_hit": True,
                 "exact_match": is_exact,
-                "exact_surface": ask_surface_on_line(query, raw),
+                "exact_surface": ask_surface_on_line(query, display),
                 "syllable_count": hit.get("syllable_count"),
             })
         if len(results) > before_n:
@@ -4112,8 +4630,18 @@ def search_literature(
             )
 
     _search_debug(f"[search_literature] relation received = {relation!r}")
-    # Only a true name/Motif lock skips the Sense scan. Research keeps neighbors.
-    if will_lock and results:
+    # Motif-only (Contrary): never fall through to a full corpus scan when the
+    # Motif string is rare (passivity) — that path was ~80s and stream timeouts.
+    # Similar name_lock still skips corpus only when Motif inject already hit.
+    # Also skip Sense corpus when Motif inject already seated lexical Motif —
+    # otherwise sterile modern Asks (impractical→impracticable) burn ~45–300s
+    # on Impudence-class embedding neighbors after Motif is already on the desk.
+    motif_lex_seated = motif_injected_early and any(
+        r.get("lexical_hit") or r.get("exact_match") for r in results
+    )
+    if motif_only or (will_lock and results) or (
+        motif_lex_seated and (relation or "similar").lower() == "similar"
+    ):
         tables = []
     for table, text_col, is_jsonb in tables:
         filters = ["embedding IS NOT NULL"]
@@ -4136,7 +4664,10 @@ def search_literature(
         _ping(
             table,
             0,
-            message=f"Scanning {_TABLE_LABEL.get(table, table.replace('_', ' '))} for exact hits",
+            message=(
+                f"Scoring Sense neighbors · "
+                f"{_TABLE_LABEL.get(table, table.replace('_', ' '))}"
+            ),
         )
 
         # Stream rows in batches so we never hold ~34k Python float arrays at once.
@@ -4161,7 +4692,19 @@ def search_literature(
                 if is_excluded_sense_category(category):
                     continue
 
+                emb = row_map['embedding']
+                if not emb:
+                    continue
+
                 raw_text = row_map['txt']
+                # Opposite/orthogonal: cosine first, then clean only the
+                # shortlist. Regex-cleaning every corpus row made desk
+                # ``POST /search`` hang until Next rewrote it as 500.
+                if opposite_scan:
+                    embeddings.append(emb)
+                    kept_rows.append((row_map, raw_text, category))
+                    continue
+
                 extracted = extract_text_from_row(
                     {'text': raw_text} if is_jsonb else {'line': raw_text}
                 )
@@ -4177,10 +4720,6 @@ def search_literature(
                 if max_syllables and syllable_count and syllable_count > max_syllables:
                     continue
 
-                emb = row_map['embedding']
-                if not emb:
-                    continue
-
                 embeddings.append(emb)
                 kept_rows.append((row_map, text_content, syllable_count, category))
 
@@ -4190,6 +4729,8 @@ def search_literature(
                 if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
                     similarities = max_motif_cosine(motif_vecs, row_embeddings)
                 else:
+                    similarities = None
+                if similarities is None:
                     import ml
 
                     similarities = ml.cosine_similarity(
@@ -4198,42 +4739,120 @@ def search_literature(
                 sim_list = similarities.tolist()
                 del row_embeddings, similarities, embeddings
 
-                for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
-                    if (
-                        exclude_table
-                        and exclude_id is not None
-                        and table == exclude_table
-                        and int(row_map["id"]) == int(exclude_id)
-                    ):
-                        continue
-                    similarity = float(sim_list[i])
-                    # Motif lexical lock is applied after ranking (inject +
-                    # claim stamp). Never run lexical_match_score on every
-                    # corpus row here — that regex-scans ~100k lines and
-                    # cooks the machine while the desk pinwheels empty.
-                    # Do NOT unswamp here — per-row re-embed of long prose
-                    # makes Ask search take forever. Enrich re-scores the
-                    # shortlisted Motif window after ranking.
-                    floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
-                    # print("FLOOR!? ", floor)
-                    if (relation or "similar").lower() == "similar" and similarity < floor:
-                        # print("ARE WE RETURNING EARLY?")
-                        continue
+                if opposite_scan:
+                    # Rank this batch's raw cosines, then clean only the
+                    # seats that could enter the bounded opposite pool.
+                    floor = (
+                        MIN_SENSE_SIMILARITY
+                        if min_similarity is None
+                        else float(min_similarity)
+                    )
+                    batch_cands: List[tuple[float, int]] = []
+                    for i, similarity in enumerate(sim_list):
+                        sim = float(similarity)
+                        if rel_scan == "opposite" and sim > MAX_SENSE_SIMILARITY_OPPOSITE:
+                            continue
+                        # Orthogonal: near-zero band; skip strong similar.
+                        if rel_scan == "orthogonal" and sim >= floor:
+                            continue
+                        row_map = kept_rows[i][0]
+                        if (
+                            exclude_table
+                            and exclude_id is not None
+                            and table == exclude_table
+                            and int(row_map["id"]) == int(exclude_id)
+                        ):
+                            continue
+                        batch_cands.append((_opposite_rank_key(sim, rel_scan), i))
+                    batch_cands.sort(key=lambda x: x[0])
+                    for key, i in batch_cands:
+                        if len(results) >= opposite_pool_limit:
+                            worst = max(
+                                _opposite_rank_key(
+                                    float(r.get("similarity") or 0), rel_scan
+                                )
+                                for r in results
+                            )
+                            if key >= worst:
+                                break
+                        row_map, raw_text, category = kept_rows[i]
+                        similarity = float(sim_list[i])
+                        extracted = extract_text_from_row(
+                            {'text': raw_text} if is_jsonb else {'line': raw_text}
+                        )
+                        if is_prose_fragment_or_heading(extracted, table):
+                            continue
+                        text_content = clean_display_text(extracted)
+                        if not is_searchable_sense_text(
+                            text_content, table=table, category=category
+                        ):
+                            continue
+                        syllable_count = (
+                            row_map['syllable_count']
+                            if has_syllables
+                            else cheap_syllable_count(text_content)
+                        )
+                        if (
+                            max_syllables
+                            and syllable_count
+                            and syllable_count > max_syllables
+                        ):
+                            continue
+                        result = {
+                            'table': table,
+                            'id': row_map['id'],
+                            'source': row_map['source'],
+                            'category': category,
+                            'text': text_content,
+                            'full_text': text_content,
+                            'similarity': similarity,
+                            'syllable_count': syllable_count,
+                        }
+                        if include_vectors:
+                            result['embedding'] = row_map['embedding']
+                        _push_opposite_pool(
+                            results,
+                            result,
+                            relation=rel_scan,
+                            limit=opposite_pool_limit,
+                        )
+                else:
+                    for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
+                        if (
+                            exclude_table
+                            and exclude_id is not None
+                            and table == exclude_table
+                            and int(row_map["id"]) == int(exclude_id)
+                        ):
+                            continue
+                        similarity = float(sim_list[i])
+                        # Motif lexical lock is applied after ranking (inject +
+                        # claim stamp). Never run lexical_match_score on every
+                        # corpus row here — that regex-scans ~100k lines and
+                        # cooks the machine while the desk pinwheels empty.
+                        # Do NOT unswamp here — per-row re-embed of long prose
+                        # makes Ask search take forever. Enrich re-scores the
+                        # shortlisted Motif window after ranking.
+                        floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
+                        # print("FLOOR!? ", floor)
+                        if similarity < floor:
+                            # print("ARE WE RETURNING EARLY?")
+                            continue
 
-                    result = {
-                        'table': table,
-                        'id': row_map['id'],
-                        'source': row_map['source'],
-                        'category': category,
-                        # Seed line/chunk; enrich expands through next period for display.
-                        'text': text_content,
-                        'full_text': text_content,
-                        'similarity': similarity,
-                        'syllable_count': syllable_count,
-                    }
-                    if include_vectors:
-                        result['embedding'] = row_map['embedding']
-                    results.append(result)
+                        result = {
+                            'table': table,
+                            'id': row_map['id'],
+                            'source': row_map['source'],
+                            'category': category,
+                            # Seed line/chunk; enrich expands through next period for display.
+                            'text': text_content,
+                            'full_text': text_content,
+                            'similarity': similarity,
+                            'syllable_count': syllable_count,
+                        }
+                        if include_vectors:
+                            result['embedding'] = row_map['embedding']
+                        results.append(result)
 
             offset += len(rows)
             if len(rows) < _VECTOR_BATCH:
@@ -4245,8 +4864,9 @@ def search_literature(
         # seats, then diversify inside those pools.
         # Collapse Motif-sentence + swamp duplicates first so prose Motif
         # exacts rank on the Motif sentence — not a diluted chapter blob.
+        # Opposite already kept a bounded pool during the scan.
         results = collapse_duplicate_row_hits(results)
-        if len(results) > candidate_cap * 3:
+        if (not opposite_scan) and len(results) > candidate_cap * 3:
             pool = results
             trimmed = reserve_verse_hits(pool, relation, candidate_cap * 2)
             results = pin_lexical_motif_hits(pool, trimmed)
@@ -4261,22 +4881,26 @@ def search_literature(
     _search_debug(f"[search_literature] after per-table loop: {len(results)} results, relation={relation!r}")
 
     # Names and short keywords (automaton, Ebn-Hai) often miss Sense SLM (gte-small).
-    # Early Motif inject already ran when do_inject — do not re-scan ILIKE.
+    # Early Motif inject already ran when do_inject — do not re-scan ILIKE
+    # (even when early scored 0 — a second full-table walk doubled Similar time).
     # name_lock wipe still applies after the corpus pass when will_lock.
     if (
         not motif_injected_early
+        and not motif_fetch_done
         and do_inject
         and (relation or "similar").lower() == "similar"
         and lexical_search_patterns(query)
     ):
         seen = {(r.get("table"), r.get("id")) for r in results}
+        late_stop = max(MOTIF_INJECT_CAP * 2, 32)
         for hit in fetch_lexical_hits(
             db,
             query,
             sources,
             works,
             categories,
-            limit_per_table=int(lexical_limit) if lexical_limit else 80,
+            limit_per_table=int(lexical_limit) if lexical_limit else 48,
+            max_total=late_stop,
         ):
             if (
                 exclude_table

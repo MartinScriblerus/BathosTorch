@@ -147,7 +147,7 @@ Torch is the embedder's **runtime**. It is not a second literary model.
 | Dataset | Where | Role |
 |---|---|---|
 | **Scriblerus Club corpus** | Local Postgres (`poem_nodes`, `play_nodes`, `short_general_nodes`, `chapter_prose_nodes`, and others). Restore from `backups/*.dump` or scrape. | **The Sense retrieve space.** One embedding (`FLOAT[]`) per row. The text is Pope, the Club, and notes printed in the work, not later editors as final text. Volume One Gutenberg `*_intro` buckets (Johnson and Elwin life-notes under Temple of Fame, Pastorals, and so on) are **deleted from the DB** and no longer scraped. Discourse on Pastorals and the verse stay. |
-| **Embedder** | `thenlper/gte-small` (local cache `.hf_cache/`) | Query and row vectors. Also supplies the word-bank neighbors for widen cousins. Not fine-tuned on desk JSONL. See *Live now*. |
+| **Embedder** | `thenlper/gte-small` (local cache `.hf_cache/`) | Query and row vectors. Also supplies the word-bank neighbors for widen neighbors. Not fine-tuned on desk JSONL. See *Live now*. |
 
 Club scrape sources (all go to Postgres; see `literary_works.py` and `run_scrapers.py`): Volume One, Moral Essays, Elwin's edition of Pope's early poems, Essay on Man, Dunciad (plus Book 4 and the 1743 text), Iliad, letters, Miscellanies, Memoirs of Scriblerus, Peri Bathous, Tale of a Tub, Battle of the Books, Mechanical Operation, Gulliver, Beggar's Opera, Three Hours, Parnell's Hermit, and Gay's Trivia and Shepherd's Week. Upstream HTML comes from Gutenberg, Wikisource, and TCP-ECCO Michigan snapshots under `html_sources/`. Re-fetching from Michigan is unreliable, so keep the committed snapshots.
 
@@ -172,7 +172,7 @@ Club retrieve stays one Postgres embedder call. These sources change *which Sens
 | **Aside mine and glue blocklist** | Hit and Not-followed lines; `_WIDEN_BLOCKLIST` | `aside_motif`: short motifs mined from weak neighbors. Faith dumps are never used as probes. |
 | **Ollama (desk sidecar)** | Local HTTP. Default model `qwen2.5:3b` (Ollama's ~1.9 GB Q4 GGUF; override with `OLLAMA_MODEL`). | Contrary pole invention **when the hand antonym list misses**. Long-Ask motif compression. `period_fork` last. HUD chips (opt-in, off by default). Never writes gold or Matches. Not an 8B, unquantized, or 70B desk default. |
 
-Fetch period frequencies once (the JSON is gitignored): `python -m training.period_vocab`. Ask-time code never downloads (`ensure_cached(download=False)`). Without the cache, widen skips `period_vocab` and falls through to semantic cousins, asides, and forks.
+Fetch period frequencies once (the JSON is gitignored): `python -m training.period_vocab`. Ask-time code never downloads (`ensure_cached(download=False)`). Without the cache, widen skips `period_vocab` and falls through to semantic neighbors, asides, and forks.
 
 Gutenberg word frequencies ship inside the vintage-words HF release, but we do not load them. Passages from ECCO, EEBO, or PULPO must never go into the Club index.
 
@@ -264,16 +264,16 @@ Pad eval never reads the hand lists. A high Sense@k score means the embedder ran
 | **What** | Ask → embedder cosine over Club Postgres → Matches / Not followed → widen and bear-down. |
 | **Matches** | Always archive lines scored to the Ask, or to a Motif **probe** that is then re-anchored to the Ask. |
 | **Contrary probes** | Need a *query string that stands against the Ask*. The embedder does not invent literary antonyms. |
-| **Probe invention order** | (1) The hand list `_MOTIF_ANTONYMS`, if the Ask Motif is mapped. Deterministic. (2) Otherwise Ollama invents antithesis poles, minus embedder cousins (butterfly → moth is blocked). (3) Each pole is then probed with a Similar search (`inject_lexical=True`). If the pole string contains the Ask, the pole's cues that do not contain the Ask are searched instead. Claim verse, or one prose or play sentence that holds the evidence, by the retain rules below. A paragraph is not a hold. Poles are taken round-robin so that land and thrift cannot drown substance couplets. |
+| **Probe invention order** | (1) The hand list `_MOTIF_ANTONYMS`, if the Ask Motif is mapped. Deterministic. (2) Otherwise Ollama invents antithesis poles, minus embedder neighbors (butterfly → moth is blocked). (3) Each pole is then probed with a Similar search (`inject_lexical=True`). If the pole string contains the Ask, the pole's cues that do not contain the Ask are searched instead. Claim verse, or one prose or play sentence that holds the evidence, by the retain rules below. A paragraph is not a hold. Poles are taken round-robin so that land and thrift cannot drown substance couplets. |
 | **Smallness** | Matches stay embedder + Postgres. Ollama runs a **quantized local 3B** (`qwen2.5:3b`) only as a **narrow probe inventor** when step (1) has no answer. It is not a generative search engine, not gold, not chat, and not an unquantized weight dump. |
 
-Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are not Sense pad answers. Unexpected Asks rely on Ollama, or stay empty, or fall back to the geometric hold, rather than an ever-growing hardcode table.
+Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are not Sense pad answers. Unexpected Asks rely on Ollama, or stay empty, or fall back to the embedding-only hold, rather than an ever-growing hardcode table.
 
 **Ollama workflow.** `./run_api.sh` starts `ollama serve` if needed (one resident model, one request at a time), pulls `qwen2.5:3b` once, and unloads any other resident model. It never loads weights itself. Override with `OLLAMA_MODEL` on a machine with more memory. Day-to-day Ask does not require `eval_contrary_poles`. That CLI is optional lab sampling. Gates: `training/test_contrary_poles.py`.
 
 **Ask wait cue.** When invent, long-Ask compression, or period-fork actually calls Ollama (not a curated entry or the session cache), the Ask spinner preview says so, for example "Ollama inventing Motif poles, expect a short wait…". Mapped Motifs stay silent on this path.
 
-**Invent (unmapped Contrary).** The hand map comes first. Otherwise Ollama invents poles, the cousin filter runs, and the embedder retrieves. No Motif hardcode is required for unexpected Asks. An empty invent is not cached. The desk copy names the real failure: low memory, timeout, down, **Metal**, server, or cousins-only.
+**Invent (unmapped Contrary).** The hand map comes first. Otherwise Ollama invents poles, the neighbor filter runs, and the embedder retrieves. No Motif hardcode is required for unexpected Asks. An empty invent is not cached. The desk copy names the real failure: low memory, timeout, down, **Metal**, server, or neighbors-only.
 
 **Memory preflight.** On Apple Silicon, Metal model buffers are wired memory. A load that pushes wired memory near physical RAM freezes or reboots the Mac. An 8B Q4 model needs about 4.9 GB, which an 8 GB machine with about 2.6 GB already wired cannot hold. Before every chat, `_ollama_preflight` reads the pulled model's size (`/api/tags`), whether it is already resident (`/api/ps`), and wired memory (`vm_stat`). A cold load is refused with status `low_memory` unless `total − wired − model ≥ OLLAMA_MIN_HEADROOM_GB` (default 2.0). Already-resident models skip the check. The preflight never loads weights, and the wait cue only shows when invent will actually run.
 
@@ -297,7 +297,7 @@ Qwen answers a JSON schema (Ollama `format`). For each concept it gives:
 
 Three filters run before any line is searched.
 
-1. **Cousin filter.** Embedder cousins of the Ask (butterfly → moth) are never search poles and never follow paths. That holds even when another pole survives, and even if the kind check would have called moth an antonym. If every named pole is a cousin, the status is `cousins_only` and none of them is searched. The reason: the embedder cannot tell cousins from true antonyms in the same cosine band (dragonfly ↔ butterfly 0.61, war ↔ peace 0.61, both MiniLM). The cousin word bank is the first gate, but invented names like `dragonfly` are often missing from it.
+1. **Neighbor filter.** Embedder neighbors of the Ask (butterfly → moth) are never search poles and never follow paths. That holds even when another pole survives, and even if the kind check would have called moth an antonym. If every named pole is a neighbor, the status is `neighbors_only` and none of them is searched. The reason: the embedder cannot tell neighbors from true antonyms in the same cosine band (dragonfly ↔ butterfly 0.61, war ↔ peace 0.61, both MiniLM). The neighbor word bank is the first gate, but invented names like `dragonfly` are often missing from it.
 2. **Kind check.** One batched Qwen call (`_verify_contrary_concepts`) drops candidates of the same kind as the target when another pole survives, and prunes cues. It converts a later sense of the target to its period word (`later_sense` / `period_term`), or drops it if there is no period word. The later word itself is never searched, not even as a neighbor pole. In a coin/paper opposition the credit goes to the period word. Plastic-as-material does not count.
 3. **Cosine prune.** After the kind check, any pole whose cosine to the Ask is at least `_CONTRARY_UNVERIFIED_POLE_MAX` (0.44) is dropped, even if the kind check called it an antonym. This catches the moth / dragonfly / spider / bird band that the word bank misses. Hand-list pairs such as war/peace skip this prune. A pole below 0.44 (permanence, or some far trait antonym) stays.
 
@@ -309,16 +309,16 @@ If the kind check itself fails, only poles that pass the other two gates are kep
 |---|---|
 | **strong** | The concept's own word, or a close inflection, used in the contrary sense. Adverbial "still" is not "stillness". |
 | **semantic** | The neighborhood reading kept the line (`contrary_read`), even if the opposing word is absent. |
-| **geometric** | Ask cosine at or below −0.14, with no evidence for any concept. Still claimable, and labelled unvalidated. |
+| **dense** | Embedding-only Ask cosine at or below −0.14, with no evidence for any concept. Still claimable, and labelled unvalidated. |
 | **association** | Everything weaker: near the concept by cosine, or containing only cue words, or containing only the target's own word ("time flies"). |
 
-Rank: strong, then semantic, then geometric, then association.
+Rank: strong, then semantic, then dense (embedding-only), then association.
 
 The desk's `Ask` score (cosine to the Ask) is adjustable in the UI. The cosine to the concept is shown separately as `concept`.
 
 There used to be a fifth tier, "plausible" (two or more model-suggested cue words, with no concept word and no kept reading). It was dropped. Counting cue words rewards long passages, treats near-synonymous cues as independent evidence, and weighs a precise cue the same as a vague one.
 
-**[PROPOSED, not yet in code] Cue-only lines go through the reading.** Lines that contain cue words but not the concept's own word are now sent to `contrary_read`. A line the reading keeps becomes semantic. A line it does not keep stays association. Without this, removing "plausible" would drop good cue-only lines into association, below geometric holds that have no concept evidence at all.
+**[PROPOSED, not yet in code] Cue-only lines go through the reading.** Lines that contain cue words but not the concept's own word are now sent to `contrary_read`. A line the reading keeps becomes semantic. A line it does not keep stays association. Without this, removing "plausible" would drop good cue-only lines into association, below embedding-only holds that have no concept evidence at all.
 
 **When the pole contains the Ask.** Stemming misses this case (`chromatic` → `chromat`, `monochromatic` → `monochr`), so `_pole_repeats_ask` is a plain substring check on any Ask word of five or more letters. Three rules apply, and they share one retain path.
 
@@ -475,12 +475,12 @@ The embedder is not fine-tuned on desk JSONL. The Sound ranker is not a joint Se
 - **Similar claim.** A Match needs an exact lexical claim or an Ask cosine of at least `RESEARCH_MIN_SIM` (0.56). The range floor is lower, so weak neighbors can feed asides and Not followed.
 - **Tune popout** (in the search row, closed until opened).
   - Similar bar: 0.25 to 0.70, default 0.56. The bar is a floor. A line at 0.99 still clears 0.56 or 0.70. The slider's upper end (0.70) is the highest floor a reader can require. It does not hide lines above that cosine. Exact wording still counts below the floor.
-  - Contrary bar: 0.00 to 0.40, shown as how far below zero a line must sit. Default 0.14 (sent as cosine −0.14). It moves only the geometric holds. A contrary line kept by the reading, or by a sense-checked word or cue words, stays kept.
+  - Contrary bar: 0.00 to 0.40, shown as how far below zero a line must sit. Default 0.14 (sent as cosine −0.14). It moves only the embedding-only holds. A contrary line kept by the reading, or by a sense-checked word or cue words, stays kept.
   - Max results: 4 to 80, default **no max**. No max shows every claim-worthy line in the ranked neighborhood (`UNCAPPED_FETCH` = 80). A set max cuts the list after the claim.
   - Orthogonal ignores both bars. The popout does not retune the embedder and does not rewrite stored vectors. Gates: `training/test_ask_bars.py`.
 - **Name-echo is not Sense.** If Sound's `name_echo_score` is high and the lexical token score is not, park the line as `name_echo_not_motif`. These are live scores, with no word lists. Surface leakage in the embedder must not paint Matches.
 - **Matches require a claim.** There is no below-claim soft-fill into Matches. Sterile widen must not replace a stronger Ask-cosine neighbor with a weaker probe hold (`sterile_ask_keep`). Reject possessive crumbs like `Tow'r's` as probes.
-- **Contrary Motif poles.** The curated `_MOTIF_ANTONYMS` list comes first and is deterministic. Ollama runs **only when the map misses** (`_discover_contrary_poles` minus embedder cousins). The smallness claim: the embedder spine produces the Matches, and quantized `qwen2.5:3b` invents probes only for unexpected Asks, behind a memory preflight. It also reads the neighborhood once when a pole contains the Ask (`contrary_read`).
+- **Contrary Motif poles.** The curated `_MOTIF_ANTONYMS` list comes first and is deterministic. Ollama runs **only when the map misses** (`_discover_contrary_poles` minus embedder neighbors). The smallness claim: the embedder spine produces the Matches, and quantized `qwen2.5:3b` invents probes only for unexpected Asks, behind a memory preflight. It also reads the neighborhood once when a pole contains the Ask (`contrary_read`).
   - Poles are probed as Similar searches with a lexical Motif lock, or by the pole's cues when the pole string contains the Ask.
   - A claim is **sentence-shaped**: verse, or one prose or play sentence. A paragraph is clipped to the sentence that holds the evidence.
   - A line claims by the rules in *The claim bar for a contrary line* above (Ask cosine at or below −0.14 under `RESEARCH_MAX_SIM_OPPOSITE`, the reading, or word evidence).
@@ -495,9 +495,9 @@ Priority for the next Sense query (`_next_sense_query` and sterile refresh):
 
 1. **`curated_motif`**: hand `_MOTIF_SYNONYMS` (live probe bait, not pad gold).
 2. **`period_vocab`**: neighbors in the word bank ∩ ECCO attestation (`training/period_vocab.py`), then `_widen_query_ok(..., semantic=True)` and the glue blocklist. The bank is the model's whole vocabulary (about 20,000 words) plus every ECCO word the model has no token for, embedded once on the first Ask that needs it. It used to be the first 3,500 tokens, which are the most common words, so a rare or period word could never be proposed and a line naming it stayed in Not followed. The model's vocabulary is modern, so the ECCO words are what let a period word be a neighbor of a modern Ask.
-3. **`period_spelling`**: ECCO words within edit distance 3 of a one-word Ask, kept only when the word cosine is at least `PERIOD_FORK_WORD_MIN` (0.32). This comes before `period_vocab` and modern cousins. A high-cosine neighbor that merely occurs in ECCO (`limit` for `convergence`) is not the historical spelling and is not a Match. "No laws can limit" is not another sense of convergence, and it is not its contrary.
+3. **`period_spelling`**: ECCO words within edit distance 3 of a one-word Ask, kept only when the word cosine is at least `PERIOD_FORK_WORD_MIN` (0.32). This comes before `period_vocab` and modern neighbors. A high-cosine neighbor that merely occurs in ECCO (`limit` for `convergence`) is not the historical spelling and is not a Match. "No laws can limit" is not another sense of convergence, and it is not its contrary.
 4. **`period_fork`**: Ollama period words, with the same word-cosine gate. An empty reply is not cached.
-5. **`semantic_cousin`**: embedder vocabulary neighbors without the period gate.
+5. **`semantic_neighbor`**: embedder vocabulary neighbors without the period gate.
 6. **`aside_motif`**: short motifs mined from Not followed and range-floor hits.
 
 The decision trail and widen notes stamp `relation` and optional `ecco_n`. Spelling is **not** normalized before retrieval (orthography is signal). Live Matches still come from Club Postgres only.
@@ -509,7 +509,7 @@ All were set by reading MiniLM results and none has been rechecked under gte-sma
 | Constant / rule | Value | Where it applies |
 |---|---|---|
 | `RESEARCH_MIN_SIM` | 0.56 | Similar claim bar (UI floor 0.25 to 0.70) |
-| `RESEARCH_MAX_SIM_OPPOSITE` | −0.14 | Contrary geometric hold (UI 0.00 to 0.40 below zero) |
+| `RESEARCH_MAX_SIM_OPPOSITE` | −0.14 | Contrary embedding-only hold (UI 0.00 to 0.40 below zero) |
 | `_CONTRARY_UNVERIFIED_POLE_MAX` | 0.44 | Drop a pole too near the Ask after the kind check |
 | Far-pole drop / anchor | < 0.32 / ≥ 0.55 | `_poles_in_ask_sense` |
 | `PERIOD_FORK_WORD_MIN` | 0.32 | Period fork and period spelling word gate |
@@ -571,7 +571,7 @@ Order of use (Sense Pass A then B, as a metaphor):
 
 1. **Frame Sense (admit and claim).** Can this line enter Club Sense for *this* Ask without pretending cosine said so? A lexical or period-motif claim and an honest probe hold beat soft near-zero noise.
 2. **Axis among survivors.** Greimas sorts the claimed set. It does not promote below-claim junk to look like antithesis or kinship.
-3. **Fan-out as method.** Sterile modern Asks *must* try period probes mined from near-floor asides (for example *machinery* at 0.28) and curated Club poles, not only HF cousins of the modern word. Bear-down digs into a held line. It cannot invent a claim from an empty Matches list.
+3. **Fan-out as method.** Sterile modern Asks *must* try period probes mined from near-floor asides (for example *machinery* at 0.28) and curated Club poles, not only HF neighbors of the modern word. Bear-down digs into a held line. It cannot invent a claim from an empty Matches list.
 4. **Compose with Sound at the path.** After the Sense claim, Sound labels the join. No fused brightness.
 
 That is a valid ranking story: rank *stages of reading*, then order within a stage. It generalizes to `puppies` the way Sound Pass A/B generalizes to a new couplet, by procedure and not by memorizing another top ten.
@@ -661,7 +661,7 @@ Phase 1 (frequencies as probe evidence) is done. Phase 2 candidates are **separa
 | **Deploy hygiene for `period_vocab`** | Yes, soon | Without `data/period_vocab/` the new edge is silent. Document or script the fetch beside API bring-up. A one-shot fetch on the first sterile Ask is fine, but keep Ask free of a hard network dependency. |
 | **Surface `relation` and `ecco_n` on the desk** | Yes, small | The trail already carries the stamp. A quiet "period vocab → [historical term] (ECCO n)" in Not followed and the pass log makes the fan-out auditable without new indexes. |
 | **Second intellectual index (`croqaz/vintage-v2`, EEBO+ECCO passages)** | Maybe later | Only as a **named second space** with date and genre filters, feeding typed edges (`intellectual_antecedent`, …) while Club Matches stay primary. Worth it when Club sterile fan-out is healthy *and* you have disk or GPU budget. Merging it into Club nearest-neighbor would muddy Scriblerian Sense. |
-| **Formal poetry corpora (Formal_Poetry_Periodized, PULPO, PoeTree)** | Later, Sound-adjacent | Useful for literary-form and cadence cousins, which is closer to Sound and tape kinship than to Club motif Sense. Not a substitute Club index. |
+| **Formal poetry corpora (Formal_Poetry_Periodized, PULPO, PoeTree)** | Later, Sound-adjacent | Useful for literary-form and cadence neighbors, which is closer to Sound and tape kinship than to Club motif Sense. Not a substitute Club index. |
 | **`pre1600` genealogy space** | Later, niche | A typed long-history edge (Latin–Greek and early modern antecedents). Do not auto-widen every Ask into antiquity. |
 | **`book-metadata` graph** | Later | Filters and provenance for a second index. Not a Sense score. |
 | **Spelling normalizer on retrieve** | No | Destroys the orthographic edge that vintage-words is meant to respect. |

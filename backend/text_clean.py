@@ -201,6 +201,35 @@ _APPARATUS_LINE = re.compile(
 )
 
 
+# Wikisource / TCP scrape chrome — not Club prose. Matches whole rows or
+# sentence fragments left after a long editorial note was tokenized.
+_SCRAPE_META_LINE = re.compile(
+    r"(?i)"
+    r"https?://\S+"
+    r"|www\.\S+"
+    r"|en\.wikisource\.org"
+    r"|while this work is included within the works of the rev"
+    r"|is not attributed to anyone other than"
+    r"|see the note regarding this poem"
+    r"|benjamin motte to jonathan swift attributing"
+)
+
+
+def is_scrape_metadata_line(text: str | None) -> bool:
+    """True for Wikisource editorial notes, bare URLs, and TCP chrome."""
+    if text is None:
+        return True
+    stripped = str(text).strip()
+    if not stripped:
+        return True
+    if _SCRAPE_META_LINE.search(stripped):
+        return True
+    # A row that is only a URL path / wiki title crumb.
+    if re.fullmatch(r"https?://\S+", stripped):
+        return True
+    return False
+
+
 def is_apparatus_line(text: str | None) -> bool:
     """True for empty rows, printed line numbers, and brace crumbs.
 
@@ -213,6 +242,8 @@ def is_apparatus_line(text: str | None) -> bool:
     if not stripped:
         return True
     if stripped in {"—", "–", "-", "|", "/", "\\"}:
+        return True
+    if is_scrape_metadata_line(stripped):
         return True
     return bool(_APPARATUS_LINE.match(stripped))
 
@@ -287,6 +318,24 @@ def strip_inline_html_leak(text: str) -> str:
     return _INLINE_HTML_LEAK.sub("", text)
 
 
+# ECCO/TCP gap markers where Greek (etc.) never made it into the dump
+# (``<span class="gap">〈 in non-Latin alphabet 〉``). Real Greek already in
+# the text (Νοῦς) is never wrapped this way — leave those alone. Do not
+# delete the gap: that leaves broken English ("in the, or the art of…").
+_NON_LATIN_STANDIN = re.compile(
+    r"(?:〈\s*(?:in\s+non-Latin\s+alphabet|◊)\s*〉\s*)+",
+    re.IGNORECASE,
+)
+
+
+def strip_non_latin_standins(text: str) -> str:
+    """Replace ECCO non-Latin gaps with ``[Gk.]``; keep real Greek letters."""
+    if not text:
+        return ""
+    cleaned = _NON_LATIN_STANDIN.sub("[Gk.]", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned)
+
+
 def clean_display_text(text: str) -> str:
     """Normalize scraper junk but keep poetic line breaks."""
     if not text:
@@ -306,6 +355,7 @@ def clean_display_text(text: str) -> str:
     cleaned = re.sub(r"(?<=[A-Za-z])\|(?=[A-Za-z])", "", cleaned)
 
     cleaned = strip_inline_html_leak(cleaned)
+    cleaned = strip_non_latin_standins(cleaned)
     cleaned = repair_newline_as_n(cleaned)
     # ``me\ntion`` has already become ``me tion``. Put the letter back
     # when the two halves are one word.
@@ -330,11 +380,17 @@ _DANGLING_LINE_END = re.compile(
     r"(?i)\b(to|of|and|or|a|an|the|in|on|with|from|by|where|than|as|for|at|"
     r"into|unto|upon|over|under|their|his|her|its|our|your|my)$"
 )
+
+
+def line_ends_dangling(text: str | None) -> bool:
+    """True when the line stops on a function word (``…no other than``)."""
+    return bool(_DANGLING_LINE_END.search((text or "").strip()))
 # Soft max words for one coalesced pentameter-ish cell (allows alexandrines).
 _VERSE_CRUMB_MAX_WORDS = 14
 
 # Period after these tokens is abbreviation, not a Sense/verse sentence stop.
 # ``cent.`` (per cent.) is the Sir Balaam / Moral Essays case.
+# ``ver.`` / ``vv.`` are verse cues in Warburton / Dunciad notes ("from ver. 19").
 _ABBREV_BEFORE_DOT = frozenset(
     {
         "mr",
@@ -356,7 +412,21 @@ _ABBREV_BEFORE_DOT = frozenset(
         "esq",
         "jr",
         "sr",
+        "ver",
+        "vv",
+        "cf",
+        "ibid",
+        "ib",
+        "p",
+        "pp",
+        "ll",
     }
+)
+# Multi-dot Latin / editorial abbrevs. Token-before-dot alone would see ``e.``
+# in ``i.e.`` and amputate Warburton lemmas (``Alike in ignorance, &c. ] i.e.``).
+_DOTTED_LATIN_ABBREV_TAIL = re.compile(
+    r"(?i)\b(?:i\.e|e\.g|a\.d|b\.c|n\.b|q\.v|p\.s|v\.i|v\.s)\."
+    r"[\s\"'\u201c\u201d\u2018\u2019)\]]*$"
 )
 _ABBREV_PERIOD_TAIL = re.compile(
     r"([A-Za-z&]+)\.[\s\"'\u201c\u201d\u2018\u2019)\]]*$"
@@ -364,14 +434,66 @@ _ABBREV_PERIOD_TAIL = re.compile(
 
 
 def ends_with_abbrev_period(text: str | None) -> bool:
-    """True when the line's final ``.`` is ``Mr.`` / ``cent.`` / ``&c.`` &c., not a stop."""
+    """True when the line's final ``.`` is ``Mr.`` / ``cent.`` / ``&c.`` / ``i.e.``, not a stop."""
     t = (text or "").strip()
     if not t:
         return False
+    if _DOTTED_LATIN_ABBREV_TAIL.search(t):
+        return True
     m = _ABBREV_PERIOD_TAIL.search(t)
     if not m:
         return False
     return m.group(1).lower() in _ABBREV_BEFORE_DOT
+
+
+# Title / honorific crumbs from NLTK ``sent_tokenize`` (Pope letters ``than Mr.`` /
+# ``As for Mrs.``). Not ``&c.`` / ``etc.`` — those often close a letter.
+_TITLE_ABBREV_MERGE = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "st",
+        "prof",
+        "rev",
+        "hon",
+        "gen",
+        "col",
+        "sgt",
+        "esq",
+        "jr",
+        "sr",
+    }
+)
+
+
+def abbrev_token_at_end(text: str | None) -> str:
+    """Lowercased token before a final abbreviation period, else empty."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    m = _ABBREV_PERIOD_TAIL.search(t)
+    if not m:
+        return ""
+    tok = m.group(1).lower()
+    return tok if tok in _ABBREV_BEFORE_DOT else ""
+
+
+def should_merge_abbrev_sentence_crumb(left: str | None, right: str | None) -> bool:
+    """True when ``left`` was amputated on a title abbrev and ``right`` continues it.
+
+    ``…than Mr.`` + ``Gay and my Lady…`` → merge. ``Your, &c.`` + next letter → not.
+    """
+    ab = abbrev_token_at_end(left)
+    if ab not in _TITLE_ABBREV_MERGE:
+        return False
+    nxt = (right or "").strip()
+    if not nxt:
+        return False
+    # Continuation of the name / phrase after Mr./Mrs./Dr.…
+    # Underscore runs are TCP redactions names (``Mr. _____ _____``).
+    return nxt[0].isalpha() or nxt[0] in "_*"
 
 
 _NOTE_MARKER = re.compile(r"\s*\[\s*\d{1,3}\s*\]")
@@ -381,6 +503,27 @@ def strip_note_markers(text: str) -> str:
     """Drop editor footnote anchors (``[ 3 ]``) left inline by the web source."""
     out = _NOTE_MARKER.sub("", text or "")
     return re.sub(r"\s+([.,;:!?])", r"\1", out) if out != text else out
+
+
+def is_broken_page_continuation(previous: str, following: str) -> bool:
+    """True when two ECCO prose chunks are one sentence split by a page."""
+    p = " ".join((previous or "").split()).strip()
+    f = " ".join((following or "").split()).strip()
+    if not p or not f:
+        return False
+    if re.search(r"[.!?…][\"'”’)\]]*\s*$", p):
+        return False
+    if p[-1:] in {",", ":", ";"}:
+        return True
+    if f[:1].islower():
+        return True
+    return bool(
+        re.match(
+            r"(?i)^(?:that|of the|in the|with|from|by|to|and|but|nor|or|as|"
+            r"which|who|whom|whose|so|then|therefore)\b",
+            f,
+        )
+    )
 
 
 def split_sentences(text: str) -> list[str]:
@@ -434,13 +577,18 @@ def _verse_word_count(line: str) -> int:
 
 
 def short_exclamation_head(line: str) -> bool:
-    """True for a shard like ``Blest paper-credit!``, not a finished verse line."""
+    """True for a shard like ``Blest paper-credit!``, not a finished verse line.
+
+    Cap is 5 so Moral Essays ``The same for ever!`` still rejoins
+    ``and described by all`` (4 words). Longer closed lines stay out
+    (``Ye gods! shall Cibber's son, without rebuke!``).
+    """
     a = (line or "").strip()
     if not a or a.rstrip()[-1:] not in "!?":
         return False
     if re.match(r"(?i)^(\d+\b|[A-Z]\.\s)|inline\b", a):
         return False
-    return _verse_word_count(a) <= 3
+    return _verse_word_count(a) <= 5
 
 
 def should_join_verse_crumb(left: str, right: str) -> bool:
@@ -488,7 +636,11 @@ def coalesce_verse_crumbs(lines: list[str]) -> list[str]:
         if not line:
             continue
         if out and should_join_verse_crumb(out[-1], line):
-            out[-1] = f"{out[-1].rstrip()} {line.lstrip()}"
+            # Bare ``.`` / ``;`` crumbs glue without a space (``Queen`` + ``.``).
+            if re.fullmatch(r"[.!?;:,]+", line):
+                out[-1] = f"{out[-1].rstrip()}{line}"
+            else:
+                out[-1] = f"{out[-1].rstrip()} {line.lstrip()}"
             out[-1] = re.sub(r" +", " ", out[-1]).strip()
         else:
             out.append(line)

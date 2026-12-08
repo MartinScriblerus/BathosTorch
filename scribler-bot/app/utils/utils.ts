@@ -172,12 +172,14 @@ export type AskProgressEvent = {
     retrieval?: {
         floor?: number | null;
         on_target?: number;
-        claim_sim?: number;
+        claim_sim?: number | null;
+        pole_min?: number;
         mean_sim?: number;
         best_sim?: number;
         held_n?: number;
         above_floor_n?: number;
         above_floor_share?: number | null;
+        score_note?: string;
     };
     unfollowed_n?: number;
     citations?: unknown[];
@@ -187,6 +189,26 @@ export type AskProgressEvent = {
 };
 
 export type AskProgressFn = (event: AskProgressEvent) => void;
+
+/** Same copy for stream-cut / idle failures — shown in the Ask status banner under Search. */
+export const ASK_STREAM_CUT_MESSAGE =
+    "Search stream cut before a result (connection dropped while the Ask was still running — often tab sleep, display sleep, or an idle timeout). Re-run the Ask.";
+
+export const ASK_STREAM_ENDED_MESSAGE =
+    "Ask stream ended without a result (upstream closed with no done frame). Re-run the Ask.";
+
+/** Soft stall after no preview change (Ollama can legitimately take minutes). */
+// export const ASK_STALL_MS = 90_000;
+export const ASK_STALL_MS = 120_000;
+
+export function askStallHint(lastPreview: string): string {
+    const last = (lastPreview || "").trim();
+    const tail = last ? ` Last step: “${last}”.` : "";
+    return (
+        `No new Search progress for a while.${tail} ` +
+        "Ask can take several minutes with Ollama — Re-run if this looks stuck."
+    );
+}
 
 /** Stream LangGraph progress, partial citations, then return the type=done snapshot. */
 export const streamAsk = async (
@@ -199,6 +221,23 @@ export const streamAsk = async (
         relation: args.relation,
         ask: args.question,
     });
+    // Reduce display-sleep kills during long Contrary invent/verify.
+    let wakeLock: WakeLockSentinel | null = null;
+    try {
+        if (typeof navigator !== "undefined" && navigator.wakeLock?.request) {
+            wakeLock = await navigator.wakeLock.request("screen");
+        }
+    } catch {
+        wakeLock = null;
+    }
+    const releaseWake = async () => {
+        try {
+            await wakeLock?.release();
+        } catch {
+            /* already released */
+        }
+        wakeLock = null;
+    };
     let response: Response;
     try {
         response = await fetch(url, {
@@ -212,6 +251,7 @@ export const streamAsk = async (
             signal,
         });
     } catch (err) {
+        await releaseWake();
         if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
             throw err;
         }
@@ -222,6 +262,7 @@ export const streamAsk = async (
     }
     searchTrace("browser.upstream", { status: response.status });
     if (!response.ok) {
+        await releaseWake();
         const raw = await response.text();
         searchTrace("browser.upstream", { status: response.status, body: raw });
         console.error("Ask stream failed:", response.status, raw.slice(0, 300));
@@ -229,20 +270,71 @@ export const streamAsk = async (
     }
     const ctype = response.headers.get("content-type") || "";
     if (!ctype.includes("text/event-stream")) {
+        await releaseWake();
         return await response.json();
     }
     if (!response.body) {
+        await releaseWake();
         throw new Error("Ask stream had no body");
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
     let doneSnap: Record<string, unknown> | null = null;
+    /** Last partial/preview with citations — recover Matches if `done` never arrives. */
+    let lastPartialSnap: Record<string, unknown> | null = null;
     let lastStep = "";
+    const recoverFromPartial = (): Record<string, unknown> | null => {
+        if (!lastPartialSnap) return null;
+        const cites = (lastPartialSnap as { citations?: unknown }).citations;
+        if (!Array.isArray(cites) || !cites.length) return null;
+        searchTrace("browser.recover", {
+            n: cites.length,
+            phase: (lastPartialSnap as { phase?: string }).phase,
+        });
+        return {
+            ...lastPartialSnap,
+            type: "done",
+            phase:
+                String((lastPartialSnap as { phase?: string }).phase || "") ||
+                "guide",
+            preview:
+                String(
+                    (lastPartialSnap as { preview?: string }).preview || ""
+                ) || "Matches recovered after stream cut",
+            citations: cites,
+            approved_n:
+                Number((lastPartialSnap as { approved_n?: number }).approved_n) ||
+                cites.length,
+        };
+    };
     const takeFrame = (frame: string) => {
+        // Proxy keepalive comments (`: keepalive …`) have no data: line —
+        // still count as progress so the stall banner resets.
+        if (!frame.includes("data:") && frame.trim().startsWith(":")) {
+            onProgress?.({
+                type: "preview",
+                preview: "Search still running…",
+                phase: "search",
+            });
+            return;
+        }
         for (const line of frame.split("\n")) {
             if (!line.startsWith("data:")) continue;
-            const payload = JSON.parse(line.slice(5).trim()) as AskProgressEvent;
+            let payload: AskProgressEvent;
+            try {
+                payload = JSON.parse(line.slice(5).trim()) as AskProgressEvent;
+            } catch (parseErr) {
+                // Invalid JSON (e.g. bare NaN from Python) — skip frame; keep stream.
+                searchTrace("browser.bad_frame", {
+                    error:
+                        parseErr instanceof Error
+                            ? parseErr.message
+                            : parseErr,
+                    head: line.slice(0, 80),
+                });
+                continue;
+            }
             const stepKey = `${payload?.type || ""}|${payload?.phase || ""}|${payload?.preview || ""}`;
             if (stepKey !== lastStep) {
                 lastStep = stepKey;
@@ -265,6 +357,13 @@ export const streamAsk = async (
                 }
                 continue;
             }
+            if (
+                (payload?.type === "partial" || payload?.type === "preview") &&
+                Array.isArray((payload as any).citations) &&
+                (payload as any).citations.length
+            ) {
+                lastPartialSnap = payload as unknown as Record<string, unknown>;
+            }
             if (payload?.type && onProgress) {
                 onProgress(payload);
             }
@@ -283,6 +382,7 @@ export const streamAsk = async (
             }
         }
     } catch (e) {
+        await releaseWake();
         if (signal?.aborted) {
             const err = new Error("Ask aborted");
             err.name = "AbortError";
@@ -292,13 +392,17 @@ export const streamAsk = async (
             error: e instanceof Error ? e.message : e,
         });
         if (doneSnap) return doneSnap;
-        throw new Error("Search stream cut before a result");
+        const recovered = recoverFromPartial();
+        if (recovered) return recovered;
+        // Keep the failure visible — do not soft-retry or invent a result.
+        throw new Error(ASK_STREAM_CUT_MESSAGE);
     }
+    await releaseWake();
     if (buf.trim()) takeFrame(buf);
-    if (!doneSnap) {
-        throw new Error("Ask stream ended without a result");
-    }
-    return doneSnap;
+    if (doneSnap) return doneSnap;
+    const recovered = recoverFromPartial();
+    if (recovered) return recovered;
+    throw new Error(ASK_STREAM_ENDED_MESSAGE);
 };
 
 export type TrainProgressEvent = {

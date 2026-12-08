@@ -16,7 +16,8 @@ DEFAULT_MODEL = "thenlper/gte-small"
 MODEL_NAME = os.environ.get("SCRIBLER_EMBED_MODEL", DEFAULT_MODEL)
 
 # Weights downloaded for this project live in ./.hf_cache (not the user-wide cache).
-_LOCAL_HUB = Path(__file__).with_name(".hf_cache") / "hub"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_LOCAL_HUB = _REPO_ROOT / ".hf_cache" / "hub"
 
 
 def _cache_folder(name: str) -> str | None:
@@ -42,13 +43,26 @@ def load_model():
         # worker twice; uvicorn --reload then holds :8000 with no worker.
         # .float(): some checkpoints (gte-small) are stored in float16, which is slow and
         # numerically different on CPU.
-        _model = SentenceTransformer(
-            MODEL_NAME, device="cpu", cache_folder=_cache_folder(MODEL_NAME)
-        ).float()
+        # Prefer the project .hf_cache and never phone HuggingFace when the
+        # snapshot is already on disk — proxy 403 / hub retries made Similar
+        # Motif inject sit for minutes before scoring a single batch.
+        cache = _cache_folder(MODEL_NAME)
+        local_only = bool(cache) or os.environ.get("HF_HUB_OFFLINE", "").strip() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if local_only:
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        kwargs: dict = {"device": "cpu", "cache_folder": cache}
+        if local_only:
+            kwargs["local_files_only"] = True
+        _model = SentenceTransformer(MODEL_NAME, **kwargs).float()
     return _model
 
-CALIBRATION_FILE = Path(__file__).with_name("embed_calibration.json")
-NEXT_CALIBRATION_FILE = Path(__file__).with_name("embed_calibration.next.json")
+CALIBRATION_FILE = _REPO_ROOT / "embed_calibration.json"
+NEXT_CALIBRATION_FILE = _REPO_ROOT / "embed_calibration.next.json"
 _calibration: dict | None = None
 _calibration_loaded = False
 

@@ -27,7 +27,7 @@ def test_period_hits_preserve_existing_results_and_ask_scores(monkeypatch):
     ]
     monkeypatch.setattr(
         rg, "_llm_period_forks",
-        lambda ask, state=None, *, prompt=None: ["answerable", "unrelated"],
+        lambda ask, state=None, *, prompt=None, avoid=None: ["answerable", "unrelated"],
     )
     monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
     monkeypatch.setattr(
@@ -115,6 +115,8 @@ def test_period_search_keeps_lexical_cue_seats(monkeypatch):
     ]
     monkeypatch.setattr(rg, "_llm_period_forks", lambda *args, **kwargs: ["folly"])
     monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: forks)
+    # Avoid live Ollama refill when the suite has a warm Ollama sidecar.
+    monkeypatch.setattr(rg, "_similar_period_forks_verified", lambda *a, **k: ["folly"])
     monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
     monkeypatch.setattr(rg, "_emit_custom_progress", lambda *args, **kwargs: None)
     monkeypatch.setattr(rg, "_sense_item", lambda hit, **kwargs: dict(hit))
@@ -270,7 +272,7 @@ def test_period_hit_does_not_duplicate_existing_result(monkeypatch):
     }
     monkeypatch.setattr(
         rg, "_llm_period_forks",
-        lambda ask, state=None, *, prompt=None: ["answerable"],
+        lambda ask, state=None, *, prompt=None, avoid=None: ["answerable"],
     )
     monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
     monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: forks)
@@ -378,7 +380,7 @@ def test_period_verifier_requires_explicit_same_meaning(monkeypatch):
 def test_period_hit_must_name_the_fork_word(monkeypatch):
     """Unnamed cosine neighbors of a fork must not take desk seats."""
     monkeypatch.setattr(
-        rg, "_llm_period_forks", lambda ask, state=None, *, prompt=None: ["responsibility"]
+        rg, "_llm_period_forks", lambda ask, state=None, *, prompt=None, avoid=None: ["responsibility"]
     )
     monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: forks)
     monkeypatch.setattr(rg, "_widen_query_ok", lambda *args, **kwargs: True)
@@ -470,9 +472,14 @@ def test_reset_search_caches_clears_ask_state():
     rg._concept_retrieval_cache["x"] = [{"id": 1}]
     rg._probe_sentence_cache["x"] = {"order": [], "meta": {}}
     rg._last_contrary_tried.append("x")
+    rg._contrary_concept_meta["ask"] = {"pole": {"concept": "pole"}}
+    rg._contrary_contrast_log.append({"ask": "x"})
+    rg._ask_neighbor_checked["ask"] = {"tok"}
     rg.reset_search_caches()
     assert not (rg._period_fork_cache or rg._concept_retrieval_cache
-                or rg._probe_sentence_cache or rg._last_contrary_tried)
+                or rg._probe_sentence_cache or rg._last_contrary_tried
+                or rg._contrary_concept_meta or rg._contrary_contrast_log
+                or rg._ask_neighbor_checked)
 
 
 def test_stamp_similar_rank_matches_score():
@@ -674,7 +681,7 @@ def test_free_speech_drops_single_word_drift_above_claim_bar():
             "id": hash(t) % 100000,
             "text": t,
             "match_text": t,
-            "similarity": 0.45,
+            "similarity": 0.56,  # Motif-less bare cosine needs unsupported bar
             "legible": True,
             "valid": True,
         }
@@ -807,7 +814,7 @@ def test_cue_stripped_ask_parks_when_cue_carried_the_match():
         "id": 88,
         "similarity": 0.21,
         "sentence_similarity": 0.21,
-        "ask_sans_cue": 0.08,  # < 0.21 * 0.50
+        "ask_sans_cue": 0.08,  # < 0.21 * PERIOD_SANS_CUE_KEEP_SHARE
         "period_exact_hold": True,
         "widen_probe": "wit",
         "legible": True,
@@ -823,7 +830,7 @@ def test_cue_stripped_ask_keeps_when_sentence_still_matches():
         "id": 89,
         "similarity": 0.23,
         "sentence_similarity": 0.20,
-        "ask_sans_cue": 0.12,  # >= 0.20 * 0.50
+        "ask_sans_cue": 0.12,  # >= 0.20 * PERIOD_SANS_CUE_KEEP_SHARE
         "period_exact_hold": True,
         "widen_probe": "wit",
         "legible": True,
@@ -843,3 +850,218 @@ def test_cue_stripped_ask_unscored_does_not_invent_a_park():
     }
     assert rg._period_ask_sans_cue_ok(hit) is True
     assert rg._hit_hold_worthy(hit, ask="convergence") is True
+
+
+def test_motif_claim_rich_needs_ask_strong_exacts():
+    """Ask-weak Motif exacts (Club sense ≠ Ask) must not skip period invent."""
+    weak = [
+        {
+            "id": i,
+            "exact_match": True,
+            "similarity": 0.22 + i * 0.02,
+            "text": f"They sent the king immediate intelligence of event {i}.",
+        }
+        for i in range(5)
+    ]
+    assert rg._motif_claim_rich(weak, "intelligence") is False
+    strong = [
+        {
+            "id": i,
+            "exact_match": True,
+            "similarity": 0.45,
+            "text": f"Accountability line {i} of this passage.",
+        }
+        for i in range(3)
+    ]
+    assert rg._motif_claim_rich(strong, "accountability") is True
+
+
+def test_bare_cosine_sentence_gate_parks_embedding_spike():
+    """Ask-high / sentence-low neighbor is not a Match (cue carried the score)."""
+    hit = {
+        "id": 91,
+        "similarity": 0.49,
+        "sentence_similarity": 0.28,
+        "text": "Then raging with intolerable smart, He writhes his body.",
+        "legible": True,
+        "valid": True,
+    }
+    assert rg._is_bare_cosine_hit("intelligence", hit) is True
+    assert rg._bare_cosine_sentence_ok(hit) is False
+    assert rg._hit_hold_worthy(hit, ask="intelligence") is False
+
+
+def test_bare_cosine_sentence_gate_keeps_supported_neighbor():
+    hit = {
+        "id": 92,
+        "similarity": 0.56,
+        "sentence_similarity": 0.45,  # ≥ 0.70 × Ask cosine
+        "text": "And joined, this intellectual scene compose.",
+        "legible": True,
+        "valid": True,
+    }
+    assert rg._bare_cosine_sentence_ok(hit) is True
+    assert rg._hit_hold_worthy(hit, ask="intelligence") is True
+
+
+def test_cap_weak_motif_matches_limits_polysemic_swamp():
+    hits = [
+        {
+            "id": i,
+            "exact_match": True,
+            "similarity": 0.20 + i * 0.01,
+            "sentence_similarity": 0.15,
+            "approved": True,
+            "legible": True,
+            "valid": True,
+        }
+        for i in range(10)
+    ]
+    hits.append(
+        {
+            "id": 99,
+            "exact_match": True,
+            "similarity": 0.52,
+            "approved": True,
+            "legible": True,
+            "valid": True,
+        }
+    )
+    kept, dropped = rg._cap_weak_motif_matches(hits)
+    assert 99 in {h["id"] for h in kept}
+    weak_kept = [h for h in kept if h["id"] != 99]
+    assert len(weak_kept) == rg.WEAK_MOTIF_MATCH_CAP
+    assert len(dropped) == 10 - rg.WEAK_MOTIF_MATCH_CAP
+
+
+def test_period_fork_archive_drops_when_club_sense_mismatches(monkeypatch):
+    """Polysemic fork: Club lines only match Ask via the cue word → drop fork."""
+    line = "Then raging with intolerable smart, he writhes his body."
+
+    def sentences_for(words, **_kw):
+        return {words[0]: [line]}
+
+    def score_texts(ask, texts):
+        out = []
+        for t in texts:
+            # Full line rides the cue; residue is pain/body — not the Ask idea.
+            out.append(0.40 if "smart" in t.lower() else 0.10)
+        return out
+
+    monkeypatch.setattr(rg, "_text_cosine", lambda *_a, **_k: 0.45)
+    assert (
+        rg._period_fork_archive_supports_ask(
+            "intelligence",
+            "smart",
+            sentences_for=sentences_for,
+            score_texts=score_texts,
+        )
+        is False
+    )
+
+
+def test_period_fork_archive_keeps_when_residue_matches_ask(monkeypatch):
+    """Good period cue: Club sentence still near Ask after the cue is stripped."""
+    line = "The solid power of understanding fails when warm imagination plays."
+
+    def sentences_for(words, **_kw):
+        return {words[0]: [line]}
+
+    def score_texts(ask, texts):
+        # Full and residue both near the Ask idea.
+        return [0.42 if t else 0.0 for t in texts]
+
+    monkeypatch.setattr(rg, "_text_cosine", lambda *_a, **_k: 0.50)
+    assert (
+        rg._period_fork_archive_supports_ask(
+            "intelligence",
+            "understanding",
+            sentences_for=sentences_for,
+            score_texts=score_texts,
+        )
+        is True
+    )
+
+
+def test_period_fork_archive_unjudged_does_not_invent_a_veto():
+    assert (
+        rg._period_fork_archive_supports_ask(
+            "intelligence",
+            "wit",
+            sentences_for=lambda words, **_kw: {},
+            score_texts=lambda ask, texts: [],
+        )
+        is True
+    )
+
+
+def test_period_forks_refill_when_archive_empties_pool(monkeypatch):
+    """If archive sense drops the only verified forks, invent once more without them."""
+    rg._similar_cue_cache.clear()
+    invent_calls: list[dict] = []
+
+    def invent(ask, state=None, *, prompt=None, avoid=None):
+        invent_calls.append({"avoid": list(avoid or [])})
+        if avoid:
+            return ["understanding", "intellect"]
+        return ["smart"]
+
+    def archive_ok(ask, fork, **_kw):
+        return fork.lower() != "smart"
+
+    monkeypatch.setattr(rg, "_llm_period_forks", invent)
+    monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: list(forks))
+    monkeypatch.setattr(rg, "_period_fork_archive_supports_ask", archive_ok)
+    monkeypatch.setattr(rg, "_search_trace", lambda *_a, **_k: None)
+
+    cues = rg._similar_period_forks_verified("intelligence")
+    assert cues == ["understanding", "intellect"]
+    assert len(invent_calls) == 2
+    assert invent_calls[0]["avoid"] == []
+    assert "smart" in invent_calls[1]["avoid"]
+
+
+def test_period_forks_refill_tops_up_single_survivor(monkeypatch):
+    """One archive-ok fork is too narrow — refill for a second Motif window."""
+    rg._similar_cue_cache.clear()
+    invent_calls = []
+
+    def invent(ask, state=None, *, prompt=None, avoid=None):
+        invent_calls.append(list(avoid or []))
+        if avoid:
+            return ["understanding", "intellect"]
+        return ["wit", "smart"]
+
+    def archive_ok(ask, fork, **_kw):
+        return fork.lower() in {"wit", "understanding", "intellect"}
+
+    monkeypatch.setattr(rg, "_llm_period_forks", invent)
+    monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: list(forks))
+    monkeypatch.setattr(rg, "_period_fork_archive_supports_ask", archive_ok)
+    monkeypatch.setattr(rg, "_search_trace", lambda *_a, **_k: None)
+
+    cues = rg._similar_period_forks_verified("intelligence")
+    assert cues[0] == "wit"
+    assert "understanding" in cues or "intellect" in cues
+    assert len(cues) >= rg.PERIOD_FORK_MIN_KEEP
+    assert len(invent_calls) == 2
+    assert "wit" in invent_calls[1]
+    assert "smart" in invent_calls[1]
+
+
+def test_period_forks_no_refill_when_pool_already_wide(monkeypatch):
+    rg._similar_cue_cache.clear()
+    invent_calls = []
+
+    def invent(ask, state=None, *, prompt=None, avoid=None):
+        invent_calls.append(list(avoid or []))
+        return ["understanding", "wit", "intellect"]
+
+    monkeypatch.setattr(rg, "_llm_period_forks", invent)
+    monkeypatch.setattr(rg, "_verified_similar_period_forks", lambda ask, forks: list(forks))
+    monkeypatch.setattr(rg, "_period_fork_archive_supports_ask", lambda *_a, **_k: True)
+    monkeypatch.setattr(rg, "_search_trace", lambda *_a, **_k: None)
+
+    cues = rg._similar_period_forks_verified("intelligence")
+    assert cues == ["understanding", "wit", "intellect"]
+    assert len(invent_calls) == 1

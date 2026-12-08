@@ -18,6 +18,11 @@ OLLAMA_URL="http://${OLLAMA_HOST}:${OLLAMA_PORT}"
 # ~1.9 GB Q4 invent model — fits an 8 GB Apple Silicon Mac beside MiniLM + Next.
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:3b}"
 export OLLAMA_MODEL
+# Live Contrary search defaults to the bounded post-graph bi-encoder + repaired
+# cross-encoder. Explicit 0 values remain intact for ablation runs.
+export SCRIBLER_CONTRARY_RERANK="${SCRIBLER_CONTRARY_RERANK:-1}"
+export CONTRARY_CE="${CONTRARY_CE:-1}"
+export CONTRARY_CE_REPAIR="${CONTRARY_CE_REPAIR:-1}"
 # Embedder: ml.py names it (gte-small). Override with SCRIBLER_EMBED_MODEL only when
 # you have also rolled the stored vectors back (`python reembed.py rollback`).
 if [[ -n "${SCRIBLER_EMBED_MODEL:-}" ]]; then
@@ -101,6 +106,29 @@ ensure_ollama() {
   unload_other_models
 }
 
+# Offline widen caches (shipped in git for easy setup). Warn if missing; do not
+# block Ask — Motif / forks still work. Non-techies should not rebuild DNB.
+ensure_widen_caches() {
+  local dnb="data/dnb_aliases/aliases.json"
+  local ecco="data/period_vocab/words-v2/words-ECCO.json"
+  if [[ -f "$dnb" ]]; then
+    echo "Widen · DNB aliases present ($(wc -c <"$dnb" | tr -d ' ') bytes)"
+  else
+    echo "Widen · DNB aliases missing ($dnb) — entity bridges off until restored from git"
+  fi
+  if [[ -f "$ecco" ]]; then
+    echo "Widen · ECCO period vocab present"
+  else
+    echo "Widen · ECCO freqs missing — fetching once (needs network)…"
+    if ./venv/bin/python -m training.period_vocab; then
+      echo "Widen · ECCO period vocab ready"
+    else
+      echo "Widen · ECCO fetch failed — sterile period_vocab edges will be skipped"
+    fi
+  fi
+}
+
+ensure_widen_caches
 ensure_ollama
 
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -115,18 +143,20 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   fi
 fi
 
+export PYTHONPATH="${PWD}/backend:${PWD}:${PYTHONPATH:-}"
+# Sense embedder lives in ./.hf_cache — never phone the Hub on Ask (proxy 403
+# / retry storms made Motif inject + corpus sit for minutes).
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
+
 if [[ "${UV_ARGS[0]:-}" == "--no-reload" ]]; then
   echo "Starting http://127.0.0.1:$PORT (no reload; first import can take ~10s)…"
-  exec ./venv/bin/uvicorn main:app --host 127.0.0.1 --port "$PORT"
+  exec ./venv/bin/uvicorn main:app --app-dir backend --host 127.0.0.1 --port "$PORT"
 fi
 
-echo "Starting http://127.0.0.1:$PORT (reload; watching *.py only)…"
-exec ./venv/bin/uvicorn main:app --host 127.0.0.1 --port "$PORT" --reload \
-  --reload-dir . \
+echo "Starting http://127.0.0.1:$PORT (reload; watching backend/ and training/ *.py)…"
+exec ./venv/bin/uvicorn main:app --app-dir backend --host 127.0.0.1 --port "$PORT" --reload \
+  --reload-dir backend \
+  --reload-dir training \
   --reload-include '*.py' \
-  --reload-exclude 'venv' \
-  --reload-exclude '.venv' \
-  --reload-exclude 'scribler-bot' \
-  --reload-exclude 'html_sources' \
-  --reload-exclude '.git' \
   --reload-exclude '__pycache__'

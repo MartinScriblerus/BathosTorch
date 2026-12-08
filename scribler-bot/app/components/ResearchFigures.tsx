@@ -77,10 +77,11 @@ const FIGURES: FigureDef[] = [
         id: "search-latency",
         kicker: "Measure",
         title: "Search latency",
-        blurb: "Wall-clock marks for the last Research Ask — search, next-query, concept, forks, reassess.",
+        // blurb: "Compare total latency across Research Asks; click one to drill into its per-term retrieves.",
+        blurb: "",
         detail: [
-            "Each Ask stamps major return points. The same numbers print in the API terminal as a paste block you can drop into chat.",
-            "This does not change how Research ranks or holds lines.",
+            // "Top bars are Asks side-by-side (wall time). Click an Ask to see Motif / DNB / period term retrieves for that run.",
+            // "History stays in the browser. The same numbers print in the API terminal as a paste block.",
         ],
     },
 ];
