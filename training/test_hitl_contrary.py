@@ -451,7 +451,6 @@ def test_invent_spin_aborts_when_ollama_only_recycles_rejects(monkeypatch):
     st: dict = {"relation": "opposite", "phase": "search"}
     out = rg._discover_generic_contrary_poles("pruning", state=st)
     assert out == []
-    # spin0 (all already tried → novel empty only aborts when spin>0) + spin1 abort
     assert calls["n"] == 2
 
 
