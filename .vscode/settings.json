@@ -4,5 +4,6 @@
   "python.analysis.diagnosticSeverityOverrides": {
     "reportOptionalMemberAccess": "none"
   },
-  "css.lint.unknownAtRules": "ignore"
+  "css.lint.unknownAtRules": "ignore",
+  "python.terminal.useEnvFile": true
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
     InputAreaProps,
     AskQuery,
+    SoundQuery,
     SearchHit,
     SearchGlance,
     type SoundDeskActivity,
@@ -39,6 +40,11 @@ export default function InputArea(props: InputAreaProps) {
         selectedWorks,
         handleAskText,
         getByAsk,
+        getBySound,
+        searchMode = "sense",
+        soundQuery = "",
+        soundError = null,
+        onReturnToSense,
         showSpinner = false,
         searchPreview = "",
         searchProgress = null,
@@ -72,9 +78,11 @@ export default function InputArea(props: InputAreaProps) {
     /** Foldable about — closed by default so it does not eat the desk; auto-folds on Search. */
     const [aboutOpen, setAboutOpen] = useState(false);
     const scope = buildSearchScope(availableSources, selectedWorks);
+    const soundMode = searchMode === "sound";
 
     const askPlaceholder = "Search by keyword, phrase, or quotation…";
-    const askButton = showSpinner
+    const senseSearching = showSpinner && !soundMode;
+    const askButton = senseSearching
         ? currentAskText.trim()
             ? "Search now"
             : "Searching…"
@@ -239,6 +247,19 @@ export default function InputArea(props: InputAreaProps) {
         requestAnimationFrame(focusTextarea);
     };
 
+    const runSound = async () => {
+        const query = currentAskText.trim();
+        if (!query) return;
+        const data: SoundQuery = {
+            query,
+            sources: scope.sources,
+            works: scope.works,
+            ...(resultLimit > 0 ? { limit: resultLimit } : {}),
+        };
+        await getBySound(data);
+        requestAnimationFrame(focusTextarea);
+    };
+
     /** Banner Re-run — restore cleared Ask box from pending / last result. */
     const retryAsk = () => {
         const question = (
@@ -259,7 +280,7 @@ export default function InputArea(props: InputAreaProps) {
     };
 
     // ---- Contrary foil steering (never rendered or applied for Similar) ----
-    const deskRel = pendingAsk?.relation || relation;
+    const deskRel = soundMode ? "similar" : pendingAsk?.relation || relation;
     const foilAsk = (
         pendingAsk?.text ||
         askResult?.research_interest ||
@@ -572,15 +593,45 @@ export default function InputArea(props: InputAreaProps) {
                             <button
                                 type="button"
                                 className="research-ask-btn px-4 min-h-[34px] shrink-0"
-                                disabled={showSpinner && !currentAskText.trim()}
+                                disabled={senseSearching && !currentAskText.trim()}
                                 onClick={() => runAsk()}
                             >
                                 {askButton}
                             </button>
+                            <button
+                                type="button"
+                                className="research-sound-btn px-4 min-h-[34px] shrink-0"
+                                disabled={!currentAskText.trim() || showSpinner}
+                                onClick={() => void runSound()}
+                            >
+                                {soundMode && showSpinner ? "Listening…" : "Sound Search"}
+                            </button>
                         </div>
                     </div>
 
-                    {showSpinner ||
+                    {soundMode ? (
+                        <div className="research-sound-context" role="status">
+                            <span>
+                                Sound mode · direct prosodic search
+                                {soundQuery ? ` for “${soundQuery}”` : ""}
+                            </span>
+                            <button
+                                type="button"
+                                className="research-sound-return"
+                                onClick={onReturnToSense}
+                            >
+                                Return to prior Sense
+                            </button>
+                        </div>
+                    ) : null}
+                    {soundError ? (
+                        <p className="ask-status-banner" role="alert">
+                            {soundError}
+                        </p>
+                    ) : null}
+
+                    {soundMode ||
+                    showSpinner ||
                     searchProgress ||
                     liveResults.length > 0 ||
                     Boolean(askResult?.answer) ||
@@ -594,11 +645,14 @@ export default function InputArea(props: InputAreaProps) {
                             preview={searchPreview || ""}
                             results={deskResults}
                             query={
-                                searchProgress?.sense_query ||
-                                askResult?.research_interest ||
-                                currentAskText ||
-                                ""
+                                soundMode
+                                    ? soundQuery || currentAskText
+                                    : searchProgress?.sense_query ||
+                                      askResult?.research_interest ||
+                                      currentAskText ||
+                                      ""
                             }
+                            soundMode={soundMode}
                             soundScope={scope}
                             onTuneAsk={handleAskText}
                             askResult={askResult}

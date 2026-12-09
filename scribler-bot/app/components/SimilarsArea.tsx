@@ -1657,6 +1657,7 @@ export function ResearchLiveDesk({
     stallHint = null,
     onRetryAsk,
     deskRelation,
+    soundMode = false,
 }: {
     progress: SearchProgress | null | undefined;
     preview: string;
@@ -1684,6 +1685,7 @@ export function ResearchLiveDesk({
     onRetryAsk?: () => void;
     /** Sense relation from the desk select (updates before Ask finishes). */
     deskRelation?: "similar" | "opposite" | "orthogonal";
+    soundMode?: boolean;
 }) {
     void _onOpenFigures;
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
@@ -1864,14 +1866,20 @@ export function ResearchLiveDesk({
                     ) : null}
                     <div className="min-w-0 flex-1">
                         <p className="research-ui-label">
-                            {live
+                            {soundMode
+                                ? live
+                                    ? "Searching Sound"
+                                    : "Direct Sound matches"
+                                : live
                                 ? neighborPass > 0
                                     ? `Searching ${greimasLabel} · neighbor pass ${neighborPass}`
                                     : `Searching  ${greimasLabel}`
                                 : "Matches under Search"}
                         </p>
                         <p className="research-live-status" aria-live="polite">
-                            {live
+                            {soundMode && live
+                                ? "Comparing cadence, rhyme, and phonetic shape…"
+                                : live
                                 ? (
                                     <>
                                         {statusLine}
@@ -1924,7 +1932,8 @@ export function ResearchLiveDesk({
                         </p>
                         {sense ? (
                             <p className="research-live-ask">
-                                Search Term · <span className="italic">“{sense}”</span>
+                                {soundMode ? "Sound query" : "Search Term"} ·{" "}
+                                <span className="italic">“{sense}”</span>
                                 {probeLive ? (
                                     <span className="research-live-probe">
                                         {" "}
@@ -1953,7 +1962,7 @@ export function ResearchLiveDesk({
                     </div>
                 </div>
 
-                {live ? (
+                {live && !soundMode ? (
                     <div
                         className="flex gap-0.5"
                         aria-hidden
@@ -2127,13 +2136,19 @@ export function ResearchLiveDesk({
                         <div className="space-y-1.5">
                             <p className="research-ui-label match-works-filter-line">
                                 <span>
-                                    {live ? "Matches so far" : "Matches"}
+                                    {soundMode
+                                        ? "Sound matches"
+                                        : live
+                                          ? "Matches so far"
+                                          : "Matches"}
                                     {` · ${visibleResults.length}`}
                                     {workFilter ? ` of ${results.length}` : ""}
                                     {needsMatchBatch && !matchListExpanded
                                         ? ` · ${batchFrom}–${batchTo}`
                                         : ""}
-                                    {relation === "opposite"
+                                    {soundMode
+                                        ? " · prosodic rank"
+                                        : relation === "opposite"
                                         ? " · lowest Ask cosine first (contrary)"
                                         : relation === "orthogonal"
                                             ? " · Ask cosine nearest zero first"

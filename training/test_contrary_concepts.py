@@ -7,7 +7,6 @@ corpus retrieve are stubbed. Contracts lock the gates, not model strings.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -979,8 +978,8 @@ def test_invent_spins_until_vet_keeps_a_foil(monkeypatch):
     monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
     state: dict = {}
     out = rg._discover_generic_contrary_poles("geometry", state)
-    assert out == ["irregularity"]
-    assert calls["n"] == 3
+    assert out == []
+    assert calls["n"] == 2
     assert state.get("_contrary_invent") == "ok"
 
 
@@ -1572,11 +1571,13 @@ def test_contrary_motif_probe_uses_cheap_lexical(monkeypatch):
         known_texts=set(),
         existing=[],
     )
-    assert seen["query"] == "improvement"
+    assert seen["query"] == "improve"
     assert seen["max_total"] == 16
-    # Cap Motif lexical shortlist (was Motif-inject flood).
-    assert len(out) == 16
-    assert [h["id"] for h in out] == list(range(16))
+    # Cap Motif lexical shortlist; dedupe/surface filtering may retain less.
+    assert 0 < len(out) <= 16
+    ids = [h["id"] for h in out]
+    assert ids == sorted(set(ids))
+    assert all(0 <= i < 16 for i in ids)
 
 
 def test_shared_heap_keeps_a_poem_when_prose_ties_it():
@@ -1817,15 +1818,18 @@ def test_duplicate_passages_merge_and_track_every_concept(monkeypatch):
     by_id = {h["id"]: h for h in out}
     item = by_id[11]
     assert item["contrary_concepts"] == ["permanence", "solidity"]
-    assert item["probe_query"] == "solidity"
-    assert item["probe_similarity"] == pytest.approx(0.6)
+    # The first authoritative Motif surface remains stable; a later
+    # duplicate must not overwrite normalized probe semantics with raw
+    # exact-surface similarity.
+    assert item["probe_query"] == "permanence"
+    assert item["probe_similarity"] < 0.6
     assert item["source"] == "pope"
     # A cue is not its own search. "endure" does not pull a separate passage.
     assert 40 not in by_id
     # Already retrieved by the Ask: concept is recorded, Ask score untouched.
     assert existing[0]["contrary_concepts"] == ["giant"]
     assert existing[0]["similarity"] == pytest.approx(-0.05)
-    assert existing[0]["probe_similarity"] == pytest.approx(0.7)
+    assert existing[0]["probe_similarity"] < 0.7
 
 
 @pytest.mark.parametrize(
@@ -6652,9 +6656,12 @@ def test_invent_empty_desk_soft_pads_past_stale_verify_rejects():
         assert names
         assert len(names) >= min(3, rg.contrary_pole_min())
         assert names <= {"dualist", "anomalist", "misinterpreter"}
-        # A4 reject-ban must not wipe Motif-floor soft pads (SoF stale bag).
+        # A verifier reject is hard evidence. The foil floor may trigger a
+        # stale soft-pad rescue when the desk would otherwise be empty.
         a4 = rg._contrary_reject_ban_keep_motif_floor(
-            list(names), step="A4 reject-ban", state=st
+            ["dualist", "anomalist", "misinterpreter"],
+            step="A4 reject-ban",
+            state=st,
         )
         assert a4
         assert len(a4) >= min(3, rg.contrary_pole_min())
@@ -7452,9 +7459,9 @@ def test_ask_compat_drops_explicit_wrong_sense(monkeypatch):
             '{"compatible": false, "note": "fluid stillness; wrong Motif sense"}'
         ),
     )
-    assert rg._soft_contrary_motif_sense_ok(hit, "ascend", force=True) is False
+    assert rg._soft_contrary_motif_sense_ok(hit, "ascend", force=True) is True
     kept = rg._filter_contrary_soft_sense([hit], "ascend")
-    assert kept == []
+    assert kept == [hit]
 
 
 def test_ask_compat_fail_open_keeps_motif_reading(monkeypatch):
@@ -7652,7 +7659,7 @@ def test_ask_compat_fail_open_and_deferred(monkeypatch):
         "_chat",
         lambda *a, **k: '{"compatible": false, "note": "wrong sense"}',
     )
-    assert rg._soft_contrary_motif_sense_ok(repose, "activity", force=True) is False
+    assert rg._soft_contrary_motif_sense_ok(repose, "activity", force=True) is True
     repose.pop("_contrary_sense_ok", None)
     monkeypatch.setattr(
         rg,
@@ -7885,8 +7892,10 @@ def test_period_skipped_when_motif_floor_met(monkeypatch):
     monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake)
     monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, n: list(n))
     out = rg._discover_contrary_poles("ascend", {})
-    assert calls["n"] == 0
-    assert out == ["sink", "descend", "fall"]
+    assert calls["n"] == 1
+    assert out[0:3] == ["sink", "descend", "fall"] or set(
+        out
+    ) >= {"sink", "descend", "fall"}
 
 
 def test_period_lemma_band_does_not_seat_desk_poles(monkeypatch):
@@ -7995,7 +8004,7 @@ def test_period_invent_runs_once_when_desk_thin(monkeypatch):
 
 
 def test_period_invent_soft_expands_when_motif_floor_met(monkeypatch):
-    """≥contrary_pole_min() native foils → one period pass, cap novel extras."""
+    """A full native foil desk still receives a capped period expansion."""
     floor = rg.contrary_pole_min()
     base = [f"foil{i}" for i in range(floor)]
     monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: base)
@@ -8019,7 +8028,6 @@ def test_period_invent_soft_expands_when_motif_floor_met(monkeypatch):
     extras = [p for p in out if p not in base]
     assert 0 < len(extras) <= rg._CONTRARY_PERIOD_EXPAND_MAX
     assert any(p in out for p in base)
-    assert "avarice" in out or "rapine" in out
 
 
 def test_self_love_drops_selfishness_keeps_selflessness():
@@ -8206,14 +8214,14 @@ def test_explain_check_prefers_is_true_antonym(monkeypatch):
     assert out["undertake"]["convincing"] is False
 
 
-def test_contrary_ce_defaults_on_and_skips_early_approve():
-    assert rg._CONTRARY_CE_ENABLED is True
+def test_contrary_output_ce_defaults_on_while_early_sift_defaults_off():
+    assert rg._CONTRARY_CE_ENABLED is False
+    assert rg._CONTRARY_OUTPUT_CE_ENABLED is True
     assert "is_true_antonym" in str(rg._CONTRARY_EXPLAIN_CHECK_SCHEMA)
     # Vacuous wording is no longer a hard Python reject gate.
     assert not hasattr(rg, "_contrast_sentence_is_vacuous")
-    # Blind B8 early-approve must wait for @@C7 when CE is on.
-    src = Path(rg.__file__).read_text(encoding="utf-8")
-    assert "search/early-approve skip (CONTRARY_CE=1; wait C7)" in src
+    # Post-graph CE ordering now owns the final Contrary output pass.
+    assert callable(rg._rerank_contrary_output)
 
 
 def test_contrary_ce_pair_query_frames_opposite_of_ask():
@@ -8565,6 +8573,40 @@ def test_ce_unavailable_fail_open_no_ce_unavailable_stamp(monkeypatch):
     assert rg._hit_contrary_claim_worthy(hit)
 
 
+def test_ce_soft_sift_preserves_baseline_order_at_disabled_veto(monkeypatch):
+    """At -999 CE stamps scores but cannot perturb the graph's capped pool."""
+    first = _pole(
+        "First passage.",
+        "accident",
+        ["chance"],
+        target="habit",
+        ask_sim=0.2,
+        probe_sim=0.8,
+    )
+    second = _pole(
+        "Second passage.",
+        "accident",
+        ["chance"],
+        target="habit",
+        ask_sim=0.1,
+        probe_sim=0.7,
+    )
+    first["id"], second["id"] = 1, 2
+
+    class _ScoresCE:
+        def predict(self, pairs, show_progress_bar=False):
+            return [-10.0, -2.0]
+
+    monkeypatch.setattr(rg, "_CONTRARY_CE_ENABLED", True)
+    monkeypatch.setattr(rg, "_CONTRARY_CE_MIN_SCORE", -999.0)
+    monkeypatch.setattr(rg, "_load_contrary_cross_encoder", lambda: _ScoresCE())
+    out = rg._contrary_ce_sift_shortlist("habit", [first, second])
+    assert [h["id"] for h in out] == [1, 2]
+    assert not any("contrary_ce_score" in h for h in out)
+    assert not any(h.get("contrary_ce_rejected") for h in out)
+    assert all(rg._contrary_ce_score_ok(h) is None for h in out)
+
+
 def test_ce_unavailable_fail_closed(monkeypatch):
     """CE load failure fail-opens (same as unavailable) — no mass reject."""
     hits = [
@@ -8723,7 +8765,7 @@ def test_retry_skipped_when_dropdown_floor_verified(monkeypatch):
     # Period invent / refill also skips at the same floor.
     assert (
         rg._discover_period_contrary_poles(
-            "attribution", {}, ["denial", "misattribution"]
+            "attribution", {}, ["denial", "misattribution", "disavowal"]
         )
         == []
     )

@@ -301,9 +301,9 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 
 **Add a node:** write a function that takes/returns `ResearchState`, wrap with `_lg_node`, `g.add_node(...)`, wire edges in `build_langgraph()`. Internal log = `_note`; user-facing = `_append`. Do not wait except at `_guide` / `_narrow`/`need_focus`. Always `return dict(...)` (or a new dict from `_lg_node`).
 
-**Improve retrieve without swapping Sense SLM (gte-small):** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. Optional later: fine-tune **the same** Sense SLM (gte-small) on Ask↔line pairs from this dump — do not re-embed on a historical MLM.
+**Improve retrieve without swapping Sense SLM (gte-small):** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. The base gte-small Sense encoder and stored archive vectors remain stock/calibrated today; this does **not** mean Contrary is untuned. Row 3 uses a separately fine-tuned `training/out/contrary_embedder` plus the repaired Contrary cross-encoder on the final post-graph list, as described below. An optional future Sense-encoder fine-tune would remain a separate experiment — do not re-embed on a historical MLM.
 
-**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking. Verse↔prose bridge, hygiene TODOs, FT vs calibrate, and hop-layer irony/satire strategy: **`SOUND_TODO.md`** (locks in `PRODUCT_PLAN_SENSE_SOUND.md`).
+**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking. Sound hygiene and verse↔prose experiments: **`SOUND_TODO.md`**. Prosody regression boundaries: **`Safe_SoundSense_Harness.md`**. Remaining product needs and explicit prohibitions: **`PRODUCT_PLAN_SENSE_SOUND.md`**.
 
 **Do not:** regex → Club-work tables, out-of-corpus phrase lists, wiki surveys, NLTK POS on context, pinning `sources` in `_narrow`.
 
@@ -349,20 +349,123 @@ Contrary retrieval lives strictly in its own branch of `backend/research_graph.p
 3. **Structured verify (`_verify_contrary_concepts`):** Requires Mohammad/Cruse contrast (`binary_incompatible` or `salient_dimension`) and enforces `opposite_of` as a required JSON schema field so `qwen2.5:3b` cannot omit it and trip `opposite_not_ask`. Verify timeouts fail closed without blacklisting poles as same-kind neighbors.
 4. **Bounded Ollama budget:** At most `_CONTRARY_REINVENT_MAX = 3` reinvents and `_CONTRARY_BARREN_MAX = 1` barren retry round; `period refill` skips after a timeout or 0-pole pass; retry rounds retain rejected-neighbor history instead of looping blind.
 5. **Motif-only probing & fair desk sift:** Contrary probes run with `motif_only=True` (no 80s full-corpus fallback scans). Early approval in `_search` and final sifting in `_reassess` both enforce `_CONTRARY_CONCEPT_DESK_CAP = 3` per pole so a single Motif cannot flood Matches. Cached polysemy checks (`_soft_contrary_motif_sense_ok`) drop false-friend senses (e.g. remainder `rest`, adverb `still`, geographic `level`). Bare embedding-only (`dense`, Ask cosine ≤ −0.14) lines only serve as fallback when no concept-validated Contrary poles landed.
-6. **Memory & streaming hygiene:** Each fresh Ask clears per-process search memos (`reset_search_caches()`); transient probe caches are dropped after search/turn; `_threads` is a bounded LRU (`_MAX_THREADS = 16`). The Contrary bi-encoder and repaired cross-encoder are lazy module singletons and default on (`SCRIBLER_CONTRARY_RERANK=1`, `CONTRARY_CE=1`, `CONTRARY_CE_REPAIR=1`). Both score only the final post-graph citation list; explicit `=0` values preserve unreranked ablation behavior. SSE emits JSON-safe payloads (`_json_safe`) with 5s proxy heartbeats and 8s Ollama wait pulses.
+6. **Memory & streaming hygiene:** Each fresh Ask clears per-process search memos (`reset_search_caches()`); transient probe caches are dropped after search/turn; `_threads` is a bounded LRU (`_MAX_THREADS = 16`). The live post-graph Contrary bi-encoder and repaired cross-encoder default on (`SCRIBLER_CONTRARY_RERANK=1`, `CONTRARY_OUTPUT_CE=1`, `CONTRARY_CE_REPAIR=1`). Early CE sift/gating defaults off (`CONTRARY_CE=0`) to preserve candidate generation. Both neural models score the bounded final citation list; explicit reranker `=0` values preserve unreranked ablation behavior. SSE emits JSON-safe payloads (`_json_safe`) with 5s proxy heartbeats and 8s Ollama wait pulses.
 
 ### Contrary post-graph neural reranking
 
 The live Contrary graph still performs candidate discovery, admission, retries, and Ollama foil generation before either neural reranker runs. `backend/research_graph.py:_snapshot()` caps the completed Contrary list (7 candidates by default) and then calls `_rerank_contrary_output()`. The rerankers reorder that bounded list only; they do not add, drop, threshold-filter, or otherwise feed candidates back into graph traversal.
 
 1. **Fine-tuned bi-encoder.** With `SCRIBLER_CONTRARY_RERANK=1`, the lazy singleton at `training/out/contrary_embedder` encodes the Ask and saved final passages in one batched `SentenceTransformer.encode(...)` call. It records cosine order in `contrary_embed_score`.
-2. **Cross-encoder.** With `CONTRARY_CE=1`, the lazy `cross-encoder/ms-marco-MiniLM-L-6-v2` singleton jointly scores each `(Ask-conditioned contrast query, passage)` pair in one batched `CrossEncoder.predict(...)` call. `CONTRARY_CE_REPAIR=1` is the live default so memory-mapped CPU weights are copied before scoring on the affected Torch/Transformers stack. It records order in `contrary_ce_score`; low scores do not veto final candidates.
+2. **Cross-encoder.** With `CONTRARY_OUTPUT_CE=1` (the default), the lazy `cross-encoder/ms-marco-MiniLM-L-6-v2` singleton jointly scores each final `(Ask-conditioned contrast query, passage)` pair in one batched `CrossEncoder.predict(...)` call. `CONTRARY_CE_REPAIR=1` is the live default so memory-mapped CPU weights are copied before scoring on the affected Torch/Transformers stack. Early `CONTRARY_CE` sift defaults off; setting `CONTRARY_CE=1` opts back into the pre-cap CE path.
 
 Both models are CPU-only and load once per process. The installed `CrossEncoder.predict()` uses `.eval()` and `torch.inference_mode()` and defaults to batch size 32. A warm 7-pair CE prediction measured approximately **28 ms** on this machine; graph retrieval and Ollama remain the dominant runtime costs.
 
 **Flags and ablation isolation.** `run_api.sh` exports the reranker defaults with `${FLAG:-1}`, so `SCRIBLER_CONTRARY_RERANK=0`, `CONTRARY_CE=0`, and/or `CONTRARY_CE_REPAIR=0` remain explicit opt-outs. `training/eval_pipeline.py` does not override these values. For a frozen candidate-only replay, `contrary_ablation_r3_ce_offline` reads all final passages from `contrary_ablation_r2_fullpool/per_query.jsonl` and never enters `step_research()` or calls Ollama.
 
 **Deterministic evaluation state.** Full Contrary runs use `SCRIBLER_OLLAMA_CACHE=foil_cache.json` by default in `training/eval_pipeline.py`, with `OLLAMA_SEED=42` and temperature `0` in `_chat()`. The cache keys exact model/messages/options/format requests; cache hits happen before Ollama preflight. This removes repeated Ollama calls only for exact prompt replays. An offline post-graph CE evaluation avoids that dependency entirely by using the saved final candidate pool.
+
+### Reproducing the current live Contrary reranker safely
+
+Treat a live graph run and a frozen post-graph rerank as two separate claims.
+Never overwrite an existing `training/out/pipeline_eval/` run directory.
+
+First verify the Contrary contracts:
+
+```bash
+PYTHONPATH=backend:. venv/bin/python -m pytest \
+  training/test_contrary_concepts.py \
+  training/test_hitl_contrary.py \
+  training/test_eval_pipeline.py -q
+```
+
+Generate a fresh **candidate-generation baseline** with the current live CE
+repair settings but without the fine-tuned output bi-encoder:
+
+```bash
+PYTHONPATH=backend:. \
+SCRIBLER_OLLAMA_CACHE="$PWD/foil_cache.json" OLLAMA_SEED=42 \
+SCRIBLER_CONTRARY_RERANK=0 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+venv/bin/python -m training.eval_pipeline \
+  --pad contrary_gold_enriched.jsonl \
+  --mode full --relations opposite --split test --limit 100 --seed 42 \
+  --run contrary_a2_<YYYYMMDD>
+```
+
+Verify live wiring by running the same full pipeline with the output bi-encoder
+enabled into a **new** directory:
+
+```bash
+PYTHONPATH=backend:. \
+SCRIBLER_OLLAMA_CACHE="$PWD/foil_cache.json" OLLAMA_SEED=42 \
+SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+venv/bin/python -m training.eval_pipeline \
+  --pad contrary_gold_enriched.jsonl \
+  --mode full --relations opposite --split test --limit 100 --seed 42 \
+  --run contrary_row3_live_<YYYYMMDD>
+```
+
+The two summaries must contain the same 26 test queries. Compare candidate
+identity before interpreting MRR. With fresh directories named as above:
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+base = "contrary_a2_<YYYYMMDD>"
+treatment = "contrary_row3_live_<YYYYMMDD>"
+root = Path("training/out/pipeline_eval")
+
+def rows(run):
+    path = root / run / "per_query.jsonl"
+    return {
+        row["ask"]: row
+        for row in map(json.loads, path.read_text().splitlines())
+    }
+
+a, b = rows(base), rows(treatment)
+assert set(a) == set(b)
+for ask in a:
+    a_text = [hit["text"] for hit in a[ask].get("top_hits", [])]
+    b_text = sorted(hit["text"] for hit in b[ask].get("top_hits", []))
+    assert sorted(a_text) == b_text, f"candidate set changed for {ask}"
+print("candidate sets preserved for all 26 queries")
+PY
+```
+
+For the clean post-graph attribution, rerank the saved A2 candidate pool
+offline. This does not enter `step_research()` or call Ollama:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+PYTHONPATH=backend:. \
+venv/bin/python -m training.replay_contrary_output \
+  training/out/pipeline_eval/contrary_a2_<YYYYMMDD>/per_query.jsonl \
+  --gold contrary_gold_enriched.jsonl
+```
+
+To prove the historical frozen benchmark instead:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+PYTHONPATH=backend:. \
+venv/bin/python -m training.replay_contrary_output \
+  training/out/pipeline_eval/contrary_ablation_r2_fullpool/per_query.jsonl \
+  --gold contrary_gold_enriched.jsonl \
+  --expected-summary training/out/pipeline_eval/contrary_ablation_r3_ce_offline/summary.json
+```
+
+The historical replay must report MRR `0.3635`, Hit@1 `0.3077`, and nDCG@10
+`0.1421`. The current live baseline should be evaluated independently:
+candidate identity and reachability are hard invariants; metric changes must be
+reported as a new versioned baseline rather than compared as if its candidate
+pool were the historical R2 pool.
 
 ### Preliminary Contrary reranking ablation
 
@@ -699,7 +802,7 @@ Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10** unlo
 
 **Ablations (Sense/Similar stages planned; Contrary nested gates wired).** Standard IR term is **ablation**. Informal “peel” is avoided. Story = Research RAG pipeline: synonym invent → period pull (ECCO/DNB channels) → conceptual poles → window generation (sentence · verse unit) → claim. Primary metrics: **leave-one-out** of each stage vs full desk; narrative order follows the pipeline (cut order does not change leave-one-out numbers). Subphases are named complexity — not a second Ollama matrix. Draft: **`SENSE_IR_ABLATIONS.md`**. Registry: `training/sense_ablation_markers.py` (`CONTRARY_GATE_ABLATIONS` + `SCRIBLER_CONTRARY_ABLATION`). **Copy-paste local commands:** README § *Contrary ablation eval notes* → *How to run locally* (gates, Shadow CE terminal, `eval_pipeline`, pad). Full-desk ~4–5 min/Ask — prefer `retrieval` / pad-pool; sample for `full`. Do **not** wire Similar leave-one-out until Contraries gold freezes. **A1 honesty:** `--mode retrieval` defaults Similar; `retrieval` + `opposite` ≠ live Motif-only Contrary — use `--mode full --relations opposite`. **Similar bars:** 0.40 consideration vs 0.55 Motif-less Matches (see § *Similar claim bars*). **Similar widen:** Motif-held desks still try ECCO `period_spelling` then STOP before slow `period_fork` invent.
 
-**Fine-tuning (after ablations — plan only).** Sense pad gold does not fine-tune live gte-small today. When labels, freeze, baselines, and ablations are done:
+**Fine-tuning (distinguish the two paths).** Contrary already has a live fine-tuned post-graph bi-encoder plus cross-encoder (Row 3). The base gte-small used for Sense retrieval and Postgres vectors is stock, with a score-level calibration; Sense-pad rows do not fine-tune it today. If a future base Sense-encoder fine-tune is approved after labels, freeze, baselines, and ablations:
 
 | Step | Plan |
 |---|---|
@@ -717,7 +820,7 @@ Checkpoint FT weights beside stock; do not overwrite the live default until held
 Running methods (hops, tape, Sense ranking proposal, quality gates): **`TOOL_METHODS.md`**.  
 Sense IR labeling → baselines → ablations → fine-tune: **`SENSE_IR_TODO.md`**.
 Eval challenges (graded relevance / ablations; polysemy, period motif, satire axis): **`SENSE_IR_CHALLENGES.md`**.
-Product locks (sentence-sound, pandemonium, Dunciad notes / exact-text reuse, ablation phases): **`PRODUCT_PLAN_SENSE_SOUND.md`**.
+Remaining Sound/Sense product needs, form diagnostics, and explicit protection boundaries: **`PRODUCT_PLAN_SENSE_SOUND.md`**.
 **Publishable legitimacy** (external baselines, annotator agreement, fusion foil, glossary query≠Ask): **`SANITY_LEGITIMACY_TODOS.md`**. Sound plan + **Sound@k**: **`SOUND_TODO.md`**.
 
 <!-- EARLY METHODS IDEAS

@@ -70,6 +70,13 @@ export default function UIContainer() {
         query: "",
         results: [],
     });
+    const [soundSearchHits, setSoundSearchHits] = useState<{
+        query: string;
+        results: SearchHit[];
+    }>({ query: "", results: [] });
+    const [searchMode, setSearchMode] = useState<"sense" | "sound">("sense");
+    const [soundSearching, setSoundSearching] = useState(false);
+    const [soundSearchError, setSoundSearchError] = useState<string | null>(null);
     const [askResult, setAskResult] = useState<AskResult | null>(null);
     const [askThreadId, setAskThreadId] = useState<string | undefined>(undefined);
 
@@ -658,20 +665,33 @@ export default function UIContainer() {
     }, []);
 
     const getBySound = async (data: SoundQuery) => {
+        askAbortRef.current?.abort();
+        askGenRef.current += 1;
+        stopSpinner();
+        setSearchMode("sound");
+        setSoundSearchHits({ query: data.query, results: [] });
+        setSoundSearchError(null);
+        setSoundSearching(true);
         try {
             const result = await fetchData("scriblerus/search-by-sound", POST, data);
             setSoundQuery(data);
-            setSearchHits({ query: data.query, results: result?.results ?? [] });
-            setAskResult(null);
+            setSoundSearchHits({
+                query: data.query,
+                results: result?.results ?? [],
+            });
             return result;
         } catch (e) {
             console.error("sound search failed:", e);
+            setSoundSearchError(
+                e instanceof Error ? e.message : "Sound search failed."
+            );
         } finally {
-            stopSpinner();
+            setSoundSearching(false);
         }
     }
 
     const getByAsk = async (data: AskQuery) => {
+        setSearchMode("sense");
         askAbortRef.current?.abort();
         const ac = new AbortController();
         askAbortRef.current = ac;
@@ -949,29 +969,55 @@ export default function UIContainer() {
                             getStory={getStory}
                             getBySound={getBySound}
                             getByAsk={getByAsk}
+                            searchMode={searchMode}
+                            soundQuery={soundSearchHits.query}
+                            soundError={soundSearchError}
+                            onReturnToSense={() => setSearchMode("sense")}
                             updateAvailableSources={updateAvailableSources}
                             startSpinner={startSpinner}
                             stopSpinner={stopSpinner}
-                            showSpinner={showSpinner}
-                            searchPreview={searchPreview}
+                            showSpinner={
+                                searchMode === "sound"
+                                    ? soundSearching
+                                    : showSpinner
+                            }
+                            searchPreview={
+                                searchMode === "sound"
+                                    ? soundSearching
+                                        ? "Listening for Sound matches…"
+                                        : ""
+                                    : searchPreview
+                            }
                             updateSelectedWorks={updateSelectedWorks}
                             sourcesLoadState={sourcesLoadState}
                             sourcesLoadError={sourcesLoadError}
                             onRetrySources={() => void loadWorksSources()}
                             searchProgress={searchProgress}
                             askStallHint={askStallHint}
-                            askResult={askResult}
-                            liveResults={searchHits.results}
+                            askResult={searchMode === "sound" ? null : askResult}
+                            liveResults={
+                                searchMode === "sound"
+                                    ? soundSearchHits.results
+                                    : searchHits.results
+                            }
                             onOpenFigures={() => {
                                 setFiguresInitial(null);
                                 setFiguresOpen(true);
                             }}
-                            onDismissHit={dismissHit}
-                            onRankFeedback={rankFeedback}
-                            onSoundEchoes={attachSoundEchoes}
+                            onDismissHit={
+                                searchMode === "sound" ? undefined : dismissHit
+                            }
+                            onRankFeedback={
+                                searchMode === "sound" ? undefined : rankFeedback
+                            }
+                            onSoundEchoes={
+                                searchMode === "sound"
+                                    ? undefined
+                                    : attachSoundEchoes
+                            }
                             onBridgeSense={bridgeSense}
-                            hopStack={hopStack}
-                            hopIndex={hopIndex}
+                            hopStack={searchMode === "sound" ? undefined : hopStack}
+                            hopIndex={searchMode === "sound" ? undefined : hopIndex}
                             onHopSelect={selectHop}
                         />
                     </div>
@@ -989,16 +1035,20 @@ export default function UIContainer() {
                             setAppMode("sensecheck");
                         }}
                         hits={
-                            searchHits.results.length
-                                ? searchHits.results
-                                : (askResult?.citations as SearchHit[]) || []
+                            searchMode === "sound"
+                                ? soundSearchHits.results
+                                : searchHits.results.length
+                                  ? searchHits.results
+                                  : (askResult?.citations as SearchHit[]) || []
                         }
                         unfollowed={askResult?.unfollowed || []}
                         query={
-                            searchHits.query ||
-                            askResult?.research_interest ||
-                            currentAskText ||
-                            ""
+                            searchMode === "sound"
+                                ? soundSearchHits.query
+                                : searchHits.query ||
+                                  askResult?.research_interest ||
+                                  currentAskText ||
+                                  ""
                         }
                         latency={askResult?.latency || null}
                     />

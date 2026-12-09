@@ -171,7 +171,7 @@ Torch is Sense SLM (gte-small) **runtime**. It is not a second literary model.
 | Dataset | Where | Role |
 |---|---|---|
 | **Scriblerus Club corpus** | Local Postgres (`poem_nodes`, `play_nodes`, `short_general_nodes`, `chapter_prose_nodes`, …); restore from `backups/*.dump` or scrape | **The Sense retrieve space**. Sense SLM (gte-small) `embedding FLOAT[]` per row. Whose text: Pope, Club, and notes printed in the work — not later editors as final text. Volume One Gutenberg `*_intro` buckets (Johnson/Elwin life-notes under Temple of Fame / Pastorals / etc.) are **deleted from the DB** and no longer scraped; Discourse on Pastorals + verse stay. |
-| **thenlper/gte-small (Sense SLM)** | HF `thenlper/gte-small` (local cache) | Query + row vectors; also Sense SLM (gte-small) WordPiece neighbor bank for widen neighbors. Not fine-tuned on desk JSONL. |
+| **thenlper/gte-small (Sense SLM)** | HF `thenlper/gte-small` (local cache) | Stock base query + row vectors; a score-level map is applied at cosine cutoffs. It is not fine-tuned on desk JSONL. The live Contrary Row 3 improvement is a separate `training/out/contrary_embedder` plus cross-encoder that reranks only the final Contrary list; it does not replace this Sense index. |
 
 Club scrape sources (all → Postgres; see `literary_works.py` / `run_scrapers.py`): Volume One, Moral Essays, Elwin edition of Pope's early poems, Essay on Man, Dunciad (+ Book 4 / 1743), Iliad, letters, Miscellanies, Memoirs of Scriblerus, Peri Bathous, Tale of a Tub, Battle of the Books, Mechanical Operation, Gulliver, Beggar’s Opera, Three Hours, Parnell Hermit, Gay Trivia / Shepherd’s Week. Upstream HTML: Gutenberg, Wikisource, and TCP-ECCO Michigan snapshots under `html_sources/` (Michigan re-fetch is unreliable; keep the committed snapshots).
 
@@ -365,7 +365,7 @@ Export: `corpus.jsonl` → Calibrate Sound → Try quiz → Save mix.
 
 **What it is:** you judge **Ask + pasted passage** pairs (**Similar / Contrary** only). Not a poem importer. Hard negatives for Sense@k are constructed in eval — not a pad marking axis. UI **Build Motif pairs** queues Asks that still need the other pole (same Ask → Similar + Contrary) so axis checks have something to score.
 
-**Durable gold — no redo:** the scientific unit is **Ask + axis + passage + optional Club `source`**. Enough for Sense@k later and for a one-poem desk to attach Sound. No per-row train/test, bridge-word, or private-note UI — those were ML/scratch jargon. If eval needs a holdout, the **system** chooses Asks after the fact.
+**Durable gold — no redo:** the scientific unit is **Ask + axis + passage + optional Club `source`**. A future import may attach Sound marks by normalized text plus stable source/ID, without re-marking Sense. No per-row train/test, bridge-word, or private-note UI — those were ML/scratch jargon. If eval needs a holdout, the **system** chooses Asks after the fact.
 
 **Club vs general:** pick Club work from the list (`peri_bathous`, …) for stable keys. Outside-Club text is a general judgment tool only.
 
@@ -376,7 +376,7 @@ Export: `corpus.jsonl` → Calibrate Sound → Try quiz → Save mix.
 | Examples bag | browser + download | Personal gold until you promote a file |
 | Shared file | `sense_pad.jsonl` / `public/` | Optional team baseline when someone commits one |
 
-Does **not** write Sound `corpus.jsonl` or Save-mix. One-poem Sound+Sense desk = later (see `PRODUCT_PLAN_SENSE_SOUND.md`).
+Does **not** write Sound `corpus.jsonl` or Save-mix. Keep Sound and Sense bags separate; a future exact-text attachment is only a data-contract proposal (see `PRODUCT_PLAN_SENSE_SOUND.md`).
 
 ---
 
@@ -567,7 +567,7 @@ Each gold row: Ask + Similar/Contrary + passage + unit + `split` (train|dev|test
 - **Do not** let Research “Not a match” alone define gold.
 - **Ablations** (synonym invent · period pull ECCO/DNB · conceptual poles · window gen sentence/verse; irony future): [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) §3 names subphases (verify, evidence tiers, rhyme-cell quirks) without multiplying the Ollama matrix; leave-one-out vs full desk. Inert `ABLATION:` comments in `research_graph.py` / `scriblerus_search.py` + `training/sense_ablation_markers.py`. **Not wired** while Contraries are marked.
 
-**Product plan (locks + footnotes + ablation + phase order):** [`PRODUCT_PLAN_SENSE_SOUND.md`](PRODUCT_PLAN_SENSE_SOUND.md) — sentence-sound, line vs sentence, soft veto + critic, Dunciad 4 / EoM 2 marking, how Club already stores poem vs ftns, exact-text reuse later.
+**Remaining product needs:** [`PRODUCT_PLAN_SENSE_SOUND.md`](PRODUCT_PLAN_SENSE_SOUND.md) — explicit form diagnostics, a separately evaluated sentence-Sound experiment, exact-text reuse, and the prohibition against changing Sense or Contrary behavior through prosody work.
 
 ### Book-scale training detail vs Sense SLM (gte-small) fine-tune
 
@@ -580,7 +580,12 @@ Author expertise (e.g. a book on Pope and Swift) is high-value **if** it enters 
 | Sterile/modern case studies (`robot` → machinery as genre apparatus) | Pad rows + widen audits | Fine-tuning Sense SLM (gte-small) on &lt;100 pairs |
 | Contrary exemplars that cosine fails; hard negatives | Antithesis-probe design; constructed Sense@k negatives | Pretending mid/near-zero cosine *is* Motif gold |
 
-**Fine-tune Sense SLM (gte-small)?** Only if you later have **large, diverse** Ask↔line supervision and a held-out test pad — thousands of varied motifs, not a snap fit to one chapter’s examples (that is overfitting). Until then: stock gte-small (Sense SLM) as the admit flashlight; **path-first ranking + Sense@k pad + book-derived lattices** teach Club Sense without pretending the embedder “learned Pope.”
+**Fine-tune the base Sense SLM (gte-small)?** The live system already uses learned Contrary reranking, but it has **not** replaced the base gte-small Sense encoder or Postgres vectors:
+
+- **Live Row 3, tuned:** `training/out/contrary_embedder` is a fine-tuned bi-encoder; the repaired Contrary cross-encoder adds a second post-graph score. They reorder only the completed Contrary candidate list and are protected by the run's frozen-pool evaluation.
+- **Still stock, calibrated:** the gte-small base model behind general Sense retrieval and stored archive vectors is not fine-tuned on desk JSONL. `embed_calibration.json` maps its scores without changing its model weights.
+
+A future base-encoder fine-tune requires large, diverse Ask↔line supervision and a held-out test pad — thousands of varied motifs, not a snap fit to one chapter's examples. Until then, stock/calibrated gte-small remains the Sense index; path-first ranking, Sense@k, and the protected Row 3 rerankers remain separate mechanisms.
 
 **Credits priority (honest):** Sense@k pad + claim/label honesty + sterile aside→probe mining + book lattices into `curated_motif` / pad notes — **not** feedback→re-ranker vaporware and **not** fine-tune-from-ten-lines.
 
@@ -620,11 +625,11 @@ Phase 1 (freqs as probe evidence) is done. Phase 2 candidates are **separate ret
 | **`pre1600` genealogy space** | Later niche | Typed long-history edge (Latin–Greek / early modern antecedents). Do not auto-widen every Ask into antiquity. |
 | **`book-metadata` graph** | Later | Filters and provenance for a second index — not a Sense score. |
 | **Spelling normalizer on retrieve** | No | Destroys the orthographic edge vintage-words is meant to respect. |
-| **Sense@k hermetic pad + path-first Sense layers** | Pad gold live; Sense@k scaffold | `python -m training.eval_sense_pad` on frozen `sense_pad.jsonl` (Ask holdout, pad-pool cosine). Next: full Sense SLM (gte-small) run + Club-retrieve ablate + path-first layers. No live gte-small (Sense SLM) fine-tune. See **Sense@k pad** + `PRODUCT_PLAN_SENSE_SOUND.md`. |
-| **Sentence-sound + pandemonium (line/sentence/critic)** | Design locked; build after gold | Period = sentence; line silent on prose; soft veto; critic for prose/notes Dulness. Ablate before RRF. See product plan. |
+| **Sense@k hermetic pad + path-first Sense layers** | Pad gold live; Sense@k scaffold | `python -m training.eval_sense_pad` on frozen `sense_pad.jsonl` (Ask holdout, pad-pool cosine). Next: full base Sense-encoder run + Club-retrieve ablate + validate existing path labels. No live fine-tune of the **base** gte-small Sense index; Contrary Row 3 reranking remains separately tuned and live. See **Sense@k pad**. |
+| **Sentence-level Sound** | Conditional experiment | Requires separate sentence/prose gold and its own holdout eval. Do not change verse Sound@k or Sense retrieval. See `PRODUCT_PLAN_SENSE_SOUND.md` and `Safe_SoundSense_Harness.md`. |
 | **Book-derived motif lattices (fan-out bait / pad gold)** | Yes, as lattices | Pope–Swift reading bridges into `curated_motif` + Sense@k rows — not per-Ask top-10 cheat sheets. |
 | **Closed modern→toy-synonym Ask maps** | No | Reject android-style collapse; attestation + Sense SLM (gte-small) + blocklist + Club poles. |
-| **Fine-tune Sense SLM (gte-small) on small Sense feedback** | No (for now) | Overfit; no transfer to the next Ask. Revisit only with large diverse gold + frozen test. |
+| **Fine-tune the base Sense SLM (gte-small) on small Sense feedback** | No (for now) | This is distinct from the already-live, separately fine-tuned Contrary Row 3 reranker. Revisit base-model tuning only with large diverse gold + a frozen test. |
 
 ---
 
