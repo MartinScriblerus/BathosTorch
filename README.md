@@ -301,9 +301,9 @@ All knobs and nodes are in `research_graph.py` unless noted. Restart the API aft
 
 **Add a node:** write a function that takes/returns `ResearchState`, wrap with `_lg_node`, `g.add_node(...)`, wire edges in `build_langgraph()`. Internal log = `_note`; user-facing = `_append`. Do not wait except at `_guide` / `_narrow`/`need_focus`. Always `return dict(...)` (or a new dict from `_lg_node`).
 
-**Improve retrieve without swapping Sense SLM (gte-small):** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. Optional later: fine-tune **the same** Sense SLM (gte-small) on Ask↔line pairs from this dump — do not re-embed on a historical MLM.
+**Improve retrieve without swapping Sense SLM (gte-small):** mine better next queries from hit lines (`_queries_from_vector_hits`), ease `_sense_floor`, or raise the echo gap in `_unique_high_matches`. The base gte-small Sense encoder and stored archive vectors remain stock/calibrated today; this does **not** mean Contrary is untuned. Row 3 uses a separately fine-tuned `training/out/contrary_embedder` plus the repaired Contrary cross-encoder on the final post-graph list, as described below. An optional future Sense-encoder fine-tune would remain a separate experiment — do not re-embed on a historical MLM.
 
-**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking. Verse↔prose bridge, hygiene TODOs, FT vs calibrate, and hop-layer irony/satire strategy: **`SOUND_TODO.md`** (locks in `PRODUCT_PLAN_SENSE_SOUND.md`).
+**Improve Sound:** `prosody_analyzer.phonetic_similarity(..., poetic=True)` and the `from_line` floor in `scriblerus_sound.py`. Keep CMU. Do not add RiTa for ranking. Sound hygiene and verse↔prose experiments: **`SOUND_TODO.md`**. Prosody regression boundaries: **`Safe_SoundSense_Harness.md`**. Remaining product needs and explicit prohibitions: **`PRODUCT_PLAN_SENSE_SOUND.md`**.
 
 **Do not:** regex → Club-work tables, out-of-corpus phrase lists, wiki surveys, NLTK POS on context, pinning `sources` in `_narrow`.
 
@@ -699,7 +699,7 @@ Metrics: Hit@5/@10, Recall@k, Precision@k (floor), MRR, MAP. **nDCG@5/@10** unlo
 
 **Ablations (Sense/Similar stages planned; Contrary nested gates wired).** Standard IR term is **ablation**. Informal “peel” is avoided. Story = Research RAG pipeline: synonym invent → period pull (ECCO/DNB channels) → conceptual poles → window generation (sentence · verse unit) → claim. Primary metrics: **leave-one-out** of each stage vs full desk; narrative order follows the pipeline (cut order does not change leave-one-out numbers). Subphases are named complexity — not a second Ollama matrix. Draft: **`SENSE_IR_ABLATIONS.md`**. Registry: `training/sense_ablation_markers.py` (`CONTRARY_GATE_ABLATIONS` + `SCRIBLER_CONTRARY_ABLATION`). **Copy-paste local commands:** README § *Contrary ablation eval notes* → *How to run locally* (gates, Shadow CE terminal, `eval_pipeline`, pad). Full-desk ~4–5 min/Ask — prefer `retrieval` / pad-pool; sample for `full`. Do **not** wire Similar leave-one-out until Contraries gold freezes. **A1 honesty:** `--mode retrieval` defaults Similar; `retrieval` + `opposite` ≠ live Motif-only Contrary — use `--mode full --relations opposite`. **Similar bars:** 0.40 consideration vs 0.55 Motif-less Matches (see § *Similar claim bars*). **Similar widen:** Motif-held desks still try ECCO `period_spelling` then STOP before slow `period_fork` invent.
 
-**Fine-tuning (after ablations — plan only).** Sense pad gold does not fine-tune live gte-small today. When labels, freeze, baselines, and ablations are done:
+**Fine-tuning (distinguish the two paths).** Contrary already has a live fine-tuned post-graph bi-encoder plus cross-encoder (Row 3). The base gte-small used for Sense retrieval and Postgres vectors is stock, with a score-level calibration; Sense-pad rows do not fine-tune it today. If a future base Sense-encoder fine-tune is approved after labels, freeze, baselines, and ablations:
 
 | Step | Plan |
 |---|---|
@@ -717,7 +717,7 @@ Checkpoint FT weights beside stock; do not overwrite the live default until held
 Running methods (hops, tape, Sense ranking proposal, quality gates): **`TOOL_METHODS.md`**.  
 Sense IR labeling → baselines → ablations → fine-tune: **`SENSE_IR_TODO.md`**.
 Eval challenges (graded relevance / ablations; polysemy, period motif, satire axis): **`SENSE_IR_CHALLENGES.md`**.
-Product locks (sentence-sound, pandemonium, Dunciad notes / exact-text reuse, ablation phases): **`PRODUCT_PLAN_SENSE_SOUND.md`**.
+Remaining Sound/Sense product needs, form diagnostics, and explicit protection boundaries: **`PRODUCT_PLAN_SENSE_SOUND.md`**.
 **Publishable legitimacy** (external baselines, annotator agreement, fusion foil, glossary query≠Ask): **`SANITY_LEGITIMACY_TODOS.md`**. Sound plan + **Sound@k**: **`SOUND_TODO.md`**.
 
 <!-- EARLY METHODS IDEAS

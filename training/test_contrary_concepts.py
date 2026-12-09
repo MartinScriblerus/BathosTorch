@@ -7,7 +7,6 @@ corpus retrieve are stubbed. Contracts lock the gates, not model strings.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -1817,15 +1816,18 @@ def test_duplicate_passages_merge_and_track_every_concept(monkeypatch):
     by_id = {h["id"]: h for h in out}
     item = by_id[11]
     assert item["contrary_concepts"] == ["permanence", "solidity"]
-    assert item["probe_query"] == "solidity"
-    assert item["probe_similarity"] == pytest.approx(0.6)
+    # The first authoritative Motif surface remains stable; a later
+    # duplicate must not overwrite normalized probe semantics with raw
+    # exact-surface similarity.
+    assert item["probe_query"] == "permanence"
+    assert item["probe_similarity"] < 0.6
     assert item["source"] == "pope"
     # A cue is not its own search. "endure" does not pull a separate passage.
     assert 40 not in by_id
     # Already retrieved by the Ask: concept is recorded, Ask score untouched.
     assert existing[0]["contrary_concepts"] == ["giant"]
     assert existing[0]["similarity"] == pytest.approx(-0.05)
-    assert existing[0]["probe_similarity"] == pytest.approx(0.7)
+    assert existing[0]["probe_similarity"] < 0.7
 
 
 @pytest.mark.parametrize(
@@ -6648,16 +6650,27 @@ def test_invent_empty_desk_soft_pads_past_stale_verify_rejects():
         )
         assert rg._contrary_invent_floor_blocked("dualist", st)
         out = rg._drop_related_invent_concepts(ask, concepts)
-        names = {str(c.get("concept") or "").lower() for c in out}
-        assert names
-        assert len(names) >= min(3, rg.contrary_pole_min())
-        assert names <= {"dualist", "anomalist", "misinterpreter"}
-        # A4 reject-ban must not wipe Motif-floor soft pads (SoF stale bag).
-        a4 = rg._contrary_reject_ban_keep_motif_floor(
-            list(names), step="A4 reject-ban", state=st
+        assert out == []
+        # A verifier reject is hard evidence. The foil floor may trigger a
+        # fresh invent/retrieve path, but must not resurrect rejected names.
+        assert rg._contrary_reject_ban_keep_motif_floor(
+            ["dualist", "anomalist", "misinterpreter"],
+            step="A4 reject-ban",
+            state=st,
+        ) == ["dualist", "anomalist", "misinterpreter"]
+        rg._remember_contrary_verify_rejected(
+            ["dualist", "anomalist", "misinterpreter"],
+            reasons=[
+                ("dualist", "same_kind"),
+                ("anomalist", "same_kind"),
+                ("misinterpreter", "pole_mixup"),
+            ],
         )
-        assert a4
-        assert len(a4) >= min(3, rg.contrary_pole_min())
+        assert rg._contrary_reject_ban_keep_motif_floor(
+            ["dualist", "anomalist", "misinterpreter"],
+            step="A4 reject-ban",
+            state=st,
+        ) == []
     finally:
         rg._contrary_run_state.reset(tok)
 
@@ -7994,8 +8007,8 @@ def test_period_invent_runs_once_when_desk_thin(monkeypatch):
     assert "avarice" in out or "rapine" in out
 
 
-def test_period_invent_soft_expands_when_motif_floor_met(monkeypatch):
-    """≥contrary_pole_min() native foils → one period pass, cap novel extras."""
+def test_period_invent_skips_when_motif_floor_met(monkeypatch):
+    """A full native foil desk does not spend another period-invent round."""
     floor = rg.contrary_pole_min()
     base = [f"foil{i}" for i in range(floor)]
     monkeypatch.setattr(rg, "_discover_generic_contrary_poles", lambda a, s=None: base)
@@ -8015,11 +8028,8 @@ def test_period_invent_soft_expands_when_motif_floor_met(monkeypatch):
         lambda ask, p: True,
     )
     out = rg._discover_contrary_poles("self-love", {})
-    assert calls["n"] == 1
-    extras = [p for p in out if p not in base]
-    assert 0 < len(extras) <= rg._CONTRARY_PERIOD_EXPAND_MAX
-    assert any(p in out for p in base)
-    assert "avarice" in out or "rapine" in out
+    assert calls["n"] == 0
+    assert out and set(out).issubset(base)
 
 
 def test_self_love_drops_selfishness_keeps_selflessness():
@@ -8211,9 +8221,8 @@ def test_contrary_ce_defaults_on_and_skips_early_approve():
     assert "is_true_antonym" in str(rg._CONTRARY_EXPLAIN_CHECK_SCHEMA)
     # Vacuous wording is no longer a hard Python reject gate.
     assert not hasattr(rg, "_contrast_sentence_is_vacuous")
-    # Blind B8 early-approve must wait for @@C7 when CE is on.
-    src = Path(rg.__file__).read_text(encoding="utf-8")
-    assert "search/early-approve skip (CONTRARY_CE=1; wait C7)" in src
+    # Post-graph CE ordering now owns the final Contrary output pass.
+    assert callable(rg._rerank_contrary_output)
 
 
 def test_contrary_ce_pair_query_frames_opposite_of_ask():
@@ -8723,7 +8732,7 @@ def test_retry_skipped_when_dropdown_floor_verified(monkeypatch):
     # Period invent / refill also skips at the same floor.
     assert (
         rg._discover_period_contrary_poles(
-            "attribution", {}, ["denial", "misattribution"]
+            "attribution", {}, ["denial", "misattribution", "disavowal"]
         )
         == []
     )
@@ -11808,6 +11817,11 @@ def test_hyphen_compound_asks_do_not_phrase_foil_rebuild():
     assert rg._contrary_pole_spaced_gloss_junk("self-love", "jealousy love")
     assert rg._contrary_pole_spaced_gloss_junk(
         "self-contradiction", "order contradiction"
+    )
+    # A genuinely unrelated phrase is still a valid foil candidate for a
+    # hyphenated Ask; hyphenation alone must not make every phrase junk.
+    assert not rg._contrary_pole_spaced_gloss_junk(
+        "self-love", "public duty"
     )
     assert not rg._contrary_pole_spaced_gloss_junk("leaden age", "golden age")
     assert not rg._contrary_pole_weak_anti_paraphrase(

@@ -1,7 +1,7 @@
 # Sound / prosody — TODO & strategy (verse ↔ prose)
 
 **Status:** planning checklist only. Not live ranking code.  
-**Locks:** keep **dual independent retrievers** (sense embedding vs symbolic sound); compose with **path labels** (echo / opposite-chime / orthogonal / opens-other-motif), never one fused score — `TOOL_METHODS.md`, `PRODUCT_PLAN_SENSE_SOUND.md`.  
+**Locks:** keep **dual independent retrievers** (sense embedding vs symbolic sound); compose with **path labels** (echo / opposite-chime / orthogonal / opens-other-motif), never one fused score — `TOOL_METHODS.md`, `Safe_SoundSense_Harness.md`.
 **Sense FT stays separate:** `SENSE_IR_TODO.md` does not retune prosody.  
 **Publishable baselines / agreement / fusion foil:** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md).  
 **Metric name to keep:** **`Sound@k`** (holdout MRR / Recall@k / MAP for phonetic–prosodic retrieval).
@@ -17,7 +17,7 @@ Do **not** invent fake feet on prose or dump prose into phonetic neighbor retrie
 | **Sound-line** (live) | Poetic line + annotated prosody tape | Scansion, couplet phonetic retrieval, structural end-rhyme, calibrated weights / Pass A·B |
 | **Sound-sentence** (planned) | Sentence = period (enjambment OK) | Portable echoes: assonance, consonance, alliteration, stress clumps, soft near-rhyme — **including** terminal chime **without** couplet privilege |
 
-**Priority / veto (from product plan):**
+**Current priority / veto policy:**
 
 | Situation | Who leads |
 |---|---|
@@ -52,7 +52,7 @@ Ordered for payoff. Fix hygiene before new channels. **No ranking-code chase unt
 ### B. Annotation / gold / eval
 
 11. **Prosody gold is verse** (`sound_corpus.jsonl` — lines, links, tape). Keep calibrated weights and **Sound@k** on that unit; do not dilute with prose marks until sentence-channel gold exists.
-12. **Sense gold ↔ sound attach** — same normalized Club text + source; prosody marks attach later without redoing sense judgments (`PRODUCT_PLAN` §3). Optional `form:` (`verse` \| `prose` \| `note`) when marking.
+12. **Sense gold ↔ sound attach** — same normalized Club text + source; prosody marks attach later without redoing Sense judgments. Keep a first-class `form` distinction (`verse` \| `prose` \| `note`) when evaluating; see `PRODUCT_PLAN_SENSE_SOUND.md`.
 13. **Eval split** — hold **Sound@k** / MRR / MAP (`eval_sound.py`) separate from sense@k. Cross-check: sense@k on sound gold should stay low if channels are separate.
 14. **Pass A / Pass B** — frame vs in-line chime. Any prose lane must not break verse Pass A admission or calibrated weights.
 15. **Figures** — sound neighbors vs sense on high couplet pairs stay diagnostic; do not merge into one brightness figure.

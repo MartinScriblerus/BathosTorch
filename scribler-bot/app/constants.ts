@@ -297,8 +297,12 @@ export type InputAreaProps = {
     handleSoundText: (text: string) => void;
     handleAskText: (text: string) => void;
     getStory: (text: string) => void;
-    getBySound: (data: SoundQuery) => void;
+    getBySound: (data: SoundQuery) => Promise<unknown> | void;
     getByAsk: (data: AskQuery) => void;
+    searchMode?: "sense" | "sound";
+    soundQuery?: string;
+    soundError?: string | null;
+    onReturnToSense?: () => void;
     updateAvailableSources: (nextMap: Map<string, boolean>) => void;
     startSpinner: () => void;
     stopSpinner: () => void;

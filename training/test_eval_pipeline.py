@@ -90,7 +90,9 @@ def test_full_evaluation_uses_displayed_ranking(monkeypatch, relation, expected_
     monkeypatch.setattr(research_graph, "step_research", lambda *args: {"citations": hits})
     group = {"ask": "example", "relation": relation, "gold": [gold]}
 
-    row = ep.score_group(group, ep.run_full(group, limit=80))
+    results, snapshot = ep.run_full(group, limit=80)
+    assert snapshot["citations"] is hits
+    row = ep.score_group(group, results)
     assert row["gold_ranks"] == [expected_rank]
     assert row["metrics"]["MRR"] == 1 / expected_rank
 

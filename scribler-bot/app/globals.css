@@ -1892,6 +1892,44 @@ body {
   cursor: pointer;
 }
 
+.research-sound-btn {
+  font-weight: 500;
+  background: transparent;
+  color: #99f6e4;
+  border: 1px solid rgba(45, 212, 191, 0.55);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.research-sound-btn:disabled {
+  cursor: wait;
+  opacity: 0.55;
+}
+
+.research-sound-btn:not(:disabled):hover {
+  background: rgba(30, 176, 185, 0.16);
+}
+
+.research-sound-context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0.25rem 0 0.55rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  background: rgba(13, 78, 75, 0.25);
+  color: #ccfbf1;
+  font-size: 0.72rem;
+}
+
+.research-sound-return {
+  flex: 0 0 auto;
+  color: #99f6e4;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
 .research-ask-btn:disabled {
   cursor: wait;
   opacity: 0.7;
@@ -3522,7 +3560,8 @@ body {
 }
 
 .research-desk-ask-row .research-ui-select,
-.research-desk-ask-row .research-ask-btn {
+.research-desk-ask-row .research-ask-btn,
+.research-desk-ask-row .research-sound-btn {
   height: 100%;
   min-height: 3.25rem;
 }
@@ -4082,6 +4121,12 @@ body {
   }
 
   .research-desk-ask-row .research-ask-btn {
+    height: auto;
+    width: 100%;
+    flex: 1 1 100%;
+  }
+
+  .research-desk-ask-row .research-sound-btn {
     height: auto;
     width: 100%;
     flex: 1 1 100%;

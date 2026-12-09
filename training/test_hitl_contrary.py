@@ -745,13 +745,24 @@ def test_ask_ce_query_never_uses_the_verifier_sentence():
 def test_ask_ce_orders_lines_inside_a_band_and_never_removes_one(monkeypatch):
     monkeypatch.delenv("SCRIBLER_CONTRARY_ABLATION", raising=False)
     hits = [
-        {"text": "a", "contrary_ask_ce": -9.0, "contrary_semantic_only": True},
-        {"text": "b", "contrary_ask_ce": -2.0, "contrary_semantic_only": True},
+        {"text": "a", "contrary_semantic_only": True},
+        {"text": "b", "contrary_semantic_only": True},
         {"text": "c", "contrary_semantic_only": True},
     ]
-    ordered = sorted(hits, key=rg._contrary_cap_sort_key, reverse=True)
+
+    class FakeCrossEncoder:
+        def predict(self, pairs, **_kwargs):
+            assert len(pairs) == 3
+            return [-9.0, -2.0, float("nan")]
+
+    monkeypatch.setattr(rg, "_stamp_contrary_embed_scores", lambda _ask, rows: None)
+    monkeypatch.setattr(rg, "_load_contrary_cross_encoder", lambda: FakeCrossEncoder())
+    ordered = rg._rerank_contrary_output("ask", hits)
     assert [h["text"] for h in ordered][:2] == ["b", "a"]
     assert len(ordered) == 3
+    assert {id(h) for h in ordered} == {id(h) for h in hits}
+    assert [h["contrary_ce_score"] for h in hits[:2]] == [-9.0, -2.0]
+    assert "contrary_ce_score" not in hits[2]
 
 
 def test_ask_ce_stamp_is_skipped_when_ablated(monkeypatch):
