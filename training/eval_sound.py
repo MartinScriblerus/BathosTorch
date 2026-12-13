@@ -336,6 +336,152 @@ def qrels_from_pairs(
     return dict(qrels)
 
 
+def hit_at_k(ranked_ids: Sequence[str], relevant: set[str], k: int) -> float:
+    """Binary query-level success when any acceptable target is in the top k."""
+    return float(any(lid in relevant for lid in ranked_ids[:k]))
+
+
+def multi_target_qrels(
+    records: Sequence[Mapping[str, Any]],
+) -> dict[str, set[str]]:
+    """Build query→acceptable-target IDs from Sound gold records.
+
+    Supported target fields are ``acceptable_targets``, ``targets``,
+    ``target_ids``; a scalar ``target``/``target_id`` also works. Target
+    dictionaries may use ``id``, ``target_id``, or ``text``.
+    """
+    qrels: dict[str, set[str]] = defaultdict(set)
+    for record in records:
+        query_id = str(
+            record.get("query_id")
+            or record.get("query")
+            or record.get("id")
+            or ""
+        ).strip()
+        if not query_id:
+            continue
+        raw = (
+            record.get("acceptable_targets")
+            or record.get("targets")
+            or record.get("target_ids")
+            or record.get("target")
+            or record.get("target_id")
+            or []
+        )
+        values = raw if isinstance(raw, (list, tuple, set)) else [raw]
+        for value in values:
+            if isinstance(value, Mapping):
+                target = (
+                    value.get("id")
+                    or value.get("target_id")
+                    or value.get("text")
+                )
+            else:
+                target = value
+            if str(target or "").strip():
+                qrels[query_id].add(str(target))
+    return dict(qrels)
+
+
+def split_sound_gold_by_poem(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    test_ratio: float = 0.2,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Hold out complete poems; never split a poem across train and test."""
+    rows = [dict(row) for row in records]
+    poems = sorted(
+        {
+            str(row.get("poem_id") or "").strip()
+            for row in rows
+            if str(row.get("poem_id") or "").strip()
+        }
+    )
+    if len(poems) < 2:
+        return rows, [], []
+    shuffled = list(poems)
+    random.Random(seed).shuffle(shuffled)
+    n_test = max(1, int(round(len(shuffled) * test_ratio)))
+    n_test = min(n_test, len(shuffled) - 1)
+    test_poems = sorted(shuffled[:n_test])
+    held = set(test_poems)
+    train = [r for r in rows if str(r.get("poem_id") or "") not in held]
+    test = [r for r in rows if str(r.get("poem_id") or "") in held]
+    return train, test, test_poems
+
+
+def evaluate_multi_target_rankings(
+    records: Sequence[Mapping[str, Any]],
+    rankings: Mapping[str, Sequence[Any]],
+    *,
+    ks: Sequence[int] = (1, 3, 5),
+    test_ratio: float = 0.2,
+    seed: int = 42,
+    test_poems: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    """Evaluate precomputed rankings against multi-target query gold.
+
+    Ranking values may be IDs, ``(ID, score)`` tuples, or hit dictionaries.
+    Complete poems are held out unless ``test_poems`` is explicitly supplied.
+    """
+    rows = [dict(row) for row in records]
+    if test_poems is None:
+        _train, test_rows, held_poems = split_sound_gold_by_poem(
+            rows, test_ratio=test_ratio, seed=seed
+        )
+        if not test_rows:
+            test_rows = rows
+            held_poems = []
+    else:
+        held_poems = sorted(str(p) for p in test_poems)
+        held = set(held_poems)
+        test_rows = [
+            row for row in rows if str(row.get("poem_id") or "") in held
+        ]
+
+    qrels = multi_target_qrels(test_rows)
+
+    def ranked_id(value: Any) -> str:
+        if isinstance(value, Mapping):
+            return str(value.get("id") or value.get("target_id") or "")
+        if isinstance(value, (tuple, list)) and value:
+            return str(value[0])
+        return str(value)
+
+    per_query: list[dict[str, Any]] = []
+    rr: list[float] = []
+    hit_values = {k: [] for k in ks}
+    for query_id, relevant in qrels.items():
+        ranked_ids = [
+            ranked_id(value)
+            for value in rankings.get(query_id, [])
+            if ranked_id(value)
+        ]
+        query_rr = reciprocal_rank(ranked_ids, relevant)
+        rr.append(query_rr)
+        metrics = {"query_id": query_id, "MRR": round(query_rr, 4)}
+        for k in ks:
+            value = hit_at_k(ranked_ids, relevant, k)
+            hit_values[k].append(value)
+            metrics[f"Hit@{k}"] = value
+        per_query.append(metrics)
+
+    metrics = {"MRR": round(sum(rr) / len(rr), 4) if rr else 0.0}
+    for k in ks:
+        values = hit_values[k]
+        metrics[f"Hit@{k}"] = (
+            round(sum(values) / len(values), 4) if values else 0.0
+        )
+    return {
+        "n_queries": len(per_query),
+        "held_out_poems": held_poems,
+        "split": "poem_holdout" if held_poems else "all_gold_fallback",
+        "metrics": metrics,
+        "per_query": per_query,
+    }
+
+
 def recall_at_k(ranked_ids: Sequence[str], relevant: set[str], k: int) -> float:
     if not relevant:
         return 0.0

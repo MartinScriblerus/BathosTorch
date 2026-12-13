@@ -31,6 +31,14 @@ body {
   font-variant-numeric: oldstyle-nums;
 }
 
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed !important;
+}
+
 .ui {                       /* search controls, mode buttons, labels */
   font-family: var(--font-inter), system-ui, sans-serif;
 }
@@ -1793,6 +1801,7 @@ body {
 .research-ask-input,
 .research-ui-select,
 .research-ask-btn,
+.research-sound-btn,
 .sources-panel-toggle,
 .sources-panel-title,
 .sources-panel-summary,
@@ -1885,24 +1894,27 @@ body {
 
 .research-ask-btn {
   font-weight: 500;
+  padding: 0.35rem 1rem;
   background: #233b74;
   color: #e8ecf4;
   border: none;
   border-radius: 2px;
-  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease,
+    color 0.15s ease;
 }
 
 .research-sound-btn {
   font-weight: 500;
+  padding: 0.35rem 1rem;
   background: transparent;
   color: #99f6e4;
   border: 1px solid rgba(45, 212, 191, 0.55);
   border-radius: 2px;
-  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease,
+    color 0.15s ease;
 }
 
 .research-sound-btn:disabled {
-  cursor: wait;
   opacity: 0.55;
 }
 
@@ -1931,7 +1943,6 @@ body {
 }
 
 .research-ask-btn:disabled {
-  cursor: wait;
   opacity: 0.7;
 }
 
@@ -4122,14 +4133,16 @@ body {
 
   .research-desk-ask-row .research-ask-btn {
     height: auto;
-    width: 100%;
-    flex: 1 1 100%;
+    width: auto;
+    min-width: 8rem;
+    flex: 1 1 calc(50% - 0.35rem);
   }
 
   .research-desk-ask-row .research-sound-btn {
     height: auto;
-    width: 100%;
-    flex: 1 1 100%;
+    width: auto;
+    min-width: 8rem;
+    flex: 1 1 calc(50% - 0.35rem);
   }
 
   .research-desk-ask-row .research-desk-actions {

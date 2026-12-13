@@ -592,15 +592,16 @@ export default function InputArea(props: InputAreaProps) {
                             </details>
                             <button
                                 type="button"
-                                className="research-ask-btn px-4 min-h-[34px] shrink-0"
+                                className="research-ask-btn shrink-0"
                                 disabled={senseSearching && !currentAskText.trim()}
                                 onClick={() => runAsk()}
                             >
                                 {askButton}
                             </button>
                             <button
+                                id="research-sound-btn"
                                 type="button"
-                                className="research-sound-btn px-4 min-h-[34px] shrink-0"
+                                className="research-sound-btn shrink-0"
                                 disabled={!currentAskText.trim() || showSpinner}
                                 onClick={() => void runSound()}
                             >

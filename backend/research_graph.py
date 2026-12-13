@@ -20313,11 +20313,17 @@ def _get_contrary_embedder() -> Any | None:
                     / "out"
                     / "contrary_embedder"
                 )
+                started = time.perf_counter()
                 _contrary_embedder = SentenceTransformer(
                     str(model_path),
                     device="cpu",
                 ).float()
                 _contrary_embedder.max_seq_length = 256
+                _search_trace(
+                    "contrary.rerank.bi_encoder.load",
+                    ms=int((time.perf_counter() - started) * 1000),
+                    path=model_path,
+                )
     return _contrary_embedder
 
 
@@ -20370,7 +20376,10 @@ def _rerank_contrary_output(
 ) -> list[dict[str, Any]]:
     if not hits:
         return hits
+    started = time.perf_counter()
     _stamp_contrary_embed_scores(ask, hits)
+    ce_started = time.perf_counter()
+    ce_scored = 0
     if _CONTRARY_OUTPUT_CE_ENABLED:
         model = _load_contrary_cross_encoder()
         if model is not None:
@@ -20394,12 +20403,14 @@ def _rerank_contrary_output(
                         continue
                     if math.isfinite(score):
                         hit["contrary_ce_score"] = round(score, 4)
+                        ce_scored += 1
             except Exception as exc:
                 print(
                     BRIGHT_RED,
                     f"@@C7 output CE failed (no rerank): {exc!s}"[:160],
                     RESET,
                 )
+    ce_ms = int((time.perf_counter() - ce_started) * 1000)
 
     components: list[str] = []
     if any(isinstance(h.get("contrary_embed_score"), (int, float)) for h in hits):
@@ -20407,6 +20418,19 @@ def _rerank_contrary_output(
     if any(isinstance(h.get("contrary_ce_score"), (int, float)) for h in hits):
         components.append("contrary_ce_score")
     if not components:
+        _search_trace(
+            "contrary.rerank.done",
+            n=len(hits),
+            bi_encoder=any(
+                isinstance(h.get("contrary_embed_score"), (int, float))
+                for h in hits
+            ),
+            ce_enabled=_CONTRARY_OUTPUT_CE_ENABLED,
+            ce_scored=ce_scored,
+            ce_ms=ce_ms,
+            ms=int((time.perf_counter() - started) * 1000),
+            status="unchanged",
+        )
         return list(hits)
 
     rank_scores: dict[int, list[float]] = {
@@ -20434,7 +20458,7 @@ def _rerank_contrary_output(
         hit["contrary_output_rerank_score"] = (
             sum(scores) / len(scores) if scores else -1.0
         )
-    return sorted(
+    ranked = sorted(
         hits,
         key=lambda hit: (
             float(hit["contrary_output_rerank_score"]),
@@ -20442,6 +20466,15 @@ def _rerank_contrary_output(
         ),
         reverse=True,
     )
+    _search_trace(
+        "contrary.rerank.done",
+        n=len(ranked),
+        components=",".join(components),
+        ce_scored=ce_scored,
+        ce_ms=ce_ms,
+        ms=int((time.perf_counter() - started) * 1000),
+    )
+    return ranked
 
 
 def _shortlist_with_exacts(
@@ -20940,6 +20973,7 @@ def _load_contrary_cross_encoder() -> Any | None:
     if _contrary_ce_model is not None:
         return _contrary_ce_model
     try:
+        started = time.perf_counter()
         from sentence_transformers import CrossEncoder
 
         # Prefer project .hf_cache when the CE weights are already there.
@@ -20962,6 +20996,13 @@ def _load_contrary_cross_encoder() -> Any | None:
         if _CONTRARY_CE_REPAIR:
             _contrary_ce_probe_and_repair(model)
         _contrary_ce_model = model
+        _search_trace(
+            "contrary.rerank.cross_encoder.load",
+            ms=int((time.perf_counter() - started) * 1000),
+            model=_CONTRARY_CE_MODEL,
+            repair=_CONTRARY_CE_REPAIR,
+            cache="local" if cache else "hub",
+        )
         return _contrary_ce_model
     except Exception as exc:
         _contrary_ce_load_failed = True
@@ -30574,6 +30615,10 @@ def _iter_research(thread_id: Optional[str], payload: dict[str, Any]):
         relation=state.get("relation"),
         ask=state.get("research_interest") or payload.get("question"),
         thread=tid,
+        contrary_rerank=os.environ.get("SCRIBLER_CONTRARY_RERANK", "1"),
+        contrary_ce=os.environ.get("CONTRARY_CE", "0"),
+        contrary_output_ce=os.environ.get("CONTRARY_OUTPUT_CE", "1"),
+        contrary_ce_repair=os.environ.get("CONTRARY_CE_REPAIR", "1"),
     )
     last: dict[str, Any] = dict(state)
     seen_key = ""
@@ -30716,6 +30761,7 @@ def _lg_node(fn):
     def wrapped(state):
         payload = dict(state or {})
         name = getattr(fn, "__name__", "node").lstrip("_")
+        started = time.perf_counter()
         _search_trace(
             f"node.{name}",
             phase=payload.get("phase"),
@@ -30737,6 +30783,7 @@ def _lg_node(fn):
             verdict=result.get("verdict"),
             hits=len(result.get("hits") or []),
             held=len([h for h in (result.get("approved_hits") or []) if h.get("approved")]),
+            ms=int((time.perf_counter() - started) * 1000),
         )
         return result
     wrapped.__name__ = getattr(fn, "__name__", "node")

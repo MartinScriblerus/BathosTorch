@@ -51,7 +51,12 @@ def phonemes_for_word(word: str):
         return CMU[key][0], False
     # fallback: run g2p on just this word, strip any stray spaces it emits
     raw = G2P(word)
-    phones = [p for p in raw if p.strip() and p != " "]
+    phones = [
+        token
+        for item in raw
+        for token in str(item).split()
+        if token
+    ]
     return phones, True
 
 

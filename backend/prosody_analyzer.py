@@ -11,6 +11,32 @@ from typing import Dict, List, Optional, Any, Mapping
 import numpy as np
 
 
+_SOUND_WORD_PATTERN = r"[a-z]+(?:['’][a-z]+)*"
+
+
+def _sound_words(text: str) -> List[str]:
+    """Tokenize verse words without splitting poetic elisions like dress'd."""
+    return re.findall(_SOUND_WORD_PATTERN, (text or "").lower())
+
+
+def _pronunciation_spelling(word: str) -> str:
+    """Expand common verse elisions into a spelling CMU Pronouncing can use."""
+    w = str(word or "").lower().replace("’", "'")
+    special = {
+        "o'er": "over",
+        "e'er": "ever",
+        "ne'er": "never",
+        "e'en": "even",
+        "pow'r": "power",
+        "flow'r": "flower",
+    }
+    if w in special:
+        return special[w]
+    if w.endswith("'d") and len(w) > 2:
+        return w[:-2] + "ed"
+    return w.replace("'", "")
+
+
 # Initialize pyphen for syllable detection
 dic = pyphen.Pyphen(lang='en_US')
 
@@ -59,16 +85,27 @@ def normalize_sound_weights(
 
 
 def _score_sound_ranker(parts: Mapping[str, Any], ranker: Mapping[str, Any]) -> float:
-    """Linear Sound ranker (CMU features). Not MiniLM."""
+    """Score pairwise-learned Sound features without treating bias as evidence."""
     keys = ranker.get("feature_keys") or []
     weights = ranker.get("weights") or {}
-    acc = float(ranker.get("bias") or 0.0)
     if not keys:
         keys = list(weights)
+    # fit_sound_ranker learns on positive-vs-negative feature DELTAS. An
+    # intercept cancels from pairwise comparisons and is not a candidate prior;
+    # old saved rounds therefore cannot use their large positive bias as an
+    # absolute similarity score.
+    acc = 0.0
+    lo = 0.0
+    hi = 0.0
     for k in keys:
-        acc += float(weights.get(k) or 0.0) * float(parts.get(k) or 0.0)
-    clipped = max(-20.0, min(20.0, acc))
-    return float(1.0 / (1.0 + np.exp(-clipped)))
+        weight = float(weights.get(k) or 0.0)
+        acc += weight * float(parts.get(k) or 0.0)
+        lo += min(weight, 0.0)
+        hi += max(weight, 0.0)
+    span = hi - lo
+    if span <= 0:
+        return 0.0
+    return float(max(0.0, min(1.0, (acc - lo) / span)))
 
 
 def _blend_with_weights(
@@ -92,6 +129,7 @@ def _blend_with_weights(
 
 def count_syllables(word: str) -> int:
     """Count syllables in a word using multiple methods."""
+    word = _pronunciation_spelling(word)
     # Try CMU dictionary first (most accurate for English)
     phones_list = pronouncing.phones_for_word(word.lower())
     if phones_list:
@@ -162,7 +200,18 @@ def approximate_phones(word: str) -> str:
 
 
 def phones_for_word_safe(word: str) -> Optional[str]:
-    return _phones_for_word_cached(word.lower())
+    return _phones_for_word_cached(_pronunciation_spelling(word))
+
+
+def _phone_tokens(phones: Optional[str]) -> List[str]:
+    """Normalize a pronunciation into whole ARPABET symbols, never characters."""
+    if not phones:
+        return []
+    return [
+        token
+        for token in re.split(r"\s+", str(phones).strip())
+        if token
+    ]
 
 
 @lru_cache(maxsize=65536)
@@ -179,7 +228,7 @@ def get_stress_pattern(text: str) -> List[int]:
     Extract stress pattern from text.
     Returns list of stress values: 0 (unstressed), 1 (primary), 2 (secondary)
     """
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     stress_pattern = []
 
     for word in words:
@@ -222,7 +271,7 @@ def get_rhyme_phones(word: str) -> Optional[str]:
 
 def get_final_phoneme(text: str) -> str:
     """Get the final phoneme string of the last word (for rhyme detection)."""
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     if not words:
         return ""
     return phones_for_word_safe(words[-1]) or ""
@@ -234,7 +283,7 @@ def detect_alliteration(text: str) -> float:
     Skips short function words so "stares and stares" still counts.
     Uses initial phoneme when available, else first letter.
     """
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     content = [w for w in words if w not in _FUNCTION_WORDS and len(w) > 1]
     if len(content) < 2:
         return 0.0
@@ -351,7 +400,7 @@ def get_phoneme_sequence_vector(text: str, max_phonemes: int = 20) -> np.ndarray
     Create a vector encoding the full phoneme sequence.
     Returns flattened vector of phoneme features (20 phonemes × 6 features = 120-dim)
     """
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     all_phonemes = []
 
     for word in words:
@@ -371,7 +420,7 @@ def compute_vowel_pattern(text: str) -> np.ndarray:
     Extract vowel pattern for assonance detection.
     Returns 10-dim vector counting each major vowel type.
     """
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     vowel_counts = {
         'IY': 0, 'IH': 0, 'EY': 0, 'EH': 0, 'AE': 0,
         'AA': 0, 'AO': 0, 'OW': 0, 'UH': 0, 'UW': 0
@@ -412,7 +461,7 @@ def create_prosody_vector(text: str, include_phoneme_sequence: bool = True) -> n
     features = []
     
     # 1. Syllable count (normalized, 0-1 range)
-    syllable_count = sum(count_syllables(w) for w in re.findall(r'\b\w+\b', text))
+    syllable_count = sum(count_syllables(w) for w in _sound_words(text))
     features.append(min(syllable_count / 20.0, 1.0))  # Normalize by max ~20 syllables
     
     # 2. Alliteration score
@@ -459,7 +508,7 @@ def analyze_prosody(text: str, include_phoneme_sequence: bool = True) -> Dict:
                                  otherwise just summary features (35-dim)
     """
     stress_pattern = get_stress_pattern(text)
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     content_words = [w for w in words if w not in _FUNCTION_WORDS and len(w) > 1]
     counts: Dict[str, int] = {}
     for w in content_words:
@@ -490,7 +539,7 @@ def analyze_prosody(text: str, include_phoneme_sequence: bool = True) -> Dict:
 
 def content_onset_phones(text: str) -> List[str]:
     """Initial phonemes of content words — captures alliterative cascades."""
-    words = re.findall(r'\b\w+\b', text.lower())
+    words = _sound_words(text)
     onsets = []
     for word in words:
         if word in _FUNCTION_WORDS or len(word) <= 1:
@@ -504,15 +553,17 @@ def content_onset_phones(text: str) -> List[str]:
 
 
 def content_phone_sequence(text: str) -> List[str]:
-    """Ordered base phones of content words only."""
+    """Ordered base phones with explicit boundaries between content words."""
     seq: List[str] = []
-    for word in re.findall(r'\b\w+\b', text.lower()):
+    for word in _sound_words(text):
         if word in _FUNCTION_WORDS or len(word) <= 1:
             continue
         phones = phones_for_word_safe(word)
         if not phones:
             continue
-        for ph in phones.split():
+        if seq:
+            seq.append("#")
+        for ph in _phone_tokens(phones):
             seq.append(re.sub(r'[0-2]', '', ph))
     return seq
 
@@ -520,7 +571,7 @@ def content_phone_sequence(text: str) -> List[str]:
 def phone_bag(text: str, content_only: bool = True) -> Dict[str, int]:
     """Count of base CMU phones in the line (stress stripped)."""
     bag: Dict[str, int] = {}
-    for word in re.findall(r'\b\w+\b', text.lower()):
+    for word in _sound_words(text):
         if content_only and (word in _FUNCTION_WORDS or len(word) <= 1):
             continue
         phones = phones_for_word_safe(word)
@@ -569,7 +620,7 @@ def _seq_similarity(a: List, b: List) -> float:
 def _content_rhyme_parts(text: str) -> List[str]:
     """Rhyme phones of content words, in order. Empty strings dropped."""
     out: List[str] = []
-    for word in re.findall(r"\b\w+\b", (text or "").lower()):
+    for word in _sound_words(text):
         if word in _FUNCTION_WORDS or len(word) <= 1:
             continue
         part = get_rhyme_phones(word)
@@ -704,7 +755,10 @@ def _bag_overlap(a: Dict[str, int], b: Dict[str, int], weighted: bool = False) -
         return 0.35 if phone in _COMMON_PHONES else 1.6
 
     keys = set(a) | set(b)
-    dot = sum(a.get(k, 0) * b.get(k, 0) * weight(k) for k in keys)
+    dot = sum(
+        a.get(k, 0) * b.get(k, 0) * (weight(k) ** 2)
+        for k in keys
+    )
     na = sum((v * weight(k)) ** 2 for k, v in a.items()) ** 0.5
     nb = sum((v * weight(k)) ** 2 for k, v in b.items()) ** 0.5
     if na < 1e-8 or nb < 1e-8:
@@ -715,6 +769,8 @@ def _bag_overlap(a: Dict[str, int], b: Dict[str, int], weighted: bool = False) -
 def _phone_bigrams(seq: List[str]) -> Dict[str, int]:
     bag: Dict[str, int] = {}
     for i in range(len(seq) - 1):
+        if seq[i] == "#" or seq[i + 1] == "#":
+            continue
         bg = f"{seq[i]}|{seq[i + 1]}"
         bag[bg] = bag.get(bg, 0) + 1
     return bag
@@ -835,7 +891,7 @@ def phonetic_similarity(
         coverage = phone_score
 
     q_rhyme = query.get('rhyme_part')
-    c_words = re.findall(r'\b\w+\b', candidate_text.lower())
+    c_words = _sound_words(candidate_text)
     c_content = [w for w in c_words if w not in _FUNCTION_WORDS and len(w) > 1]
     c_rhyme = get_rhyme_phones(c_words[-1]) if c_words else None
     if c_content:
@@ -1205,7 +1261,7 @@ def windowed_phonetic_match(
     if not allow_windows:
         return float(whole), text
 
-    matches = list(re.finditer(r"\b\w+\b", text))
+    matches = list(re.finditer(_SOUND_WORD_PATTERN, text.lower()))
     q_words = max(2, int(query.get("syllable_count") or 4) // 2)
     window = max(6, min(24, q_words * 4))
     if len(matches) <= window + 2:
@@ -1260,8 +1316,8 @@ def find_rhymes(word: str, limit: int = 10) -> List[str]:
 
 def lines_rhyme(line1: str, line2: str) -> bool:
     """Check if two lines rhyme (based on final word)."""
-    words1 = re.findall(r'\b\w+\b', line1.lower())
-    words2 = re.findall(r'\b\w+\b', line2.lower())
+    words1 = _sound_words(line1)
+    words2 = _sound_words(line2)
     
     if not words1 or not words2:
         return False

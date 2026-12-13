@@ -172,18 +172,17 @@ def fit_sound_ranker(
     w = np.zeros(len(FEATURE_KEYS), dtype=np.float64)
     bias = 0.0
     for _ in range(steps):
-        s = x @ w + bias
+        s = x @ w
         prob = 1.0 / (1.0 + np.exp(-np.clip(s, -20.0, 20.0)))
         err = prob - 1.0
         w -= lr * ((x.T @ err) / len(x) + l2 * w)
-        bias -= lr * float(err.mean())
 
     return {
         "kind": "linear",
         "channel": "sound",
         "feature_keys": list(FEATURE_KEYS),
         "weights": {k: round(float(w[i]), 4) for i, k in enumerate(FEATURE_KEYS)},
-        "bias": round(float(bias), 4),
+        "bias": 0.0,
         "n_pairs": len(pos_rows),
         "n_contrasts": len(deltas),
         "note": "Linear Sound ranker on CMU features. Sense Ask is still MiniLM.",

@@ -226,3 +226,162 @@ def test_query_cap_samples_across_the_poem_not_the_first_lines():
     ids = [int(q["seed_id"][1:]) for q in out["per_query"]]
     assert len(ids) == 8
     assert max(ids) > 8  # first-8 truncation would stop at l7
+
+
+def test_multi_target_sound_metrics_credit_any_acceptable_target():
+    gold = [
+        {
+            "query_id": "q1",
+            "poem_id": "p1",
+            "acceptable_targets": ["a1", "a2"],
+        },
+        {
+            "query_id": "q2",
+            "poem_id": "p2",
+            "acceptable_targets": [{"id": "b2"}, {"text": "b3"}],
+        },
+    ]
+    rankings = {
+        "q1": ["wrong", "a2", "a1"],
+        "q2": [("b1", 0.9), ("b2", 0.8), ("b3", 0.7)],
+    }
+    out = es.evaluate_multi_target_rankings(
+        gold, rankings, ks=(1, 3, 5), test_poems=["p1", "p2"]
+    )
+    assert out["metrics"] == {
+        "MRR": 0.5,
+        "Hit@1": 0.0,
+        "Hit@3": 1.0,
+        "Hit@5": 1.0,
+    }
+    assert out["n_queries"] == 2
+    assert out["held_out_poems"] == ["p1", "p2"]
+
+
+def test_multi_target_sound_split_holds_complete_poems():
+    gold = [
+        {"query_id": "q1", "poem_id": "p1", "targets": ["a"]},
+        {"query_id": "q2", "poem_id": "p1", "targets": ["b"]},
+        {"query_id": "q3", "poem_id": "p2", "targets": ["c"]},
+        {"query_id": "q4", "poem_id": "p2", "targets": ["d"]},
+        {"query_id": "q5", "poem_id": "p3", "targets": ["e"]},
+    ]
+    train, test, held = es.split_sound_gold_by_poem(
+        gold, test_ratio=0.2, seed=7
+    )
+    assert held
+    assert {r["poem_id"] for r in train}.isdisjoint(held)
+    assert {r["poem_id"] for r in test} == set(held)
+    assert sum(1 for r in gold if r["poem_id"] in held) == len(test)
+
+
+def test_verse_sound_candidate_rejects_notes_and_editorial_prose():
+    import scriblerus_search as ss
+
+    assert not ss.is_verse_sound_candidate(
+        "poem_nodes",
+        "This note explains the allusion in the passage.",
+        "dunciad_ftns",
+    )
+    assert not ss.is_verse_sound_candidate(
+        "poem_nodes",
+        "[Ver. 244] See the editor's note on this line.",
+        "dunciad_poem",
+    )
+    assert ss.is_verse_sound_candidate(
+        "poem_nodes",
+        "To err is human, to forgive divine.",
+        "essay_on_man_poem",
+    )
+
+
+def test_sound_scoring_normalization_does_not_require_display_rewrite():
+    import scriblerus_search as ss
+
+    original = "  To err  is human,\n to forgive divine.  "
+    scoring = ss.clean_display_text(original)
+    assert scoring != original
+    assert original == "  To err  is human,\n to forgive divine.  "
+
+
+def test_near_self_sound_match_rejects_copy_and_phonetic_near_copy(monkeypatch):
+    import scriblerus_sound as sound
+
+    query = "The quick brown fox"
+    analysis = {"phone_seq": ["DH", "AH", "#", "K", "W", "IH", "K"]}
+    monkeypatch.setattr(
+        sound.prosody_analyzer,
+        "content_phone_sequence",
+        lambda text: ["DH", "AH", "#", "K", "W", "IH", "K"]
+        if text != "totally different"
+        else ["N", "OW"],
+    )
+    assert sound._sound_near_self(
+        query, "The quick brown fox", query_analysis=analysis
+    )
+    assert sound._sound_near_self(
+        "the quick brown fox runs",
+        "the quick brown fox runs again",
+        query_analysis=analysis,
+    )
+    assert not sound._sound_near_self(
+        query, "totally different", query_analysis=analysis
+    )
+
+
+def test_oov_phone_fallback_preserves_symbols_and_word_boundaries(monkeypatch):
+    import prosody_analyzer as pa
+
+    monkeypatch.setattr(
+        pa,
+        "phones_for_word_safe",
+        lambda word: {"cat": "K AE1 T", "dog": "D AO1 G"}.get(word)
+        or pa.approximate_phones(word),
+    )
+    seq = pa.content_phone_sequence("cat dog")
+    assert seq == ["K", "AE", "T", "#", "D", "AO", "G"]
+    assert "T|D" not in pa._phone_bigrams(seq)
+    assert "AO|G" in pa._phone_bigrams(seq)
+
+    pa._phones_for_word_cached.cache_clear()
+    monkeypatch.setattr(pa.pronouncing, "phones_for_word", lambda _word: [])
+    phones = pa._phones_for_word_cached("qzxqv")
+    assert phones
+    assert all(token and " " not in token for token in phones.split())
+
+
+def test_poetic_d_contraction_remains_one_pronounced_word():
+    import prosody_analyzer as pa
+
+    assert pa._sound_words("True wit is nature to advantage dress'd")[-1] == "dress'd"
+    assert pa.get_rhyme_phones("dress'd") == pa.get_rhyme_phones("blessed")
+    assert pa.get_rhyme_phones("reign’d") == pa.get_rhyme_phones("reigned")
+    assert not pa.lines_rhyme(
+        "True wit is nature to advantage dress'd",
+        "What cause have I to war at thy decree?",
+    )
+
+
+def test_pairwise_sound_ranker_does_not_use_absolute_bias():
+    import prosody_analyzer as pa
+
+    ranker = {
+        "feature_keys": ["end_rhyme", "phone_bag"],
+        "weights": {"end_rhyme": 1.0, "phone_bag": 1.0},
+        "bias": 50.0,
+    }
+    assert pa._score_sound_ranker(
+        {"end_rhyme": 0.0, "phone_bag": 0.0}, ranker
+    ) == 0.0
+    assert pa._score_sound_ranker(
+        {"end_rhyme": 0.5, "phone_bag": 0.5}, ranker
+    ) == 0.5
+
+
+def test_weighted_phone_overlap_stays_unit_bounded():
+    import prosody_analyzer as pa
+
+    common = {"N": 4, "T": 3, "AH": 2}
+    score = pa._bag_overlap(common, common, weighted=True)
+    assert 0.0 <= score <= 1.0
+    assert abs(score - 1.0) < 1e-12
