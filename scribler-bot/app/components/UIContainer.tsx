@@ -14,6 +14,7 @@ import {
 import InputArea from "./InputArea";
 import ScansionDesk from "./ScansionDesk";
 import SensePad from "./SensePad";
+import ProsodyReview from "./ProsodyReview";
 import SenseCheck from "./SenseCheck";
 import TrainFineTune from "./TrainFineTune";
 import ResearchFigures, { type FigureId } from "./ResearchFigures";
@@ -21,7 +22,7 @@ import { saveLastSearchLatency } from "./SearchLatencyFigure";
 import "../../app/globals.css";
 
 type AppMode = "research" | "dataset" | "finetune" | "sensecheck";
-type CreateDataTab = "sound" | "sense";
+type CreateDataTab = "sound" | "sense" | "prosody";
 
 const HERO_IMAGE = "/research/st-james-palace.jpg";
 
@@ -224,6 +225,14 @@ export default function UIContainer() {
                     : prev?.decision_trail,
                 contrary_fan:
                     ev.contrary_fan !== undefined ? ev.contrary_fan : prev?.contrary_fan,
+                anchor_lines:
+                    Array.isArray(ev.anchor_lines)
+                        ? ev.anchor_lines
+                        : prev?.anchor_lines,
+                anchor_index:
+                    typeof ev.anchor_index === "number"
+                        ? ev.anchor_index
+                        : prev?.anchor_index,
             };
         });
         if (
@@ -672,6 +681,10 @@ export default function UIContainer() {
         setSoundSearchHits({ query: data.query, results: [] });
         setSoundSearchError(null);
         setSoundSearching(true);
+        console.log("%c--------------------------------", "color: orange;");
+        console.log("getBySound query: ", data.query);
+        console.log("getBySound data: ", data);
+        console.log("%c--------------------------------", "color: orange;");
         try {
             const result = await fetchData("scriblerus/search-by-sound", POST, data);
             setSoundQuery(data);
@@ -822,6 +835,13 @@ export default function UIContainer() {
                     : undefined,
                 sense_query: result?.sense_query,
                 contrary_fan: result?.contrary_fan ?? null,
+                anchor_lines: Array.isArray(result?.anchor_lines)
+                    ? result.anchor_lines
+                    : null,
+                anchor_index:
+                    typeof result?.anchor_index === "number"
+                        ? result.anchor_index
+                        : 0,
                 latency: result?.latency ?? undefined,
             });
             if (
@@ -1095,15 +1115,30 @@ export default function UIContainer() {
                                 >
                                     Sense pad
                                 </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={createDataTab === "prosody"}
+                                    className={
+                                        createDataTab === "prosody"
+                                            ? "create-data-tab is-active"
+                                            : "create-data-tab"
+                                    }
+                                    onClick={() => setCreateDataTab("prosody")}
+                                >
+                                    Prosody Review
+                                </button>
                             </div>
                             {createDataTab === "sound" ? (
                                 <ScansionDesk
                                     onGoCalibrate={() => setAppMode("finetune")}
                                 />
-                            ) : (
+                            ) : createDataTab === "sense" ? (
                                 <SensePad
                                     onGoSenseCheck={() => setAppMode("sensecheck")}
                                 />
+                            ) : (
+                                <ProsodyReview />
                             )}
                         </div>
                     </div>

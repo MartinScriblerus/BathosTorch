@@ -304,29 +304,42 @@ def test_sound_scoring_normalization_does_not_require_display_rewrite():
     assert original == "  To err  is human,\n to forgive divine.  "
 
 
-def test_near_self_sound_match_rejects_copy_and_phonetic_near_copy(monkeypatch):
+def test_near_self_drops_edition_duplicates_and_keeps_frame_swaps():
     import scriblerus_sound as sound
 
-    query = "The quick brown fox"
-    analysis = {"phone_seq": ["DH", "AH", "#", "K", "W", "IH", "K"]}
-    monkeypatch.setattr(
-        sound.prosody_analyzer,
-        "content_phone_sequence",
-        lambda text: ["DH", "AH", "#", "K", "W", "IH", "K"]
-        if text != "totally different"
-        else ["N", "OW"],
-    )
+    pest = "But he our chief provoked the raging pest"
+    assert sound._sound_near_self(pest, pest)
     assert sound._sound_near_self(
-        query, "The quick brown fox", query_analysis=analysis
-    )
-    assert sound._sound_near_self(
-        "the quick brown fox runs",
-        "the quick brown fox runs again",
-        query_analysis=analysis,
+        "And all the man ador'd the rising day",
+        "And all the man adored the rising day.",
     )
     assert not sound._sound_near_self(
-        query, "totally different", query_analysis=analysis
+        pest, "But he our chief provoked the raging best"
     )
+    assert not sound._sound_near_self(
+        pest, "But she our chief provoked the raging guest"
+    )
+    assert not sound._sound_near_self(
+        pest, "But she our thief provoked the raging guest"
+    )
+    assert not sound._sound_near_self(
+        "What dire offence from amorous causes springs",
+        "What dire offence from amorous causes springs, "
+        "What mighty contests rise from trivial things.",
+    )
+    assert not sound._sound_near_self(pest, "totally different")
+
+
+def test_british_our_and_possessive_use_cmu_before_grapheme_guess():
+    import prosody_analyzer as pa
+
+    assert pa.phones_for_word_safe("honours") == pa.phones_for_word_safe("honors")
+    assert pa.phones_for_word_safe("ardour") == pa.phones_for_word_safe("ardor")
+    hector = pa.phones_for_word_safe("hector")
+    for spelling in ("hector's", "hector’s"):
+        got = pa.phones_for_word_safe(spelling)
+        assert got == f"{hector} Z"
+    assert pa.phones_for_word_safe("dress'd") == pa.phones_for_word_safe("dressed")
 
 
 def test_oov_phone_fallback_preserves_symbols_and_word_boundaries(monkeypatch):
@@ -385,3 +398,140 @@ def test_weighted_phone_overlap_stays_unit_bounded():
     score = pa._bag_overlap(common, common, weighted=True)
     assert 0.0 <= score <= 1.0
     assert abs(score - 1.0) < 1e-12
+
+
+def test_rare_phone_bigrams_outweigh_common_ones():
+    import prosody_analyzer as pa
+
+    both = {"AH|N": 1, "CH|OY": 1}
+    only_common = {"AH|N": 1, "T|D": 1}
+    only_rare = {"CH|OY": 1, "SH|AO": 1}
+    common_overlap = pa._weighted_jaccard_bags(
+        both, only_common, pa._bigram_rarity_weight
+    )
+    rare_overlap = pa._weighted_jaccard_bags(
+        both, only_rare, pa._bigram_rarity_weight
+    )
+    identical = pa._weighted_jaccard_bags(
+        only_rare, only_rare, pa._bigram_rarity_weight
+    )
+    assert 0.0 <= common_overlap <= 1.0
+    assert 0.0 <= rare_overlap <= 1.0
+    assert abs(identical - 1.0) < 1e-12
+    assert rare_overlap > common_overlap
+    assert pa._bigram_rarity_weight("AH|N") < pa._bigram_rarity_weight("CH|OY")
+
+
+def test_near_rhyme_and_assonance_are_general():
+    """Shared coda and shared vowel, for any rhyme-part, at the end or inside."""
+    import prosody_analyzer as pa
+
+    def grade(a: str, b: str) -> float:
+        return pa.rhyme_grade(pa.get_rhyme_phones(a), pa.get_rhyme_phones(b))
+
+    assert grade("pest", "breast") == 1.0
+    assert grade("light", "night") == 1.0
+    for a, b in (("pest", "priest"), ("love", "prove"), ("home", "come"), ("blood", "food")):
+        assert grade(a, b) == pa.NEAR_RHYME_GRADE
+    for a, b in (("chief", "priest"), ("made", "fate"), ("light", "life"), ("grief", "leave")):
+        assert grade(a, b) == pa.ASSONANCE_RHYME_GRADE
+    assert grade("pest", "road") == 0.0
+    assert grade("he", "priest") == 0.0
+
+    def explore(query: str, cand: str) -> float:
+        return pa.phonetic_similarity(
+            pa.analyze_prosody(query), cand, poetic=True, defer_inline=True
+        )
+
+    pest = "But he, our chief, provoked the raging pest"
+    assert explore(pest, "Apollo's vengeance for his injured priest.") >= 0.42
+    assert pa.internal_rhyme_score(
+        "Our chief stood apart from the roaring host",
+        "Apollo's vengeance for his injured priest.",
+    ) >= pa.ASSONANCE_RHYME_GRADE
+    assert explore(
+        "She made the veil and hid her face",
+        "A fate no later hour could erase",
+    ) > explore(pest, "The yellow wagon rolled along the road.")
+
+
+def test_couplet_keeps_the_matching_line():
+    import prosody_analyzer as pa
+    import scriblerus_search as ss
+
+    query = (
+        "But he, our chief, provoked the raging pest, "
+        "Apollo’s vengeance for his injured priest."
+    )
+    units = ss.sound_query_units(query)
+    assert len(units) == 2
+    cand = (
+        "On the fallen chief the invading Trojan press’d, "
+        "And plunged the pointed javelin in his breast."
+    )
+    scores = [
+        pa.phonetic_similarity(pa.analyze_prosody(unit), cand, poetic=False)
+        for unit in units
+    ]
+    # pest/press'd is exact. priest/breast is the same kind of near rhyme.
+    assert min(scores) > 0.5
+
+
+def test_common_ending_does_not_outrank_the_line():
+    import prosody_analyzer as pa
+    import scriblerus_sound as sound
+
+    query = pa.analyze_prosody("True wit is nature to advantage dress'd")
+    repeated = "With feathers crowned, with gay embroid'ry dress'd"
+    common_rhyme = "Pleased with the strange success, vast numbers pressed"
+    partner = "What oft was thought, but ne'er so well express'd"
+    echo = "Nature's advantage returned before the close of day"
+    # Repeating the rhyme word is a tie-break, not a new score.
+    assert pa.sound_match_bump(query, repeated) <= 0.04
+    assert pa.bump_keeps_candidate(pa.sound_match_bump(query, repeated)) is False
+    assert pa.ending_rarity(query.get("rhyme_part")) < 0.45
+    exact = pa.phonetic_similarity(query, common_rhyme, poetic=True, defer_inline=True)
+    unrelated = pa.phonetic_similarity(
+        query, "The yellow wagon rolled along the road.", poetic=True, defer_inline=True
+    )
+    assert exact > unrelated
+    echo_ph = pa.phonetic_similarity(query, echo, poetic=True, defer_inline=True)
+    assert echo_ph >= 0.42
+    # A real phone run still outranks a line that only repeats "dress'd".
+    assert pa.cheap_sound_priority(query, echo) > pa.cheap_sound_priority(
+        query, "a shorter blessed"
+    )
+    heap: list = []
+    seq = [0]
+    for row in (
+        {"id": "word", "text": repeated},
+        {"id": "echo", "text": echo},
+    ):
+        sound.offer_sound_candidate(heap, row, [query], limit=1, seq_box=seq)
+    assert [row["id"] for row in sound.sound_shortlist(heap)] == ["echo"]
+
+
+def test_end_rhyme_is_scored_when_rare_phones_fill_the_shortlist():
+    import prosody_analyzer as pa
+    import scriblerus_sound as sound
+
+    query = pa.analyze_prosody("As several garbs with country, town, and court.")
+    phone = "O'er the wide prospect as I gazed around,"
+    rhyme = "Whate'er my fate, or well or ill at Court,"
+    assert pa.end_rhyme_grade(query, rhyme) >= 1.0
+    assert pa.end_rhyme_grade(query, phone) < pa.NEAR_RHYME_GRADE
+    assert pa.cheap_sound_priority(query, phone) > pa.cheap_sound_priority(query, rhyme)
+    heap: list = []
+    rhyme_heap: list = []
+    seq = [0]
+    for row in (
+        {"id": "phone", "text": phone},
+        {"id": "rhyme", "text": rhyme},
+    ):
+        sound.offer_sound_candidate(
+            heap, row, [query], limit=1, seq_box=seq, rhyme_heap=rhyme_heap
+        )
+    # The phone row still wins the one phone slot. The rhyme is kept beside it.
+    assert [row["id"] for row in sound.sound_shortlist(heap)] == ["phone"]
+    merged = sound.sound_shortlist(heap, rhyme_heap)
+    assert [row["id"] for row in merged] == ["rhyme", "phone"]

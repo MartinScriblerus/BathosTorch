@@ -1279,6 +1279,120 @@ button:disabled {
   color: #e8ecf4;
 }
 
+.prosody-review {
+  max-width: 46rem;
+  padding-bottom: 2rem;
+}
+
+.prosody-review-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  margin-bottom: 0.9rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.75rem;
+  color: rgba(232, 236, 244, 0.72);
+}
+
+.prosody-review-note {
+  margin: 0;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: rgba(232, 236, 244, 0.62);
+}
+
+.prosody-review-banner {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 2px;
+  padding: 0.7rem 0.85rem;
+  margin-bottom: 0.85rem;
+  background: rgba(8, 14, 26, 0.35);
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: rgba(232, 236, 244, 0.84);
+}
+
+.prosody-review-banner p {
+  margin: 0.2rem 0;
+}
+
+.prosody-review-rubric {
+  margin: 0.35rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.prosody-review-rubric li {
+  margin: 0.2rem 0;
+}
+
+.prosody-review-subtle {
+  margin: 0.25rem 0 0;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.7rem;
+  color: rgba(232, 236, 244, 0.45);
+}
+
+.prosody-review-seed,
+.prosody-review-card {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 2px;
+  padding: 0.75rem 0.85rem;
+  margin-bottom: 0.7rem;
+  background: rgba(8, 14, 26, 0.55);
+}
+
+.prosody-review-card.is-focus {
+  border-color: #1eb0b9;
+}
+
+.prosody-review-kicker {
+  margin: 0 0 0.25rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(232, 236, 244, 0.55);
+}
+
+.prosody-review-line {
+  margin: 0;
+  font-size: 1.02rem;
+  line-height: 1.45;
+}
+
+.prosody-review-markup {
+  margin-top: 0.35rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: rgba(232, 236, 244, 0.72);
+}
+
+.prosody-review-markup p {
+  margin: 0.15rem 0;
+}
+
+.prosody-review-syllables {
+  font-variant-ligatures: none;
+}
+
+.prosody-review-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.prosody-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.55rem;
+}
+
 /* Quality gates */
 .sense-pad-quality {
   border: 1px solid rgba(148, 163, 184, 0.28);
@@ -5296,6 +5410,85 @@ button:disabled {
 
 .research-figures-panel {
   margin: 0;
+}
+
+/* ---- Corpus anchor (Contrary desk) ------------------------------------- */
+.corpus-anchor {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 2px;
+  background: rgba(8, 12, 22, 0.4);
+  padding: 0.4rem 0.6rem;
+  margin-bottom: 0.4rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.78rem;
+  color: rgba(226, 232, 240, 0.9);
+}
+
+.corpus-anchor__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.55rem;
+  margin-bottom: 0.3rem;
+}
+
+.corpus-anchor__label {
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: 0.66rem;
+  color: rgba(148, 163, 184, 0.9);
+}
+
+.corpus-anchor__tabs {
+  display: inline-flex;
+  gap: 0.2rem;
+}
+
+.corpus-anchor__tab {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: transparent;
+  color: rgba(203, 213, 225, 0.9);
+  font-size: 0.68rem;
+  padding: 0.12rem 0.4rem;
+  cursor: pointer;
+}
+
+.corpus-anchor__tab.is-on {
+  border-color: #1eb0b9;
+  color: #7fe0e6;
+}
+
+.corpus-anchor__prosody {
+  margin-left: auto;
+  border: 1px solid #1eb0b9;
+  background: transparent;
+  color: #7fe0e6;
+  font-size: 0.68rem;
+  padding: 0.12rem 0.45rem;
+  cursor: pointer;
+}
+
+.corpus-anchor__prosody:hover:not(:disabled) {
+  background: rgba(30, 176, 185, 0.12);
+}
+
+.corpus-anchor__prosody:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.corpus-anchor__line {
+  margin: 0;
+  font-family: var(--font-garamond), Garamond, serif;
+  font-size: 0.95rem;
+  line-height: 1.35;
+  color: rgba(241, 245, 249, 0.95);
+}
+
+.corpus-anchor__work {
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  color: rgba(148, 163, 184, 0.9);
 }
 
 /* ---- Contrary foil steering (FoilDesk.tsx) ------------------------------ */

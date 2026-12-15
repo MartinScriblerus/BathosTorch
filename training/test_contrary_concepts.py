@@ -3910,7 +3910,7 @@ def _false_praise_state() -> dict:
 
 
 def test_contrary_verdict_contrasts_requires_binary_or_salient():
-    """Mohammad/Cruse: contrasting iff binary incompatibility ∨ salient dimension."""
+    """Contrasting iff binary incompatibility ∨ salient dimension."""
     assert rg._contrary_verdict_contrasts(
         {"binary_incompatible": True, "salient_dimension": False}
     )
@@ -4283,7 +4283,7 @@ def test_act_pass_reversal_is_morphological_fact():
 
 
 def test_verify_overrides_same_kind_on_spectrum_foils(monkeypatch):
-    """3B marks rest/inertia same_kind (shared axis) — still keep as Cruse foils."""
+    """3B marks rest/inertia same_kind (shared axis) — still keep as contrast foils."""
     rg._remember_contrary_concepts(
         "activity",
         [
@@ -4990,7 +4990,7 @@ def test_archive_rewrites_invent_gerund_to_lemma(monkeypatch):
 
 
 def test_verify_drops_injustice_for_activity(monkeypatch):
-    """Mohammad/Cruse: injustice≠activity — opposite_of justice does not link Ask."""
+    """injustice≠activity — opposite_of justice does not link Ask."""
     rg._remember_contrary_concepts(
         "activity",
         [
@@ -8651,7 +8651,7 @@ def test_contrary_close_note_empty_desk_not_filler():
 
 
 def test_filter_soft_sense_drops_ask_lemma_and_ce_rejected():
-    """Shortlist stance filter parks Ask-overlap and CE-rejected rows."""
+    """Ask-overlap demotes below foils; CE-rejected stays out; fail-open if empty."""
     overlap = _pole(
         "Habit and chance walk together through the year.",
         "accident",
@@ -8666,11 +8666,25 @@ def test_filter_soft_sense_drops_ask_lemma_and_ce_rejected():
     )
     rejected["contrary_ce_rejected"] = True
     rejected["aside_reason"] = "ce_unavailable"
+    # Alone, target-only is fail-open rescued rather than emptying the desk.
     kept = rg._filter_contrary_soft_sense([overlap, rejected], "habit")
-    assert kept == []
+    assert len(kept) == 1
+    assert kept[0] is overlap
     assert overlap.get("_contrary_sense_ok") is False
-    assert rg._contrary_aside_reason(overlap) == "ask_lemma_overlap"
+    assert overlap.get("contrary_ask_lemma_demoted") is True
+    assert overlap.get("contrary_ask_lemma_rescued") is True
     assert rg._contrary_aside_reason(rejected) == "ce_unavailable"
+    # With a foil-bearing Motif line, target-only stays demoted off the desk.
+    foil = _pole(
+        "Chance alone directs the idle hour.",
+        "accident",
+        ["chance"],
+        target="habit",
+    )
+    foil["contrary_one_word_ok"] = True
+    kept2 = rg._filter_contrary_soft_sense([overlap, foil], "habit")
+    assert foil in kept2
+    assert overlap not in kept2
 
 
 def test_retry_skipped_when_dropdown_floor_verified(monkeypatch):

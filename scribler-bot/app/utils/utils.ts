@@ -186,6 +186,10 @@ export type AskProgressEvent = {
     step?: string | number;
     decision_trail?: import("../constants").SearchDecision[];
     contrary_fan?: import("../constants").ContraryFanReceipt | null;
+    /** Top corpus lines grounding the Ask sense (Contrary invent / desk). */
+    anchor_lines?: import("../constants").CorpusAnchorLine[] | null;
+    /** Active corpus-anchor index (0..2). */
+    anchor_index?: number;
 };
 
 export type AskProgressFn = (event: AskProgressEvent) => void;

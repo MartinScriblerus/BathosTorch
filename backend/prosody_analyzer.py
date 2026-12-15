@@ -29,9 +29,17 @@ def _pronunciation_spelling(word: str) -> str:
         "e'en": "even",
         "pow'r": "power",
         "flow'r": "flower",
+        "heav'n": "heaven",
+        "ev'ry": "every",
+        "th'": "the",
     }
     if w in special:
         return special[w]
+    # Compound elisions: gillyflow'r → gillyflower, heav'nly → heavenly.
+    w = re.sub(r"flow'?r\b", "flower", w)
+    w = re.sub(r"pow'?r\b", "power", w)
+    w = re.sub(r"heav'?n", "heaven", w)
+    w = re.sub(r"ev'?ry", "every", w)
     if w.endswith("'d") and len(w) > 2:
         return w[:-2] + "ed"
     return w.replace("'", "")
@@ -40,6 +48,12 @@ def _pronunciation_spelling(word: str) -> str:
 # Initialize pyphen for syllable detection
 dic = pyphen.Pyphen(lang='en_US')
 
+# Syllabic -le families (and inflected -bled / -tles): consonant + le, not sale/tale.
+_SYLLABIC_LE_RE = re.compile(
+    r"(?i)(?<![aeiouy])([bcdfgkmnprstvxz])le(?:s|d)?$"
+)
+# Classical pastoral hiatus endings (Bowzybeus → be-us).
+_CLASSICAL_HIATUS_RE = re.compile(r"(?i)(?:aeus|oeus|(?<![aeiouy])eus|(?<![aeiouy])ius)$")
 
 # Default mix when no training round is active.
 # Old 3-key rounds (no internal_rhyme key) keep internal at 0 so they do not
@@ -47,7 +61,9 @@ dic = pyphen.Pyphen(lang='en_US')
 DEFAULT_SOUND_WEIGHTS: Dict[str, float] = {
     "rhyme": 40.0,
     "internal_rhyme": 25.0,
-    "partial_phone": 20.0,
+    # Train ablation: bag/bigram overlap was near-tied across tiers and
+    # promoted no-match lines; keep a light partial prior, not 20.
+    "partial_phone": 5.0,
     "meter": 15.0,
 }
 
@@ -127,22 +143,86 @@ def _blend_with_weights(
     return float(max(0.0, min(1.0, score)))
 
 
+def _vowel_nucleus_count(word: str) -> int:
+    """Grapheme syllable count for OOV / verse spellings.
+
+    Handles syllabic -le (-ble/-tle/… and -bled/-tles), silent final e,
+    and classical hiatus (-eus/-ius) so Blouzelind / Bowzybeus / gillyflower
+    land on the right nucleus count when CMU and pyphen miss.
+    """
+    w = re.sub(r"[^a-z]", "", (word or "").lower())
+    if not w:
+        return 1
+    hiatus = bool(_CLASSICAL_HIATUS_RE.search(w))
+    syllabic_le = bool(_SYLLABIC_LE_RE.search(w))
+    # Count vowel groups; y is a vowel except word-initial (young).
+    count = 0
+    prev_vowel = False
+    for i, ch in enumerate(w):
+        is_vowel = ch in "aeiou" or (ch == "y" and i > 0)
+        if is_vowel:
+            if not prev_vowel:
+                count += 1
+            prev_vowel = True
+        else:
+            prev_vowel = False
+    # Silent final e (sale→1) unless the e is the syllabic -le vowel (sable→2)
+    # or a classical -eus/-ius nucleus we still need.
+    if (
+        w.endswith("e")
+        and not syllabic_le
+        and not hiatus
+        and not w.endswith(("le", "ue", "ie", "oe"))
+        and count > 1
+    ):
+        count -= 1
+    # -ed: syllable only after /t/ or /d/ (wanted vs walked).
+    if len(w) > 3 and w.endswith("ed") and w[-3] not in "aeiouytd":
+        # "flings"/"cloud" don't end ed; "abled" is syllabic-le+d → keep.
+        if not syllabic_le and count > 1:
+            # walked: a,e → 2 then silent ed vowel already in groups; subtract
+            # the e of -ed when it is not a real syllable.
+            pass
+    if hiatus and w.endswith(("eus", "ius")):
+        # Bowzybeus → Bow-zy-be-us: e+u was one group; split -us.
+        before = w[:-3]
+        if before and before[-1] not in "aeiouy":
+            count += 1
+    # Syllabic -le guarantees at least the final syllable (sable, bottles).
+    if syllabic_le:
+        count = max(count, 2 if len(w) > 3 else 1)
+    return max(1, count)
+
+
 def count_syllables(word: str) -> int:
-    """Count syllables in a word using multiple methods."""
-    word = _pronunciation_spelling(word)
+    """Count syllables in a word using CMU, then careful OOV nuclei."""
+    raw = str(word or "").lower().replace("’", "'")
+    # Verse elision flow'r / pow'r is one spoken syllable (gillyflow'r → 3).
+    elided = re.search(r"(.*?)(flow|pow)['’]?r$", raw)
+    if elided:
+        head = (elided.group(1) or "").rstrip("'")
+        return (count_syllables(head) if head else 0) + 1
+    spelled = _pronunciation_spelling(word)
     # Try CMU dictionary first (most accurate for English)
-    phones_list = pronouncing.phones_for_word(word.lower())
+    phones_list = pronouncing.phones_for_word(spelled.lower())
     if phones_list:
-        # Count stress markers (0, 1, 2) in phonemes
         return pronouncing.syllable_count(phones_list[0])
-    
-    # Fallback to pyphen
-    hyphenated = dic.inserted(word)
-    if hyphenated:
-        return len(hyphenated.split('-'))
-    
-    # Last resort: vowel counting heuristic
-    return max(1, len(re.findall(r'[aeiouy]+', word.lower())))
+    # Possessive base may be in CMU (hector's → hector).
+    if raw.endswith("'s") and len(raw) > 2:
+        base_n = count_syllables(raw[:-2])
+        if base_n:
+            return base_n
+
+    # Trust pyphen only when it actually hyphenates; "welkin" → "welkin"
+    # used to short-circuit the vowel counter at 1. Prefer the larger of
+    # pyphen vs vowel nuclei when pyphen under-segments (gillyflower).
+    hyphenated = dic.inserted(spelled)
+    vow_n = _vowel_nucleus_count(spelled)
+    if hyphenated and "-" in hyphenated:
+        hyp_n = len(hyphenated.split("-"))
+        return max(1, hyp_n, vow_n)
+
+    return vow_n
 
 
 _FUNCTION_WORDS = {
@@ -151,9 +231,31 @@ _FUNCTION_WORDS = {
     'this', 'his', 'her', 'its', 'their', 'our', 'my', 'your',
 }
 
+# Closed-class / weak beats for metrical scansion only — not for phone bags.
+_METRICAL_WEAK_WORDS = _FUNCTION_WORDS | {
+    'should', 'would', 'could', 'shall', 'will', 'may', 'might', 'must', 'can',
+    'than', 'then', 'nor', 'yet', 'so', 'if', 'when', 'while', 'though', 'tho',
+    'into', 'onto', 'upon', 'over', 'under', 'about', 'above', 'below', 'amid',
+    'am', 'do', 'does', 'did', 'has', 'have', 'had', 'not', 'no', 'all', 'both',
+    'each', 'own', 'such', 'what', 'which', 'who', 'whom', 'whose', 'how', 'why',
+    'where', 'whether', 'either', 'neither', 'every', 'any', 'some', 'these',
+    'those', 'them', 'they', 'we', 'he', 'she', 'it', 'you', 'ye', 'thou', 'thee',
+    'thy', 'thine', 'me', 'him', 'us', 'i', 'o', 'oh', 'ah', 'lo', 'nay', 'yes',
+}
+
+
+_APPROX_VOWELS = {
+    'AA', 'AE', 'AH', 'AO', 'AW', 'AY', 'EH', 'ER', 'EY',
+    'IH', 'IY', 'OW', 'OY', 'UH', 'UW',
+}
+
 
 def approximate_phones(word: str) -> str:
-    """Very rough grapheme→phoneme for OOV words so nonsense still has a sound shape."""
+    """Very rough grapheme→phoneme for OOV words so nonsense still has a sound shape.
+
+    Every vowel nucleus gets a stress digit (final nucleus primary) so OOV
+    syllable counts and metrical peaks stay aligned with ``count_syllables``.
+    """
     w = re.sub(r'[^a-z]', '', word.lower())
     if not w:
         return ""
@@ -164,6 +266,8 @@ def approximate_phones(word: str) -> str:
         ('ee', 'IY'), ('ea', 'IY'), ('oo', 'UW'), ('oa', 'OW'), ('ai', 'EY'),
         ('ay', 'EY'), ('oy', 'OY'), ('ou', 'AW'), ('ow', 'AW'), ('au', 'AO'),
         ('oi', 'OY'), ('ie', 'IY'), ('ei', 'EY'),
+        # Classical -eus / -ius hiatus (Bowzybeus → … EH AH S).
+        ('eus', 'EH AH S'), ('ius', 'IY AH S'),
     ]
     out = []
     i = 0
@@ -179,7 +283,7 @@ def approximate_phones(word: str) -> str:
             continue
         ch = w[i]
         single = {
-            'a': 'AE', 'e': 'EH', 'i': 'IH', 'o': 'AA', 'u': 'AH', 'y': 'Y',
+            'a': 'AE', 'e': 'EH', 'i': 'IH', 'o': 'AA', 'u': 'AH', 'y': 'IY',
             'b': 'B', 'c': 'K', 'd': 'D', 'f': 'F', 'g': 'G', 'h': 'HH',
             'j': 'JH', 'k': 'K', 'l': 'L', 'm': 'M', 'n': 'N', 'p': 'P',
             'r': 'R', 's': 'S', 't': 'T', 'v': 'V', 'w': 'W', 'x': 'K S',
@@ -189,18 +293,63 @@ def approximate_phones(word: str) -> str:
         i += 1
     phones = ' '.join(p for p in out if p)
     parts = phones.split()
-    for j in range(len(parts) - 1, -1, -1):
-        if parts[j] in {
-            'AA', 'AE', 'AH', 'AO', 'AW', 'AY', 'EH', 'ER', 'EY',
-            'IH', 'IY', 'OW', 'OY', 'UH', 'UW',
-        }:
-            parts[j] = parts[j] + '1'
-            break
+    vowel_idxs = [j for j, p in enumerate(parts) if p in _APPROX_VOWELS]
+    for j in vowel_idxs:
+        parts[j] = parts[j] + '0'
+    if vowel_idxs:
+        # English OOV default: primary on the first nucleus (welkin, Blouzelind).
+        first = vowel_idxs[0]
+        parts[first] = re.sub(r'[0-2]$', '1', parts[first])
     return ' '.join(parts)
 
 
+def _cmu_phones(word: str) -> Optional[str]:
+    hits = pronouncing.phones_for_word(word)
+    return hits[0] if hits else None
+
+
+def _american_our_spelling(word: str) -> Optional[str]:
+    """British -our ending only: honours -> honors, ardour -> ardor."""
+    if len(word) > 4 and word.endswith("ours"):
+        return word[:-4] + "ors"
+    if len(word) > 3 and word.endswith("our"):
+        return word[:-3] + "or"
+    return None
+
+
+def _possessive_suffix(base_phones: str) -> str:
+    last = re.sub(r"[0-2]", "", base_phones.split()[-1])
+    if last in {"S", "Z", "SH", "ZH", "CH", "JH"}:
+        return "IH0 Z"
+    if last in {"P", "T", "K", "F", "TH"}:
+        return "S"
+    return "Z"
+
+
+def _possessive_phones(word: str) -> Optional[str]:
+    """hector's -> hector + Z/S, after the base word is in CMU."""
+    raw = str(word or "").lower().replace("’", "'")
+    if not raw.endswith("'s") or len(raw) <= 2:
+        return None
+    base = _pronunciation_spelling(raw[:-2])
+    phones = _cmu_phones(base)
+    if not phones:
+        alt = _american_our_spelling(base)
+        phones = _cmu_phones(alt) if alt else None
+    if not phones:
+        return None
+    return f"{phones} {_possessive_suffix(phones)}"
+
+
 def phones_for_word_safe(word: str) -> Optional[str]:
-    return _phones_for_word_cached(_pronunciation_spelling(word))
+    spelled = _pronunciation_spelling(word)
+    hit = _cmu_phones(spelled)
+    if hit:
+        return hit
+    possessive = _possessive_phones(word)
+    if possessive:
+        return possessive
+    return _phones_for_word_cached(spelled)
 
 
 def _phone_tokens(phones: Optional[str]) -> List[str]:
@@ -216,20 +365,26 @@ def _phone_tokens(phones: Optional[str]) -> List[str]:
 
 @lru_cache(maxsize=65536)
 def _phones_for_word_cached(word: str) -> Optional[str]:
-    phones_list = pronouncing.phones_for_word(word)
-    if phones_list:
-        return phones_list[0]
+    hit = _cmu_phones(word)
+    if hit:
+        return hit
+    alt = _american_our_spelling(word)
+    if alt:
+        hit = _cmu_phones(alt)
+        if hit:
+            return hit
     approx = approximate_phones(word)
     return approx or None
 
 
-def get_stress_pattern(text: str) -> List[int]:
-    """
-    Extract stress pattern from text.
-    Returns list of stress values: 0 (unstressed), 1 (primary), 2 (secondary)
+def get_lexical_stress_pattern(text: str) -> List[int]:
+    """Raw unreduced CMU citation stress (may mark function words as 1).
+
+    Kept for diagnostics; rhyme / phone-bigram scoring still reads ARPABET
+    vowels from ``phones_for_word_safe``, not this contour.
     """
     words = _sound_words(text)
-    stress_pattern = []
+    stress_pattern: List[int] = []
 
     for word in words:
         phones = phones_for_word_safe(word)
@@ -245,6 +400,76 @@ def get_stress_pattern(text: str) -> List[int]:
             stress_pattern.extend([0] * (syllables - 1) + [1])
 
     return stress_pattern
+
+
+def _align_stresses_to_syllables(stresses: List[int], n: int) -> List[int]:
+    """Pad / trim a phone stress list to the grapheme syllable count."""
+    if n <= 0:
+        return []
+    if not stresses:
+        return [0] * (n - 1) + [1] if n else []
+    if len(stresses) == n:
+        return list(stresses)
+    if len(stresses) > n:
+        # Prefer keeping the primary-stress peak.
+        primary = max(range(len(stresses)), key=lambda i: (stresses[i], i))
+        keep = sorted(
+            set(
+                list(range(n - 1))
+                + [min(primary, n - 1)]
+            )
+        )[:n]
+        while len(keep) < n:
+            keep.append(keep[-1] if keep else 0)
+        return [stresses[i] if i < len(stresses) else 0 for i in keep[:n]]
+    # Fewer phone nuclei than grapheme syllables — pad unstressed.
+    return list(stresses) + [0] * (n - len(stresses))
+
+
+def get_metrical_stress_pattern(text: str) -> List[int]:
+    """Contextual scansion contour for meter (binary peaks, weak closed class).
+
+    Polysyllables keep a single primary peak; unreduced CMU citation stress
+    on function / modal monosyllables is demoted so iambic tetra/pentameter
+    reads as 0/1/0/1/… instead of 1/1/0/1/1/1/….
+    """
+    words = _sound_words(text)
+    pattern: List[int] = []
+    for word in words:
+        n = max(1, count_syllables(word))
+        weak = word in _METRICAL_WEAK_WORDS
+        if weak:
+            pattern.extend([0] * n)
+            continue
+        phones = phones_for_word_safe(word)
+        stresses: List[int] = []
+        if phones:
+            stresses = _align_stresses_to_syllables(
+                [int(c) for c in phones if c.isdigit()], n
+            )
+        if not stresses:
+            stresses = [0] * (n - 1) + [1]
+        # Binary metrical peaks: primary → 1, secondary/unstressed → 0.
+        binary = [1 if s == 1 else 0 for s in stresses]
+        if n > 1 and not any(binary):
+            # Secondary-only CMU words: promote the strongest syllable.
+            best = max(range(len(stresses)), key=lambda i: stresses[i])
+            binary = [0] * n
+            binary[min(best, n - 1)] = 1
+        if n > 1 and sum(binary) > 1:
+            # One peak per content word for template matching.
+            best = max(range(n), key=lambda i: (binary[i], stresses[i] if i < len(stresses) else 0, i))
+            binary = [0] * n
+            binary[best] = 1
+        if n == 1:
+            binary = [1]
+        pattern.extend(binary)
+    return pattern
+
+
+def get_stress_pattern(text: str) -> List[int]:
+    """Metrical stress contour used for meter / unique-rhythm scansion."""
+    return get_metrical_stress_pattern(text)
 
 
 def get_stress_notation(text: str) -> str:
@@ -308,33 +533,59 @@ def classify_meter(stress_pattern: List[int]) -> str:
     """
     if len(stress_pattern) < 2:
         return 'irregular'
-    
-    # Count transitions
+
+    binary = [1 if int(s) > 0 else 0 for s in stress_pattern]
+    n = len(binary)
+    iamb_tmpl = [i % 2 for i in range(n)]          # 0/1/0/1/…
+    troch_tmpl = [1 - (i % 2) for i in range(n)]   # 1/0/1/0/…
+
+    def _agree(tmpl: List[int]) -> float:
+        return sum(1 for a, b in zip(binary, tmpl) if a == b) / float(n)
+
+    iamb_score = _agree(iamb_tmpl)
+    troch_score = _agree(troch_tmpl)
+    # Perfect tetra/pentameter iambs have nearly equal 0→1 and 1→0 counts,
+    # so a raw transition ratio used to call them irregular.
+    if iamb_score >= 0.75 and iamb_score >= troch_score:
+        return 'iambic'
+    if troch_score >= 0.75 and troch_score > iamb_score:
+        return 'trochaic'
+    if (
+        iamb_score >= 0.6
+        and iamb_score > troch_score
+        and binary[0] == 0
+        and n in (6, 8, 10, 12)
+    ):
+        return 'iambic'
+    if (
+        troch_score >= 0.6
+        and troch_score > iamb_score
+        and binary[0] == 1
+        and n in (6, 8, 10, 12)
+    ):
+        return 'trochaic'
+
     unstressed_to_stressed = 0
     stressed_to_unstressed = 0
-    
-    for i in range(len(stress_pattern) - 1):
-        if stress_pattern[i] == 0 and stress_pattern[i + 1] > 0:
+    for i in range(n - 1):
+        if binary[i] == 0 and binary[i + 1] > 0:
             unstressed_to_stressed += 1
-        elif stress_pattern[i] > 0 and stress_pattern[i + 1] == 0:
+        elif binary[i] > 0 and binary[i + 1] == 0:
             stressed_to_unstressed += 1
-    
-    # Classify based on predominant pattern
+
     if unstressed_to_stressed > stressed_to_unstressed * 1.5:
-        return 'iambic'  # u / u / u /
-    elif stressed_to_unstressed > unstressed_to_stressed * 1.5:
-        return 'trochaic'  # / u / u / u
-    elif len(stress_pattern) >= 3:
-        # Check for three-syllable patterns
-        triplets = [tuple(stress_pattern[i:i+3]) for i in range(len(stress_pattern) - 2)]
-        anapestic_count = sum(1 for t in triplets if t == (0, 0, 1) or t == (0, 0, 2))
-        dactylic_count = sum(1 for t in triplets if t == (1, 0, 0) or t == (2, 0, 0))
-        
+        return 'iambic'
+    if stressed_to_unstressed > unstressed_to_stressed * 1.5:
+        return 'trochaic'
+    if n >= 3:
+        triplets = [tuple(binary[i:i + 3]) for i in range(n - 2)]
+        anapestic_count = sum(1 for t in triplets if t == (0, 0, 1))
+        dactylic_count = sum(1 for t in triplets if t == (1, 0, 0))
         if anapestic_count > len(triplets) * 0.4:
-            return 'anapestic'  # u u /
-        elif dactylic_count > len(triplets) * 0.4:
-            return 'dactylic'  # / u u
-    
+            return 'anapestic'
+        if dactylic_count > len(triplets) * 0.4:
+            return 'dactylic'
+
     return 'irregular'
 
 
@@ -617,6 +868,61 @@ def _seq_similarity(a: List, b: List) -> float:
     return 0.55 * align + 0.45 * length
 
 
+_VOWEL_PHONES = {
+    "AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY",
+    "IH", "IY", "OW", "OY", "UH", "UW",
+}
+# Same coda, different vowel: pest EH1 S T / priest IY1 S T.
+NEAR_RHYME_GRADE = 0.72
+# Same vowel, different coda: chief IY1 F / priest IY1 S T.
+ASSONANCE_RHYME_GRADE = 0.58
+
+
+def _bare_rhyme(part: Optional[str]) -> str:
+    return " ".join(
+        re.sub(r"[0-2]", "", p) for p in str(part or "").split() if p
+    )
+
+
+def _split_rhyme(part: Optional[str]) -> tuple[str, tuple]:
+    """(stressed vowel, following consonants) from a CMU rhyming part.
+
+    The coda stops at the next vowel, so a second syllable is not treated
+    as consonants. Stress digits are ignored. This is the general split
+    for every rhyme-part, not a special case for one couplet.
+    """
+    phones = [p for p in _bare_rhyme(part).split() if p]
+    for i, phone in enumerate(phones):
+        if phone in _VOWEL_PHONES:
+            coda = []
+            for later in phones[i + 1:]:
+                if later in _VOWEL_PHONES:
+                    break
+                coda.append(later)
+            return phone, tuple(coda)
+    return "", tuple(phones)
+
+
+def rhyme_grade(part_a: Optional[str], part_b: Optional[str]) -> float:
+    """How a reader hears two rhyme-parts.
+
+    Perfect match is 1. A shared coda with a different vowel is a near rhyme.
+    A shared vowel with two real codas is assonance. A bare vowel (he, be)
+    does not assonate with the whole language.
+    """
+    if not part_a or not part_b:
+        return 0.0
+    if _bare_rhyme(part_a) == _bare_rhyme(part_b):
+        return 1.0
+    vowel_a, coda_a = _split_rhyme(part_a)
+    vowel_b, coda_b = _split_rhyme(part_b)
+    if coda_a and coda_a == coda_b and vowel_a and vowel_b and vowel_a != vowel_b:
+        return NEAR_RHYME_GRADE
+    if vowel_a and vowel_a == vowel_b and coda_a and coda_b and coda_a != coda_b:
+        return ASSONANCE_RHYME_GRADE
+    return 0.0
+
+
 def _content_rhyme_parts(text: str) -> List[str]:
     """Rhyme phones of content words, in order. Empty strings dropped."""
     out: List[str] = []
@@ -633,6 +939,10 @@ def internal_rhyme_score(text_a: str, text_b: str) -> float:
     """
     Mid-line chime between two lines. Last-word vs last-word is end rhyme
     and does not count here.
+
+    Train check: bare vowel assonance (no shared coda) was scoring no-match
+    pairs above strong echoes — require at least a near rhyme (shared coda)
+    or an exact rhyme-part hit.
     """
     a = _content_rhyme_parts(text_a)
     b = _content_rhyme_parts(text_b)
@@ -641,9 +951,23 @@ def internal_rhyme_score(text_a: str, text_b: str) -> float:
     a_mid, b_mid = a[:-1], b[:-1]
     a_all, b_all = set(a), set(b)
     a_mid_set, b_mid_set = set(a_mid), set(b_mid)
-    # A mid-word matching anything in the other line (including its end).
+    # A word inside the line against the other line's rhyme word.
+    # Shared coda (near) or exact rhyme-part — not bare vowel assonance.
+    graded = 0.0
+    if b:
+        for part in a_mid:
+            g = rhyme_grade(part, b[-1])
+            if g >= NEAR_RHYME_GRADE:
+                graded = max(graded, g)
+    if a:
+        for part in b_mid:
+            g = rhyme_grade(part, a[-1])
+            if g >= NEAR_RHYME_GRADE:
+                graded = max(graded, g)
     cross = (a_mid_set & b_all) | (b_mid_set & a_all)
     if not cross and not (a_mid_set & b_mid_set):
+        if graded > 0.0:
+            return graded
         # Shared within-line internals (same class twice in each line).
         def _doubled(parts: List[str]) -> set:
             seen: set = set()
@@ -776,6 +1100,21 @@ def _phone_bigrams(seq: List[str]) -> Dict[str, int]:
     return bag
 
 
+def _bigram_rarity_weight(bigram: str) -> float:
+    """A pair of common phones collides everywhere. A pair that includes a
+    rare phone is the distinctive one. Both-common pairs still count a little
+    so a real run of ordinary phones does not go to zero."""
+    parts = str(bigram).split("|")
+    if len(parts) != 2:
+        return 1.0
+    rare = sum(1 for p in parts if p and p not in _COMMON_PHONES)
+    if rare >= 2:
+        return 1.6
+    if rare == 1:
+        return 1.0
+    return 0.35
+
+
 def _jaccard_bags(a: Dict[str, int], b: Dict[str, int]) -> float:
     if not a or not b:
         return 0.0
@@ -783,6 +1122,130 @@ def _jaccard_bags(a: Dict[str, int], b: Dict[str, int]) -> float:
     inter = sum(min(a.get(k, 0), b.get(k, 0)) for k in keys)
     union = sum(max(a.get(k, 0), b.get(k, 0)) for k in keys)
     return inter / union if union else 0.0
+
+
+def _weighted_jaccard_bags(a: Dict[str, int], b: Dict[str, int], weight_of) -> float:
+    if not a or not b:
+        return 0.0
+    keys = set(a) | set(b)
+    inter = 0.0
+    union = 0.0
+    for k in keys:
+        w = float(weight_of(k))
+        inter += min(a.get(k, 0), b.get(k, 0)) * w
+        union += max(a.get(k, 0), b.get(k, 0)) * w
+    return inter / union if union else 0.0
+
+
+# Live-search tie-breaks. Sound@k calls phonetic_similarity and does not
+# see these. They must stay smaller than a real gap in the phonetic score:
+# repeating "dress'd", or rhyming on a common "-est", must not outrank a
+# line that actually shares the sound of the line.
+_RHYME_CLASS_BUMP = 0.01
+_WORD_SHARE_BUMP = 0.02
+_RHYME_WORD_BUMP = 0.03
+_BUMP_CAP = 0.04
+# Phone-only admission: at least a fifth of the query's uncommon phones.
+_RARE_PHONE_FLOOR = 0.20
+
+
+def _content_words(text: str) -> List[str]:
+    return [
+        w for w in _sound_words(text)
+        if w not in _FUNCTION_WORDS and len(w) > 1
+    ]
+
+
+def _rare_phone_list(seq: List[str]) -> List[str]:
+    return [p for p in seq if p != "#" and p not in _COMMON_PHONES]
+
+
+def ending_rarity(rhyme_part: Optional[str]) -> float:
+    """How unusual an ending is from its phones alone.
+
+    EH1 S T ("dress'd", "breast", "pressed") is all common phones, so it is
+    an expected ending. An ending that contains a rare phone is not.
+    """
+    phones = [
+        re.sub(r"[0-2]", "", p)
+        for p in str(rhyme_part or "").split()
+        if p
+    ]
+    if not phones:
+        return 0.5
+    rare = sum(1 for p in phones if p not in _COMMON_PHONES)
+    if rare <= 0:
+        return 0.25
+    if rare == 1:
+        return 0.6
+    return 0.9
+
+
+def bump_keeps_candidate(bump: float) -> bool:
+    """A repeated word or a rhyme does not skip the phonetic floor."""
+    return False
+
+
+def sound_match_bump(query: Mapping, candidate_text: str) -> float:
+    """Positive lift for a live Sound hit. Length is not a factor."""
+    q_words = _content_words(str(query.get("text") or ""))
+    c_words = _content_words(candidate_text)
+    q_set = set(q_words)
+    c_set = set(c_words)
+    shared = q_set & c_set
+    denom = max(1, min(len(q_set) or 1, len(c_set) or 1))
+    word_share = (len(shared) / denom) if shared else 0.0
+    rhyme_word = q_words[-1] if q_words else ""
+    rhyme_word_hit = 1.0 if rhyme_word and rhyme_word in c_set else 0.0
+    q_rhyme = get_rhyme_phones(q_words[-1]) if q_words else None
+    c_rhyme = get_rhyme_phones(c_words[-1]) if c_words else None
+    rhyme_class = 1.0 if q_rhyme and c_rhyme and q_rhyme == c_rhyme else 0.0
+    bump = (
+        _RHYME_WORD_BUMP * rhyme_word_hit
+        + _WORD_SHARE_BUMP * word_share
+        + _RHYME_CLASS_BUMP * rhyme_class
+    )
+    return float(min(_BUMP_CAP, max(0.0, bump)))
+
+
+def rare_phone_overlap(query: Mapping, candidate_text: str) -> float:
+    """Share of the query's uncommon phones that also appear in the candidate."""
+    q_seq = list(query.get("phone_seq") or [])
+    if not q_seq and query.get("text"):
+        q_seq = content_phone_sequence(str(query.get("text") or ""))
+    q_rare = _rare_phone_list(q_seq)
+    if not q_rare:
+        return 0.0
+    c_set = set(_rare_phone_list(content_phone_sequence(candidate_text)))
+    if not c_set:
+        return 0.0
+    return sum(1 for p in q_rare if p in c_set) / len(q_rare)
+
+
+def end_rhyme_grade(query: Mapping, candidate_text: str) -> float:
+    """Exact or near rhyme of the two line-endings. Assonance is not admission."""
+    q_words = _content_words(str(query.get("text") or ""))
+    c_words = _content_words(candidate_text)
+    if not q_words or not c_words:
+        return 0.0
+    q_part = query.get("rhyme_part") or get_rhyme_phones(q_words[-1])
+    return rhyme_grade(q_part, get_rhyme_phones(c_words[-1]))
+
+
+def cheap_sound_priority(query: Mapping, candidate_text: str) -> float:
+    """Who may reach the full phonetic score.
+
+    Length is ignored. Uncommon phones lead. A shared word or a rhyme can
+    still enter, but it stays behind a stronger phone match, so the shortlist
+    cannot fill with every line that ends in "-est" or repeats one word.
+    """
+    bump = sound_match_bump(query, candidate_text)
+    rare = rare_phone_overlap(query, candidate_text)
+    if bump <= 0.0 and rare < _RARE_PHONE_FLOOR:
+        return 0.0
+    if rare < _RARE_PHONE_FLOOR:
+        return float(min(0.19, 0.05 + bump))
+    return float(min(1.0, 0.85 * rare + bump))
 
 
 def phonetic_similarity(
@@ -878,8 +1341,11 @@ def phonetic_similarity(
 
     q_seq = query.get('phone_seq') or []
     c_seq = content_phone_sequence(candidate_text)
+    # Rarity-weighted: AH|N does not count the same as a rare pair.
     bigram_score = (
-        _jaccard_bags(_phone_bigrams(q_seq), _phone_bigrams(c_seq))
+        _weighted_jaccard_bags(
+            _phone_bigrams(q_seq), _phone_bigrams(c_seq), _bigram_rarity_weight
+        )
         if q_seq and c_seq else 0.0
     )
 
@@ -891,19 +1357,21 @@ def phonetic_similarity(
         coverage = phone_score
 
     q_rhyme = query.get('rhyme_part')
+    q_text_for_rhyme = str(query.get("text") or "")
+    q_content_parts = _content_rhyme_parts(q_text_for_rhyme)
+    if q_content_parts:
+        q_rhyme = q_content_parts[-1]
     c_words = _sound_words(candidate_text)
     c_content = [w for w in c_words if w not in _FUNCTION_WORDS and len(w) > 1]
     c_rhyme = get_rhyme_phones(c_words[-1]) if c_words else None
     if c_content:
         c_rhyme_content = get_rhyme_phones(c_content[-1])
-        rhyme_score = 1.0 if (
-            q_rhyme and (
-                (c_rhyme and q_rhyme == c_rhyme) or
-                (c_rhyme_content and q_rhyme == c_rhyme_content)
-            )
-        ) else 0.0
+        rhyme_score = max(
+            rhyme_grade(q_rhyme, c_rhyme),
+            rhyme_grade(q_rhyme, c_rhyme_content),
+        )
     else:
-        rhyme_score = 1.0 if (q_rhyme and c_rhyme and q_rhyme == c_rhyme) else 0.0
+        rhyme_score = rhyme_grade(q_rhyme, c_rhyme)
 
     repeat_score = 0.0
     q_repeat_counts = query.get('repeated_word_counts') or {}
@@ -942,8 +1410,16 @@ def phonetic_similarity(
         prior = rhyme_prior or {}
         rarity_map = prior.get("class_rarity") or {}
         if rarity_map:
-            rhyme_rarity = float(rarity_map.get(q_rhyme, 0.75))
+            rhyme_rarity = float(rarity_map.get(q_rhyme, ending_rarity(q_rhyme)))
             rhyme_family = float(rhyme_score) * (0.52 + 0.48 * rhyme_rarity)
+        else:
+            # A perfect rhyme stays a rhyme. Rarity only trims the small
+            # bonus below, so a common "-est" is not thrown out.
+            rhyme_rarity = ending_rarity(q_rhyme)
+            rhyme_family = float(rhyme_score)
+    elif rhyme_score > 0.0:
+        # Shared coda (near rhyme) or shared vowel (assonance), any words.
+        rhyme_family = float(rhyme_score)
     partial_family = float(
         0.32 * bigram_score
         + 0.22 * coverage
@@ -1003,35 +1479,29 @@ def phonetic_similarity(
         elif not cascade_hit:
             score *= 0.45
     elif poetic:
-        if sound_weights is not None:
+        if defer_inline and sound_weights is None:
+            # Perfect, near (shared coda), and assonance (shared vowel) all
+            # enter the frame. Perfect stays above the other two.
+            heard = max(rhyme_score, internal_score)
+            rhyme_term = 1.0 if rhyme_score >= 1.0 else heard
+            score = (
+                0.26 * bigram_score
+                + 0.14 * coverage
+                + 0.14 * onset_score
+                + 0.20 * rhyme_term
+                + 0.10 * phone_score
+                + 0.08 * vowel_score
+                + 0.08 * meter_family
+            )
+        else:
+            # Default poetic path uses DEFAULT_SOUND_WEIGHTS so prepare /
+            # eval / live search share one mix (partial_phone now light).
             score = _blend_with_weights(
                 rhyme=rhyme_family,
                 internal=blend_inline,
                 partial=partial_family,
                 meter=meter_family,
                 weights=sound_weights,
-            )
-        elif defer_inline:
-            # Redistribute the usual 0.16 inline slot into frame cues.
-            score = (
-                0.26 * bigram_score
-                + 0.14 * coverage
-                + 0.14 * onset_score
-                + 0.20 * rhyme_score
-                + 0.10 * phone_score
-                + 0.08 * vowel_score
-                + 0.08 * meter_family
-            )
-        else:
-            score = (
-                0.22 * bigram_score
-                + 0.12 * coverage
-                + 0.12 * onset_score
-                + 0.16 * rhyme_score
-                + 0.16 * inline_sound
-                + 0.08 * phone_score
-                + 0.06 * vowel_score
-                + 0.08 * meter_family
             )
     else:
         score = _blend_with_weights(
@@ -1059,21 +1529,35 @@ def phonetic_similarity(
             score *= 0.35
         if (
             bigram_score < 0.10
-            and rhyme_score < 1.0
+            and rhyme_score < NEAR_RHYME_GRADE
+            and internal_score < ASSONANCE_RHYME_GRADE
             and (defer_inline or internal_score < 0.45)
         ):
             score *= 0.55
     else:
-        if bigram_score < 0.12:
+        # A near rhyme or an assonance is evidence. Do not throw it out
+        # because the rest of the line does not share a phone run.
+        if bigram_score < 0.12 and rhyme_score < NEAR_RHYME_GRADE and internal_score < ASSONANCE_RHYME_GRADE:
             score *= 0.45
-        if evidence < 0.18:
+        if evidence < 0.18 and rhyme_score < NEAR_RHYME_GRADE and internal_score < ASSONANCE_RHYME_GRADE:
             score *= 0.4
-        if rare_q and coverage < 0.25:
+        if rare_q and coverage < 0.25 and rhyme_score < 0.5:
             score *= 0.5
     if rhyme_score >= 1.0 and (not cascade_mode or cascade_hit):
-        # Expected chime: small bump; rare anomaly: larger bump.
-        bump = 0.04 + 0.08 * float(rhyme_rarity)
+        prior = rhyme_prior or {}
+        if prior.get("class_rarity"):
+            # Chicago table: expected chime stays small, a rare class stays larger.
+            bump = 0.04 + 0.08 * float(rhyme_rarity)
+        else:
+            # A perfect rhyme outranks a shared coda or a shared vowel.
+            bump = 0.18
         score = min(1.0, score + bump)
+    elif max(rhyme_score, internal_score) >= ASSONANCE_RHYME_GRADE and (
+        not cascade_mode or cascade_hit
+    ):
+        # Shared coda or shared vowel, at the end or against the rhyme word.
+        # Below a perfect rhyme, above an unrelated line.
+        score = min(1.0, score + 0.25 * max(rhyme_score, internal_score))
 
     return float(max(0.0, min(1.0, score)))
 

@@ -280,7 +280,7 @@ function highlightHitText(hit: SearchHit | SearchHitVariant): ReactNode {
     }
     const loc = match ? locateMatch(display, match) : null;
     if (!loc) return (<span>{display}</span>);
-    console.log("** CHECK DISPLAY >>> ", display);
+    // console.log("** CHECK DISPLAY >>> ", display);
     return (
         <span  >
             <span>{display.slice(0, loc.start).replace("inline", "")}</span>
@@ -392,6 +392,7 @@ function hitMeta(hit: SearchHit | SearchHitVariant): string {
 /** Why a Contrary Match is held — opposing concept + quoted evidence, or the honest fallback. */
 function contraryNote(hit: SearchHit): { text: string; title?: string } | null {
     const tier = hit.contrary_tier;
+    console.log("%c CHECK HIT in contraryNote: ", hit, "color: cyan; ");
     console.log("CHECK TIER: ", tier);
     if (!tier) return null;
     if (tier === "dense" || tier === "geometric") {

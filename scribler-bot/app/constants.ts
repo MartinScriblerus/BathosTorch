@@ -83,6 +83,14 @@ export type SearchDecision = {
     phase?: string;
 };
 
+/** Corpus line grounding the Ask sense for Contrary invent / desk UI. */
+export type CorpusAnchorLine = {
+    text: string;
+    source?: string;
+    work?: string;
+    score?: number;
+};
+
 export type SearchProgress = {
     preview: string;
     phase?: string;
@@ -110,6 +118,10 @@ export type SearchProgress = {
     unfollowed_n?: number;
     decision_trail?: SearchDecision[];
     contrary_fan?: ContraryFanReceipt | null;
+    /** Top corpus lines grounding the Ask sense (Contrary). */
+    anchor_lines?: CorpusAnchorLine[] | null;
+    /** Active anchor index (0..2). */
+    anchor_index?: number;
 };
 
 export type PreviewAreaProps = {
@@ -391,6 +403,10 @@ export type AskResult = {
     sense_query?: string;
     /** This Contrary run: lines read, words ignored, paths and caps. Session proof. */
     contrary_fan?: ContraryFanReceipt | null;
+    /** Top corpus lines grounding the Ask sense (Contrary invent / desk). */
+    anchor_lines?: CorpusAnchorLine[] | null;
+    /** Active corpus anchor index (0..2). */
+    anchor_index?: number;
     /** Wall-clock marks from the last Ask (Figures → Search latency). */
     latency?: {
         ask?: string;
@@ -486,6 +502,8 @@ export type AskQuery = {
     contrary_poles?: string[];
     /** With contrary_poles: also propose replacements for the empty slots. */
     contrary_fill?: boolean;
+    /** Reader-selected corpus anchor index (0..2) for Contrary re-invent. */
+    contrary_anchor_index?: number;
 };
 
 export type Story = {

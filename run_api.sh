@@ -18,6 +18,10 @@ OLLAMA_URL="http://${OLLAMA_HOST}:${OLLAMA_PORT}"
 # ~1.9 GB Q4 invent model — fits an 8 GB Apple Silicon Mac beside MiniLM + Next.
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:3b}"
 export OLLAMA_MODEL
+# Same pinned-foil file as training/eval_pipeline.py. Hits skip Ollama;
+# a cold miss still writes the new request back into this file.
+export SCRIBLER_OLLAMA_CACHE="${SCRIBLER_OLLAMA_CACHE:-$PWD/foil_cache.json}"
+export OLLAMA_SEED="${OLLAMA_SEED:-42}"
 # Live Contrary search defaults to final post-graph bi-encoder + repaired CE.
 # Early stage-1 CE sift is opt-in. Explicit 0 values remain intact for ablations.
 export SCRIBLER_CONTRARY_RERANK="${SCRIBLER_CONTRARY_RERANK:-1}"

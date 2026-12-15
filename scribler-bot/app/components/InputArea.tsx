@@ -5,6 +5,7 @@ import {
     SoundQuery,
     SearchHit,
     SearchGlance,
+    type CorpusAnchorLine,
     type SoundDeskActivity,
 } from "../constants";
 import { buildSearchScope } from "../utils/utils";
@@ -75,6 +76,8 @@ export default function InputArea(props: InputAreaProps) {
         relation: RelationMode;
     } | null>(null);
     const [soundActivity, setSoundActivity] = useState<SoundDeskActivity | null>(null);
+    /** Reader-selected corpus anchor (Contrary desk). */
+    const [anchorIndex, setAnchorIndex] = useState(0);
     /** Foldable about — closed by default so it does not eat the desk; auto-folds on Search. */
     const [aboutOpen, setAboutOpen] = useState(false);
     const scope = buildSearchScope(availableSources, selectedWorks);
@@ -209,7 +212,8 @@ export default function InputArea(props: InputAreaProps) {
     const runAsk = (
         overrideQuestion?: string,
         overrideRelation?: RelationMode,
-        lockedPoles?: string[]
+        lockedPoles?: string[],
+        opts?: { anchorIndex?: number }
     ) => {
         // Do not pass runAsk directly to onClick — React would send the event
         // as overrideQuestion (.trim is not a function).
@@ -218,6 +222,9 @@ export default function InputArea(props: InputAreaProps) {
         const question = String(raw ?? "").trim();
         if (!question) return;
         const rel = overrideRelation ?? relation;
+        const nextAnchor =
+            typeof opts?.anchorIndex === "number" ? opts.anchorIndex : anchorIndex;
+        setAnchorIndex(nextAnchor);
         setPendingAsk({ text: question, relation: rel });
         handleAskText("");
         const data: AskQuery = {
@@ -234,6 +241,9 @@ export default function InputArea(props: InputAreaProps) {
             // Foils the reader kept: searched as given, not re-invented.
             ...(rel === "opposite" && lockedPoles?.length
                 ? { contrary_poles: lockedPoles, contrary_fill: true }
+                : {}),
+            ...(rel === "opposite"
+                ? { contrary_anchor_index: nextAnchor }
                 : {}),
         };
         if (testNoDoubleAsk.current === false) {
@@ -336,18 +346,98 @@ export default function InputArea(props: InputAreaProps) {
     };
     const showFoilDesk =
         deskRel === "opposite" && !!foilAsk && foilDeskAskRef.current === foilAsk;
+    const liveAnchorLines: CorpusAnchorLine[] = (
+        (searchProgress?.anchor_lines as CorpusAnchorLine[] | undefined) ||
+        (askResult?.anchor_lines as CorpusAnchorLine[] | undefined) ||
+        []
+    ).filter((a) => a && String(a.text || "").trim());
+    const activeAnchorIdx = Math.max(
+        0,
+        Math.min(
+            anchorIndex,
+            Math.max(0, liveAnchorLines.length - 1)
+        )
+    );
+    const activeAnchor = liveAnchorLines[activeAnchorIdx] || null;
+    const selectAnchor = (i: number) => {
+        if (!foilAsk || i === activeAnchorIdx) {
+            setAnchorIndex(i);
+            return;
+        }
+        setAnchorIndex(i);
+        // Re-trigger Contrary invent grounded on the newly selected sense.
+        runAsk(foilAsk, "opposite", undefined, { anchorIndex: i });
+    };
+    const searchAnchorProsody = async () => {
+        const line = String(activeAnchor?.text || "").trim();
+        if (!line) return;
+        const data: SoundQuery = {
+            query: line,
+            sources: scope.sources,
+            works: scope.works,
+            ...(resultLimit > 0 ? { limit: resultLimit } : {}),
+        };
+        await getBySound(data);
+    };
     const foilDesk = showFoilDesk ? (
-            <FoilDesk
-                ask={foilAsk}
-                paths={foilPaths}
-                rejected={foilFan?.dropped ?? []}
-                rejectedWhy={foilFan?.dropped_why ?? {}}
-                watch={foilFan?.watch ?? null}
-                foilsTarget={foilMin}
-                threadId={askResult?.thread_id}
-                onBansChange={setBannedFoils}
-                onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
-            />
+            <>
+                {liveAnchorLines.length > 0 ? (
+                    <div className="corpus-anchor" aria-label="Corpus anchor line">
+                        <div className="corpus-anchor__head">
+                            <span className="corpus-anchor__label">Corpus anchor</span>
+                            <div className="corpus-anchor__tabs" role="tablist">
+                                {liveAnchorLines.slice(0, 3).map((_, i) => (
+                                    <button
+                                        key={i}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={i === activeAnchorIdx}
+                                        className={
+                                            i === activeAnchorIdx
+                                                ? "corpus-anchor__tab is-on"
+                                                : "corpus-anchor__tab"
+                                        }
+                                        onClick={() => selectAnchor(i)}
+                                    >
+                                        Anchor {i + 1}
+                                    </button>
+                                ))}
+                            </div>
+                            <button
+                                type="button"
+                                className="corpus-anchor__prosody"
+                                onClick={() => void searchAnchorProsody()}
+                                disabled={!activeAnchor?.text}
+                                title="Search Sound / Prosody on this line"
+                            >
+                                Search Prosody / Sound
+                            </button>
+                        </div>
+                        {activeAnchor ? (
+                            <p className="corpus-anchor__line">
+                                {activeAnchor.text}
+                                {activeAnchor.work ? (
+                                    <span className="corpus-anchor__work">
+                                        {" "}
+                                        · {activeAnchor.work}
+                                    </span>
+                                ) : null}
+                            </p>
+                        ) : null}
+                    </div>
+                ) : null}
+                <FoilDesk
+                    ask={foilAsk}
+                    paths={foilPaths}
+                    rejected={foilFan?.dropped ?? []}
+                    rejectedWhy={foilFan?.dropped_why ?? {}}
+                    watch={foilFan?.watch ?? null}
+                    foilsTarget={foilMin}
+                    threadId={askResult?.thread_id}
+                    onBansChange={setBannedFoils}
+                    onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
+                />
+            </>
         ) : null;
     const deskResults = hideBanned(
         liveResults.length ? liveResults : ((askResult?.citations as SearchHit[] | undefined) || [])
@@ -610,7 +700,7 @@ export default function InputArea(props: InputAreaProps) {
                         </div>
                     </div>
 
-                    {soundMode ? (
+                    {/* {soundMode ? (
                         <div className="research-sound-context" role="status">
                             <span>
                                 Sound mode · direct prosodic search
@@ -624,7 +714,7 @@ export default function InputArea(props: InputAreaProps) {
                                 Return to prior Sense
                             </button>
                         </div>
-                    ) : null}
+                    ) : null} */}
                     {soundError ? (
                         <p className="ask-status-banner" role="alert">
                             {soundError}
