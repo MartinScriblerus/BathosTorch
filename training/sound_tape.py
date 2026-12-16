@@ -311,11 +311,10 @@ def tape_overlap(
     nuance_b = fb & NUANCE_FLAGS
     contour = _jaccard(nuance_a, nuance_b)
     chime_crest = 1.0 if ("chime_crest" in fa and "chime_crest" in fb) else 0.0
-    syntax = 0.0
-    if a.get("run_on") and b.get("run_on"):
-        syntax = 0.55
+    enjamb = 1.0 if (a.get("run_on") and b.get("run_on")) else 0.0
     caes = _jaccard(set(a.get("caesura") or []), set(b.get("caesura") or []))
-    syntax = min(1.0, syntax + 0.55 * caes)
+    # syntax = combined join track (kept for Explore boxes / poetic blend).
+    syntax = min(1.0, 0.55 * enjamb + 0.55 * caes)
     inline = 0.0
     ta, tb = str(a.get("text") or ""), str(b.get("text") or "")
     if ta and tb:
@@ -328,7 +327,10 @@ def tape_overlap(
     parts = {
         "inversion": round(inversion, 4),
         "demotion": round(dem, 4),
+        "demotions": round(dem, 4),
         "contour": round(contour, 4),
+        "caesura": round(caes, 4),
+        "enjambment": round(enjamb, 4),
         "chime_crest": round(chime_crest, 4),
         "syntax": round(syntax, 4),
         "inline": round(inline, 4),

@@ -1248,6 +1248,100 @@ def cheap_sound_priority(query: Mapping, candidate_text: str) -> float:
     return float(min(1.0, 0.85 * rare + bump))
 
 
+def _line_tape_channel_scores(
+    query: Mapping[str, Any],
+    candidate_text: str,
+    *,
+    query_feet: Optional[List] = None,
+    candidate_feet: Optional[List] = None,
+    candidate_meter: Optional[str] = None,
+    query_line: Optional[Mapping[str, Any]] = None,
+    candidate_line: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, float]:
+    """
+    Line Tape kinship channels missing from the CMU phone blend.
+
+    Uses desk ``contour`` / ``phenomena`` / ``feet`` when present; otherwise
+    ``training.sound_tape.line_tape`` falls back to predicted breaks /
+    demotions on unannotated text. Returns zeros if tape is unavailable.
+    """
+    empty = {
+        "demotions": 0.0,
+        "contour": 0.0,
+        "caesura": 0.0,
+        "enjambment": 0.0,
+    }
+    try:
+        from training.sound_tape import line_tape, tape_overlap
+    except Exception:
+        return empty
+
+    def _merge_side(
+        base: Optional[Mapping[str, Any]],
+        *,
+        text: str,
+        feet: Optional[List],
+        meter: Optional[str],
+        fallback: Optional[Mapping[str, Any]] = None,
+    ) -> dict:
+        out: dict = {}
+        for src in (fallback, base):
+            if not src:
+                continue
+            for key in (
+                "id",
+                "text",
+                "meter",
+                "feet",
+                "contour",
+                "line_contour",
+                "phenomena",
+                "caesura",
+                "enjambment",
+                "enjambed",
+                "stress_notation",
+                "words",
+            ):
+                if key in out and out[key] not in (None, "", [], {}):
+                    continue
+                if src.get(key) is not None:
+                    out[key] = src.get(key)
+        if text and not out.get("text"):
+            out["text"] = text
+        if feet is not None and not out.get("feet"):
+            out["feet"] = feet
+        if meter and not out.get("meter"):
+            out["meter"] = meter
+        return out
+
+    q_side = _merge_side(
+        query_line,
+        text=str(query.get("text") or ""),
+        feet=query_feet if query_feet is not None else query.get("feet"),
+        meter=str(query.get("meter") or "") or None,
+        fallback=query,
+    )
+    c_side = _merge_side(
+        candidate_line,
+        text=candidate_text,
+        feet=candidate_feet,
+        meter=candidate_meter,
+    )
+    try:
+        ta = line_tape(q_side, scansion_prior=scansion_prior)
+        tb = line_tape(c_side, scansion_prior=scansion_prior)
+        ov = tape_overlap(ta, tb)
+    except Exception:
+        return empty
+    return {
+        "demotions": float(ov.get("demotions") or ov.get("demotion") or 0.0),
+        "contour": float(ov.get("contour") or 0.0),
+        "caesura": float(ov.get("caesura") or 0.0),
+        "enjambment": float(ov.get("enjambment") or 0.0),
+    }
+
+
 def phonetic_similarity(
     query: Dict,
     candidate_text: str,
@@ -1263,6 +1357,8 @@ def phonetic_similarity(
     scansion_prior: Optional[Mapping[str, Any]] = None,
     return_parts: bool = False,
     defer_inline: bool = False,
+    query_line: Optional[Mapping[str, Any]] = None,
+    candidate_line: Optional[Mapping[str, Any]] = None,
 ) -> Any:
     """
     Composite sound similarity in [0, 1].
@@ -1432,6 +1528,16 @@ def phonetic_similarity(
     # Pass A: measure the frame without letting mid-line chime admit candidates.
     blend_inline = 0.0 if defer_inline else inline_sound
     blend_internal = 0.0 if defer_inline else internal_score
+    tape = _line_tape_channel_scores(
+        query,
+        candidate_text,
+        query_feet=query_feet if query_feet is not None else query.get("feet"),
+        candidate_feet=candidate_feet,
+        candidate_meter=candidate_meter,
+        query_line=query_line,
+        candidate_line=candidate_line,
+        scansion_prior=scansion_prior,
+    )
     parts = {
         "end_rhyme": float(rhyme_score),
         "internal_rhyme": float(internal_score),
@@ -1445,6 +1551,11 @@ def phonetic_similarity(
         "repeat": float(repeat_score),
         "rare_coverage": float(coverage),
         "unique_rhythm": float(meter_family),
+        # Line Tape tracks (desk contour/phenomena/feet when present).
+        "demotions": float(tape.get("demotions") or 0.0),
+        "contour": float(tape.get("contour") or 0.0),
+        "caesura": float(tape.get("caesura") or 0.0),
+        "enjambment": float(tape.get("enjambment") or 0.0),
         "rhyme_family": float(rhyme_family),
         "partial_family": float(partial_family),
         "inline_sound": inline_sound,

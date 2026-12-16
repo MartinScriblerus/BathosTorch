@@ -102,7 +102,7 @@ import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from training.rhyme_kinds import (
     SOUND_LINK_TYPES_INTERNAL,
@@ -198,11 +198,51 @@ def _index_lines(records: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]
     return out
 
 
-def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _caesura_positions(row: Mapping[str, Any]) -> set[int]:
+    out: set[int] = set()
+    for c in row.get("caesura") or []:
+        if isinstance(c, Mapping) and c.get("after") is not None:
+            try:
+                out.add(int(c["after"]))
+            except (TypeError, ValueError):
+                continue
+    for p in row.get("phenomena") or []:
+        if not isinstance(p, Mapping) or str(p.get("type") or "") != "caesura":
+            continue
+        for pos in p.get("positions") or []:
+            try:
+                out.add(int(pos))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _substitution_positions(row: Mapping[str, Any]) -> set[int]:
+    out: set[int] = set()
+    for f in row.get("feet") or []:
+        if not isinstance(f, Mapping) or not f.get("substitution"):
+            continue
+        try:
+            pos = int(f.get("position") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pos > 0:
+            out.add(pos)
+    return out
+
+
+def build_sound_pairs(
+    records: list[dict[str, Any]],
+    *,
+    with_rhythm_pairs: bool = False,
+) -> list[dict[str, Any]]:
     """
     Sound pairs from desk links, plus adjacent CMU end-rhymes on poems
     that already have a human rhyme/echo mark (so unmarked couplets count).
-    Enjambment is not a chime label.
+
+    Enjambment is not a chime label by default. Pass ``with_rhythm_pairs=True``
+    to emit meter-slice positives from enjambment links and shared desk
+    substitutions / non-level contours / caesuras (Line Tape rhythm gold).
     """
     import prosody_analyzer
 
@@ -211,16 +251,39 @@ def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for lid, row in lines.items():
         by_poem[str(row.get("poem_id") or "untitled")].append(lid)
 
+    # Desk stores run-on as link rows; stamp the opening line for Line Tape.
+    enjamb_from: set[str] = set()
+    for r in records:
+        if r.get("record_type") != "link":
+            continue
+        if "enjamb" not in str(r.get("type") or "").lower():
+            continue
+        spans = r.get("spans") or []
+        if not spans:
+            continue
+        lid = str((spans[0] or {}).get("line_id") or "")
+        if lid and lid in lines:
+            enjamb_from.add(lid)
+            lines[lid] = {**lines[lid], "enjambment": True}
+
     def _side(lid: str) -> dict:
         row = lines[lid]
-        return {
+        out = {
             "id": lid,
             "text": row.get("text"),
             "poem_id": row.get("poem_id"),
             "meter": row.get("meter"),
             "feet": row.get("feet"),
             "stress_notation": row.get("stress_notation"),
+            "contour": row.get("contour") or row.get("line_contour"),
+            "phenomena": row.get("phenomena") or [],
+            "kind": row.get("kind") or "verse",
         }
+        if row.get("caesura"):
+            out["caesura"] = row.get("caesura")
+        if row.get("enjambment") or row.get("enjambed") or lid in enjamb_from:
+            out["enjambment"] = True
+        return out
 
     sound_linked: set[tuple[str, str]] = set()
     rhyme_poems: set[str] = set()
@@ -238,24 +301,26 @@ def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         ltype = str(r.get("type") or "").lower()
         if "enjamb" in ltype:
-            continue
-        if ltype in SOUND_LINK_TYPES_INTERNAL:
+            if not with_rhythm_pairs:
+                continue
+            feature = "meter"
+            axis = "sound_meter"
+        elif ltype in SOUND_LINK_TYPES_INTERNAL:
             feature = "internal_rhyme"
+            axis = "sound_internal"
         elif ltype in SOUND_LINK_TYPES_RHYME:
             feature = "rhyme"
+            axis = "sound_rhyme"
         elif ltype in SOUND_LINK_TYPES_PARTIAL:
             feature = "partial_phone"
+            axis = "sound_partial"
         else:
             feature = "rhyme"
+            axis = "sound_rhyme"
         key = tuple(sorted((a, b)))
         sound_linked.add(key)
         if feature == "rhyme":
             rhyme_poems.add(str(lines[a].get("poem_id") or lines[b].get("poem_id") or ""))
-        axis = {
-            "rhyme": "sound_rhyme",
-            "internal_rhyme": "sound_internal",
-            "partial_phone": "sound_partial",
-        }.get(feature, "sound_rhyme")
         pairs.append(
             {
                 "pair_type": "positive",
@@ -301,6 +366,54 @@ def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
 
+    if with_rhythm_pairs:
+        # Desk Line Tape matches that were never link rows: shared unusual
+        # feet, shared non-level contour, shared caesura (near neighbors).
+        for poem_id, ids in by_poem.items():
+            ordered = sorted(ids)
+            for i, a in enumerate(ordered):
+                asubs = _substitution_positions(lines[a])
+                acaes = _caesura_positions(lines[a])
+                aval = str((lines[a].get("contour") or {}).get("value") or "level")
+                for b in ordered[i + 1 : i + 4]:
+                    key = tuple(sorted((a, b)))
+                    if key in sound_linked:
+                        continue
+                    link_type = None
+                    bsubs = _substitution_positions(lines[b])
+                    if asubs and bsubs and (asubs & bsubs):
+                        link_type = "shared_break"
+                    else:
+                        bcaes = _caesura_positions(lines[b])
+                        if acaes and bcaes and (acaes & bcaes):
+                            link_type = "shared_caesura"
+                        else:
+                            bval = str(
+                                (lines[b].get("contour") or {}).get("value") or "level"
+                            )
+                            if (
+                                aval
+                                and bval
+                                and aval != "level"
+                                and aval == bval
+                            ):
+                                link_type = "shared_contour"
+                    if not link_type:
+                        continue
+                    sound_linked.add(key)
+                    pairs.append(
+                        {
+                            "pair_type": "positive",
+                            "channel": "sound",
+                            "feature": "meter",
+                            "link_type": link_type,
+                            "poem_id": poem_id,
+                            "a": _side(a),
+                            "b": _side(b),
+                            "axis": "sound_meter",
+                        }
+                    )
+
     for poem_id, ids in by_poem.items():
         for i, a in enumerate(ids):
             for b in ids[i + 1 : i + 4]:
@@ -315,8 +428,8 @@ def build_sound_pairs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "channel": "sound",
                         "feature": "meter" if ma and ma == mb else "unrelated",
                         "poem_id": poem_id,
-                        "a": {"id": a, "text": lines[a].get("text"), "meter": ma},
-                        "b": {"id": b, "text": lines[b].get("text"), "meter": mb},
+                        "a": _side(a),
+                        "b": _side(b),
                         "axis": "sound_meter",
                     }
                 )
@@ -374,10 +487,16 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def run_build(corpus: Path, out_dir: Path, sense_asks: Path | None = None) -> dict[str, Any]:
+def run_build(
+    corpus: Path,
+    out_dir: Path,
+    sense_asks: Path | None = None,
+    *,
+    with_rhythm_pairs: bool = False,
+) -> dict[str, Any]:
     """CLI Step 2 — materialize pair files + axis catalog."""
     records = list(_iter_jsonl(corpus))
-    sound = build_sound_pairs(records)
+    sound = build_sound_pairs(records, with_rhythm_pairs=with_rhythm_pairs)
     sense = build_sense_pairs_from_asks(sense_asks)
     # Also pull Sense stubs embedded in ScansionDesk exports (record_type=sense_pair).
     for r in records:
@@ -441,6 +560,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional human Ask↔line JSONL (never LLM-labeled)",
     )
+    b.add_argument(
+        "--with-rhythm-pairs",
+        action="store_true",
+        help=(
+            "Also emit meter-slice positives from enjambment links and shared "
+            "desk substitutions / caesuras / non-level contours"
+        ),
+    )
 
     s = sub.add_parser("axes", help="Print semiotic / sound axis catalog as JSON")
 
@@ -449,7 +576,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(SEMIOTIC_AXES, indent=2))
         return 0
     if args.cmd == "build":
-        summary = run_build(args.corpus, args.out, args.sense_asks)
+        summary = run_build(
+            args.corpus,
+            args.out,
+            args.sense_asks,
+            with_rhythm_pairs=bool(args.with_rhythm_pairs),
+        )
         print(json.dumps(summary, indent=2))
         return 0
     return 1
