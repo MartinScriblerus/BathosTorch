@@ -2656,6 +2656,28 @@ def is_searchable_sound_text(text: str) -> bool:
     return True
 
 
+def is_verse_sound_candidate(
+    table: str,
+    text: str,
+    category: Optional[str] = None,
+) -> bool:
+    """Strict form gate for verse Sound; notes/prose never enter this lane."""
+    if is_excluded_sound_category(category or ""):
+        return False
+    if looks_like_footnote_hit(category):
+        return False
+    cleaned = clean_display_text(text)
+    if not is_searchable_sound_text(cleaned):
+        return False
+    if re.match(r"^\s*\[?\s*Ver\.\s*\d+", cleaned, flags=re.IGNORECASE):
+        return False
+    if not looks_like_verse_hit(table, cleaned, category):
+        return False
+    if "\n" in cleaned and len(re.findall(r"[a-zA-Z']+", cleaned)) > MAX_SOUND_WORDS:
+        return False
+    return True
+
+
 _LEXICAL_STOP = {
     "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for",
     "by", "with", "from", "as", "is", "are", "was", "were", "be", "been", "that",

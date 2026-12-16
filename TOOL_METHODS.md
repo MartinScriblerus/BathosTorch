@@ -2,44 +2,63 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-12-01 — C7 Motif-surface polysemy (label for CE; defer hard gate). Prior: 2026-11-26 — Contrary phrase-foil / ask-surface / period_spelling-with-Motif; A5 gate ablations. Prior: 2026-10-20 (test review); 2026-10-15 — Chromatic monochromatic cues.
+Last updated: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding. Prior: 2026-12-01 — C7 Motif-surface polysemy. Prior: 2026-11-26 — Contrary phrase-foil / A5 gate ablations.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
 ---
 
 ## Under the hood
-
 You have two flashlights, not one super-flashlight.
-
-**Sense** is “what is this about?” It is the Sense SLM (gte-small) looking at meaning. On the **Research** desk, Ask a motif and pick similar / contrary / neither (full Greimas square — retrieve + fan). Motif **gold** on the Sense pad is Similar / Contrary only; the neither-band is measured in eval and dual-space, not marked as Motif identity.
-
-**Sound** is “how does this line *go*?” Beat, rhyme, mid-line cut, run-on, a crest on a word. The dictionary (CMU) knows how *words* are stressed. You, on the desk, know how the *verse* is stressed. When those disagree, you usually keep the verse. That is the spine.
-
-We do not mash the two flashlights into one brightness. If cadence locks while the idea sits aside, that is interesting — we **label** it. We do not average it into a better meaning score.
+Sense is “what is this about?” It is the Sense SLM (gte-small) looking at meaning. On the Research desk, Ask a motif and pick similar / contrary / neither (full Greimas square — retrieve + fan). Motif gold on the Sense pad is Similar / Contrary only; the neither-band is measured in eval and dual-space, not marked as Motif identity.
+Sound is “how does this line go?” Beat, rhyme, mid-line cut, run-on, a crest on a word. The dictionary (CMU) knows how words are stressed. You, on the desk, know how the verse is stressed. When those disagree, you usually keep the verse. That is the spine.
+We do not mash the two flashlights into one brightness. If cadence locks while the idea sits aside, that is interesting — we label it. We do not average it into a better meaning score.
 
 ### Why separate retrieval works *together* better (the paradox)
+Keeping Sense and Sound apart is what makes them valuable as a pair.
+Pope: the Sound must seem an Echo to the Sense. That sentence only has force if “echo” can fail. If you fuse Sense SLM (gte-small) with CMU into one brightness, every hop looks like mild similarity and you lose the literary cases the product is built to mark:
 
-Keeping Sense and Sound apart is what makes them valuable **as a pair**.
+Join	Needs two independent scores
+Echo
+	Sense near Ask and Sound locks — couplet that fits the motif
+Irony / failed hop
+	Strong Sound, weak Sense — Sound-only chiming without kinship
+Bridge
+	Sense A → Sound-neighbor Z → Sense B — parallel meanings associated with same sound
+Sense-only / muted
+	Meaning hit with no lock — still a Match
 
-Pope: the Sound must *seem* an Echo to the Sense. That sentence only has force if “echo” can fail. If you fuse Sense SLM (gte-small) with CMU into one brightness, every hop looks like mild similarity and you lose the literary cases the product is built to mark:
+Compose at the path layer, not the score layer. Ask retrieves by Sense; cards may show Sound boxes; Explore sound fans phonetic neighbors of a held line; Echo lens tags fit / irony / bridge. We never average ranks and never treat Sound@k as Sense gold. Policy and hop types live in training/dual_space.py.
+Keeping the engines separate—paired with human-verified desk gold—is also what stops Sound from collapsing into “the dictionary says these lines are alike” (the Save-mix flood failure mode), while relying on the shared Club corpus so both hops resolve inside the same archive.
 
-| Join | Needs two independent scores |
-|---|---|
-| **Echo** | Sense near Ask *and* Sound locks — couplet that fits the motif |
-| **Irony / failed hop** | Strong Sound, weak Sense — Sound-only chiming without kinship |
-| **Bridge** | Sense A → Sound-neighbor Z → Sense B — parallel meanings associated with same sound |
-| **Sense-only / muted** | Meaning hit with no lock — still a Match |
+### Evaluation Design & Historical Polysemy Failure Modes
 
-**Compose at the path layer, not the score layer.** Ask retrieves by Sense; cards may show Sound boxes; Explore sound fans phonetic neighbors of a held line; Echo lens tags fit / irony / bridge. We never average ranks and never treat Sound@k as Sense gold. Policy and hop types live in `training/dual_space.py`.
+• Historical Diachronic Polysemy vs. Period-Attested Synonymy: Retrieving historical concepts requires separating true period equivalents (wit, judgment, understanding for intelligence) from exact-string false friends (eighteenth-century intelligence as espionage or news in The Beggar's Opera or The Intelligencer) without penalizing lexical matches.
+• Secondary-Cue Overindexing in Query Expansion: Unconstrained synonym or LLM fork expansion drifts from abstract cognitive faculties toward adjacent social person-types (shifting from mental wit to "neighbouring Wits"), inflating raw cosine similarity while displacing genuine thematic matches.
+• Orthogonal Annotation of Satiric Voice: Treating Satiric inversion (such as The Dunciad's praise of Dulness or bookish blockheads) as a cross-cutting diagnostic metadata tag rather than a relevance demotion allows evaluation across both Similar and Contrary poles without corrupting live retrieval ranking.
+• Foil-Level Validity vs. Passage-Level Surface Polysemy: Even when the pipeline generates a valid conceptual contrary (such as excited opposing sedate), corpus probing pulls off-sense polysemous usages ("excite attention" alongside "passionately excited"), demonstrating why foil-level human-in-the-loop filtering cannot replace passage-level cross-encoder sense disambiguation.
+• Metric Separation (Cosine vs. Gold Motif Hold Rate): Because lexical distractors and social-type drift raise mean query cosine while hurting conceptual recall, retrieval evaluation reports gold motif hold rates and stratified slice metrics rather than aggregate embedding similarity.
 
-That path layer is not one instinct that always fires (one similarity number). It notices *what kind of stuck or fit you are in* — echo, irony, bridge, muted — and selects a way to hop. A single fused “understanding” score would hide those cases.
 
-The Club corpus is necessary (both hops land in the same archive) but not sufficient. Without separate engines, we only have a searchable dump. Without the desk gold, Sound collapses to “dictionary/parser says these lines are alike” — the failure mode when a Save-mix ranker floods Explore.
+### Contrary invent → foil_cache → verify (stabilize here)
 
-Training by Line Tape
-While we are training by line, each line does not produce an “atmosphere number.” Think of a **tape** running left to right. Down the tape sit parallel tracks:
+Full-pad MRR loops are the wrong tool for invent/cache regressions. Touch these surfaces in `backend/research_graph.py`:
 
+1. **`_contrary_invent_user` / `_llm_contrary_concepts`** — **bare-term only** (`Target term: {Ask}` + lifecycle bags). Do not append corpus `anchor_lines` into the invent user string (UI may stash them separately). Cache keys hash model + messages + options + format.
+2. **`_chat` + `SCRIBLER_OLLAMA_CACHE=foil_cache.json`** — hit before Ollama preflight. `FOIL_CACHE_ONLY=1` hard-fails on miss (including **retry** invent keys, which differ from the first fork).
+3. **`_vet_invented_poles` → `_verify_contrary_concepts`** — fast-seat, explain-shield, and thin-desk pad decide whether a **retry invent** (different prompt, different cache key) runs.
+4. **Smoke before pad** — one Ask with `SCRIBLER_OLLAMA_CACHE` set: confirm invent (and any retry) hits cache, then verify poles. Do not re-run 26 Asks to debug a prompt hash.
+
+See README § “Stabilization Contract (`Invent → foil_cache → Verify`)”.
+
+### Deterministic Cache-Aside Evaluation
+To isolate retrieval and reranking performance (MRR, MAP, NDCG@k) from LLM generation variance, our evaluation harness implements a Cache-Aside (Lazy Loading) pattern over the generative foil module. During the frozen baseline run (r1_baseline), a local LLM (Ollama, fixed at temperature=0 and OLLAMA_SEED=42) populates a persistent JSON key-value store (foil_cache.json) keyed by exact model, prompt messages, and schema parameters. For all subsequent ablation rows (r2_biencoder, r3_biencoder_ce), the live LLM backend is disabled prior to execution; cache hits resolve deterministically at zero inference cost before preflight checks, while any divergent retry path fails open cleanly rather than introducing uncached generative drift.
+
+### Prosody Evaluation
+
+
+###Training by Line Tape
+Think of a **tape** running left to right across a poetic line. Down the tape sit parallel tracks:
 1. the iambs you expected  
 2. the breaks you allowed (trochee, spondee etc.)  
 3. places the dictionary stomped and user kept the iamb (where the in-line rising or falling scansion overrides CMU word-based scansion) 
@@ -51,7 +70,14 @@ While we are training by line, each line does not produce an “atmosphere numbe
 
 Meter lets a line sit slightly off ordinary speech, so several spoken orders hover nearby; the beat then **narrows** which ones you hear. We do not score “how ambiguous.” We keep **boxes**: shared variation, shared spine, shared crest, shared join, carried chime, cadence-while-the-idea-pulls-aside. A box is a register you can find. Two boxes lighting together is tension.
 
-The app never quotes that argument. Cards say things like “Shared variation” or “Couplet.”
+**How Sound is taught and ordered (product rules, not a borrowed agent ontology)**
+1. **Desk as teacher** — marks install a *way of hearing*, not a full generative memory of the poem. Gold is recognition / expectation for quizzes and Save-mix, not “reproduce Pope.”
+2. **Several representations** — Sense and Sound stay two flashlights; compose at the path (echo / irony / bridge), never one fused brightness.
+3. **Default meter fades; marked differences remain** — “both iambic” ≈ 0 on unique rhythm; substitutions, refused CMU stomps, and in-line chimes are what higher ranks should speak of.
+4. **Frame then in-line** — template meter and couplet end-chime first; assonance/consonance as Pass B among that neighborhood (see above).
+5. **No compact universal scansion law** — CMU / Prosodic propose; desk gold teaches *this* archive’s hearing. Automatic parsers do not overwrite the lesson.
+6. **Calibrate as credit-assignment** — Save-mix tells which Sound cues earned weight on your marks; it does not claim to have measured Beauty.
+
 
 ### Sound Pass A / Pass B (frame, then in-line evidence)
 
@@ -64,31 +90,14 @@ Assonance / consonance / internal marks are **not demoted as evidence** — they
 
 Explore-from-line: Pass A → phonetic floor → Pass B blend (~75% frame / ~25% in-line). Calibrate Save-mix weights still describe the four families; the *order of use* (frame first, mid-line among survivors) is the method.
 
-### Design rhetoric (Pope-led — machinery you can already click)
+### Design rhetoric
 
-**Essay on Man — why two engines and a desk**
 
-Pope’s comet couplet (“Could he, whose rules the rapid comet bind, / Describe or fix one movement of his mind?”) is the brief against mind-as-magic: we map stars and still shrug at ordinary thought. This site takes the opposite of physics envy for “simple” mental acts — more structure, not one compact law. “You look and see what it is” and “I understood” hide the work; so does a single similarity rank. Sense, Sound, tape tracks, and hop labels refuse a fused Self-score: nothing inside the system both Means and Chimes for you in one brightness.
-
-**Dissection is allowed.** Opening a couplet into feet and spans does not kill the verse; it is how the Club learns which mid-line and variation cues to wake later.
-
-**How Sound is taught and ordered (product rules, not a borrowed agent ontology)**
-
-1. **Desk as teacher** — marks install a *way of hearing*, not a full generative memory of the poem. Gold is recognition / expectation for quizzes and Save-mix, not “reproduce Pope.”
-2. **Several representations** — Sense and Sound stay two flashlights; compose at the path (echo / irony / bridge), never one fused brightness.
-3. **Default meter fades; marked differences remain** — “both iambic” ≈ 0 on unique rhythm; substitutions, refused CMU stomps, and in-line chimes are what higher ranks should speak of.
-4. **Frame then in-line** — template meter and couplet end-chime first; assonance/consonance as Pass B among that neighborhood (see above).
-5. **No compact universal scansion law** — CMU / Prosodic propose; desk gold teaches *this* archive’s hearing. Automatic parsers do not overwrite the lesson.
-6. **Calibrate as credit-assignment** — Save-mix tells which Sound cues earned weight on your marks; it does not claim to have measured Beauty.
 
 **Scholarly asides (not design drivers)**
 
-- *Music, Mind, and Meaning* (Minsky, 1981) discusses listening as frame-and-difference in a musical register; cite if useful for adjacent reading. The site’s Pass A/B and tape rules are Club/desk machinery, not an implementation of that essay.
-- Early cybernetics / AI also sat with Pope — e.g. Warren McCulloch (*Embodiments of Mind*), Oliver Selfridge (“The Gardens of Learning,” opening with “Know then thyself…”), Gregory Bateson in the wider conversation around mind and pattern. Lineage color only; **not** a Sound scoring recipe.
 
-**Hugh Kenner & Travesty (thematic overlap — not incorporated)**
 
-Kenner & O’Rourke, “A Travesty Generator for Micros” (*BYTE*, Nov 1984): order-*n* character generation so every local pattern in the output occurred in a source text. It **emits** style-like nonsense without understanding meaning. Thematic cousin to Sound locking while Sense sits aside — but the **verb is generation**, not retrieval. This site finds and labels existing Club rows (Ask → Sound fan → hop types); it does not travesty-generate neighbors into Explore or Save-mix. Kenner’s wider criticism may matter for essays about Augustan style and machines as reading aids; **nothing in Methods rose from Travesty into site design.** Keep any Travesty experiment hermetic if you ever build one.
 
 **Held — poetry ↔ prose Sound:** Explore-from-line stays verse-only for now. A future prose *lane* (not a fused list) might reuse portable mid-line cues — assonance / consonance / punctuation-as-join — with scale maps (line↔sentence, couplet/stanza↔paragraph) instead of iambic frame admission. No implementation until that lane cannot break verse Pass A/B or Save-mix. Checklist + strategy: [`SOUND_TODO.md`](SOUND_TODO.md). **Paper / legitimacy terminology + baselines:** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md) (keep **Sound@k**; map Ask→query, pad→gold judgments, hop→path label).
 
@@ -143,18 +152,12 @@ If a change breaks an invariant, either fix the code or rewrite the rhetoric —
 
 ---
 
-## Stance
-
-Pope: the Sound must *seem* an Echo to the Sense. Over this archive an Ask opens a **fan of senses**. Sound may echo one of them, fail, or bridge to another. The product marks those cases. We map those joins as mechanics (two scores, named hops) rather than as one fused score that “just understands.”
+## Two Engines: Stance on Sound vs Sense
 
 - Sense retrieves (Sense SLM / gte-small). Sound annotates and fans phonetically (CMU + desk).
 - Do not fuse Sense SLM (gte-small) with CMU. Do not average ranks. Do not treat Sound exams as Sense gold.
 - The **desk is the Sound model.** Dictionary stress is a word-level proposal. Prosodic (if wired) is another proposal — see **Vs Prosodic** and **Prosodic (optional double-check)**.
 - **Club Sense stays one corpus.** Diachronic HF material may change *which probe* we try next; it must not collapse EEBO/ECCO/poetry dumps into the same nearest-neighbor index as Club lines.
-
----
-
-## Two engines
 
 | Channel | Representation | Teacher | Live use |
 |---|---|---|---|
@@ -313,7 +316,7 @@ Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are 
 
 *Metal runner death.* `/api/tags` can look fine while `/api/chat` fails fast with “failed to create library”. Desk copy reports `metal`; recover with `./run_api.sh --restart-ollama` (quits the menu-bar app, `killall ollama`, restarts `serve`). Startup does not probe chat, because a chat probe loads weights.
 
-*Budget.* Contrary concept invent and its verify call: `num_ctx` 1024, `num_predict` 320, 40 s timeout each (`OLLAMA_CONCEPT_*`); period forks keep `num_ctx` 512 / `num_predict` 64 / 25 s. One chat at a time (`_ollama_chat_lock`), `keep_alive` 5m so the retry does not cold-load twice. Live sample test is opt-in (`SCRIBLER_LIVE_OLLAMA=1`) so plain `pytest` never loads weights.
+*Budget.* Contrary concept invent / verify: defaults `num_ctx` 3072, `num_predict` from `OLLAMA_CONCEPT_NUM_PREDICT`, 60 s timeout (`OLLAMA_CONCEPT_*`). Period forks stay smaller/faster. One chat at a time (`_ollama_chat_lock`), `keep_alive` so retries do not cold-load twice. Live Ollama tests are opt-in (`SCRIBLER_LIVE_OLLAMA=1`) so plain `pytest` never loads weights.
 
 *Opposing concepts (structured).* Unmapped Contrary invent decides from the target. Up to five Sense SLM (gte-small) Similar lines may be appended as a weak check; they do not choose the poles, and their neighbor words are not offered as follow paths. Then Qwen answers a JSON schema (Ollama `format`): per concept the target quality it opposes (`sense`), the `concept`, `relation` (antonym / contrary / complementary / thematic), a short `rationale`, and 2–5 `cues`. `_parse_contrary_concepts` validates and dedupes (stem), drops target restatements and non-word strings; malformed output → status `malformed` (one retry, then honest desk copy). Then the Sense SLM (gte-small) neighbor filter, then one batched Qwen **kind check** (`_verify_contrary_concepts`), before any line search: drops same-kind candidates when another pole survives, prunes cues, and converts a later sense to the period word (`later_sense` / `period_term`) or drops it when no period word exists. The later word is not searched, including as a neighbor pole. Credit is the period word for a coin/paper opposition; plastic-as-material is not. Sense SLM (gte-small) neighbors (butterfly→moth) are not search poles and are not follow paths, even when another pole survives, and even if the kind check would have labelled moth an antonym. If every named pole is a Sense SLM (gte-small) neighbor, invent status is `neighbors_only` and those names are not searched. Sense SLM (gte-small) cannot tell neighbors from true antonyms in the same cosine band (dragonfly↔butterfly 0.61, war↔peace 0.61). The neighbor **word-bank** block is the first gate; invented names like `dragonfly` are often absent from that bank, so poles with Ask↔pole cosine ≥ `_CONTRARY_UNVERIFIED_POLE_MAX` (0.44) are dropped after verify even when the kind check called them antonyms. That is the moth/dragonfly/spider/bird band. Hand-list pairs such as war/peace do not go through this prune. A vetted pole under 0.44 (permanence, a far trait antonym) stays. Verify failure keeps only poles that survive both gates, marked `verified: false`.
 

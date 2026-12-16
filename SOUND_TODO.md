@@ -28,7 +28,7 @@ Do **not** invent fake feet on prose or dump prose into phonetic neighbor retrie
 
 **Practical bridge (when built):** scale maps, not one list — line↔sentence, couplet/stanza↔paragraph. Soft veto + form detector (`verse` \| `prose` \| `note`) before any RRF of ranks. Ablate line-only / sentence-only / both / veto on·off before claiming the design in a paper.
 
-**Today’s code posture:** phonetic neighbor retrieval from a line (`from_line=true`) scores **poem + play only** — short prose was flooding weak floors. Typed sound search may touch prose tables for named or long queries. That asymmetry is intentional until Sound-sentence exists.
+**Today’s code posture:** phonetic neighbor retrieval from a line (`from_line=true`) scores **poem + play only** — short prose was flooding weak floors. Typed sound search may touch prose tables for named or long queries. That asymmetry is intentional until Sound-sentence exists. The 2,500 full-score cap is a shortlist led by uncommon phones. A shared word or a rhyme can enter, but it does not skip the phonetic floor. A perfect rhyme, a shared coda (near rhyme), and a shared vowel with a real coda (assonance) all count, at the line end and inside the line against the rhyme word. A perfect rhyme ranks above the other two. A bare vowel with an empty coda does not match every word that uses that vowel. Length is not an automatic gate (an explicit syllable band still is). Sound@k still calls `phonetic_similarity` with Pass A deferred off.
 
 ---
 
@@ -38,7 +38,7 @@ Ordered for payoff. Fix hygiene before new channels. **No ranking-code chase unt
 
 ### A. Retrieval hygiene (live `prosody_analyzer` / `scriblerus_sound`)
 
-1. **Phone bigrams are N=2, stress-stripped, unweighted Jaccard** — common digrams collide; rare digrams go dead without backoff. Decide: IDF (or rarity) on live bigrams, or keep bags-only for common phones and reserve bigrams for rare coverage.
+1. **Phone bigrams are N=2, stress-stripped, rarity-weighted Jaccard** — a pair of common phones counts 0.35, a mixed pair 1.0, a pair of rare phones 1.6. Common digrams still contribute, so a real run of ordinary phones does not go to zero. Corpus IDF was not added (it would need a second index and would move whenever the archive grows).
 2. **No N→N−1 / skeleton backoff** — low bigram overlap only multiplies the score; then phonetic floor drops the hit. Document floors; add a measured backoff only if empty neighbor rates stay high after (1).
 3. **Content-phone concat skips function words then glues neighbors** — false cross-gap bigrams. Prefer within-word bigrams for scoring (offline interior-phone pattern already does) or insert an explicit boundary token.
 4. **Tokenization `\b\w+\b`** — breaks contractions; strips hyphen compounds. Align with a single clean-word policy before CMU.

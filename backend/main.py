@@ -376,6 +376,8 @@ class AskRequest(BaseModel):
     contrary_caps: dict[str, int] | None = None
     # Poles already on this rendering. Searched as-is; not a new invent.
     contrary_poles: list[str] | None = None
+    # Reader-selected corpus anchor index (0..2) for Contrary re-invent.
+    contrary_anchor_index: int | None = None
 
 
 class MotifSuggestRequest(BaseModel):
@@ -1212,3 +1214,71 @@ def ask_corpus(req: AskRequest, request: Request):
         print(f"ERROR in ask_corpus: {e}")
         print(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class ProsodyReviewSubmit(BaseModel):
+    seed_id: str
+    judgments: list[dict]
+
+
+@app.get("/api/prosody-review/next")
+def prosody_review_next():
+    """Next unreviewed seed in the 50-seed Scriblerian batch, then the rest.
+
+    Skips non-verse structural lines (speaker headings / cast / argument
+    headers) so Batch 1 stays 50 valid verse seeds.
+    """
+    from training.prosody_review_store import (
+        confirmed_seed_ids,
+        load_queue,
+        next_review,
+    )
+
+    try:
+        queue = load_queue()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return next_review(queue, confirmed_seed_ids())
+
+
+@app.post("/api/prosody-review/submit")
+def prosody_review_submit(req: ProsodyReviewSubmit):
+    """Append one seed's judgments. Scores are copied from the queue."""
+    from training.prosody_review_store import (
+        append_judgments,
+        confirmed_seed_ids,
+        judgment_rows,
+        load_queue,
+        verse_only_seed,
+    )
+
+    try:
+        queue = load_queue()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    seed_id = str(req.seed_id or "")
+    if seed_id in confirmed_seed_ids():
+        raise HTTPException(status_code=409, detail="seed already confirmed")
+    seed = next(
+        (row for row in queue.get("seeds") or [] if str(row.get("seed_id") or "") == seed_id),
+        None,
+    )
+    if seed is None:
+        raise HTTPException(status_code=404, detail="seed is not in the review queue")
+    cleaned = verse_only_seed(seed)
+    if cleaned is None:
+        raise HTTPException(
+            status_code=400,
+            detail="seed is a non-verse structural line and cannot be graded",
+        )
+    try:
+        rows = judgment_rows(cleaned, req.judgments)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    append_judgments(rows)
+    done = confirmed_seed_ids()
+    # Batch progress target stays the 50-seed verse calibration set.
+    from training.prosody_review_store import calibration_batch_ids, verse_only_queue
+
+    batch_n = len(calibration_batch_ids(verse_only_queue(queue).get("seeds") or []))
+    return {"ok": True, "completed": len(done), "total": batch_n or len(queue.get("seeds") or [])}

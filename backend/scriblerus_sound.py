@@ -2,13 +2,59 @@
 
 from __future__ import annotations
 
-import hashlib
-from typing import Any, Mapping, Optional
+import heapq
+import re
+from collections import Counter
+from difflib import SequenceMatcher
+from typing import Any, Mapping, Optional, Sequence
 
 import literary_works
 import prosody_analyzer
 import scriblerus_search
 from sqlalchemy import text as sql_text
+
+
+# Duplicate cuts for Sound retrieval. exclude_id is applied by the caller.
+# Exact text after edition normalization always drops. These two cuts used
+# to be 0.75, which also dropped a frame that swaps two or three words
+# (the short pest line measures 0.952 and 0.976). 0.98 keeps those
+# near-exact variants. Word overlap still drops only at 0.95.
+_CHAR_NEAR_COPY = 0.98
+_WORD_NEAR_COPY = 0.95
+
+
+def _sound_near_self(
+    query: str,
+    candidate: str,
+    *,
+    query_analysis: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Drop edition duplicates and lines that are almost the same text.
+
+    A shared syntactic frame, a quoted line inside a longer passage, and a
+    phonetic echo are kept. The 20/24-character nesting floor lives on
+    ``text_overlap_ratio`` and is not used here.
+    """
+    del query_analysis  # phones score the line; they do not decide a duplicate
+    na = scriblerus_search.normalize_for_dedupe(query)
+    nb = scriblerus_search.normalize_for_dedupe(candidate)
+    if na == nb:
+        return True
+    if na and nb and SequenceMatcher(None, na, nb).ratio() >= _CHAR_NEAR_COPY:
+        return True
+
+    def words(text: str) -> Counter[str]:
+        return Counter(re.findall(r"[a-zA-Z']+", (text or "").lower()))
+
+    a, b = words(query), words(candidate)
+    union = set(a) | set(b)
+    if not union:
+        return False
+    token_jaccard = (
+        sum(min(a.get(k, 0), b.get(k, 0)) for k in union)
+        / sum(max(a.get(k, 0), b.get(k, 0)) for k in union)
+    )
+    return token_jaccard >= _WORD_NEAR_COPY
 
 
 def _resolve_sound_ranker(req) -> Optional[dict[str, Any]]:
@@ -113,6 +159,77 @@ def _resolve_scansion_prior(req) -> Optional[dict[str, Any]]:
     return None
 
 
+# End-rhyme rows scored in addition to the phone shortlist. A court/sport
+# line loses the phone heap to thousands of shared AO/AW/V hits; those
+# rhymes still need a full score. The phonetic floor still decides display.
+RHYME_SHORTLIST = 400
+
+
+def offer_sound_candidate(
+    heap: list,
+    cand: Mapping[str, Any],
+    analyses: Sequence[Mapping[str, Any]],
+    limit: int,
+    seq_box: list,
+    rhyme_heap: Optional[list] = None,
+) -> None:
+    """Keep the best `limit` rows by word / rhyme / rare-phone priority.
+
+    When `rhyme_heap` is passed, an exact or near end-rhyme is also kept
+    in that heap (capped at RHYME_SHORTLIST). It does not displace a
+    stronger phone row in `heap`.
+    """
+    text = str(cand.get("text") or "")
+    pri = 0.0
+    for analysis in analyses:
+        pri = max(pri, prosody_analyzer.cheap_sound_priority(analysis, text))
+    if pri > 0.0:
+        seq_box[0] += 1
+        item = (-pri, seq_box[0], dict(cand))
+        if len(heap) < limit:
+            heapq.heappush(heap, item)
+        elif pri > -heap[0][0]:
+            heapq.heapreplace(heap, item)
+    if rhyme_heap is None:
+        return
+    grade = 0.0
+    for analysis in analyses:
+        grade = max(grade, prosody_analyzer.end_rhyme_grade(analysis, text))
+    if grade >= prosody_analyzer.NEAR_RHYME_GRADE:
+        seq_box[0] += 1
+        rare = 0.0
+        for analysis in analyses:
+            rare = max(rare, prosody_analyzer.rare_phone_overlap(analysis, text))
+        item = (-grade, -rare, seq_box[0], dict(cand))
+        if len(rhyme_heap) < RHYME_SHORTLIST:
+            heapq.heappush(rhyme_heap, item)
+        elif (grade, rare) > (-rhyme_heap[0][0], -rhyme_heap[0][1]):
+            heapq.heapreplace(rhyme_heap, item)
+
+
+def sound_shortlist(heap: list, rhyme_heap: Optional[list] = None) -> list[dict[str, Any]]:
+    """End-rhymes first, then phone rows not already kept."""
+    # Rhymes first, so a full phone accept-cap cannot skip the ending matches.
+    rows: list[dict[str, Any]] = []
+    seen: set = set()
+    if rhyme_heap:
+        for item in sorted(rhyme_heap, key=lambda item: item[:-1]):
+            row = item[-1]
+            key = (row.get("table"), row.get("id"))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(row)
+    for item in sorted(heap, key=lambda item: item[:-1]):
+        row = item[-1]
+        key = (row.get("table"), row.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(row)
+    return rows
+
+
 def run_sound_search(db, req) -> dict[str, Any]:
     """Phonetic search over the Scriblerus tables. `req` is attribute-shaped (Pydantic or SimpleNamespace)."""
     import literary_works
@@ -131,20 +248,17 @@ def run_sound_search(db, req) -> dict[str, Any]:
         exclude_key = (getattr(req, "exclude_table", None), int(req.exclude_id))
     named_query = False if from_line else scriblerus_search.query_has_distinctive_names(req.query)
     verse_like = len((req.query or "").split()) <= 30
+    verse_only = from_line or (verse_like and not named_query)
     allow_windows = named_query and not verse_like
     cascade_query = any(a.get("repeated_word_counts") for a in unit_analyses)
-    # Default: keep candidates near a single verse line, not a pasted couplet.
-    unit_syls = [int(a.get("syllable_count") or 0) for a in unit_analyses]
-    q_syl = sorted(unit_syls)[len(unit_syls) // 2] if unit_syls else 0
-    max_syllables = req.max_syllables if req.max_syllables is not None else (q_syl + 2 if q_syl else None)
-    min_syllables = req.min_syllables if req.min_syllables is not None else (
-        max(1, q_syl - 2) if q_syl >= 4 else None
-    )
-    # Repeated-word queries are long; matching cascades are often shorter.
-    if cascade_query and req.min_syllables is None:
-        min_syllables = 6
+    # Length is not an automatic gate. A short pattern may sit in a longer
+    # line or sentence. An explicit client band is still honored.
+    min_syllables = getattr(req, "min_syllables", None)
+    max_syllables = getattr(req, "max_syllables", None)
     candidate_pool = max(req.limit * 10, 200)
-    # Hard cap scoring work — full-corpus phonetic re-analysis overheats 8GB machines.
+    # Full phonetic scoring stays capped. The cap is the best word / rhyme /
+    # rare-phone rows after the allowed tables have been looked at, not a
+    # random or early-id sample.
     MAX_SCORE = 2500
 
     sound_weights, weights_round_id = _resolve_sound_weights(req)
@@ -189,9 +303,10 @@ def run_sound_search(db, req) -> dict[str, Any]:
             if phonetic > best_ph:
                 best_ph = phonetic
                 match_span = span
-        phonetic = max(phonetics) if from_line else (
-            sum(phonetics) / len(phonetics) if phonetics else 0.0
-        )
+        # A pasted couplet is two lines. Keep the line that matches.
+        # Averaging in the other line ("priest" against a "pest" neighbor)
+        # drags a real hit under the floor.
+        phonetic = max(phonetics) if phonetics else 0.0
         lexical = scriblerus_search.lexical_match_score(req.query, text_content)
         name_echo = prosody_analyzer.name_echo_score(req.query, text_content)
         poetic = 0.0
@@ -215,7 +330,56 @@ def run_sound_search(db, req) -> dict[str, Any]:
             score = (0.70 * phonetic + 0.30 * poetic) if poetic else phonetic
         else:
             score = scriblerus_search.blend_sound_score(phonetic, lexical, name_echo)
-        return score, phonetic, lexical, name_echo, match_span, poetic
+        bump = 0.0
+        for analysis in unit_analyses:
+            bump = max(bump, prosody_analyzer.sound_match_bump(analysis, text_content))
+        score = min(1.0, float(score) + bump)
+        return score, phonetic, lexical, name_echo, match_span, poetic, bump
+
+    def _clears_floor(phonetic, lexical, name_echo, bump) -> bool:
+        # Explore no longer treats a common ending as half the score, so the
+        # old 0.52 floor was sitting on top of that inflation.
+        floor = 0.42 if from_line else (0.50 if cascade_query else 0.55)
+        if phonetic >= floor or prosody_analyzer.bump_keeps_candidate(bump):
+            return True
+        if from_line:
+            return False
+        return lexical >= 0.5 or name_echo >= 0.55
+
+    def _accept(score, phonetic, lexical, name_echo, match_span, poetic, bump, row, table_name, text_content):
+        nonlocal scored_count
+        if not _clears_floor(phonetic, lexical, name_echo, bump):
+            return
+        key = (table_name, row.get("id") if isinstance(row, dict) else row["id"])
+        if key in seen_keys or key == exclude_key:
+            return
+        if _sound_near_self(req.query, text_content, query_analysis=query_analysis):
+            return
+        if scored_count >= MAX_SCORE:
+            return
+        seen_keys.add(key)
+        scored_count += 1
+        meter = row.get("meter") if isinstance(row, dict) else row["meter"]
+        syllables = row.get("syllable_count") if isinstance(row, dict) else row["syllable_count"]
+        stress = row.get("stress_notation") if isinstance(row, dict) else row["stress_notation"]
+        display = row.get("display_text") if isinstance(row, dict) else None
+        scored_results.append({
+            "table": table_name,
+            "id": key[1],
+            "source": row.get("source") if isinstance(row, dict) else row["source"],
+            "category": row.get("category") if isinstance(row, dict) else row["category"],
+            "text": display if display is not None else text_content,
+            "match_text": match_span,
+            "similarity": score,
+            "meter": meter,
+            "syllable_count": syllables,
+            "stress_notation": stress,
+            "_phonetic": phonetic,
+            "_lexical": lexical,
+            "_name_echo": name_echo,
+            "_poetic": poetic,
+            "_bump": bump,
+        })
 
     # Verse first. Paragraph tables only for named queries that need a window.
     # Explore-from-line: poem + play lines only — short_general essays were
@@ -224,7 +388,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         ('poem_nodes', 'line'),
         ('play_nodes', 'line'),
     ]
-    if not from_line:
+    if not verse_only:
         tables.append(('short_general_nodes', 'text'))
     if not verse_like and not from_line:
         tables.append(('chapter_prose_nodes', 'text'))
@@ -232,47 +396,43 @@ def run_sound_search(db, req) -> dict[str, Any]:
         for hit in scriblerus_search.fetch_lexical_hits(
             db, req.query, req.sources, req.works, req.categories
         ):
-            score, phonetic, lexical, name_echo, match_span, poetic = _score_candidate(hit['text'], hit, hit['table'])
+            if verse_only and not scriblerus_search.is_verse_sound_candidate(
+                hit['table'], hit['text'], hit.get('category')
+            ):
+                continue
+            score, phonetic, lexical, name_echo, match_span, poetic, bump = _score_candidate(
+                hit['text'], hit, hit['table']
+            )
             if lexical < 0.5 and name_echo < 0.55:
                 continue
-            key = (hit['table'], hit['id'])
-            if key in seen_keys or key == exclude_key:
-                continue
-            seen_keys.add(key)
-            scored_count += 1
-            scored_results.append({
-                'table': hit['table'],
-                'id': hit['id'],
-                'source': hit['source'],
-                'category': hit['category'],
-                'text': hit['text'],
-                'match_text': match_span,
-                'similarity': score,
-                'meter': hit.get('meter'),
-                'syllable_count': hit.get('syllable_count'),
-                'stress_notation': hit['stress_notation'],
-                '_phonetic': phonetic,
-                '_lexical': lexical,
-                '_name_echo': name_echo,
-                '_poetic': poetic,
-            })
+            _accept(
+                score, phonetic, lexical, name_echo, match_span, poetic, bump,
+                {**hit, "display_text": hit["text"]},
+                hit["table"],
+                hit["text"],
+            )
+
+    shortlist_heap: list = []
+    rhyme_heap: list = []
+    shortlist_seq = [0]
 
     for table_name, text_field in tables:
-        if scored_count >= MAX_SCORE:
-            break
-
         filters = [f"{text_field} IS NOT NULL"]
+        fragment_filters = [f"{text_field} IS NOT NULL"]
         params: dict = {}
 
         scope_clause, scope_params = literary_works.build_scope_filter(req.sources, req.works)
         if scope_clause:
             filters.append(scope_clause)
+            fragment_filters.append(scope_clause)
             params.update(scope_params)
         elif req.categories:
             filters.append("category = ANY(:categories)")
+            fragment_filters.append("category = ANY(:categories)")
             params["categories"] = req.categories
         if req.meter_filter:
             filters.append("meter = :meter")
+            fragment_filters.append("meter = :meter")
             params["meter"] = req.meter_filter
         if min_syllables:
             filters.append("(syllable_count IS NULL OR syllable_count >= :min_syl)")
@@ -283,22 +443,15 @@ def run_sound_search(db, req) -> dict[str, Any]:
 
         where_clause = " AND ".join(filters)
         offset = 0
-        # Explore-from-line: do not walk ORDER BY id (always early works first).
-        sample_salt = hashlib.md5((req.query or "").encode("utf-8")).hexdigest()[:16]
 
-        while scored_count < MAX_SCORE:
+        while True:
             batch_params = {**params, "lim": BATCH, "off": offset}
-            if from_line:
-                batch_params["salt"] = sample_salt
-                order_sql = "ORDER BY md5(id::text || :salt)"
-            else:
-                order_sql = "ORDER BY id"
             query_sql = f"""
                 SELECT id, source, category, {text_field} AS text,
                        meter, syllable_count, stress_notation
                 FROM {table_name}
                 WHERE {where_clause}
-                {order_sql}
+                ORDER BY id
                 LIMIT :lim OFFSET :off
             """
             rows = db.execute(sql_text(query_sql), batch_params).fetchall()
@@ -306,67 +459,166 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 break
 
             for row in rows:
-                if scored_count >= MAX_SCORE:
-                    break
                 row_map = row._mapping
                 category = row_map['category'] or ""
                 if scriblerus_search.is_excluded_sound_category(category):
                     continue
 
-                text_content = scriblerus_search.clean_display_text(row_map['text'] or "")
+                display_text = str(row_map['text'] or "")
+                text_content = scriblerus_search.clean_display_text(display_text)
+                if verse_only and not scriblerus_search.is_verse_sound_candidate(
+                    table_name, text_content, category
+                ):
+                    continue
                 if not scriblerus_search.is_searchable_sound_text(text_content):
                     continue
 
                 key = (table_name, row_map['id'])
                 if key in seen_keys or key == exclude_key:
                     continue
-                if from_line and scriblerus_search.text_overlap_ratio(req.query, text_content) >= 0.75:
+                if _sound_near_self(req.query, text_content, query_analysis=query_analysis):
                     continue
-                score, phonetic, lexical, name_echo, match_span, poetic = _score_candidate(text_content, row_map, table_name)
-                phonetic_floor = 0.52 if from_line else (0.50 if cascade_query else 0.55)
-                if from_line:
-                    if phonetic < phonetic_floor:
-                        continue
-                elif phonetic < phonetic_floor and lexical < 0.5 and name_echo < 0.55:
-                    continue
-                seen_keys.add(key)
-                scored_count += 1
-                scored_results.append({
-                    'table': table_name,
-                    'id': row_map['id'],
-                    'source': row_map['source'],
-                    'category': row_map['category'],
-                    'text': text_content,
-                    'match_text': match_span,
-                    'similarity': score,
-                    'meter': row_map['meter'],
-                    'syllable_count': row_map['syllable_count'],
-                    'stress_notation': row_map['stress_notation'],
-                    '_phonetic': phonetic,
-                    '_lexical': lexical,
-                    '_name_echo': name_echo,
-                    '_poetic': poetic,
-                })
+                offer_sound_candidate(
+                    shortlist_heap,
+                    {
+                        "table": table_name,
+                        "id": row_map["id"],
+                        "source": row_map["source"],
+                        "category": row_map["category"],
+                        "text": text_content,
+                        "display_text": display_text,
+                        "meter": row_map["meter"],
+                        "syllable_count": row_map["syllable_count"],
+                        "stress_notation": row_map["stress_notation"],
+                    },
+                    unit_analyses,
+                    MAX_SCORE,
+                    shortlist_seq,
+                    rhyme_heap,
+                )
 
             offset += len(rows)
             if len(rows) < BATCH:
                 break
 
-        if len(scored_results) > candidate_pool * 4:
-            scored_results = scriblerus_search.rank_by_relation(
-                scored_results, (req.relation or "similar").lower(), candidate_pool * 2
-            )
+        # Some verse imports split one metrical line across adjacent rows
+        # (e.g. "True wit is nature" / "to advantage dressed;"). Join the
+        # pieces when each is shorter than a line. This does not depend on
+        # the query's length. An explicit syllable band still uses that band.
+        if table_name in {"poem_nodes", "play_nodes"}:
+            if min_syllables and max_syllables:
+                piece_cap = min_syllables
+                join_min = min_syllables
+                join_max = max_syllables
+            else:
+                piece_cap = 8
+                join_min = 8
+                join_max = 20
+            fragment_sql = f"""
+                WITH scoped AS (
+                    SELECT id, source, category, {text_field} AS text,
+                           meter, syllable_count, stress_notation
+                    FROM {table_name}
+                    WHERE {" AND ".join(fragment_filters)}
+                )
+                SELECT a.id, a.source, a.category,
+                       a.text AS first_text, b.text AS second_text,
+                       a.syllable_count AS first_syllables,
+                       b.syllable_count AS second_syllables
+                FROM scoped a
+                JOIN scoped b ON b.id = a.id + 1
+                    AND b.source IS NOT DISTINCT FROM a.source
+                    AND b.category IS NOT DISTINCT FROM a.category
+                WHERE a.syllable_count IS NOT NULL
+                  AND b.syllable_count IS NOT NULL
+                  AND a.syllable_count < :piece_cap
+                  AND b.syllable_count < :piece_cap
+                  AND a.syllable_count + b.syllable_count >= :join_min
+                  AND a.syllable_count + b.syllable_count <= :join_max
+                ORDER BY a.id
+            """
+            fragment_params = {
+                **params,
+                "piece_cap": piece_cap,
+                "join_min": join_min,
+                "join_max": join_max,
+            }
+            fragment_rows = db.execute(
+                sql_text(fragment_sql), fragment_params
+            ).fetchall()
+            for fragment in fragment_rows:
+                fragment_map = fragment._mapping
+                first = str(fragment_map["first_text"] or "").strip()
+                second = str(fragment_map["second_text"] or "").strip()
+                if not first or not second or re.search(r"[.!?…]\s*$", first):
+                    continue
+                category = str(fragment_map["category"] or "")
+                if scriblerus_search.is_excluded_sound_category(category):
+                    continue
+                combined = scriblerus_search.clean_display_text(
+                    f"{first} {second}"
+                )
+                if not scriblerus_search.is_verse_sound_candidate(
+                    table_name, combined, category
+                ):
+                    continue
+                key = (table_name, int(fragment_map["id"]))
+                if key in seen_keys or key == exclude_key:
+                    continue
+                if _sound_near_self(
+                    req.query, combined, query_analysis=query_analysis
+                ):
+                    continue
+                analysis = prosody_analyzer.analyze_prosody(
+                    combined, include_phoneme_sequence=False
+                )
+                offer_sound_candidate(
+                    shortlist_heap,
+                    {
+                        "table": table_name,
+                        "id": int(fragment_map["id"]),
+                        "source": fragment_map["source"],
+                        "category": fragment_map["category"],
+                        "text": combined,
+                        "display_text": combined,
+                        "meter": analysis["meter"],
+                        "syllable_count": analysis["syllable_count"],
+                        "stress_notation": analysis["stress_notation"],
+                    },
+                    unit_analyses,
+                    MAX_SCORE,
+                    shortlist_seq,
+                    rhyme_heap,
+                )
+
+    for cand in sound_shortlist(shortlist_heap, rhyme_heap):
+        if scored_count >= MAX_SCORE:
+            break
+        text_content = str(cand.get("text") or "")
+        table_name = str(cand.get("table") or "")
+        score, phonetic, lexical, name_echo, match_span, poetic, bump = _score_candidate(
+            text_content, cand, table_name
+        )
+        _accept(
+            score, phonetic, lexical, name_echo, match_span, poetic, bump,
+            cand, table_name, text_content,
+        )
 
     total_candidates = len(scored_results)
     relation = (req.relation or "similar").lower()
     has_name_hits = any((r.get("_lexical") or 0) >= 0.5 for r in scored_results)
-    phonetic_floor = 0.52 if from_line else (0.50 if cascade_query else 0.55)
+    phonetic_floor = 0.42 if from_line else (0.50 if cascade_query else 0.55)
     if from_line:
         scored_results = [
             r for r in scored_results
-            if (r.get("_phonetic") or 0) >= phonetic_floor
+            if (
+                (r.get("_phonetic") or 0) >= phonetic_floor
+                or prosody_analyzer.bump_keeps_candidate(r.get("_bump") or 0)
+            )
             and (r.get("table"), r.get("id")) != exclude_key
-            and scriblerus_search.text_overlap_ratio(req.query, r.get("text") or "") < 0.75
+            and not _sound_near_self(
+                req.query, r.get("text") or "", query_analysis=query_analysis
+            )
         ]
         # Pass B: in-line chime as evidence among Pass A survivors only.
         try:
@@ -387,6 +639,10 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 named_query=named_query,
                 has_name_hits=has_name_hits,
                 min_phonetic=phonetic_floor,
+            )
+            or (
+                prosody_analyzer.bump_keeps_candidate(r.get("_bump") or 0)
+                and not (named_query and has_name_hits)
             )
         ]
     ranked = scriblerus_search.rank_by_relation(scored_results, relation, candidate_pool)
@@ -478,6 +734,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         r.pop("_lexical", None)
         r.pop("_name_echo", None)
         r.pop("_poetic", None)
+        r.pop("_bump", None)
         r.pop("_pass_a", None)
         r.pop("_inline", None)
     # Strict score order before dedupe/cluster (rank is the contract).
@@ -521,6 +778,10 @@ def run_sound_search(db, req) -> dict[str, Any]:
         "count": len(final_results),
         "total_candidates": total_candidates,
         "ranked_by": "sound_score_pass_b" if from_line else "sound_score",
+        "candidate_gate": (
+            "content word, rhyme, or rare phones"
+            + ("; explicit syllable band" if (min_syllables or max_syllables) else "")
+        ),
         "sound_passes": (
             {
                 "pass_a": "frame (end-rhyme, distinctive phones, meter tape)",

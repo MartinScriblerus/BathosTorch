@@ -12,6 +12,9 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
+# Channels read from phonetic_similarity(..., return_parts=True).
+# unique_rhythm = shared unusual substitutions; demotions/contour/caesura/
+# enjambment are the remaining Line Tape tracks (desk annotation when present).
 FEATURE_KEYS = (
     "end_rhyme",
     "internal_rhyme",
@@ -24,6 +27,10 @@ FEATURE_KEYS = (
     "repeat",
     "rare_coverage",
     "unique_rhythm",
+    "demotions",
+    "contour",
+    "caesura",
+    "enjambment",
 )
 
 
@@ -52,7 +59,16 @@ def display_weights(ranker: Mapping[str, Any]) -> dict[str, int]:
                 "rare_coverage",
             )
         ),
-        "meter": abs(float(w.get("unique_rhythm") or 0.0)),
+        "meter": sum(
+            abs(float(w.get(k) or 0.0))
+            for k in (
+                "unique_rhythm",
+                "demotions",
+                "contour",
+                "caesura",
+                "enjambment",
+            )
+        ),
     }
     total = sum(buckets.values()) or 1.0
     raw = {k: int(round(100 * v / total)) for k, v in buckets.items()}
@@ -133,6 +149,8 @@ def fit_sound_ranker(
             candidate_feet=cand.get("feet"),
             scansion_prior=scansion_prior,
             return_parts=True,
+            query_line=seed,
+            candidate_line=cand,
         )
         if not isinstance(got, dict):
             return {}
@@ -172,18 +190,17 @@ def fit_sound_ranker(
     w = np.zeros(len(FEATURE_KEYS), dtype=np.float64)
     bias = 0.0
     for _ in range(steps):
-        s = x @ w + bias
+        s = x @ w
         prob = 1.0 / (1.0 + np.exp(-np.clip(s, -20.0, 20.0)))
         err = prob - 1.0
         w -= lr * ((x.T @ err) / len(x) + l2 * w)
-        bias -= lr * float(err.mean())
 
     return {
         "kind": "linear",
         "channel": "sound",
         "feature_keys": list(FEATURE_KEYS),
         "weights": {k: round(float(w[i]), 4) for i, k in enumerate(FEATURE_KEYS)},
-        "bias": round(float(bias), 4),
+        "bias": 0.0,
         "n_pairs": len(pos_rows),
         "n_contrasts": len(deltas),
         "note": "Linear Sound ranker on CMU features. Sense Ask is still MiniLM.",

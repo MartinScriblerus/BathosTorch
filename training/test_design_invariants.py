@@ -127,21 +127,20 @@ def test_shared_first_foot_trochee_is_a_variation_hit():
 # ---------------------------------------------------------------------------
 
 
-def test_pass_a_defers_inline_from_phonetic_blend():
-    """Mid-line chime is measured but not used to admit in Pass A."""
+def test_pass_a_hears_near_rhyme_and_assonance():
+    """A shared coda or a shared vowel is frame evidence, including inside the line."""
     q = prosody_analyzer.analyze_prosody("Bright pride brings broken fear")
     soft = "Soft easy air along the quiet moon"
     parts = prosody_analyzer.phonetic_similarity(
         q, soft, poetic=True, defer_inline=True, return_parts=True
     )
     assert parts.get("defer_inline") is True
-    deferred = prosody_analyzer.phonetic_similarity(
-        q, soft, poetic=True, defer_inline=True
-    )
-    full = prosody_analyzer.phonetic_similarity(
-        q, soft, poetic=True, defer_inline=False
-    )
-    assert deferred <= full + 0.02
+    assert "inline_sound" in parts
+    # air / fear share the coda R. That is a near rhyme, so the frame hears it.
+    assert prosody_analyzer.rhyme_grade(
+        prosody_analyzer.get_rhyme_phones("air"),
+        prosody_analyzer.get_rhyme_phones("fear"),
+    ) == prosody_analyzer.NEAR_RHYME_GRADE
 
 
 def test_pass_b_reorders_survivors_but_does_not_add_rows():
