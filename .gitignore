@@ -49,6 +49,7 @@ training/out/
 /prosody_seed*.jsonl
 /sense_pad*.jsonl
 /sound_corpus*.jsonl
+/paired_review*.jsonl
 /backups/*sense_pad*.jsonl
 /scribler-bot/public/sense_pad*.jsonl
 /scribler-bot/public/sound_corpus*.jsonl

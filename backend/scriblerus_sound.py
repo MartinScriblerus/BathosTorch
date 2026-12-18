@@ -57,6 +57,23 @@ def _sound_near_self(
     return token_jaccard >= _WORD_NEAR_COPY
 
 
+# Hop / shortlist full-score cap. Cold Sound Search scores every eligible line.
+MAX_SCORE = 2500
+
+
+def sound_search_tier(req) -> str:
+    """Two live Sound tiers.
+
+    hop: Explore-from-line, or a Sense-card follow-up that asks for the
+    2,500 shortlist. thorough: cold Sound Search scores every eligible line.
+    """
+    if bool(getattr(req, "from_line", False)):
+        return "hop"
+    if getattr(req, "thorough", None) is False:
+        return "shortlist"
+    return "thorough"
+
+
 def _resolve_sound_ranker(req) -> Optional[dict[str, Any]]:
     """Channel-level Sound ranker for Ask-adjacent search and Explore-from-line.
 
@@ -235,6 +252,8 @@ def run_sound_search(db, req) -> dict[str, Any]:
     from sqlalchemy import text as sql_text
 
     from_line = bool(getattr(req, "from_line", False))
+    search_tier = sound_search_tier(req)
+    thorough = search_tier == "thorough"
     query_units = scriblerus_search.sound_query_units(req.query) or [req.query]
     unit_analyses = [
         prosody_analyzer.analyze_prosody(unit, include_phoneme_sequence=True)
@@ -254,10 +273,9 @@ def run_sound_search(db, req) -> dict[str, Any]:
     min_syllables = getattr(req, "min_syllables", None)
     max_syllables = getattr(req, "max_syllables", None)
     candidate_pool = max(req.limit * 10, 200)
-    # Full phonetic scoring stays capped. The cap is the best word / rhyme /
-    # rare-phone rows after the allowed tables have been looked at, not a
-    # random or early-id sample.
-    MAX_SCORE = 2500
+    # Hop / shortlist: full phonetic scoring stays capped at the best word /
+    # rhyme / rare-phone rows. Thorough cold search scores every eligible line.
+    score_cap = None if thorough else MAX_SCORE
 
     sound_weights, weights_round_id = _resolve_sound_weights(req)
     sound_ranker = _resolve_sound_ranker(req)
@@ -273,6 +291,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
     seen_keys = set()
     BATCH = 512
     scored_count = 0
+    examined_count = 0
 
     def _score_candidate(text_content, row_map, table_name):
         stress = row_map.get('stress_notation') if hasattr(row_map, 'get') else row_map['stress_notation']
@@ -353,7 +372,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
             return
         if _sound_near_self(req.query, text_content, query_analysis=query_analysis):
             return
-        if scored_count >= MAX_SCORE:
+        if score_cap is not None and scored_count >= score_cap:
             return
         seen_keys.add(key)
         scored_count += 1
@@ -413,6 +432,20 @@ def run_sound_search(db, req) -> dict[str, Any]:
     shortlist_heap: list = []
     rhyme_heap: list = []
     shortlist_seq = [0]
+    thorough_rows: list[dict[str, Any]] = []
+
+    def _stage_candidate(cand: dict[str, Any]) -> None:
+        if thorough:
+            thorough_rows.append(cand)
+            return
+        offer_sound_candidate(
+            shortlist_heap,
+            cand,
+            unit_analyses,
+            MAX_SCORE,
+            shortlist_seq,
+            rhyme_heap,
+        )
 
     for table_name, text_field in tables:
         filters = [f"{text_field} IS NOT NULL"]
@@ -476,8 +509,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                     continue
                 if _sound_near_self(req.query, text_content, query_analysis=query_analysis):
                     continue
-                offer_sound_candidate(
-                    shortlist_heap,
+                _stage_candidate(
                     {
                         "table": table_name,
                         "id": row_map["id"],
@@ -488,11 +520,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                         "meter": row_map["meter"],
                         "syllable_count": row_map["syllable_count"],
                         "stress_notation": row_map["stress_notation"],
-                    },
-                    unit_analyses,
-                    MAX_SCORE,
-                    shortlist_seq,
-                    rhyme_heap,
+                    }
                 )
 
             offset += len(rows)
@@ -570,8 +598,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 analysis = prosody_analyzer.analyze_prosody(
                     combined, include_phoneme_sequence=False
                 )
-                offer_sound_candidate(
-                    shortlist_heap,
+                _stage_candidate(
                     {
                         "table": table_name,
                         "id": int(fragment_map["id"]),
@@ -582,18 +609,16 @@ def run_sound_search(db, req) -> dict[str, Any]:
                         "meter": analysis["meter"],
                         "syllable_count": analysis["syllable_count"],
                         "stress_notation": analysis["stress_notation"],
-                    },
-                    unit_analyses,
-                    MAX_SCORE,
-                    shortlist_seq,
-                    rhyme_heap,
+                    }
                 )
 
-    for cand in sound_shortlist(shortlist_heap, rhyme_heap):
-        if scored_count >= MAX_SCORE:
+    to_score = thorough_rows if thorough else sound_shortlist(shortlist_heap, rhyme_heap)
+    for cand in to_score:
+        if score_cap is not None and scored_count >= score_cap:
             break
         text_content = str(cand.get("text") or "")
         table_name = str(cand.get("table") or "")
+        examined_count += 1
         score, phonetic, lexical, name_echo, match_span, poetic, bump = _score_candidate(
             text_content, cand, table_name
         )
@@ -775,9 +800,16 @@ def run_sound_search(db, req) -> dict[str, Any]:
         "results": final_results,
         "count": len(final_results),
         "total_candidates": total_candidates,
+        "examined_count": examined_count,
+        "search_tier": search_tier,
+        "score_cap": score_cap,
         "ranked_by": "sound_score_pass_b" if from_line else "sound_score",
         "candidate_gate": (
-            "content word, rhyme, or rare phones"
+            (
+                "every eligible line"
+                if thorough
+                else "content word, rhyme, or rare phones"
+            )
             + ("; explicit syllable band" if (min_syllables or max_syllables) else "")
         ),
         "sound_passes": (

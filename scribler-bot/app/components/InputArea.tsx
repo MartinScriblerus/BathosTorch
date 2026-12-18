@@ -45,6 +45,7 @@ export default function InputArea(props: InputAreaProps) {
         searchMode = "sense",
         soundQuery = "",
         soundError = null,
+        soundMeta = null,
         onReturnToSense,
         showSpinner = false,
         searchPreview = "",
@@ -264,6 +265,7 @@ export default function InputArea(props: InputAreaProps) {
             query,
             sources: scope.sources,
             works: scope.works,
+            thorough: true,
             ...(resultLimit > 0 ? { limit: resultLimit } : {}),
         };
         await getBySound(data);
@@ -375,6 +377,7 @@ export default function InputArea(props: InputAreaProps) {
             query: line,
             sources: scope.sources,
             works: scope.works,
+            thorough: false,
             ...(resultLimit > 0 ? { limit: resultLimit } : {}),
         };
         await getBySound(data);
@@ -695,7 +698,7 @@ export default function InputArea(props: InputAreaProps) {
                                 disabled={!currentAskText.trim() || showSpinner}
                                 onClick={() => void runSound()}
                             >
-                                {soundMode && showSpinner ? "Listening…" : "Sound Search"}
+                                {soundMode && showSpinner ? "Scoring…" : "Sound Search"}
                             </button>
                         </div>
                     </div>
@@ -720,6 +723,29 @@ export default function InputArea(props: InputAreaProps) {
                             {soundError}
                         </p>
                     ) : null}
+                    {soundMode ? (
+                        <p className="research-sound-tier" role="status">
+                            {showSpinner
+                                ? "Thorough Sound Search · scoring every eligible verse line"
+                                : soundMeta?.search_tier === "hop"
+                                  ? "Explore hop · 2,500 shortlist"
+                                  : soundMeta?.search_tier === "shortlist"
+                                    ? `Sense-card Sound · 2,500 shortlist${
+                                          soundMeta.examined_count
+                                              ? ` · scored ${soundMeta.examined_count}`
+                                              : ""
+                                      }`
+                                    : `Thorough Sound Search · every eligible verse line${
+                                          soundMeta?.examined_count
+                                              ? ` · scored ${soundMeta.examined_count}`
+                                              : ""
+                                      }`}
+                        </p>
+                    ) : (
+                        <p className="research-sound-tier research-sound-tier--idle">
+                            Sound Search scores every eligible verse line and can take about a minute. Explore sound on a Sense card stays on the 2,500 shortlist.
+                        </p>
+                    )}
 
                     {soundMode ||
                     showSpinner ||

@@ -1,7 +1,7 @@
 "use client"
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath } from "../constants";
+import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, SoundSearchMeta, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath } from "../constants";
 import { getBans, hitlWindowId, logHitlEvent } from "../utils/hitlContrary";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
 import {
@@ -15,6 +15,7 @@ import InputArea from "./InputArea";
 import ScansionDesk from "./ScansionDesk";
 import SensePad from "./SensePad";
 import ProsodyReview from "./ProsodyReview";
+import PairedReview from "./PairedReview";
 import SenseCheck from "./SenseCheck";
 import TrainFineTune from "./TrainFineTune";
 import ResearchFigures, { type FigureId } from "./ResearchFigures";
@@ -22,7 +23,7 @@ import { saveLastSearchLatency } from "./SearchLatencyFigure";
 import "../../app/globals.css";
 
 type AppMode = "research" | "dataset" | "finetune" | "sensecheck";
-type CreateDataTab = "sound" | "sense" | "prosody";
+type CreateDataTab = "sound" | "sense" | "prosody" | "paired";
 
 const HERO_IMAGE = "/research/st-james-palace.jpg";
 
@@ -78,6 +79,7 @@ export default function UIContainer() {
     const [searchMode, setSearchMode] = useState<"sense" | "sound">("sense");
     const [soundSearching, setSoundSearching] = useState(false);
     const [soundSearchError, setSoundSearchError] = useState<string | null>(null);
+    const [soundSearchMeta, setSoundSearchMeta] = useState<SoundSearchMeta | null>(null);
     const [askResult, setAskResult] = useState<AskResult | null>(null);
     const [askThreadId, setAskThreadId] = useState<string | undefined>(undefined);
 
@@ -680,6 +682,13 @@ export default function UIContainer() {
         setSearchMode("sound");
         setSoundSearchHits({ query: data.query, results: [] });
         setSoundSearchError(null);
+        setSoundSearchMeta({
+            search_tier: data.from_line
+                ? "hop"
+                : data.thorough === false
+                  ? "shortlist"
+                  : "thorough",
+        });
         setSoundSearching(true);
         console.log("%c--------------------------------", "color: orange;");
         console.log("getBySound query: ", data.query);
@@ -691,6 +700,12 @@ export default function UIContainer() {
             setSoundSearchHits({
                 query: data.query,
                 results: result?.results ?? [],
+            });
+            setSoundSearchMeta({
+                search_tier: result?.search_tier,
+                examined_count: result?.examined_count,
+                score_cap: result?.score_cap,
+                candidate_gate: result?.candidate_gate,
             });
             return result;
         } catch (e) {
@@ -992,6 +1007,7 @@ export default function UIContainer() {
                             searchMode={searchMode}
                             soundQuery={soundSearchHits.query}
                             soundError={soundSearchError}
+                            soundMeta={soundSearchMeta}
                             onReturnToSense={() => setSearchMode("sense")}
                             updateAvailableSources={updateAvailableSources}
                             startSpinner={startSpinner}
@@ -1004,7 +1020,9 @@ export default function UIContainer() {
                             searchPreview={
                                 searchMode === "sound"
                                     ? soundSearching
-                                        ? "Listening for Sound matches…"
+                                        ? soundSearchMeta?.search_tier === "thorough"
+                                            ? "Scoring every eligible verse line…"
+                                            : "Listening for Sound matches…"
                                         : ""
                                     : searchPreview
                             }
@@ -1128,6 +1146,19 @@ export default function UIContainer() {
                                 >
                                     Prosody Review
                                 </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={createDataTab === "paired"}
+                                    className={
+                                        createDataTab === "paired"
+                                            ? "create-data-tab is-active"
+                                            : "create-data-tab"
+                                    }
+                                    onClick={() => setCreateDataTab("paired")}
+                                >
+                                    Paired Review
+                                </button>
                             </div>
                             {createDataTab === "sound" ? (
                                 <ScansionDesk
@@ -1137,8 +1168,10 @@ export default function UIContainer() {
                                 <SensePad
                                     onGoSenseCheck={() => setAppMode("sensecheck")}
                                 />
-                            ) : (
+                            ) : createDataTab === "prosody" ? (
                                 <ProsodyReview />
+                            ) : (
+                                <PairedReview />
                             )}
                         </div>
                     </div>

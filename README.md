@@ -281,7 +281,7 @@ PYTHONPATH=backend:. python3 -c "from research_graph import build_langgraph; pri
 #### Card Actions & Tuning Knobs
 * **UI output:** `citations` are approved lines; `echo` marks lines that stand apart as strong Sound seeds.
 * **Provide context (`POST /scriblerus/context`):** Language signs lines and expands surrounding couplet pairs while span Sense relevance holds. Both language and validator checks must sign the note (uses neither Ollama nor NLTK POS).
-* **Explore sound (`POST /scriblerus/search-by-sound`, `from_line=true`):** Uses CMU rhyme, stress, and onsets (`poetic=True`), not Sense cosine. The UI intentionally omits a Sound percentage score.
+* **Explore sound (`POST /scriblerus/search-by-sound`, `from_line=true`):** Uses CMU rhyme, stress, and onsets (`poetic=True`), not Sense cosine. The UI intentionally omits a Sound percentage score. This hop stays on the 2,500 shortlist. Cold **Sound Search** scores every eligible verse line.
 * **Configuration defaults (`research_graph.py`):** Restart the API after editing—`_COMPILED_GRAPH` is cached in memory.
   * `TARGET_HITS=12`, `MAX_LOOPS=3`
   * `claim_sim()` / Similar consideration floor: `~0.40`
@@ -806,14 +806,22 @@ python -m training.eval_contrary_poles          # Requires Ollama; outputs neigh
 
 ---
 
-## Create Data (`Sound Desk` & `Sense Pad`)
+## Create Data (`Sound Desk`, `Sense Pad`, `Prosody Review`, `Paired Review`)
 
-The **Create Data** view in the UI contains two tabs (full methodology lives in [`TOOL_METHODS.md`](TOOL_METHODS.md)):
+The **Create Data** view in the UI contains four tabs (full methodology lives in [`TOOL_METHODS.md`](TOOL_METHODS.md)):
 
 | Tab | Component | Export File | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Sound desk** | `ScansionDesk` | `corpus.jsonl` | Hand-marked meter, links, and intensity → *Calibrate Sound* → *Try quiz* → *Save mix* |
 | **Sense pad** | `SensePad` | `sense_pad.jsonl` | Hermetic Ask ↔ passage gold on Greimas **Similar / Contrary / Orthogonal**; stance × register spaces; `train`/`dev`/`test` splits |
+| **Prosody Review** | `ProsodyReview` | review judgments | Human tiers for Sound candidates against a pinned seed |
+| **Paired Review** | `PairedReview` | `paired_review.jsonl` | Dual-channel marks: Sound lock × Sense of the Ask. Literary glosses are derived. Private; gitignored. |
+
+### Two-tier Sound search
+
+* **Cold Sound Search** scores every eligible verse line. The reader who starts from the search bar has opted to be thorough. Prose stays out until a Sound-sentence channel exists.
+* **Explore sound** and other Sense-card follow-ups stay on the **2,500** shortlist so a second hop remains fast.
+* Record: [`TOOL_METHODS.md`](TOOL_METHODS.md) § Two-tier Sound search.
 
 ### Shared-File Bootstrap (Authorized Contributors)
 * **Sound desk:** Restore `sound_corpus.jsonl` to the repository root and `scribler-bot/public/sound_corpus.jsonl` from the private data repository. Your first visit seeds browser `localStorage` from the shared file if present; afterward, your local bag is never overwritten automatically (clicking **Load shared corpus** merges missing shared poems without overwriting existing work). If absent, use the manual file picker.

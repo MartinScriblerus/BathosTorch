@@ -324,6 +324,10 @@ class SoundSearchRequest(BaseModel):
     min_syllables: int | None = None
     max_syllables: int | None = None
     from_line: bool = False
+    # Cold Sound Search defaults to thorough (score every eligible line).
+    # Sense-card follow-ups send thorough=false to keep the 2,500 shortlist.
+    # Explore-from-line ignores this and stays on the hop shortlist.
+    thorough: bool | None = None
     exclude_table: str | None = None
     exclude_id: int | None = None
     exclude_source: str | None = None

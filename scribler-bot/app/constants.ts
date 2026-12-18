@@ -314,6 +314,7 @@ export type InputAreaProps = {
     searchMode?: "sense" | "sound";
     soundQuery?: string;
     soundError?: string | null;
+    soundMeta?: SoundSearchMeta | null;
     onReturnToSense?: () => void;
     updateAvailableSources: (nextMap: Map<string, boolean>) => void;
     startSpinner: () => void;
@@ -531,9 +532,18 @@ export type SoundQuery = {
     min_syllables?: number;
     max_syllables?: number;
     from_line?: boolean;
+    /** Cold Sound Search scores every eligible line. Sense-card follow-ups set false. */
+    thorough?: boolean;
     exclude_table?: string;
     exclude_id?: number;
     exclude_source?: string;
+};
+
+export type SoundSearchMeta = {
+    search_tier?: "thorough" | "shortlist" | "hop";
+    examined_count?: number;
+    score_cap?: number | null;
+    candidate_gate?: string;
 };
 
 export const API_BASE_URL = "/api-backend/";

@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding. Prior: 2026-12-01 — C7 Motif-surface polysemy. Prior: 2026-11-26 — Contrary phrase-foil / A5 gate ablations.
+Last updated: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -263,13 +263,38 @@ Quality gates on the pad light for Distinct Asks + Similar + Contrary — see **
 
 ---
 
+## Two-tier Sound search
+
+Cold **Sound Search** and a Sense-card hop are different jobs.
+
+| Path | Trigger | Full phonetic score | Form |
+|---|---|---|---|
+| **Thorough** | Cold click on Sound Search | Every eligible line. No 2,500 cap. | Verse by default. Prose stays out until a Sound-sentence channel exists. |
+| **Shortlist** | Sound search started from a Sense card, not Explore | 2,500 cheap-gate rows | Same form rules as typed search |
+| **Hop** | **Explore sound** on a held line (`from_line=true`) | 2,500 shortlist, Pass A then Pass B | Poem + play only |
+
+The reader who opens Sound Search from the start has opted to be thorough. A second hop from a Sense card stays fast. Poetry-with-prose Sound matching is not an easy win on the verse scorer: short prose flooded weak floors, and `SOUND_TODO.md` keeps verse↔prose on a later sentence channel.
+
+Live payload fields: `search_tier` (`thorough` \| `shortlist` \| `hop`), `examined_count`, `score_cap` (`null` when thorough, else `2500`).
+
 ## Dual hops
+
+Live chips still use the internal ids. Paired Review marks the two binaries first; the literary names are glosses.
+
+| Test cell | Sound | Sense of the Ask | Live / literary gloss |
+|---|---|---|---|
+| Sound + Sense of the Ask | locks | Similar or Contrary | `echo_fit` / `echo_contrary` |
+| Sound without Sense | locks | neither, or another Motif | `ironic_sound`; `bridge_out` if another Motif is named |
+| Sense without Sound | does not lock | Similar or Contrary | `sense_only` · muted Sense |
+| Neither | does not lock | neither | distractor |
 
 - `echo_fit` — cadence locks with the Ask axis  
 - `echo_contrary` — opposite idea, yet sounds alike  
 - `bridge_out` — idea sits aside, yet cadence locks  
 - `sense_only` — meaning without any cadence locks  
 - `aside_unfollowed` — Sense opened the line; the graph dropped it  
+
+A Sense **false friend** (surface word present, period sense wrong) is a Sense diagnostic on the mark, not a fifth Sound × Sense cell. Create Data → **Paired Review** collects Ask, optional seed line, candidate, form, search tier, the two judgments, optional other Motif, and that false-friend flag. Marks stay in the browser until `paired_review.jsonl` is downloaded.  
 
 ---
 
@@ -607,6 +632,7 @@ The UI and API must both be running **this code**. Old API + new UI will omit bo
 3. **Frontend:** `cd scribler-bot && npm run dev` (port 3000). Hard-refresh if Intensity/arch or Calibrate copy looks stale. Build stamp on Calibrate: `0.3.5-sound-tape`.
 4. **Desk gold into live Sound:** Create Data → **Sound desk** → export `corpus.jsonl` → Calibrate → **Try quiz** (read the “Shared variation” exam) → **Save mix** if you want this file’s prior and ranker in Research. Until Save, Research still uses the previous round.
 5. **Sense@k pad (eval, not live rank):** Create Data → **Sense pad** → mark Similar / Contrary Motif golds → watch quality gates → **Download `sense_pad.jsonl`** and commit to repo root + `scribler-bot/public/` when promoting shared. Local overlay grows without deploy. Orthogonal / Neither is Research + eval, not a pad mark. Does not change Ask ranking until a separate hermetic eval consumes the file.
+5b. **Paired Review:** Create Data → **Paired Review** → mark Sound lock and Sense of the Ask on a candidate → **Download `paired_review.jsonl`**. Does not write Sound gold or the Sense pad.
 6. **See the tape working:** Research Ask as usual (Sense order unchanged). Cards may show a gold line of box labels. **Explore sound** on a verse card ranks neighbors with phonetic + tape; `#n` is still Sound, not Sense. `tape 0.xx` in the small score row is the overlap.
 7. **Intensity arch** is already on the desk (Intensity mode, click a word). Mark it if you want crests in the JSONL; the scanner reads contour when present. It does not need a re-scrape.
 8. Do not re-embed Sense SLM (gte-small). Do not treat the new quiz as a couplet score. Do not ingest EEBO/ECCO passages into Club Sense. Do not treat Sense pad rows as Save-mix or Sense SLM (gte-small) fine-tune fuel.
