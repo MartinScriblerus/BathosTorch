@@ -293,7 +293,7 @@ button:disabled {
   align-items: center;
   /* gap: 0.45rem 0.65rem; */
   /* margin: 0 0 0.85rem; */
-  padding: 0.55rem 0.65rem;
+  padding: 0.34rem 0.65rem;
   border: 1px solid rgba(30, 176, 185, 0.35);
   border-radius: 2px;
   background: rgba(8, 16, 28, 0.94);
@@ -375,6 +375,24 @@ button:disabled {
   background: transparent;
   border-color: rgba(148, 163, 184, 0.35);
   opacity: 0.85;
+}
+
+/* New poem + Already marked: side-by-side under the export strip */
+.desk-load-panels {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 1rem;
+  margin: 0 0 1.25rem;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.desk-load-panels > .desk-load-panel {
+  flex: 1 1 0;
+  min-width: 0;
+  margin-bottom: 0;
+  box-sizing: border-box;
 }
 
 /* Shared Create Data column — Sound desk + Sense pad */
@@ -1719,6 +1737,72 @@ button:disabled {
   line-height: 1.4;
   opacity: 0.5;
   margin: 0.55rem 0 0;
+}
+
+.train-prosody-eval-grid {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.train-prosody-eval-card {
+  margin: 0;
+  padding: 0.5rem;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 2px;
+  background: rgba(8, 12, 22, 0.45);
+}
+
+.train-prosody-eval-card img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.train-prosody-eval-card figcaption {
+  margin: 0.45rem 0 0;
+  font-size: 0.72rem;
+  line-height: 1.35;
+  opacity: 0.8;
+}
+
+.train-prosody-eval-table-wrap {
+  padding: 0.55rem 0.6rem 0.45rem;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 2px;
+  background: rgba(8, 12, 22, 0.45);
+}
+
+.train-prosody-eval-table-kicker {
+  margin: 0 0 0.4rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+
+.train-prosody-eval-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.72rem;
+}
+
+.train-prosody-eval-table th,
+.train-prosody-eval-table td {
+  padding: 0.22rem 0.3rem;
+  text-align: right;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.train-prosody-eval-table th:first-child,
+.train-prosody-eval-table td:first-child {
+  text-align: left;
+}
+
+.train-prosody-eval-note {
+  margin: 0.45rem 0 0;
+  font-size: 0.68rem;
+  line-height: 1.4;
+  opacity: 0.62;
 }
 
 .train-save {
@@ -4351,6 +4435,15 @@ button:disabled {
   .desk-export-strip-btn {
     flex: 1 1 auto;
     text-align: center;
+  }
+
+  .desk-load-panels {
+    flex-direction: column;
+  }
+
+  .desk-load-panels > .desk-load-panel {
+    flex: 1 1 auto;
+    width: 100%;
   }
 
   #title-container {

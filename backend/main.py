@@ -327,9 +327,13 @@ class SoundSearchRequest(BaseModel):
     exclude_table: str | None = None
     exclude_id: int | None = None
     exclude_source: str | None = None
-    # Optional override; otherwise active training round weights are used.
-    # Explore-from-line ignores active_round unless this is set (Train smoke-test).
+    # Optional Mix-bar override; otherwise active training round weights are used.
+    # Explore-from-line ignores auto Mix-bar weights unless this is set.
     sound_weights: dict[str, float] | None = None
+    # Optional channel-level ranker override. When omitted, both Sound search
+    # and Explore-from-line load active_round.json → sound_ranker, then fall
+    # back to builtin Defaults if that pointer is absent.
+    sound_ranker: dict | None = None
 
 
 @app.post("/scriblerus/search-by-sound")

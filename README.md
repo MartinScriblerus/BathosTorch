@@ -820,6 +820,28 @@ The **Create Data** view in the UI contains two tabs (full methodology lives in 
 * **Sense pad:** Restore `sense_pad.jsonl` and `scribler-bot/public/sense_pad.jsonl` from the private data repository. Browser marks layer on top of that baseline (or start empty via the file picker if absent). Export your full bag back to the private data repository when promoting gold—**never commit private labels to this public repository**.
 * **Isolation:** Sense pad edits do not alter live `gte-small` ranking, claim bars, or Sound *Save mix* priors; Sound and Sense bags remain completely separate.
 
+### Promote Sound desk markings (bag → private data → local seed)
+
+Desk **Add to bag** / **Stash** write **browser `localStorage` only**. They do **not** change git. To train, quiz, Save-mix, or share gold:
+
+1. **Export the bag** (not a single poem, unless you truly want poem-only backup): Sound desk → **Download corpus.jsonl**. That file should contain every poem you intend as shared gold (e.g. the six classics + `epistle_arbuthnot`).
+2. **Local seed (this checkout):** copy the bag onto the ignored paths (already gitignored via `/sound_corpus*.jsonl`):
+   ```bash
+   cp ~/Downloads/corpus.jsonl sound_corpus.jsonl
+   cp ~/Downloads/corpus.jsonl scribler-bot/public/sound_corpus.jsonl
+   ```
+   Hard-refresh Create Data → Sound desk → **Load shared corpus** (merges poems the bag lacks; your open marks still win).
+3. **Private data repo** ([`MartinScriblerus/ScriblerBot-data`](https://github.com/MartinScriblerus/ScriblerBot-data)): commit the **same bag** as `sound_corpus.jsonl` there (and optionally a poem-only snapshot such as `sound_corpus.epistle_arbuthnot.jsonl`). **Do not** `git add` these files in the public ScriblerBot repo.
+4. **Calibrate / eval on this machine:** Calibrate Sound → upload `sound_corpus.jsonl` (or the Downloads export) → **Try quiz** → **Save mix**. For CLI rounds: annotate → `python -m training.pipeline build …` → `python -m training.eval_sound <round_id> …`.
+5. **Other machines / fresh clones:** pull from `ScriblerBot-data`, restore the two paths in step 2, then Load shared corpus / Calibrate as above.
+
+| Artifact | Role |
+| :--- | :--- |
+| Browser bag (`localStorage`) | Working marks; not durable |
+| Poem JSONL (`epistle_arbuthnot.jsonl`) | Optional single-poem backup |
+| Bag JSONL (`corpus.jsonl` → `sound_corpus.jsonl`) | Shared Sound gold |
+| Calibrate **Save mix** | Live Research Sound weights / prior for this checkout |
+
 ### Sense IR (`Pad Metrics & Figures`)
 
 | Runner | Scope | Output |

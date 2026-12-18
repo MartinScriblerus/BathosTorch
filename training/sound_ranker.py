@@ -15,10 +15,10 @@ import numpy as np
 # Channels read from phonetic_similarity(..., return_parts=True).
 # unique_rhythm = shared unusual substitutions; demotions/contour/caesura/
 # enjambment are the remaining Line Tape tracks (desk annotation when present).
+# v4 locked: no `internal_rhyme` channel (gold labels remain); no `assonance`
+# (collinear with `vowel`; LOFO preferred vowel). See ridge_v4_final/.
 FEATURE_KEYS = (
     "end_rhyme",
-    "internal_rhyme",
-    "assonance",
     "consonance",
     "phone_bigram",
     "onset",

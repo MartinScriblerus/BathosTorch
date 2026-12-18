@@ -58,18 +58,16 @@ def _sound_near_self(
 
 
 def _resolve_sound_ranker(req) -> Optional[dict[str, Any]]:
-    """Active-round ranker for Ask-adjacent Sound — not Explore-from-line.
+    """Channel-level Sound ranker for Ask-adjacent search and Explore-from-line.
 
-    Explore (``from_line=True``) must stay on the legacy poetic scorer unless
-    the client passes an explicit ``sound_ranker`` (Train smoke-test). Auto-
-    applying a couplet-fit ranker collapses Explore into partial-phone dumps
-    the same way auto weights did.
+    Explicit ``req.sound_ranker`` wins. Otherwise load ``sound_ranker`` from
+    ``training/out/active_round.json``. If that file is missing or has no
+    usable ranker, return None so the builtin Defaults scorer runs.
+    Mix-bar ``sound_weights`` stay a separate path and are not replaced here.
     """
     override = getattr(req, "sound_ranker", None)
     if isinstance(override, Mapping) and override.get("weights"):
         return dict(override)
-    if bool(getattr(req, "from_line", False)):
-        return None
     try:
         from training import round as train_round
 

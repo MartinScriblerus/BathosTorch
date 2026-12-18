@@ -293,14 +293,14 @@ function contourChimeAligned(line: any, c: any, links: any[]) {
 function contourStompNote(line: any, c: any, links: any[]) {
   const lastWi = lastWordIndexOf(line);
   const chimed = hasLastWordEndRhyme(line, links);
-  if (c.type === "arch" && lastWi != null && c.peak_word === lastWi) {
-    return chimed
-      ? "Peak is the last word — that is the couplet chime. Click an earlier word if the crest is inside the line."
-      : "Peak is the last word. If that close is just the rhyme, leave level or arch a mid-line word.";
-  }
-  if (c.type === "whole" && c.value === "rising" && chimed) {
-    return "Rising on a chiming line is usually the couplet echo. Leave level unless the close is louder than the rhyme, or arch a mid-line word.";
-  }
+  // if (c.type === "arch" && lastWi != null && c.peak_word === lastWi) {
+  //   return chimed
+  //     ? "Peak is the last word — that is the couplet chime. Click an earlier word if the crest is inside the line."
+  //     : "Peak is the last word. If that close is just the rhyme, leave level or arch a mid-line word.";
+  // }
+  // if (c.type === "whole" && c.value === "rising" && chimed) {
+  //   return "Rising on a chiming line is usually the couplet echo. Leave level unless the close is louder than the rhyme, or arch a mid-line word.";
+  // }
   return "";
 }
 
@@ -1778,7 +1778,8 @@ export default function ScansionDesk({
     caesura: "Click the small gap between two syllables to cycle: none \u2192 weak \u2192 medial \u2192 strong.",
     elide: "Click the gap between two syllables (even across a word boundary) to mark them as eliding into a single metrical beat — e.g. synalepha. Click the same gap again to undo. Elided syllables still both appear in the text; they just count as one beat when feet are built.",
     contour: "Intensity is line-level, not a second stress mark. Default is level — only mark the exception. Cycle first-foot ↔ last-foot (rising / falling). Click a word to arch on that word. A last-word peak or rising-to-the-rhyme is the couplet chime, not the line. Tick “carries” if the emphasis runs into the next line; tick “shout” only if punctuation or onomatopoeia is the intensity.",
-    link: "Click a syllable here, then its partner — one Add link covers both. For a couplet, use “end-rhyme with next” on the first line (uses the type in the bar). Feminine ending is the extra unstressed syllable after the last beat (same fact as a hypermetric last foot); feminine rhyme is when that extra syllable chimes (motion/ocean). Semi-rhyme: one partner has the extra syllable (end/ending). Eye: spelling rhymes, sound does not. Identical: same word or homophone. Slant: near rhyme.",
+    // link: "Click a syllable here, then its partner — one Add link covers both. For a couplet, use “end-rhyme with next” on the first line (uses the type in the bar). Feminine ending is the extra unstressed syllable after the last beat (same fact as a hypermetric last foot); feminine rhyme is when that extra syllable chimes (motion/ocean). Semi-rhyme: one partner has the extra syllable (end/ending). Eye: spelling rhymes, sound does not. Identical: same word or homophone. Slant: near rhyme.",
+    link: "",
     reshape: "Edit syllable boundaries without changing the printed word. Use ←/→ at a boundary to shift one letter, Merge to collapse two syllables (e.g. Al-pes → Alpes), or click a syllable to edit the breaks directly. Then use Re-guess line when you want meter/stress regenerated from the new syllable count.",
     figure: "Click any number of syllables — in one line or scattered across several — to mark the span a figure of speech covers, then name the technique below. Comparison is optional and one line of shorthand: \"grief > storm\", or \"grief > storm || calm > sea\" for a parallel/extended mapping. The technique label alone is enough to log a figure; spans and comparison can both be left blank.",
   };
@@ -1787,9 +1788,7 @@ export default function ScansionDesk({
     <div style={styles.wrap} className="create-data-pane">
       {lines.length > 0 && (
         <div style={styles.panelFixed}>
-          <p >Annotation mode 
-            {/* — click syllables or gaps below */}
-            </p>
+
           <div style={styles.modeBar}>
             {["stress", 
             "caesura", 
@@ -1809,8 +1808,8 @@ export default function ScansionDesk({
               </button>
             ))}
           </div>
-          <p style={styles.modeHint}>{MODE_HINTS[mode]}</p>
-          {intensityTally.n > 0 ? (
+          {/* <p style={styles.modeHint}>{MODE_HINTS[mode]}</p> */}
+          {/* {intensityTally.n > 0 ? (
             <p style={styles.contourTally}>
               Intensity marked {intensityTally.stamped} of {intensityTally.n}
               {intensityTally.rising ? ` · ↗ ${intensityTally.rising}` : ""}
@@ -1821,22 +1820,22 @@ export default function ScansionDesk({
                 : ""}
               .
             </p>
-          ) : null}
+          ) : null} */}
         </div>
       )}
 
       <style>{CSS_VARS}</style>
-      <h1 style={styles.h1}>Scansion desk</h1>
+      {/* <h1 style={styles.h1}>Scansion desk</h1> */}
       <p style={styles.subhead}>
         {corpusPoemCount > 0 ? (
           <>
-            Bag has {corpusPoemCount} poem
+            {/* Bag has {corpusPoemCount} poem
             {corpusPoemCount === 1 ? "" : "s"}
             {Object.keys(corpus).length
               ? ` (${Object.keys(corpus).join(", ")})`
               : ""}
             . Download corpus.jsonl for Calibrate — you do not need a poem open
-            here unless you are marking another one.
+            here unless you are marking another one. */}
           </>
         ) : (
           <>
@@ -1851,6 +1850,19 @@ export default function ScansionDesk({
         </span>
         <button
           type="button"
+          className="desk-export-strip-btn desk-export-strip-btn--go"
+          onClick={addToCorpus}
+          disabled={!lines.length}
+          title={
+            lines.length
+              ? "Add the poem currently on the desk (with your marks) into the corpus bag"
+              : "Load a poem first"
+          }
+        >
+          Add loaded poem to bag
+        </button>
+        <button
+          type="button"
           className="desk-export-strip-btn"
           onClick={exportCorpus}
           disabled={!corpusPoemCount}
@@ -1861,7 +1873,7 @@ export default function ScansionDesk({
         {onGoCalibrate ? (
           <button
             type="button"
-            className="desk-export-strip-btn desk-export-strip-btn--go"
+            className="desk-export-strip-btn"
             onClick={onGoCalibrate}
           >
             Calibrate Sound →
@@ -1887,75 +1899,77 @@ export default function ScansionDesk({
         </div>
       ) : null}
 
-      <div style={styles.panel}>
-        <p style={styles.panelTitle}>New poem</p>
-        <p style={styles.modeHint}>
-          Paste the verse. One printed line per row — blank rows are skipped. Give it a
-          short name, pick the meter you expect, then Load poem. That replaces whatever
-          is already on the desk. Feet are a guess; flip only the ones that break the meter.
-        </p>
-        <div style={styles.row}>
-          <div style={styles.field}>
-            <label style={styles.label}>Short name</label>
-            <input
-              style={styles.input}
-              type="text"
-              value={poemIdInput}
-              onChange={(e) => setPoemIdInput(e.target.value)}
-              placeholder="e.g. author_title"
-            />
+      <div className="desk-load-panels" aria-label="Load poem sources">
+        <div style={styles.panel} className="desk-load-panel">
+          <p style={styles.panelTitle}>New poem</p>
+          {/* <p style={styles.modeHint}>
+            Paste the verse. One printed line per row — blank rows are skipped. Give it a
+            short name, pick the meter you expect, then Load poem. That replaces whatever
+            is already on the desk. Feet are a guess; flip only the ones that break the meter.
+          </p> */}
+          <div style={styles.row}>
+            <div style={styles.field}>
+              <label style={styles.label}>Short name</label>
+              <input
+                style={styles.input}
+                type="text"
+                value={poemIdInput}
+                onChange={(e) => setPoemIdInput(e.target.value)}
+                placeholder="e.g. author_title"
+              />
+            </div>
+            <div style={styles.field}>
+              <label style={styles.label}>Expected meter</label>
+              <select style={styles.input} value={dominantMeter} onChange={(e) => setDominantMeter(e.target.value)}>
+                <option value="iamb">Iambic (duple)</option>
+                <option value="trochee">Trochaic (duple)</option>
+                <option value="anapest">Anapestic (triple)</option>
+                <option value="dactyl">Dactylic (triple)</option>
+              </select>
+            </div>
           </div>
-          <div style={styles.field}>
-            <label style={styles.label}>Expected meter</label>
-            <select style={styles.input} value={dominantMeter} onChange={(e) => setDominantMeter(e.target.value)}>
-              <option value="iamb">Iambic (duple)</option>
-              <option value="trochee">Trochaic (duple)</option>
-              <option value="anapest">Anapestic (triple)</option>
-              <option value="dactyl">Dactylic (triple)</option>
-            </select>
+          <label style={styles.label}>Verse (one line per row)</label>
+          <textarea
+            style={styles.textarea}
+            value={poemTextInput}
+            onChange={(e) => setPoemTextInput(e.target.value)}
+            placeholder={"The curfew tolls the knell of parting day,\nThe lowing herd wind slowly o'er the lea,"}
+          />
+          <div style={styles.btnRow}>
+            <button style={styles.button} onClick={loadPoem}>Load poem</button>
+            <span style={styles.status}>{loadStatus}</span>
           </div>
         </div>
-        <label style={styles.label}>Verse (one line per row)</label>
-        <textarea
-          style={styles.textarea}
-          value={poemTextInput}
-          onChange={(e) => setPoemTextInput(e.target.value)}
-          placeholder={"The curfew tolls the knell of parting day,\nThe lowing herd wind slowly o'er the lea,"}
-        />
-        <div style={styles.btnRow}>
-          <button style={styles.button} onClick={loadPoem}>Load poem</button>
-          <span style={styles.status}>{loadStatus}</span>
-        </div>
-      </div>
 
-      <div style={styles.panel}>
-        <p style={styles.panelTitle}>Already marked</p>
-        <p style={styles.modeHint}>
-          Choose a .jsonl you downloaded from this desk (or paste that file). Marks come
-          back with the lines. Poems stashed in this browser are at the bottom of the page.
-        </p>
-        <div style={styles.btnRow}>
-          <input type="file" accept=".jsonl,.txt" style={{background: "black", color: "white", padding: "8px 6px", cursor: "pointer"}} onChange={handleImportFile} />
-        </div>
-        <textarea
-          style={{ ...styles.textarea, minHeight: 80, marginTop: 10 }}
-          value={importText}
-          onChange={(e) => setImportText(e.target.value)}
-          placeholder="Paste the .jsonl here if you are not choosing a file"
-        />
-        <div style={styles.btnRow}>
-          <button style={styles.buttonSecondary} onClick={() => importText.trim() && importJsonl(importText)}>
-            Load pasted file
-          </button>
-          <span style={styles.status}>{importStatus}</span>
-        </div>
-        {importWarnings.length > 0 && (
-          <div style={{ marginTop: 10, display: "none" }}>
-            {importWarnings.map((w:any, i:any) => (
-              <div key={i} style={styles.warningLine}>{w}</div>
-            ))}
+        <div style={styles.panel} className="desk-load-panel">
+          <p style={styles.panelTitle}>Already marked</p>
+          {/* <p style={styles.modeHint}>
+            Choose a .jsonl you downloaded from this desk (or paste that file). Marks come
+            back with the lines. Poems stashed in this browser are at the bottom of the page.
+          </p> */}
+          <div style={styles.btnRow}>
+            <input type="file" accept=".jsonl,.txt" style={{background: "black", color: "white", padding: "8px 6px", cursor: "pointer"}} onChange={handleImportFile} />
           </div>
-        )}
+          <textarea
+            style={{ ...styles.textarea, minHeight: 80, marginTop: 10 }}
+            value={importText}
+            onChange={(e) => setImportText(e.target.value)}
+            placeholder="Paste the .jsonl here if you are not choosing a file"
+          />
+          <div style={styles.btnRow}>
+            <button style={styles.buttonSecondary} onClick={() => importText.trim() && importJsonl(importText)}>
+              Load pasted file
+            </button>
+            <span style={styles.status}>{importStatus}</span>
+          </div>
+          {importWarnings.length > 0 && (
+            <div style={{ marginTop: 10, display: "none" }}>
+              {importWarnings.map((w:any, i:any) => (
+                <div key={i} style={styles.warningLine}>{w}</div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* {lines.length > 0 && (
@@ -2166,10 +2180,10 @@ export default function ScansionDesk({
                       >
                         whole line: {contourLabel(contour.value)}
                       </button>
-                      <span style={styles.contourHint}>
+                      {/* <span style={styles.contourHint}>
                         first foot ↔ last foot across {feet.length} foot{feet.length === 1 ? "" : "s"};
                         click a word for an arch peak; click a marked caesura to split
-                      </span>
+                      </span> */}
                     </>
                   ) : (
                     <>
@@ -2552,7 +2566,7 @@ export default function ScansionDesk({
           </p>
         )}
         {corpusPoemCount > 0 ? (
-          <ul style={{ margin: "0 0 12px", padding: 0, listStyle: "none" }}>
+          <ul style={{ margin: "8px 0 4px", padding: 0, listStyle: "none", width: "100%" }}>
             {Object.entries(corpus).map(([pid, recs]) => (
               <li
                 key={pid}
@@ -2562,9 +2576,10 @@ export default function ScansionDesk({
                   gap: 8,
                   fontSize: 12,
                   marginBottom: 6,
+                  width: "100%",
                 }}
               >
-                <span style={{ flex: 1, opacity: 0.85 }}>
+                <span style={{ flex: 1, opacity: 0.85, minWidth: 0 }}>
                   {pid}
                   <span style={{ opacity: 0.5 }}>
                     {" "}
@@ -2590,11 +2605,16 @@ export default function ScansionDesk({
             ))}
           </ul>
         ) : null}
-        <div style={styles.btnRow}>
+        <div style={{ ...styles.btnRow, width: "100%" }}>
           <button
             style={styles.button}
             onClick={addToCorpus}
             disabled={!lines.length}
+            title={
+              lines.length
+                ? "Add the poem currently on the desk into the corpus bag"
+                : "Load a poem first"
+            }
           >
             Add loaded poem to corpus bag
           </button>
@@ -2621,13 +2641,20 @@ export default function ScansionDesk({
 
       {lines.length > 0 && (
         <div style={styles.stickySave}>
-          <button style={styles.button} onClick={exportLoaded}>
+          <button
+            style={styles.button}
+            onClick={addToCorpus}
+            title="Add the poem currently on the desk into the corpus bag"
+          >
+            Add to bag
+          </button>
+          <button style={styles.buttonSecondary} onClick={exportLoaded}>
             Download JSONL
           </button>
           <button style={styles.buttonSecondary} onClick={saveToBrowser}>
             Stash
           </button>
-          <span style={styles.status}>{saveStatus}</span>
+          <span style={styles.status}>{saveStatus || corpusStatus}</span>
         </div>
       )}
     </div>
@@ -2645,7 +2672,7 @@ function markStyle(syl:any): any {
     top: -15,
     left: "50%",
     transform: "translateX(-50%)",
-    fontSize: 13,
+    fontSize: 23,
     color: syl.stressed ? "#e8a0a0" : "#9aa8a4",
     fontWeight: syl.stressed && solid ? 600 : 400,
     opacity: solid ? 1 : 0.4,
@@ -2673,7 +2700,8 @@ function tickStyle(strength:any): any {
     transform: "translateX(-50%)",
     width: strength === "strong" ? 3 : 2,
     height: strength ? heights[strength] : 0,
-    background: "#233b74",
+    // background: "#233b74",
+    background:  "#e8a0a0",
   };
 }
 
@@ -2687,11 +2715,11 @@ const styles:any = {
   panel: { border: "1px solid rgba(30, 176, 185, 0.28)", borderTop: "2px solid #233b74", padding: "18px 20px", marginBottom: 20, background: "rgba(18, 26, 43, 0.72)" },
   panelFixed: {
     position: "sticky",
-    top: 0,
+    top: -8,
     zIndex: 30,
     background: "#0c1220",
     borderBottom: "1px solid rgba(30, 176, 185, 0.25)",
-    padding: "10px 0 12px",
+    // padding: "10px 0 12px",
     margin: "0 0 16px",
   },
   panelTitle: { fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", color: "#1EB0B9", margin: "0 0 14px", borderBottom: "1px solid rgba(30, 176, 185, 0.25)", paddingBottom: 8 },
@@ -2790,6 +2818,16 @@ const styles:any = {
     padding: "10px 0 8px",
     marginTop: 12,
   },
-  footerPanel: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", border: "1px solid rgba(30, 176, 185, 0.28)", borderTop: "2px solid #233b74", padding: "18px 20px", marginBottom: 20, background: "rgba(18, 26, 43, 0.72)" },
+  footerPanel: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 8,
+    border: "1px solid rgba(30, 176, 185, 0.28)",
+    borderTop: "2px solid #233b74",
+    padding: "18px 20px",
+    marginBottom: 20,
+    background: "rgba(18, 26, 43, 0.72)",
+  },
   savedSelect: { flex: 1, minWidth: 140, fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "7px 9px", border: "1px solid rgba(30, 176, 185, 0.28)", background: "#121a2b", color: "#e8ecf4", borderRadius: 2 },
 };

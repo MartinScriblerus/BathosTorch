@@ -2,12 +2,13 @@
 
 /**
  * Calibrate Sound — upload JSONL, inspect, dry-run, write rhyme weights.
- * Explore sound still uses the legacy scorer unless a round is activated.
+ * Explore sound loads the active Sound ranker unless the client overrides it.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CircularProgress } from "@mui/material";
 import { API_BASE_URL } from "../constants";
+import ProsodyEvalFigures from "./ProsodyEvalFigures";
 import { streamTrainIngest, type TrainProgressEvent } from "../utils/utils";
 import { MarksBars, MixBars, mergeLinkTypes } from "./CalibrateCharts";
 import {
@@ -1006,6 +1007,7 @@ export default function TrainFineTune({
             </div>
 
             <div className="flex flex-col gap-3 max-w-3xl pb-8">
+                <ProsodyEvalFigures />
                 <section className="train-panel space-y-3">
                     <p className="train-panel-kicker">Your file from Create Data</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-70">
