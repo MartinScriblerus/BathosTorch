@@ -38,6 +38,9 @@ def _clean_caches(monkeypatch, request):
     rg._ask_neighbor_stem_cache.clear()
     rg._ask_neighbor_checked.clear()
     monkeypatch.setattr(rg, "_measure_ask_neighbor_stems", lambda *a, **k: set())
+    # Contract tests stay off Postgres. Invent-prompt tests that need lines
+    # put them on state themselves.
+    monkeypatch.setattr(rg, "_contrary_corpus_anchor_lines", lambda *a, **k: [])
     yield
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
@@ -545,6 +548,63 @@ def test_invent_does_not_feed_similar_use_lines():
     assert "Weak check only" not in user
     assert "moth" not in user and "wings" not in user
     assert "Target term: attribution" in user
+
+
+def test_live_invent_uses_corpus_anchor_lines(monkeypatch):
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "Blest paper-credit! last and best supply!"},
+            {"text": "And books for Mead, and butterflies for Sloane."},
+        ]
+    }
+    user = rg._contrary_invent_user("paper credit", state)
+    assert "Corpus anchor lines" in user
+    assert "Blest paper-credit!" in user
+    assert "butterflies for Sloane" in user
+    assert "use line" not in user
+
+
+def test_eval_invent_stays_bare_term(monkeypatch):
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "0")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "Blest paper-credit! last and best supply!"},
+        ]
+    }
+    user = rg._contrary_invent_user("paper credit", state)
+    assert "Corpus anchor lines" not in user
+    assert "Blest paper-credit!" not in user
+    assert user.startswith("Target term: paper credit")
+
+
+def test_foil_cache_only_invent_stays_bare_term(monkeypatch):
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    monkeypatch.setenv("FOIL_CACHE_ONLY", "1")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "Blest paper-credit! last and best supply!"},
+        ]
+    }
+    user = rg._contrary_invent_user("paper credit", state)
+    assert "Corpus anchor lines" not in user
+    assert "Blest paper-credit!" not in user
+    assert user.startswith("Target term: paper credit")
+
+
+def test_anchor_span_match_rejects_inflected_false_friends():
+    assert rg._contrary_span_in_text("land", "not thus the land appeared")
+    assert not rg._contrary_span_in_text("land", "tales from foreign lands")
+    assert rg._contrary_span_in_text("bank", "the bank of england")
+    assert not rg._contrary_span_in_text("bank", "while on thy banks sicilian muses sing")
+    assert rg._contrary_span_in_text("paper credit", "blest paper-credit! last and best supply")
+    snippet = rg._contrary_anchor_snippet(
+        "prefix " * 40 + "Has he burnt any bank-bills today?",
+        ["bank"],
+    )
+    assert "bank-bills" in snippet
+    assert len(snippet) <= 321
 
 
 def test_collect_contrary_uses_stops_at_five(monkeypatch):

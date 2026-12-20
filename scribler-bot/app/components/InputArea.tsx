@@ -5,7 +5,7 @@ import {
     SoundQuery,
     SearchHit,
     SearchGlance,
-    type CorpusAnchorLine,
+    isColdSoundTier,
     type SoundDeskActivity,
 } from "../constants";
 import { buildSearchScope } from "../utils/utils";
@@ -77,8 +77,6 @@ export default function InputArea(props: InputAreaProps) {
         relation: RelationMode;
     } | null>(null);
     const [soundActivity, setSoundActivity] = useState<SoundDeskActivity | null>(null);
-    /** Reader-selected corpus anchor (Contrary desk). */
-    const [anchorIndex, setAnchorIndex] = useState(0);
     /** Foldable about — closed by default so it does not eat the desk; auto-folds on Search. */
     const [aboutOpen, setAboutOpen] = useState(false);
     const scope = buildSearchScope(availableSources, selectedWorks);
@@ -214,7 +212,6 @@ export default function InputArea(props: InputAreaProps) {
         overrideQuestion?: string,
         overrideRelation?: RelationMode,
         lockedPoles?: string[],
-        opts?: { anchorIndex?: number }
     ) => {
         // Do not pass runAsk directly to onClick — React would send the event
         // as overrideQuestion (.trim is not a function).
@@ -223,9 +220,6 @@ export default function InputArea(props: InputAreaProps) {
         const question = String(raw ?? "").trim();
         if (!question) return;
         const rel = overrideRelation ?? relation;
-        const nextAnchor =
-            typeof opts?.anchorIndex === "number" ? opts.anchorIndex : anchorIndex;
-        setAnchorIndex(nextAnchor);
         setPendingAsk({ text: question, relation: rel });
         handleAskText("");
         const data: AskQuery = {
@@ -243,9 +237,6 @@ export default function InputArea(props: InputAreaProps) {
             ...(rel === "opposite" && lockedPoles?.length
                 ? { contrary_poles: lockedPoles, contrary_fill: true }
                 : {}),
-            ...(rel === "opposite"
-                ? { contrary_anchor_index: nextAnchor }
-                : {}),
         };
         if (testNoDoubleAsk.current === false) {
             console.log("getting by ask!")
@@ -258,8 +249,10 @@ export default function InputArea(props: InputAreaProps) {
         requestAnimationFrame(focusTextarea);
     };
 
+    const soundAskText = (currentAskText || pendingAsk?.text || "").trim();
+
     const runSound = async () => {
-        const query = currentAskText.trim();
+        const query = soundAskText;
         if (!query) return;
         const data: SoundQuery = {
             query,
@@ -348,87 +341,7 @@ export default function InputArea(props: InputAreaProps) {
     };
     const showFoilDesk =
         deskRel === "opposite" && !!foilAsk && foilDeskAskRef.current === foilAsk;
-    const liveAnchorLines: CorpusAnchorLine[] = (
-        (searchProgress?.anchor_lines as CorpusAnchorLine[] | undefined) ||
-        (askResult?.anchor_lines as CorpusAnchorLine[] | undefined) ||
-        []
-    ).filter((a) => a && String(a.text || "").trim());
-    const activeAnchorIdx = Math.max(
-        0,
-        Math.min(
-            anchorIndex,
-            Math.max(0, liveAnchorLines.length - 1)
-        )
-    );
-    const activeAnchor = liveAnchorLines[activeAnchorIdx] || null;
-    const selectAnchor = (i: number) => {
-        if (!foilAsk || i === activeAnchorIdx) {
-            setAnchorIndex(i);
-            return;
-        }
-        setAnchorIndex(i);
-        // Re-trigger Contrary invent grounded on the newly selected sense.
-        runAsk(foilAsk, "opposite", undefined, { anchorIndex: i });
-    };
-    const searchAnchorProsody = async () => {
-        const line = String(activeAnchor?.text || "").trim();
-        if (!line) return;
-        const data: SoundQuery = {
-            query: line,
-            sources: scope.sources,
-            works: scope.works,
-            thorough: false,
-            ...(resultLimit > 0 ? { limit: resultLimit } : {}),
-        };
-        await getBySound(data);
-    };
     const foilDesk = showFoilDesk ? (
-            <>
-                {liveAnchorLines.length > 0 ? (
-                    <div className="corpus-anchor" aria-label="Corpus anchor line">
-                        <div className="corpus-anchor__head">
-                            <span className="corpus-anchor__label">Corpus anchor</span>
-                            <div className="corpus-anchor__tabs" role="tablist">
-                                {liveAnchorLines.slice(0, 3).map((_, i) => (
-                                    <button
-                                        key={i}
-                                        type="button"
-                                        role="tab"
-                                        aria-selected={i === activeAnchorIdx}
-                                        className={
-                                            i === activeAnchorIdx
-                                                ? "corpus-anchor__tab is-on"
-                                                : "corpus-anchor__tab"
-                                        }
-                                        onClick={() => selectAnchor(i)}
-                                    >
-                                        Anchor {i + 1}
-                                    </button>
-                                ))}
-                            </div>
-                            <button
-                                type="button"
-                                className="corpus-anchor__prosody"
-                                onClick={() => void searchAnchorProsody()}
-                                disabled={!activeAnchor?.text}
-                                title="Search Sound / Prosody on this line"
-                            >
-                                Search Prosody / Sound
-                            </button>
-                        </div>
-                        {activeAnchor ? (
-                            <p className="corpus-anchor__line">
-                                {activeAnchor.text}
-                                {activeAnchor.work ? (
-                                    <span className="corpus-anchor__work">
-                                        {" "}
-                                        · {activeAnchor.work}
-                                    </span>
-                                ) : null}
-                            </p>
-                        ) : null}
-                    </div>
-                ) : null}
                 <FoilDesk
                     ask={foilAsk}
                     paths={foilPaths}
@@ -440,7 +353,6 @@ export default function InputArea(props: InputAreaProps) {
                     onBansChange={setBannedFoils}
                     onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
                 />
-            </>
         ) : null;
     const deskResults = hideBanned(
         liveResults.length ? liveResults : ((askResult?.citations as SearchHit[] | undefined) || [])
@@ -601,7 +513,7 @@ export default function InputArea(props: InputAreaProps) {
                                         ? `Foils ${foilMin}`
                                         : relation === "orthogonal"
                                           ? "Tune"
-                                          : `Floor ${similarMin.toFixed(2)}`}
+                                          : `Consider ${similarMin.toFixed(2)}`}
                                 </summary>
                                 <div className="ask-tune-panel">
                                     <p className="ask-tune-note">
@@ -609,7 +521,7 @@ export default function InputArea(props: InputAreaProps) {
                                             ? "How many Motif foils Contrary aims to seat before the desk is full. Default 3. Mean Ask on the status line is diagnostic shape — Motif naming is the claim path."
                                             : relation === "orthogonal"
                                               ? "Orthogonal ignores both bars."
-                                              : "This search uses the Similar bar as a floor. A line at 0.99 still clears 0.40 or 0.70. An exact wording still counts."}
+                                              : `Consideration floor ${similarMin.toFixed(2)}. Lines under this stay out. A Motif, period, or DNB seat can Match here. A Motif-less line needs ${Math.max(similarMin, 0.55).toFixed(2)} to enter Matches. Lines between those bars stay in Not Followed. Click one to search from it.`}
                                     </p>
                                     {relation === "similar" || relation === "orthogonal" ? (
                                         <label className="ask-tune-row">
@@ -695,10 +607,10 @@ export default function InputArea(props: InputAreaProps) {
                                 id="research-sound-btn"
                                 type="button"
                                 className="research-sound-btn shrink-0"
-                                disabled={!currentAskText.trim() || showSpinner}
+                                disabled={!soundAskText || showSpinner}
                                 onClick={() => void runSound()}
                             >
-                                {soundMode && showSpinner ? "Scoring…" : "Sound Search"}
+                                {soundMode && showSpinner ? "Scoring…" : "Cold Sound Search"}
                             </button>
                         </div>
                     </div>
@@ -726,25 +638,26 @@ export default function InputArea(props: InputAreaProps) {
                     {soundMode ? (
                         <p className="research-sound-tier" role="status">
                             {showSpinner
-                                ? "Thorough Sound Search · scoring every eligible verse line"
-                                : soundMeta?.search_tier === "hop"
-                                  ? "Explore hop · 2,500 shortlist"
-                                  : soundMeta?.search_tier === "shortlist"
-                                    ? `Sense-card Sound · 2,500 shortlist${
-                                          soundMeta.examined_count
-                                              ? ` · scored ${soundMeta.examined_count}`
-                                              : ""
-                                      }`
-                                    : `Thorough Sound Search · every eligible verse line${
-                                          soundMeta?.examined_count
-                                              ? ` · scored ${soundMeta.examined_count}`
-                                              : ""
-                                      }`}
+                                ? isColdSoundTier(soundMeta?.search_tier)
+                                    ? "Cold Sound Search · scoring every eligible verse line"
+                                    : "Find Sound Match · listening from a line on the desk"
+                                : isColdSoundTier(soundMeta?.search_tier)
+                                  ? `Cold Sound Search · every eligible verse line${
+                                        soundMeta?.examined_count
+                                            ? ` · scored ${soundMeta.examined_count}`
+                                            : ""
+                                    }`
+                                  : `Find Sound Match · from a line on the desk${
+                                        soundMeta?.examined_count
+                                            ? ` · scored ${soundMeta.examined_count}`
+                                            : ""
+                                    }`}
                         </p>
                     ) : (
-                        <p className="research-sound-tier research-sound-tier--idle">
-                            Sound Search scores every eligible verse line and can take about a minute. Explore sound on a Sense card stays on the 2,500 shortlist.
-                        </p>
+                        // <p className="research-sound-tier research-sound-tier--idle">
+                        //     Cold Sound Search scores every eligible verse line and can take about a minute. Find Sound Match starts from a line already on the desk.
+                        // </p>
+                        <></>
                     )}
 
                     {soundMode ||

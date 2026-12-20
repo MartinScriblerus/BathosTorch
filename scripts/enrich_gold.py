@@ -547,6 +547,9 @@ def main() -> int:
         str(foil_cache),
     )
     os.environ.setdefault("OLLAMA_SEED", "42")
+    # Gold harvest hashes the bare-term invent prompt. Live desk invent may
+    # append corpus anchor lines; this path must keep hitting foil_cache.
+    os.environ["SCRIBLER_CONTRARY_ANCHOR_INVENT"] = "0"
 
     output = (
         args.output

@@ -1,7 +1,7 @@
 "use client"
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, SoundSearchMeta, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath } from "../constants";
+import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, SoundSearchMeta, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath, isColdSoundTier } from "../constants";
 import { getBans, hitlWindowId, logHitlEvent } from "../utils/hitlContrary";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
 import {
@@ -702,7 +702,12 @@ export default function UIContainer() {
                 results: result?.results ?? [],
             });
             setSoundSearchMeta({
-                search_tier: result?.search_tier,
+                search_tier: result?.search_tier
+                    || (data.from_line
+                        ? "hop"
+                        : data.thorough === false
+                          ? "shortlist"
+                          : "thorough"),
                 examined_count: result?.examined_count,
                 score_cap: result?.score_cap,
                 candidate_gate: result?.candidate_gate,
@@ -947,7 +952,7 @@ export default function UIContainer() {
                         <h1 className="research-brand">Echo to the Sense</h1>
                         <p className="research-brand-sub">
                             {/* A Dynamic Concordance to Eighteenth-Century Club Satire. */}
-                            A concordance to Scriblerian satire with semantic, prosodic, and antithetical retrieval
+                            A concordance to Scriblerian satire with semantic, oppositional, and prosodic retrieval
                             {/* // Motif and prosodic neighbors search for literary scholars, applied AI research, and satire readers. */}
                         </p>
                         <nav className="workspace-nav research-hero-nav" aria-label="Workspace">
@@ -1020,9 +1025,9 @@ export default function UIContainer() {
                             searchPreview={
                                 searchMode === "sound"
                                     ? soundSearching
-                                        ? soundSearchMeta?.search_tier === "thorough"
-                                            ? "Scoring every eligible verse line…"
-                                            : "Listening for Sound matches…"
+                                        ? isColdSoundTier(soundSearchMeta?.search_tier)
+                                            ? "Cold Sound Search · scoring every eligible verse line…"
+                                            : "Find Sound Match · listening from this line…"
                                         : ""
                                     : searchPreview
                             }

@@ -569,7 +569,7 @@ class ResearchState(TypedDict, total=False):
     _contrary_read_keys: set[tuple[Any, Any]]
     # Diagnostic memo for fan-receipt "why unheld" labels (same Ask only).
     _contrary_why_cache: dict[Any, str]
-    # Top corpus anchor lines for uncurated invent (multi-span lexical probe).
+    # Top corpus anchor lines for live Contrary invent and the desk UI.
     _contrary_anchor_lines: list[dict[str, Any]]
     # Reader-selected anchor index (0..n-1) for re-invent on a different sense.
     _contrary_anchor_index: int
@@ -4728,6 +4728,52 @@ def _contrary_ask_content_spans(ask: str) -> list[str]:
     return spans
 
 
+def _contrary_anchor_snippet(body: str, spans: list[str], limit: int = 320) -> str:
+    """Keep the matched span inside the stored anchor line."""
+    text = " ".join((body or "").split())
+    if len(text) <= limit:
+        return text
+    body_l = text.lower()
+    hit_at = None
+    for span in spans:
+        parts = [p for p in re.split(r"[\s\-]+", (span or "").strip().lower()) if p]
+        if not parts:
+            continue
+        pat = r"(?<![a-z])" + r"[\s\-]+".join(re.escape(p) for p in parts) + r"(?![a-z])"
+        found = re.search(pat, body_l)
+        if found and (hit_at is None or found.start() < hit_at):
+            hit_at = found.start()
+    if hit_at is None:
+        return text[:limit]
+    start = max(0, hit_at - 48)
+    snippet = text[start : start + limit].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    return snippet
+
+
+def _contrary_span_in_text(span: str, body_l: str) -> bool:
+    """Whole-word span match. ``land`` does not hit ``lands``; hyphen counts as space."""
+    parts = [p for p in re.split(r"[\s\-]+", (span or "").strip().lower()) if p]
+    if not parts or not body_l:
+        return False
+    pat = r"(?<![a-z])" + r"[\s\-]+".join(re.escape(p) for p in parts) + r"(?![a-z])"
+    return re.search(pat, body_l) is not None
+
+
+def _contrary_anchor_invent_enabled() -> bool:
+    """Live desk feeds corpus lines into invent. Eval and cache-only runs stay bare-term."""
+    if os.environ.get("FOIL_CACHE_ONLY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    raw = os.environ.get("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def _contrary_corpus_anchor_lines(
     ask: str,
     *,
@@ -4782,7 +4828,9 @@ def _contrary_corpus_anchor_lines(
                     continue
                 key = body.lower()[:220]
                 body_l = body.lower()
-                matched = [s for s in spans if s in body_l]
+                matched = [s for s in spans if _contrary_span_in_text(s, body_l)]
+                if not matched:
+                    continue
                 hit_spans = len(matched)
                 # Prefer multi-span hits; phrase Ask boost when full phrase hits.
                 score = float(hit_spans) * 10.0
@@ -4798,10 +4846,13 @@ def _contrary_corpus_anchor_lines(
                     score += float(h.get("similarity") or 0.0) * 0.1
                 except (TypeError, ValueError):
                     pass
+                snippet = _contrary_anchor_snippet(body, matched)
+                if not any(_contrary_span_in_text(s, snippet.lower()) for s in matched):
+                    continue
                 prior = scored.get(key)
                 if prior is None or score > float(prior.get("score") or 0):
                     scored[key] = {
-                        "text": body[:320],
+                        "text": snippet,
                         "source": str(h.get("source") or h.get("table") or ""),
                         "work": str(
                             h.get("work_title")
@@ -4818,6 +4869,29 @@ def _contrary_corpus_anchor_lines(
             db.close()
         except Exception:
             pass
+    # When a multi-word Ask never hits as a phrase, a common token such as
+    # "land" otherwise outranks the rarer token that actually names the sense.
+    if len(spans) >= 2 and scored:
+        phrase = spans[0]
+        phrase_hit = any(
+            phrase in [str(s).lower() for s in (row.get("matched_spans") or [])]
+            for row in scored.values()
+        )
+        if not phrase_hit:
+            df: dict[str, int] = {s: 0 for s in spans}
+            for row in scored.values():
+                for span in row.get("matched_spans") or []:
+                    key = str(span).lower()
+                    if key in df:
+                        df[key] += 1
+            for row in scored.values():
+                rare = [
+                    df[str(s).lower()]
+                    for s in (row.get("matched_spans") or [])
+                    if str(s).lower() in df and df[str(s).lower()] > 0
+                ]
+                if rare:
+                    row["score"] = float(row.get("score") or 0) + (4.0 / min(rare))
     ranked = sorted(
         scored.values(),
         key=lambda r: (-float(r.get("score") or 0), -int(r.get("hit_spans") or 0)),
@@ -4881,6 +4955,16 @@ def _contrary_ensure_anchor_lines(
     state["_contrary_anchor_lines"] = list(lines)
     if "_contrary_anchor_index" not in state:
         state["_contrary_anchor_index"] = 0
+    _search_trace(
+        "contrary-anchor",
+        ask=ask,
+        n=len(lines),
+        lines=" | ".join(
+            " ".join(str(row.get("text") or "").split())
+            for row in lines
+            if isinstance(row, dict)
+        ),
+    )
     return lines
 
 
@@ -6870,8 +6954,9 @@ def _contrary_invent_user(
 ) -> str:
     """Target + avoid-lists. No Sense-Similar archive lines (they poison invent).
 
-    Bare-term only (push_040 / foil_cache keys). Corpus anchor lines may be
-    stashed on state for the desk UI — never appended into this invent prompt.
+    Live desk appends corpus anchor lines so foil invention can follow the
+    archive sense. Eval and ``FOIL_CACHE_ONLY`` stay bare-term so push_040
+    ``foil_cache`` keys keep hitting.
     """
     entity_ask = _contrary_ask_is_entity_phrase(ask)
     # DNB/ECCO Ask Motif kin only for entity Asks (SoF → Quakers). Non-entity
@@ -6892,6 +6977,19 @@ def _contrary_invent_user(
         # Entity only: merge DNB/ECCO Motif kin when verify-example kin hung.
         kin = list(dict.fromkeys(kin + dnb_ecco))
     parts = [f"Target term: {ask}"]
+    if _contrary_anchor_invent_enabled():
+        anchor_texts = _contrary_active_anchor_texts(state, max_n=2)
+        if anchor_texts:
+            numbered = "\n".join(
+                f"  [{i}] {text}" for i, text in enumerate(anchor_texts, start=1)
+            )
+            parts.append(
+                "Corpus anchor lines (how the archive uses the TARGET — infer "
+                "the TARGET's dominant part of speech from this context and "
+                "invent same-POS Contrary poles grounded in that Motif sense; "
+                "do not return the anchor lines as poles):\n"
+                + numbered
+            )
     # Society of Friends → Quakers: invent against the Club Motif, not the
     # modern Ask surface. Gated to entity Asks — ordinary Motifs must not get
     # parties/orders/pejorative invent briefs from noisy ECCO kin.
@@ -7987,8 +8085,7 @@ def _llm_contrary_concepts(
         except Exception:
             pass
 
-    # Desk UI only: stash corpus anchor_lines without changing invent prompt
-    # text (push_040 foil_cache keys hash bare-term invent user strings).
+    # Stash corpus anchors for the desk. Live invent appends them; eval stays bare-term.
     curated_map = bool(_motif_antonym_queries(q))
     if state is not None and not curated_map and not period:
         _contrary_ensure_anchor_lines(q, state)
@@ -13716,7 +13813,7 @@ def _discover_generic_contrary_poles(
     desk: list[str] = []
     desk_l: set[str] = set()
     floor = contrary_pole_min()
-    # Desk UI only — never force anchor-enriched invent prompts.
+    # Stash corpus anchors before invent. Live invent may append them.
     if state is not None and not bool(_motif_antonym_queries(ask)):
         _contrary_ensure_anchor_lines(ask, state)
     # Morph/WN seed hands seated foils via ``_contrary_have_poles`` — count
@@ -14916,7 +15013,7 @@ def _contrary_pole_queries_inner(
     if not q:
         return []
     _apply_hitl_replay(ask, state)
-    # Desk UI only: stash corpus anchor_lines (no pad-gating / force-seat).
+    # Stash corpus anchors for the desk and live invent (no pad-gating / force-seat).
     if state is not None:
         _contrary_ensure_anchor_lines(ask, state)
     cache_key = q + _ignore_cache_key(state)
@@ -18452,8 +18549,10 @@ def _sense_item(hit: dict[str, Any], *, channel: str, role: str) -> dict[str, An
         # fetch_lexical_hits may already have Motif-locked ``text`` only.
         seed = display
     if verseish and display and seed and len(display) > len(seed):
-        # Keep couplet (or speech) as the Motif display span.
-        seed = display
+        # Gate-joined verse keeps the seed line as identity. Display may
+        # still show the joined reading unit in full_text.
+        if str((hit.get("display_unit") or {}).get("span") or "") != "two_pointer":
+            seed = display
     if not seed:
         seed = (display or str(hit.get("text") or "")).split("\n")[0]
     if not display:
@@ -18577,6 +18676,89 @@ def _keep_sense(item: dict[str, Any], *, min_sim: float = 0.0) -> bool:
         table=str(item.get("table") or "") or None,
         category=str(item.get("category") or "") or None,
     )
+
+
+def _verse_hit_needs_reading_unit(hit: dict[str, Any]) -> bool:
+    """True when a stored verse shard would fail a Sense gate as-is."""
+    table = str(hit.get("table") or "")
+    category = str(hit.get("category") or "") or None
+    if scriblerus_search.looks_like_footnote_hit(category):
+        return False
+    text = str(
+        hit.get("full_text") or hit.get("text") or hit.get("match_text") or ""
+    ).strip()
+    if not table or not text:
+        return False
+    if not scriblerus_search.looks_like_verse_hit(table, text, category):
+        return False
+    if not _keep_sense(hit):
+        return True
+    if _is_cut_sentence(hit):
+        return True
+    return not _heuristic_legible(hit)
+
+
+def _expand_verse_hit_for_gates(
+    db, hit: dict[str, Any], *, query: str = ""
+) -> dict[str, Any]:
+    """Join a failing verse shard to its reading unit before Sense gates."""
+    if db is None or not isinstance(hit, dict):
+        return hit
+    if not _verse_hit_needs_reading_unit(hit):
+        return hit
+    row_id = hit.get("id")
+    source = str(hit.get("source") or "").strip()
+    if row_id is None or not source:
+        return hit
+    seed = str(
+        hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+    ).strip()
+    if not seed:
+        return hit
+    table = str(hit.get("table") or "")
+    try:
+        if table == "poem_nodes":
+            expanded, meta = scriblerus_search.expand_verse_sense_span(
+                db,
+                table,
+                int(row_id),
+                source,
+                hit.get("category"),
+                seed,
+            )
+        else:
+            expanded, meta = scriblerus_search.expand_display_unit(
+                db,
+                table,
+                int(row_id),
+                source,
+                hit.get("category"),
+                seed,
+                contain_query=(query or None),
+            )
+    except Exception:
+        return hit
+    expanded = str(expanded or "").strip()
+    if meta:
+        hit["display_unit"] = meta
+    if not expanded:
+        return hit
+    # Keep the seed line as identity and exact-claim text. The joined unit
+    # is the reading span the keep / cut / legible gates judge.
+    seed_line = str((meta or {}).get("seed_line") or seed).strip() or seed
+    hit["text"] = expanded
+    hit["full_text"] = expanded
+    hit["match_text"] = seed_line
+    return hit
+
+
+def _expand_verse_hits_for_gates(
+    db, hits: list[dict[str, Any]], *, query: str = ""
+) -> list[dict[str, Any]]:
+    for hit in hits or []:
+        if isinstance(hit, dict):
+            _expand_verse_hit_for_gates(db, hit, query=query)
+    return hits
 
 
 def _surface_phone_false_sense(ask: str, hit: dict[str, Any]) -> bool:
@@ -18827,6 +19009,78 @@ def _hit_hold_worthy(
     if motif_on_desk:
         return True
     return float(hit.get("similarity") or 0) >= unsupported_approve_sim()
+
+
+def _similar_aside_reason(
+    hit: dict[str, Any],
+    *,
+    ask: str = "",
+    motif_on_desk: bool = False,
+) -> str:
+    """Honest Not Followed label. Consideration 0.40 is not the Match bar."""
+    ask0 = (ask or str(hit.get("sense_ask") or "")).strip()
+    sim = float(hit.get("similarity") or 0)
+    seated = bool(
+        hit.get("exact_match")
+        or hit.get("period_exact_hold")
+        or hit.get("dnb_alias_hold")
+        or hit.get("concept_hold")
+        or _vocab_lane_hold(hit)
+        or (ask0 and _motif_seat_held([hit], ask0))
+    )
+    if sim < claim_sim() and not seated:
+        return "below_floor"
+    # A Motif-less line under 0.55 missed the Match bar. Say that first:
+    # the consideration floor is not why a 0.52 line stayed out.
+    if (
+        not seated
+        and not motif_on_desk
+        and sim < unsupported_approve_sim()
+    ):
+        return "below_match"
+    if ask0 and _lone_word_drift(ask0, hit):
+        return "lone_word"
+    if ask0 and _kinship_leak(ask0, hit):
+        return "kinship_leak"
+    if ask0 and _is_bare_cosine_hit(ask0, hit) and not _bare_cosine_sentence_ok(hit):
+        return "thin_sentence"
+    if _hit_hold_worthy(hit, ask=ask0, motif_on_desk=motif_on_desk):
+        return "not_held"
+    return "not_held"
+
+
+def _refresh_similar_aside_reasons(
+    hits: list[dict[str, Any]], state: ResearchState
+) -> list[dict[str, Any]]:
+    """Restate Similar Not Followed reasons after sentence scores land."""
+    relation = (state.get("relation") or "similar").lower()
+    if relation != "similar":
+        return hits
+    ask = str(state.get("research_interest") or state.get("focus") or "").strip()
+    approved = [h for h in (state.get("approved_hits") or []) if h.get("approved")]
+    motif_on_desk = any(
+        h.get("exact_match") or _exact_claim_hit(ask, h) for h in approved
+    )
+    keep_reason = {
+        "illegible",
+        "unsigned",
+        "fragment",
+        "scoring",
+        "held_back",
+        "reader_drop",
+        "weak_motif_cap",
+        "below_concept",
+    }
+    out: list[dict[str, Any]] = []
+    for h in hits:
+        tagged = dict(h)
+        prior = str(tagged.get("aside_reason") or "")
+        if prior not in keep_reason:
+            tagged["aside_reason"] = _similar_aside_reason(
+                tagged, ask=ask, motif_on_desk=motif_on_desk
+            )
+        out.append(tagged)
+    return out
 
 
 _PROSE_SENTENCE_MAX = 1100
@@ -20352,7 +20606,21 @@ def _park_as_unfollowed(
             seen_fp.add(fp)
         tagged = dict(h)
         tagged["followed"] = False
-        tagged["aside_reason"] = reason
+        if relation == "similar" and str(reason).startswith("below_floor"):
+            ask = str(
+                state.get("research_interest") or state.get("focus") or ""
+            ).strip()
+            approved = [
+                a for a in (state.get("approved_hits") or []) if a.get("approved")
+            ]
+            motif_on_desk = any(
+                a.get("exact_match") or _exact_claim_hit(ask, a) for a in approved
+            )
+            tagged["aside_reason"] = _similar_aside_reason(
+                tagged, ask=ask, motif_on_desk=motif_on_desk
+            )
+        else:
+            tagged["aside_reason"] = reason
         tagged.pop("approved", None)
         prior.append(tagged)
         n += 1
@@ -20635,8 +20903,15 @@ def _matched_motif_form(ask: str, hit: dict[str, Any]) -> str:
         return ""
     # Prefer longest blob so Motif buried past a swamp head still claims —
     # stamp then rewrites display onto the Motif sentence.
+    # Gate-joined verse keeps claim on the seed line, not a neighbor line
+    # that only entered through lookback.
     texts: list[str] = []
-    for key in ("full_text", "text", "match_text"):
+    claim_keys = (
+        ("match_text",)
+        if str((hit.get("display_unit") or {}).get("span") or "") == "two_pointer"
+        else ("full_text", "text", "match_text")
+    )
+    for key in claim_keys:
         t = str(hit.get(key) or "").strip()
         if t and t not in texts:
             texts.append(t)
@@ -22852,6 +23127,7 @@ def _filter_contrary_soft_sense(
         hits=list(hits),
     )
     kept: list[dict[str, Any]] = []
+    demoted_overlap: list[dict[str, Any]] = []
     for h in hits:
         if not isinstance(h, dict):
             continue
@@ -22872,7 +23148,9 @@ def _filter_contrary_soft_sense(
             continue
         if _contrary_ask_lemma_overlap(h, ask):
             h["_contrary_sense_ok"] = False
+            h["contrary_ask_lemma_demoted"] = True
             h.setdefault("aside_reason", "ask_lemma_overlap")
+            demoted_overlap.append(h)
             continue
         ask_sim = float(h.get("similarity") or 0)
         # Ask-band only for Motif-word NN *without* strong Motif evidence.
@@ -22906,6 +23184,13 @@ def _filter_contrary_soft_sense(
             kept.append(h)
     # (3) Soft polysemy aside — never wipe Motif desk.
     kept = _contrary_polysemy_soft_aside_hits(kept)
+    # Ask-overlap stays off the desk when a foil-bearing line remains.
+    # If demotion would empty the desk, rescue those lines rather than
+    # showing nothing.
+    if not kept and demoted_overlap:
+        for h in demoted_overlap:
+            h["contrary_ask_lemma_rescued"] = True
+            kept.append(h)
     _contrary_stage_log(
         "stance/out",
         ask=ask,
@@ -24698,6 +24983,7 @@ def _similar_period_hits(
             for row in rows
             if _exact_claim_hit(fork, row) or _exact_sense_hit(fork, row)
         ]
+        _expand_verse_hits_for_gates(db, batch, query=ask)
         if not batch:
             _latency_mark(
                 state, "period_fork.retrieve.done", q=fork, n=0
@@ -24998,6 +25284,12 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             on_progress=on_progress,
         ):
             item = _sense_item(hit, channel="sense", role="node")
+            if relation == "similar":
+                _expand_verse_hit_for_gates(
+                    db,
+                    item,
+                    query=str(state.get("research_interest") or query),
+                )
             neighbors.append(item)
             if _is_known_hit(item, known_keys, known_texts):
                 continue
@@ -25094,6 +25386,12 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             lexical_strict=False,
         ):
             item = _sense_item(hit, channel="sense", role="probe")
+            if relation == "similar":
+                _expand_verse_hit_for_gates(
+                    db,
+                    item,
+                    query=str(state.get("research_interest") or query),
+                )
             if _is_known_hit(item, known_keys, known_texts):
                 continue
             neighbors.append(item)
@@ -25139,6 +25437,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 candidate_cap=64,
             ):
                 item = _sense_item(hit, channel="sense", role="probe")
+                if relation == "similar":
+                    _expand_verse_hit_for_gates(db, item, query=ask_motif)
                 if _is_known_hit(item, known_keys, known_texts):
                     continue
                 fp = _text_fingerprint(item)
@@ -25203,6 +25503,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
                 limit_per_table=24,
             ):
                 item = _sense_item(hit, channel="sense", role="probe")
+                if relation == "similar":
+                    _expand_verse_hit_for_gates(db, item, query=ask_motif)
                 if _is_known_hit(item, known_keys, known_texts):
                     continue
                 fp = _text_fingerprint(item)
@@ -25736,6 +26038,8 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         rescored: list[dict[str, Any]] = []
         seen_r: set[str] = set()
         for item in neighbors:
+            if relation == "similar":
+                _expand_verse_hit_for_gates(db, item, query=ask)
             if _is_known_hit(item, known_keys, known_texts):
                 continue
             fp = _text_fingerprint(item)
@@ -25866,6 +26170,13 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             tagged = dict(h)
             tagged.setdefault("aside_reason", "held_back")
             leftovers.append(tagged)
+    if relation == "similar":
+        ask_q = str(state.get("research_interest") or query)
+        _expand_verse_hits_for_gates(db, hits, query=ask_q)
+        _expand_verse_hits_for_gates(db, leftovers, query=ask_q)
+        if ask_q:
+            for item in hits:
+                item["exact_match"] = bool(_exact_claim_hit(ask_q, item))
     state["_sense_pool"] = list(hits) + list(leftovers)
     state["_pass_hits"] = list(hits)
     exact_n = sum(1 for h in hits if h.get("exact_match"))
@@ -25948,6 +26259,8 @@ def archive_graph_search(state: ResearchState) -> tuple[list[dict[str, Any]], li
             ):
                 item = _sense_item(hit, channel="sense", role="sense-umbrella")
                 item["channel"] = "sense"
+                if (state.get("relation") or "similar").lower() == "similar":
+                    _expand_verse_hit_for_gates(db, item, query=seed_line)
                 if not _keep_sense(item, min_sim=RESEARCH_RANGE_MIN):
                     continue
                 umbrella.append(item)
@@ -26317,7 +26630,9 @@ def _prune_below_floor_holds(state: ResearchState) -> int:
             continue
         tagged = dict(h)
         tagged["followed"] = False
-        tagged["aside_reason"] = "below_floor"
+        tagged["aside_reason"] = _similar_aside_reason(
+            tagged, ask=ask, motif_on_desk=motif_on_desk
+        )
         tagged.pop("approved", None)
         dropped.append(tagged)
     if not dropped:
@@ -26467,13 +26782,38 @@ def _line_sentence(hit: dict[str, Any]) -> str:
     return clip
 
 
+def _cut_reading_span(hit: dict[str, Any]) -> str:
+    """Span the cut gate should judge.
+
+    Verse identity stays on the first line. Enjambment is not a cut once the
+    reading unit is joined: the first line may run on, and the unit closes.
+    """
+    shown = _first_line(hit) or _line_sentence(hit)
+    table = str(hit.get("table") or "")
+    category = str(hit.get("category") or "") or None
+    if scriblerus_search.looks_like_footnote_hit(category):
+        return shown
+    display = str(hit.get("full_text") or hit.get("text") or "").strip()
+    seed = str(hit.get("match_text") or "").strip()
+    unit = display if len(display) >= len(seed) else seed
+    joined = str((hit.get("display_unit") or {}).get("span") or "") == "two_pointer"
+    if (
+        joined
+        and unit
+        and scriblerus_search.looks_like_verse_hit(table, unit, category)
+    ):
+        return unit
+    return shown
+
+
 def _is_cut_sentence(hit: dict[str, Any]) -> bool:
     """The desk line stops mid-phrase. A finished sentence or verse line does not.
 
     "Of his purging and vomiting, see a full" is a note cut off. It must not
     inherit a path sentence. "For food digested takes another name." is whole.
+    An unjoined enjambed verse line is still open; the joined unit is not.
     """
-    shown = _first_line(hit) or _line_sentence(hit)
+    shown = _cut_reading_span(hit)
     flat = " ".join(shown.split()).strip()
     if len(flat.split()) < 5:
         return True
@@ -26688,7 +27028,10 @@ def _sentence_boost_considered(
 
 def _exact_admit_ok(hit: dict[str, Any]) -> bool:
     """Exact Motif lines may be short verse — do not reject on crumb char floor alone."""
-    text = hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+    if str((hit.get("display_unit") or {}).get("span") or "") == "two_pointer":
+        text = hit.get("full_text") or hit.get("text") or hit.get("match_text") or ""
+    else:
+        text = hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
     cleaned = scriblerus_search.clean_display_text(str(text))
     if not cleaned:
         return False
@@ -26778,10 +27121,10 @@ def _lone_word_drift(ask: str, hit: dict[str, Any]) -> bool:
     if hit.get("period_exact_hold") or hit.get("probe_exact"):
         return False
     # Thematic seat: sentence evidence clears the claim bar for the Ask.
-    sent = float(
-        hit.get("concept_similarity")
-        or hit.get("sentence_similarity")
-        or 0
+    # Use the stronger displayed sentence score, not the first truthy field.
+    sent = max(
+        float(hit.get("concept_similarity") or 0),
+        float(hit.get("sentence_similarity") or 0),
     )
     if sent >= claim_sim():
         return False
@@ -27328,6 +27671,20 @@ def _language(state: ResearchState) -> ResearchState:
     state["preview"] = _preview_for("language", state)
     _emit_custom_progress(state, step="language-start")
     hits = list(state.get("hits") or [])
+    # Similar retrieve skips full-pool enrich. Join failing verse shards
+    # before the legible gate so a stored crumb can be read as its line.
+    if (state.get("relation") or "similar").lower() == "similar" and hits:
+        from database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            _expand_verse_hits_for_gates(
+                db,
+                hits,
+                query=str(state.get("research_interest") or state.get("sense_query") or ""),
+            )
+        finally:
+            db.close()
     note = _apply_language(hits, interest=str(state.get("research_interest") or ""))
     state["hits"] = hits
     state["_pass_hits"] = list(hits)
@@ -28555,13 +28912,14 @@ def _reassess(state: ResearchState) -> ResearchState:
                 tagged["aside_reason"] = _contrary_aside_reason(h)
             except Exception:
                 tagged["aside_reason"] = "not_held"
-        elif float(h.get("similarity") or 0) < _sense_floor(state):
-            tagged["aside_reason"] = "below_floor"
-        elif relation == "similar" and _hit_hold_worthy(h, ask=ask_q):
-            # Should have been promoted; never lie "below claim" on hold-floor kin.
-            tagged["aside_reason"] = "not_held 2"
         elif relation == "similar":
-            tagged["aside_reason"] = "below_floor"
+            motif_on_desk = any(
+                a.get("exact_match") or _exact_claim_hit(ask_q, a)
+                for a in approved
+            )
+            tagged["aside_reason"] = _similar_aside_reason(
+                tagged, ask=ask_q, motif_on_desk=motif_on_desk
+            )
         # else:
         #     tagged["aside_reason"] = "not_held 3"
         skipped.append(tagged)
@@ -29415,7 +29773,7 @@ def _reassess(state: ResearchState) -> ResearchState:
         if tried_forks:
             note = (
                 f"No close Sense for “{ask_q or 'this Ask'}” "
-                f"(need exact or ≥{claim_sim():.2f}). "
+                f"(need a Motif seat, or Motif-less Ask ≥{unsupported_approve_sim():.2f}). "
                 f"Period Sense already run: {', '.join(tried_forks[:4])}. "
                 f"Lines that name those words stayed under Ask "
                 f"{PERIOD_EXACT_ASK_FLOOR:.2f}."
@@ -29423,15 +29781,15 @@ def _reassess(state: ResearchState) -> ResearchState:
         elif forks:
             note = (
                 f"No close Sense for “{ask_q or 'this Ask'}” "
-                f"(need exact or ≥{claim_sim():.2f}). "
+                f"(need a Motif seat, or Motif-less Ask ≥{unsupported_approve_sim():.2f}). "
                 f"Weak neighbors are in Not followed. "
                 f"Period Sense: {', '.join(forks[:4])}."
             )
         else:
             note = (
                 f"No close Sense for “{ask_q or 'this Ask'}” "
-                f"(need exact or ≥{claim_sim():.2f}). "
-                f"Weak neighbors are in Not followed."
+                f"(need a Motif seat, or Motif-less Ask ≥{unsupported_approve_sim():.2f}). "
+                f"Lines that cleared the {claim_sim():.2f} consideration floor are in Not followed."
             )
         state["verdict"] = "off_target"
         state["phase"] = "brief"
@@ -30086,7 +30444,7 @@ def _guide(state: ResearchState) -> ResearchState:
         elif forks:
             note = (
                 f"No close Sense for “{asked}” "
-                f"(need exact or ≥{claim_sim():.2f}). "
+                f"(need a Motif seat, or Motif-less Ask ≥{unsupported_approve_sim():.2f}). "
                 f"Weak neighbors are in Not followed. "
                 f"Try a period Sense: {', '.join(forks[:4])}."
             )
@@ -30661,7 +31019,7 @@ def _status_event(st: dict[str, Any], *, fallback_phase: str = "") -> dict[str, 
     preview = str(st.get("preview") or _preview_for(phase, st) or "").strip()
     approved = [h for h in (st.get("approved_hits") or []) if h.get("approved")]
     pass_hits = list(st.get("_pass_hits") or st.get("hits") or [])
-    asides = _aside_pool(st)
+    asides = _refresh_similar_aside_reasons(_aside_pool(st), st)  # type: ignore[arg-type]
     scoring = _under_consideration(st)
     relation = (st.get("relation") or "similar").lower()
     # Prefer strongest Ask near-misses in the ticker (not newest widen junk).
@@ -31100,7 +31458,7 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
         )
     if relation not in {"opposite", "contrary"}:
         hits = _decorate_similar_citations(hits, state)
-    asides = _aside_pool(state)
+    asides = _refresh_similar_aside_reasons(_aside_pool(state), state)
     # Strongest Ask near-misses first so widen floods do not hide them.
     if relation in {"opposite", "contrary"}:
         asides_view = sorted(asides, key=lambda h: float(h.get("similarity") or 0))

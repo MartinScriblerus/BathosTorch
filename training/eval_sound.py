@@ -1295,17 +1295,15 @@ def leave_one_poem_out(
     """
     Hold out each mix poem in turn; fit the calibrated policy on the others.
 
-    Uses only the gold already marked. The calibrated weights and the fitted
-    Sound ranker are refit WITHOUT the test poem, so \"calibrated\" is never
-    scored on a poem it learned from (the by_poem rows of the ordinary quiz
-    fit on all mix poems, test poem included). The other three policies have
-    nothing to fit and are scored on the same queries.
+    Uses only the gold already marked. The live Sound tool is the ridge
+    ranker, so each fold refits ridge WITHOUT the test poem. The other three
+    policies have nothing to fit and are scored on the same queries.
 
     The interval resamples poems (one block per poem), so it is as wide as
     the number of poems allows. With six poems that is wide, and it should be.
     """
     from training.round import calibrate_sound_weights
-    from training.sound_ranker import display_weights, fit_sound_ranker
+    from training.sound_ranker import display_weights
 
     positives = [p for p in sound_pairs if p.get("pair_type") == "positive"]
     mix_pairs, mix_poems, _ = positives_for_sound_mix(positives)
@@ -1327,7 +1325,14 @@ def leave_one_poem_out(
         weights = calibrate_sound_weights(train)
         ranker = None
         try:
-            ranker = fit_sound_ranker(train, scansion_prior=scansion_prior)
+            contrasts = build_sound_contrast_matrix(
+                train, scansion_prior=scansion_prior
+            )
+            ranker = fit_ridge_sound_ranker_from_contrasts(
+                contrasts,
+                alpha=100.0,
+                scheme="unweighted",
+            )
             if ranker:
                 weights = display_weights(ranker)
         except Exception:
@@ -1410,9 +1415,9 @@ def leave_one_poem_out(
     return {
         "ok": bool(poem_rows),
         "method": (
-            "Leave one poem out: each mix poem is the test set once; the calibrated "
-            "weights and ranker are refit on the other poems only. Same gold as the "
-            "ordinary quiz, no new marking."
+            "Leave one poem out: each mix poem is the test set once; the live ridge "
+            "ranker is refit on the other poems only. Same gold as the ordinary quiz, "
+            "no new marking."
         ),
         "n_poems": len(poem_rows),
         "n_queries": len(keys),
@@ -2700,7 +2705,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from pathlib import Path
 
     ap = argparse.ArgumentParser(description=main.__doc__)
-    ap.add_argument("round_id", nargs="?", default="corpus-6-20261010T144659Z")
+    ap.add_argument(
+        "round_id",
+        nargs="?",
+        default=None,
+        help="Saved round id. Default: active_round.json, else sound-corpus-7.",
+    )
     ap.add_argument("--max-queries", type=int, default=200)
     ap.add_argument(
         "--write",
@@ -2761,6 +2771,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     root = Path(__file__).resolve().parent
+    round_id = args.round_id
+    if not round_id:
+        active_path = root / "out" / "active_round.json"
+        if active_path.exists():
+            try:
+                round_id = str(
+                    (json.loads(active_path.read_text(encoding="utf-8")) or {}).get(
+                        "round_id"
+                    )
+                    or ""
+                ).strip() or None
+            except json.JSONDecodeError:
+                round_id = None
+        if not round_id:
+            round_id = (
+                "sound-corpus-7"
+                if (root / "out" / "sound-corpus-7").exists()
+                else "corpus-6-20261010T144659Z"
+            )
+    args.round_id = round_id
     out_dir = root / "out" / args.round_id
     data_dir = root / "data" / args.round_id
 

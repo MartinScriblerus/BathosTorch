@@ -28,6 +28,23 @@ models.Base.metadata.create_all(bind=engine)  # no-op since tables already exist
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Do not warm MiniLM here — it holds ~1GB+ RSS. Sense search lazy-loads via ml.load_model().
+    # The Sense row matrix (~65MB float32) is cheap; load it off the request path.
+    import threading
+
+    def _warm_sense_rows():
+        from database import SessionLocal
+        import scriblerus_search
+
+        db = SessionLocal()
+        try:
+            scriblerus_search.warm_sense_cache(db)
+        except Exception as exc:
+            print(f"[lifespan] Sense row cache warm failed: {exc}")
+        finally:
+            db.close()
+
+    if os.environ.get("SCRIBLER_WARM_SENSE_ROWS", "1") != "0":
+        threading.Thread(target=_warm_sense_rows, name="warm-sense-rows", daemon=True).start()
     yield
 
 
@@ -324,6 +341,8 @@ class SoundSearchRequest(BaseModel):
     min_syllables: int | None = None
     max_syllables: int | None = None
     from_line: bool = False
+    # Focus line inside a couplet hop. Query may carry the displayed verse cell.
+    seed_line: str | None = None
     # Cold Sound Search defaults to thorough (score every eligible line).
     # Sense-card follow-ups send thorough=false to keep the 2,500 shortlist.
     # Explore-from-line ignores this and stays on the hop shortlist.

@@ -15,6 +15,7 @@ from typing import List, Optional, Dict, Any, Callable, TYPE_CHECKING
 import json
 import os
 import re
+import threading
 
 from text_clean import (
     clean_display_text,
@@ -179,6 +180,140 @@ def clear_cache():
     """Clear embedding cache (useful after data changes)."""
     _embedding_cache.clear()
     _work_rhyme_unit_cache.clear()
+    with _sense_cache_lock:
+        _sense_table_caches.clear()
+
+
+SENSE_TABLES = (
+    ('poem_nodes',            'line', False),
+    ('play_nodes',            'line', False),
+    ('poem_annotation_nodes', 'text', False),
+    ('short_general_nodes',   'text', False),
+    ('chapter_prose_nodes',   'text', False),
+    ('general_nodes',         'text', True),
+)
+
+
+class _SenseTableCache:
+    """Every ``embedding IS NOT NULL`` row of one table, in ``ORDER BY id``.
+
+    ``matrix`` holds the non-empty embeddings as float32, built with the same
+    ``torch.tensor(..., dtype=float32)`` cast the SQL scan used, so cosines
+    match it bit for bit. ``similar_info`` memoises the query-independent
+    text filters per row. Re-embeds or text edits to existing ids are not
+    detected — call ``clear_cache()`` after them.
+    """
+
+    __slots__ = (
+        "ids", "pos", "source", "category", "txt", "syllables",
+        "emb_row", "matrix", "similar_info",
+    )
+
+
+_sense_table_caches: Dict[str, _SenseTableCache] = {}
+_sense_cache_lock = threading.Lock()
+_MOTIF_COSINE_CHUNK = 8192
+
+
+def _load_sense_table_cache(db: Session, table: str, text_col: str) -> Optional[_SenseTableCache]:
+    import torch
+
+    has_syllables = table in TABLES_WITH_SYLLABLES
+    syllable_select = ", syllable_count" if has_syllables else ""
+    cache = _SenseTableCache()
+    cache.ids, cache.source, cache.category, cache.txt = [], [], [], []
+    cache.syllables, cache.emb_row = [], []
+    blocks = []
+    n_vecs = 0
+    last_id = None
+    while True:
+        after = "" if last_id is None else "AND id > :after"
+        rows = db.execute(
+            text(
+                f"""
+                SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
+                FROM {table}
+                WHERE embedding IS NOT NULL {after}
+                ORDER BY id
+                LIMIT :lim
+                """
+            ),
+            {"lim": _VECTOR_BATCH, "after": last_id},
+        ).fetchall()
+        if not rows:
+            break
+        vecs = []
+        for row in rows:
+            row_map = row._mapping
+            cache.ids.append(row_map["id"])
+            cache.source.append(row_map["source"])
+            cache.category.append(row_map["category"] or "")
+            cache.txt.append(row_map["txt"])
+            cache.syllables.append(row_map["syllable_count"] if has_syllables else None)
+            emb = row_map["embedding"]
+            if emb:
+                cache.emb_row.append(n_vecs + len(vecs))
+                vecs.append(emb)
+            else:
+                cache.emb_row.append(-1)
+        if vecs:
+            blocks.append(torch.tensor(vecs, dtype=torch.float32))
+            n_vecs += len(vecs)
+        last_id = rows[-1]._mapping["id"]
+        if len(rows) < _VECTOR_BATCH:
+            break
+    try:
+        cache.matrix = torch.cat(blocks) if blocks else None
+    except RuntimeError:
+        return None
+    cache.pos = {row_id: i for i, row_id in enumerate(cache.ids)}
+    cache.similar_info = [None] * len(cache.ids)
+    return cache
+
+
+def _sense_table_cache(
+    db: Session, table: str, text_col: str, *, reload: bool = False
+) -> Optional[_SenseTableCache]:
+    with _sense_cache_lock:
+        cache = None if reload else _sense_table_caches.get(table)
+        if cache is None:
+            cache = _load_sense_table_cache(db, table, text_col)
+            if cache is None:
+                _sense_table_caches.pop(table, None)
+            else:
+                _sense_table_caches[table] = cache
+        return cache
+
+
+def warm_sense_cache(db: Session) -> None:
+    for table, text_col, _ in SENSE_TABLES:
+        _sense_table_cache(db, table, text_col)
+
+
+def _sense_similar_info(
+    cache: _SenseTableCache, i: int, table: str, is_jsonb: bool
+):
+    """``(text_content, syllable_count)`` if the row passes Sense text filters, else False."""
+    info = cache.similar_info[i]
+    if info is None:
+        raw_text = cache.txt[i]
+        extracted = extract_text_from_row(
+            {'text': raw_text} if is_jsonb else {'line': raw_text}
+        )
+        text_content = clean_display_text(extracted)
+        if not is_searchable_sense_text(
+            text_content, table=table, category=cache.category[i]
+        ) or is_prose_fragment_or_heading(extracted, table):
+            info = False
+        else:
+            syllable_count = (
+                cache.syllables[i]
+                if table in TABLES_WITH_SYLLABLES
+                else cheap_syllable_count(text_content)
+            )
+            info = (text_content, syllable_count)
+        cache.similar_info[i] = info
+    return info
 
 
 def normalize_for_dedupe(text: str) -> str:
@@ -1871,6 +2006,170 @@ def expand_verse_rhyme_unit(
         "line_count": len(unit_lines),
         "rhyme_scope": "work",
         "cut": "couplet_stop" if cell_closed else "open",
+    }
+    return text, meta
+
+
+_MIDLINE_CAESURA = re.compile(r'[,;:—–]["\'\u201d\u2019)\]]*(?=\s+\S)')
+
+
+def verse_caesura_hemistichs(line: str) -> list[str]:
+    """Split a reconstructed verse line at midline caesurae.
+
+    Line-final punctuation is a line end, not a caesura. The first hemistich
+    is the line-to-caesura span; later pieces are caesura-to-end.
+    """
+    text = clean_display_text(line or "").strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    start = 0
+    for match in _MIDLINE_CAESURA.finditer(text):
+        rest = text[match.end() :].strip()
+        if not rest:
+            break
+        piece = text[start : match.end()].strip()
+        if piece:
+            parts.append(piece)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts or [text]
+
+
+_VERSE_LINE_PAUSE = re.compile(r'[,—–]["\'\u201d\u2019)\]]*\s*$')
+
+
+def _verse_line_open(line: str) -> bool:
+    """True when Sense is still running at the end of this line.
+
+    A comma or dash is a pause, not an automatic run-on. An unpunctuated
+    line, or a dangling function-word edge, is still open.
+    """
+    text = (line or "").strip()
+    if not text:
+        return False
+    if line_ends_dangling(text):
+        return True
+    if _strong_verse_stop(text):
+        return False
+    if _VERSE_LINE_PAUSE.search(text):
+        return False
+    return True
+
+
+def verse_sense_two_pointer(lines: list[str], seed_i: int) -> tuple[int, int]:
+    """Look back and forward from the seed to the surrounding sense stops.
+
+    Returns ``[lo, hi)``. A closed neighbor stays out. An open previous line,
+    a lowercase continuation, or a crumb join pulls that neighbor in so a
+    line-to-caesura shard is read with the rest of its line.
+    """
+    n = len(lines)
+    if n <= 0:
+        return 0, 0
+    seed_i = max(0, min(int(seed_i), n - 1))
+    lo = seed_i
+    while lo > 0:
+        prev = lines[lo - 1]
+        cur = lines[lo]
+        continues = should_join_verse_crumb(prev, cur) or (
+            bool(cur[:1].islower()) and _verse_line_open(prev)
+        )
+        if _verse_line_open(prev) or continues:
+            lo -= 1
+            continue
+        break
+    hi = seed_i + 1
+    while hi < n:
+        prev = lines[hi - 1]
+        nxt = lines[hi]
+        continues = should_join_verse_crumb(prev, nxt) or (
+            bool(nxt[:1].islower()) and _verse_line_open(prev)
+        )
+        if _verse_line_open(prev) or continues:
+            hi += 1
+            continue
+        break
+    return lo, hi
+
+
+def _relocate_verse_seed(neighborhood: list[str], seed: str, before_n: int) -> tuple[list[str], int, str]:
+    if seed and neighborhood:
+        for i, line in enumerate(neighborhood):
+            if line == seed or seed in line:
+                return neighborhood, i, line
+        return neighborhood, min(before_n, len(neighborhood) - 1), seed
+    if neighborhood:
+        return neighborhood, min(before_n, len(neighborhood) - 1), seed
+    return neighborhood, 0, seed
+
+
+def expand_verse_sense_span(
+    db: Session,
+    table: str,
+    row_id: int,
+    source: str,
+    category: Optional[str],
+    seed_text: str,
+) -> tuple[str, dict[str, Any]]:
+    """Join a verse hit to its sense span with lookback and a forward pointer.
+
+    Crumbs coalesce first so a line-to-caesura shard is rebuilt as one line.
+    Two pointers then walk to the previous and next sense stops. Caesura
+    hemistichs are recorded on that reconstructed line.
+    """
+    seed = clean_display_text(seed_text)
+    period, _scheme = rhyme_unit_for_work(db, table, source, category)
+    period = max(2, min(int(period or 2), _MAX_RHYME_PERIOD))
+    pad = max(period * 3, 10)
+    before, after, seed_row = _fetch_line_run(
+        db, table, row_id, source, category, before=pad, after=pad
+    )
+    if seed_row:
+        seed = seed_row
+    needs_next = bool(seed) and (
+        short_exclamation_head(seed)
+        or _verse_line_open(seed)
+        or seed[:1].islower()
+        or not is_searchable_sense_text(seed, table=table, category=category)
+    )
+    if needs_next:
+        nxt = _immediate_following_line(db, table, row_id, source, category)
+        if nxt and nxt not in after:
+            after = [nxt, *after]
+    raw_neighborhood = before + ([seed] if seed else []) + after
+    neighborhood = coalesce_verse_crumbs(raw_neighborhood)
+    neighborhood, seed_i, seed = _relocate_verse_seed(neighborhood, seed, len(before))
+    if not neighborhood:
+        text = seed
+        unit_lines = [seed] if seed else []
+        seed_i = 0
+    else:
+        lo, hi = verse_sense_two_pointer(neighborhood, seed_i)
+        unit_lines = [line for line in neighborhood[lo:hi] if (line or "").strip()]
+        text = "\n".join(unit_lines).strip() or seed
+    seed_line = seed
+    if unit_lines:
+        for line in unit_lines:
+            if seed and (line == seed or seed in line):
+                seed_line = line
+                break
+        else:
+            seed_line = unit_lines[min(seed_i, len(unit_lines) - 1)]
+    hemistichs = verse_caesura_hemistichs(seed_line)
+    cell_closed = bool(unit_lines) and not _verse_line_open(unit_lines[-1])
+    meta = {
+        "display_kind": "verse",
+        "rhyme_unit": period,
+        "line_count": len(unit_lines),
+        "cut": "sense_stop" if cell_closed else "open",
+        "span": "two_pointer",
+        "seed_line": seed_line,
+        "caesura_hemistichs": hemistichs,
+        "line_to_caesura": hemistichs[0] if hemistichs else seed_line,
+        "has_sentence": bool(re.search(r"[.!?…]", text or "")),
     }
     return text, meta
 
@@ -4369,6 +4668,199 @@ def extract_text_from_row(row_dict: Dict) -> str:
     return ""
 
 
+def _sense_similarities(query_embedding, motif_vecs, row_embeddings):
+    if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
+        similarities = max_motif_cosine(motif_vecs, row_embeddings)
+    else:
+        similarities = None
+    if similarities is None:
+        import ml
+
+        similarities = ml.cosine_similarity(
+            query_embedding.unsqueeze(0), row_embeddings
+        )
+    return similarities
+
+
+def _sense_similarities_full(query_embedding, motif_vecs, matrix) -> List[float]:
+    """``_sense_similarities`` over a whole cached table, motif path chunked.
+
+    Per-row cosines do not depend on which other rows share the call, so this
+    equals the 2048-row SQL batches exactly; chunking only bounds the
+    k × rows × dim motif broadcast.
+    """
+    if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
+        out: List[float] = []
+        for start in range(0, matrix.shape[0], _MOTIF_COSINE_CHUNK):
+            part = max_motif_cosine(
+                motif_vecs, matrix[start:start + _MOTIF_COSINE_CHUNK]
+            )
+            if part is None:
+                break
+            out.extend(part.tolist())
+        else:
+            return out
+    return _sense_similarities(query_embedding, None, matrix).tolist()
+
+
+def _sql_sense_pages(
+    db: Session,
+    table: str,
+    text_col: str,
+    is_jsonb: bool,
+    where_clause: str,
+    params: dict,
+    *,
+    opposite_scan: bool,
+    max_syllables: Optional[int],
+    query_embedding,
+    motif_vecs,
+):
+    """Yield ``(sim_list, kept_rows)`` per 2048-row SQL page."""
+    import torch
+
+    has_syllables = table in TABLES_WITH_SYLLABLES
+    syllable_select = ", syllable_count" if has_syllables else ""
+    offset = 0
+    # Stream rows in batches so we never hold ~34k Python float arrays at once.
+    while True:
+        batch_params = {**params, "lim": _VECTOR_BATCH, "off": offset}
+        query_sql = f"""
+            SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
+            FROM {table}
+            WHERE {where_clause}
+            ORDER BY id
+            LIMIT :lim OFFSET :off
+        """
+        rows = db.execute(text(query_sql), batch_params).fetchall()
+        if not rows:
+            break
+
+        embeddings = []
+        kept_rows = []
+        for row in rows:
+            row_map = row._mapping
+            category = row_map['category'] or ""
+            if is_excluded_sense_category(category):
+                continue
+
+            emb = row_map['embedding']
+            if not emb:
+                continue
+
+            raw_text = row_map['txt']
+            # Opposite/orthogonal: cosine first, then clean only the
+            # shortlist. Regex-cleaning every corpus row made desk
+            # ``POST /search`` hang until Next rewrote it as 500.
+            if opposite_scan:
+                embeddings.append(emb)
+                kept_rows.append((row_map, raw_text, category))
+                continue
+
+            extracted = extract_text_from_row(
+                {'text': raw_text} if is_jsonb else {'line': raw_text}
+            )
+            text_content = clean_display_text(extracted)
+            if not is_searchable_sense_text(
+                text_content, table=table, category=category
+            ):
+                continue
+            if is_prose_fragment_or_heading(extracted, table):
+                continue
+
+            syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)
+            if max_syllables and syllable_count and syllable_count > max_syllables:
+                continue
+
+            embeddings.append(emb)
+            kept_rows.append((row_map, text_content, syllable_count, category))
+
+        if embeddings:
+            row_embeddings = torch.tensor(embeddings, dtype=torch.float32)
+            similarities = _sense_similarities(query_embedding, motif_vecs, row_embeddings)
+            sim_list = similarities.tolist()
+            del row_embeddings, similarities, embeddings
+            yield sim_list, kept_rows
+
+        offset += len(rows)
+        if len(rows) < _VECTOR_BATCH:
+            break
+
+
+def _cached_sense_positions(
+    db: Session, table: str, text_col: str, where_clause: str, params: dict
+):
+    """``(cache, positions)`` for rows matching ``where_clause``, in id order.
+
+    Filters stay in SQL (ids only) so scope/category/syllable semantics are
+    Postgres's own. Ids missing from the cache mean new rows: reload once.
+    """
+    cache = _sense_table_cache(db, table, text_col)
+    if cache is None:
+        return None
+    ids = db.execute(
+        text(f"SELECT id FROM {table} WHERE {where_clause} ORDER BY id"), params
+    ).scalars().all()
+    for attempt in range(2):
+        positions = [cache.pos.get(row_id) for row_id in ids]
+        if all(p is not None for p in positions):
+            return cache, positions
+        if attempt == 0:
+            cache = _sense_table_cache(db, table, text_col, reload=True)
+            if cache is None:
+                return None
+    return None
+
+
+def _cached_sense_pages(
+    cache: _SenseTableCache,
+    positions: List[int],
+    table: str,
+    is_jsonb: bool,
+    *,
+    opposite_scan: bool,
+    max_syllables: Optional[int],
+    query_embedding,
+    motif_vecs,
+):
+    """``_sql_sense_pages`` over the cache, keeping its 2048-row page cuts.
+
+    The opposite pool sorts and early-breaks per page, so page boundaries
+    are part of the result.
+    """
+    sims: Optional[List[float]] = None
+    for start in range(0, len(positions), _VECTOR_BATCH):
+        kept_vec: List[int] = []
+        kept_rows = []
+        for i in positions[start:start + _VECTOR_BATCH]:
+            category = cache.category[i]
+            if is_excluded_sense_category(category):
+                continue
+            vec_row = cache.emb_row[i]
+            if vec_row < 0:
+                continue
+            row_map = {
+                'id': cache.ids[i],
+                'source': cache.source[i],
+                'syllable_count': cache.syllables[i],
+            }
+            if opposite_scan:
+                kept_rows.append((row_map, cache.txt[i], category))
+            else:
+                info = _sense_similar_info(cache, i, table, is_jsonb)
+                if not info:
+                    continue
+                text_content, syllable_count = info
+                if max_syllables and syllable_count and syllable_count > max_syllables:
+                    continue
+                kept_rows.append((row_map, text_content, syllable_count, category))
+            kept_vec.append(vec_row)
+        if kept_rows:
+            if sims is None:
+                sims = _sense_similarities_full(query_embedding, motif_vecs, cache.matrix)
+            yield [sims[j] for j in kept_vec], kept_rows
+
+
 def search_literature(
     db: Session,
     query: str,
@@ -4681,8 +5173,6 @@ def search_literature(
             params["max_syl"] = max_syllables
         
         where_clause = " AND ".join(filters)
-        syllable_select = ", syllable_count" if has_syllables else ""
-        offset = 0
         _ping(
             table,
             0,
@@ -4692,193 +5182,152 @@ def search_literature(
             ),
         )
 
-        # Stream rows in batches so we never hold ~34k Python float arrays at once.
-        while True:
-            batch_params = {**params, "lim": _VECTOR_BATCH, "off": offset}
-            query_sql = f"""
-                SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
-                FROM {table}
-                WHERE {where_clause}
-                ORDER BY id
-                LIMIT :lim OFFSET :off
-            """
-            rows = db.execute(text(query_sql), batch_params).fetchall()
-            if not rows:
-                break
+        # include_vectors needs the stored doubles, which the cache drops.
+        cached = (
+            None
+            if include_vectors
+            else _cached_sense_positions(db, table, text_col, where_clause, params)
+        )
+        if cached is not None:
+            pages = _cached_sense_pages(
+                cached[0],
+                cached[1],
+                table,
+                is_jsonb,
+                opposite_scan=opposite_scan,
+                max_syllables=max_syllables,
+                query_embedding=query_embedding,
+                motif_vecs=motif_vecs,
+            )
+        else:
+            pages = _sql_sense_pages(
+                db,
+                table,
+                text_col,
+                is_jsonb,
+                where_clause,
+                params,
+                opposite_scan=opposite_scan,
+                max_syllables=max_syllables,
+                query_embedding=query_embedding,
+                motif_vecs=motif_vecs,
+            )
 
-            embeddings = []
-            kept_rows = []
-            for row in rows:
-                row_map = row._mapping
-                category = row_map['category'] or ""
-                if is_excluded_sense_category(category):
-                    continue
-
-                emb = row_map['embedding']
-                if not emb:
-                    continue
-
-                raw_text = row_map['txt']
-                # Opposite/orthogonal: cosine first, then clean only the
-                # shortlist. Regex-cleaning every corpus row made desk
-                # ``POST /search`` hang until Next rewrote it as 500.
-                if opposite_scan:
-                    embeddings.append(emb)
-                    kept_rows.append((row_map, raw_text, category))
-                    continue
-
-                extracted = extract_text_from_row(
-                    {'text': raw_text} if is_jsonb else {'line': raw_text}
+        for sim_list, kept_rows in pages:
+            if opposite_scan:
+                # Rank this batch's raw cosines, then clean only the
+                # seats that could enter the bounded opposite pool.
+                floor = (
+                    MIN_SENSE_SIMILARITY
+                    if min_similarity is None
+                    else float(min_similarity)
                 )
-                text_content = clean_display_text(extracted)
-                if not is_searchable_sense_text(
-                    text_content, table=table, category=category
-                ):
-                    continue
-                if is_prose_fragment_or_heading(extracted, table):
-                    continue
-
-                syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)
-                if max_syllables and syllable_count and syllable_count > max_syllables:
-                    continue
-
-                embeddings.append(emb)
-                kept_rows.append((row_map, text_content, syllable_count, category))
-
-            if embeddings:
-                import torch
-                row_embeddings = torch.tensor(embeddings, dtype=torch.float32)
-                if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
-                    similarities = max_motif_cosine(motif_vecs, row_embeddings)
-                else:
-                    similarities = None
-                if similarities is None:
-                    import ml
-
-                    similarities = ml.cosine_similarity(
-                        query_embedding.unsqueeze(0), row_embeddings
-                    )
-                sim_list = similarities.tolist()
-                del row_embeddings, similarities, embeddings
-
-                if opposite_scan:
-                    # Rank this batch's raw cosines, then clean only the
-                    # seats that could enter the bounded opposite pool.
-                    floor = (
-                        MIN_SENSE_SIMILARITY
-                        if min_similarity is None
-                        else float(min_similarity)
-                    )
-                    batch_cands: List[tuple[float, int]] = []
-                    for i, similarity in enumerate(sim_list):
-                        sim = float(similarity)
-                        if rel_scan == "opposite" and sim > MAX_SENSE_SIMILARITY_OPPOSITE:
-                            continue
-                        # Orthogonal: near-zero band; skip strong similar.
-                        if rel_scan == "orthogonal" and sim >= floor:
-                            continue
-                        row_map = kept_rows[i][0]
-                        if (
-                            exclude_table
-                            and exclude_id is not None
-                            and table == exclude_table
-                            and int(row_map["id"]) == int(exclude_id)
-                        ):
-                            continue
-                        batch_cands.append((_opposite_rank_key(sim, rel_scan), i))
-                    batch_cands.sort(key=lambda x: x[0])
-                    for key, i in batch_cands:
-                        if len(results) >= opposite_pool_limit:
-                            worst = max(
-                                _opposite_rank_key(
-                                    float(r.get("similarity") or 0), rel_scan
-                                )
-                                for r in results
+                batch_cands: List[tuple[float, int]] = []
+                for i, similarity in enumerate(sim_list):
+                    sim = float(similarity)
+                    if rel_scan == "opposite" and sim > MAX_SENSE_SIMILARITY_OPPOSITE:
+                        continue
+                    # Orthogonal: near-zero band; skip strong similar.
+                    if rel_scan == "orthogonal" and sim >= floor:
+                        continue
+                    row_map = kept_rows[i][0]
+                    if (
+                        exclude_table
+                        and exclude_id is not None
+                        and table == exclude_table
+                        and int(row_map["id"]) == int(exclude_id)
+                    ):
+                        continue
+                    batch_cands.append((_opposite_rank_key(sim, rel_scan), i))
+                batch_cands.sort(key=lambda x: x[0])
+                for key, i in batch_cands:
+                    if len(results) >= opposite_pool_limit:
+                        worst = max(
+                            _opposite_rank_key(
+                                float(r.get("similarity") or 0), rel_scan
                             )
-                            if key >= worst:
-                                break
-                        row_map, raw_text, category = kept_rows[i]
-                        similarity = float(sim_list[i])
-                        extracted = extract_text_from_row(
-                            {'text': raw_text} if is_jsonb else {'line': raw_text}
+                            for r in results
                         )
-                        if is_prose_fragment_or_heading(extracted, table):
-                            continue
-                        text_content = clean_display_text(extracted)
-                        if not is_searchable_sense_text(
-                            text_content, table=table, category=category
-                        ):
-                            continue
-                        syllable_count = (
-                            row_map['syllable_count']
-                            if has_syllables
-                            else cheap_syllable_count(text_content)
-                        )
-                        if (
-                            max_syllables
-                            and syllable_count
-                            and syllable_count > max_syllables
-                        ):
-                            continue
-                        result = {
-                            'table': table,
-                            'id': row_map['id'],
-                            'source': row_map['source'],
-                            'category': category,
-                            'text': text_content,
-                            'full_text': text_content,
-                            'similarity': similarity,
-                            'syllable_count': syllable_count,
-                        }
-                        if include_vectors:
-                            result['embedding'] = row_map['embedding']
-                        _push_opposite_pool(
-                            results,
-                            result,
-                            relation=rel_scan,
-                            limit=opposite_pool_limit,
-                        )
-                else:
-                    for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
-                        if (
-                            exclude_table
-                            and exclude_id is not None
-                            and table == exclude_table
-                            and int(row_map["id"]) == int(exclude_id)
-                        ):
-                            continue
-                        similarity = float(sim_list[i])
-                        # Motif lexical lock is applied after ranking (inject +
-                        # claim stamp). Never run lexical_match_score on every
-                        # corpus row here — that regex-scans ~100k lines and
-                        # cooks the machine while the desk pinwheels empty.
-                        # Do NOT unswamp here — per-row re-embed of long prose
-                        # makes Ask search take forever. Enrich re-scores the
-                        # shortlisted Motif window after ranking.
-                        floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
-                        # print("FLOOR!? ", floor)
-                        if similarity < floor:
-                            # print("ARE WE RETURNING EARLY?")
-                            continue
+                        if key >= worst:
+                            break
+                    row_map, raw_text, category = kept_rows[i]
+                    similarity = float(sim_list[i])
+                    extracted = extract_text_from_row(
+                        {'text': raw_text} if is_jsonb else {'line': raw_text}
+                    )
+                    if is_prose_fragment_or_heading(extracted, table):
+                        continue
+                    text_content = clean_display_text(extracted)
+                    if not is_searchable_sense_text(
+                        text_content, table=table, category=category
+                    ):
+                        continue
+                    syllable_count = (
+                        row_map['syllable_count']
+                        if has_syllables
+                        else cheap_syllable_count(text_content)
+                    )
+                    if (
+                        max_syllables
+                        and syllable_count
+                        and syllable_count > max_syllables
+                    ):
+                        continue
+                    result = {
+                        'table': table,
+                        'id': row_map['id'],
+                        'source': row_map['source'],
+                        'category': category,
+                        'text': text_content,
+                        'full_text': text_content,
+                        'similarity': similarity,
+                        'syllable_count': syllable_count,
+                    }
+                    if include_vectors:
+                        result['embedding'] = row_map['embedding']
+                    _push_opposite_pool(
+                        results,
+                        result,
+                        relation=rel_scan,
+                        limit=opposite_pool_limit,
+                    )
+            else:
+                for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
+                    if (
+                        exclude_table
+                        and exclude_id is not None
+                        and table == exclude_table
+                        and int(row_map["id"]) == int(exclude_id)
+                    ):
+                        continue
+                    similarity = float(sim_list[i])
+                    # Motif lexical lock is applied after ranking (inject +
+                    # claim stamp). Never run lexical_match_score on every
+                    # corpus row here — that regex-scans ~100k lines and
+                    # cooks the machine while the desk pinwheels empty.
+                    # Do NOT unswamp here — per-row re-embed of long prose
+                    # makes Ask search take forever. Enrich re-scores the
+                    # shortlisted Motif window after ranking.
+                    floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
+                    # print("FLOOR!? ", floor)
+                    if similarity < floor:
+                        # print("ARE WE RETURNING EARLY?")
+                        continue
 
-                        result = {
-                            'table': table,
-                            'id': row_map['id'],
-                            'source': row_map['source'],
-                            'category': category,
-                            # Seed line/chunk; enrich expands through next period for display.
-                            'text': text_content,
-                            'full_text': text_content,
-                            'similarity': similarity,
-                            'syllable_count': syllable_count,
-                        }
-                        if include_vectors:
-                            result['embedding'] = row_map['embedding']
-                        results.append(result)
-
-            offset += len(rows)
-            if len(rows) < _VECTOR_BATCH:
-                break
+                    result = {
+                        'table': table,
+                        'id': row_map['id'],
+                        'source': row_map['source'],
+                        'category': category,
+                        # Seed line/chunk; enrich expands through next period for display.
+                        'text': text_content,
+                        'full_text': text_content,
+                        'similarity': similarity,
+                        'syllable_count': syllable_count,
+                    }
+                    if include_vectors:
+                        result['embedding'] = row_map['embedding']
+                    results.append(result)
 
         # Trim early so results don't grow to the full corpus.
         # Score-only cuts bury verse under notes/prose and let one source

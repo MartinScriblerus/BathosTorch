@@ -10,6 +10,7 @@ import SearchLatencyFigure, {
 import ContraryEvaluationFigure, {
     type ContraryEvaluationFigureId,
 } from "./ContraryEvaluationFigures";
+import ProsodyEvalFigures from "./ProsodyEvalFigures";
 import { loadLastSenseCheck } from "./SenseCheck";
 import { loadTrainPrefs } from "./trainPrefs";
 
@@ -17,6 +18,7 @@ export type FigureId =
     | "sound-sense"
     | "sound-k"
     | "search-latency"
+    | "prosody-eval"
     | ContraryEvaluationFigureId;
 
 function FiguresChannelNote() {
@@ -91,6 +93,17 @@ const FIGURES: FigureDef[] = [
             "MRR rises 25.5%, Hit@1 doubles, and nDCG@10 rises 16.5% from the baseline graph to the full local reranker.",
         ],
         pill: "ablation",
+    },
+    {
+        id: "prosody-eval",
+        kicker: "Prosody evaluation · Ridge v4",
+        title: "Prosody Evaluation & Figures",
+        blurb: "Matched-sample Sound ranking against gpt-4o-mini, learned Ridge weights, and 7-poem leave-one-poem-out generalization.",
+        detail: [
+            "The table and Pareto chart use the matched sample of 140 queries. Local rankers lead MRR and are about 90× faster than gpt-4o-mini.",
+            "The generalization chart holds out each of the 7 poems in turn. Arbuthnot is the held-out check.",
+        ],
+        pill: "frozen",
     },
     {
         id: "sound-sense",
@@ -267,7 +280,8 @@ export default function ResearchFiguresDialog({
                         fig.id === "search-latency" ||
                         fig.id === "contrary-pareto" ||
                         fig.id === "contrary-slices" ||
-                        fig.id === "contrary-progression"
+                        fig.id === "contrary-progression" ||
+                        fig.id === "prosody-eval"
                             ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
                             : "research-figures-popup research-figures-popup--figure"
                     }
@@ -325,6 +339,8 @@ export default function ResearchFiguresDialog({
                                   fig.id === "contrary-slices" ||
                                   fig.id === "contrary-progression" ? (
                                     <ContraryEvaluationFigure figure={fig.id} />
+                                ) : fig.id === "prosody-eval" ? (
+                                    <ProsodyEvalFigures />
                                 ) : (
                                     <SoundAtKFigure />
                                 )}

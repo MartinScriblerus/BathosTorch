@@ -17,6 +17,7 @@ from training import hitl_contrary as hitl
 @pytest.fixture(autouse=True)
 def _tmp_log(tmp_path, monkeypatch):
     monkeypatch.setattr(hitl, "EVENTS_PATH", tmp_path / "events.jsonl")
+    monkeypatch.setattr(rg, "_contrary_corpus_anchor_lines", lambda *a, **k: [])
     yield
 
 

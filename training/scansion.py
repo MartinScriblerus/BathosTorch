@@ -572,6 +572,11 @@ def line_scansion_exam(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _phone_bags(text: str) -> dict[str, Counter]:
+    return {k: Counter(v) for k, v in _phone_bags_cached(text).items()}
+
+
+@lru_cache(maxsize=65536)
+def _phone_bags_cached(text: str) -> dict[str, Counter]:
     import prosody_analyzer
 
     stressed_v: Counter = Counter()

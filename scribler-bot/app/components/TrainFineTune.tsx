@@ -8,7 +8,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CircularProgress } from "@mui/material";
 import { API_BASE_URL } from "../constants";
-import ProsodyEvalFigures from "./ProsodyEvalFigures";
 import { streamTrainIngest, type TrainProgressEvent } from "../utils/utils";
 import { MarksBars, MixBars, mergeLinkTypes } from "./CalibrateCharts";
 import {
@@ -1007,7 +1006,6 @@ export default function TrainFineTune({
             </div>
 
             <div className="flex flex-col gap-3 max-w-3xl pb-8">
-                <ProsodyEvalFigures />
                 <section className="train-panel space-y-3">
                     <p className="train-panel-kicker">Your file from Create Data</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-70">
@@ -1176,7 +1174,7 @@ export default function TrainFineTune({
                             <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
                         <p className="text-[0.72rem] opacity-65 leading-snug">
-                            Sound@k for this mix is on Figures, next to Sense@k.
+                            Sound@k for this mix is on Figures, next to Sense@k. Ridge prosody evaluation is on Figures as well.
                         </p>
                         <button
                             type="button"

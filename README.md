@@ -335,7 +335,7 @@ Because `unsupported_approve_sim()` evaluates `max(claim_sim(), 0.55)`, raising 
 
 Contrary retrieval runs in an isolated branch of `backend/research_graph.py` and never modifies Similar widen ladders or claim bars:
 
-1. **Invent & vet:** Checks curated `_MOTIF_ANTONYMS` first; otherwise prompts local `qwen2.5:3b` to invent opposing concepts (`_llm_contrary_concepts` / `_discover_generic_contrary_poles`). Invent user strings are **bare-term only** (`Target term: {Ask}` + lifecycle avoid/have bags). Corpus `anchor_lines` may be stashed on the snapshot for the desk UI — they are **never** appended into the invent prompt (appending them changes the `foil_cache` key).
+1. **Invent & vet:** Checks curated `_MOTIF_ANTONYMS` first; otherwise prompts local `qwen2.5:3b` to invent opposing concepts (`_llm_contrary_concepts` / `_discover_generic_contrary_poles`). Live desk invent appends up to two corpus `anchor_lines` after `Target term: {Ask}` so a new ask can follow the archive sense. Frozen eval and `FOIL_CACHE_ONLY` stay **bare-term only** (`SCRIBLER_CONTRARY_ANCHOR_INVENT=0`); appending lines on that path would change the `foil_cache` key. Those lines stay in the backend search log. The desk does not show them.
 2. **Filter & archive gate:** Drops Ask-morphology invent junk and root-stem nonces prior to verification. Archive-absent poles hard-drop while attested Motif nouns stay.
 3. **Structured verify (`_verify_contrary_concepts`):** Requires explicit contrast (`binary_incompatible` or `salient_dimension`), a checkable contrast sentence, and `opposite_of` naming the Ask. Timeouts fail closed without blacklisting poles as same-kind neighbors.
 4. **Bounded Ollama budget:** Caps invent/retry spins (`_CONTRARY_REINVENT_MAX`, barren rounds). Retry prompts retain rejected-neighbor history so `foil_cache` can hit exact prior user strings — a **retry** invent is a different cache key than the first fork.
@@ -348,7 +348,7 @@ Stabilize caching and verification **here** rather than re-running the full eval
 
 | Step | Code | Contract |
 | :--- | :--- | :--- |
-| **Build invent user** | `_contrary_invent_user` | Bare-term only: `Target term: {Ask}` (+ lifecycle bags). Do **not** append corpus anchor lines into this string. |
+| **Build invent user** | `_contrary_invent_user` | Live desk: `Target term: {Ask}` plus up to two corpus anchor lines (+ lifecycle bags). Eval, gold harvest, and `FOIL_CACHE_ONLY`: bare-term only. Do **not** append anchor lines on the frozen eval path. |
 | **Disk cache** | `_chat` + `SCRIBLER_OLLAMA_CACHE` / `FOIL_CACHE_ONLY` | SHA-256 of model + messages + options + format. Prompt or options drift → miss (live Ollama, or hard fail under `FOIL_CACHE_ONLY=1`). |
 | **Vet / verify** | `_vet_invented_poles` → `_verify_contrary_concepts` | Fast-seat / explain-shield / thin-desk logic decides survivors and whether a **retry invent** (new user string → new cache key) runs. |
 | **Eval harness** | `training/eval_pipeline.py --mode full --relations opposite` | Uses `foil_cache.json` + `OLLAMA_SEED=42`. Smoke invent **and** retry keys on a handful of Asks before another 26-ask loop. |
@@ -399,6 +399,7 @@ Run with current live CE repair settings enabled, but with the fine-tuned output
 ```bash
 PYTHONPATH=backend:. \
 SCRIBLER_OLLAMA_CACHE="$PWD/foil_cache.json" OLLAMA_SEED=42 \
+SCRIBLER_CONTRARY_ANCHOR_INVENT=0 \
 SCRIBLER_CONTRARY_RERANK=0 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
 CONTRARY_CE_MIN=-999.0 \
 venv/bin/python -m training.eval_pipeline \
@@ -412,6 +413,7 @@ Run the same full pipeline with `SCRIBLER_CONTRARY_RERANK=1` into a **new** dire
 ```bash
 PYTHONPATH=backend:. \
 SCRIBLER_OLLAMA_CACHE="$PWD/foil_cache.json" OLLAMA_SEED=42 \
+SCRIBLER_CONTRARY_ANCHOR_INVENT=0 \
 SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
 CONTRARY_CE_MIN=-999.0 \
 venv/bin/python -m training.eval_pipeline \
