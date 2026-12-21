@@ -69,7 +69,7 @@ const MODELS: ModelRow[] = [
     },
     {
         id: "claude-opus",
-        short: "Claude Opus 5.5",
+        short: "Claude Opus 4.5",
         color: "#c084fc",
         latency: 3582,
         paramsM: null,

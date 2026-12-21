@@ -30,7 +30,7 @@ const FIGURES: FigureDef[] = [
         kicker: "Contrary evaluation · 26 Ask / 98 passage",
         title: "Reranker vs. Frontier Benchmarks",
         blurb:
-            "Compares local rerankers and zero-shot frontier LLMs (gpt-4o, claude-opus-5.5) on ranking quality, net inference latency, and disclosed parameter footprint across same frozen 26-query candidate pool (API latency subtracts the 1,500 ms pacing delay; provider parameter counts remain undisclosed). Row 3 (fine-tuned bi-encoder + repaired cross-encoder) wins on speed and quality, achieving MRR 0.3635 and Hit@1 0.3077 at ~28 ms net rerank time.",
+            "Compares local rerankers and zero-shot frontier LLMs (gpt-4o, claude-opus-4.5) on ranking quality, net inference latency, and disclosed parameter footprint across same frozen 26-query candidate pool (API latency subtracts the 1,500 ms pacing delay; provider parameter counts remain undisclosed). Row 3 (fine-tuned bi-encoder + repaired cross-encoder) wins on speed and quality, achieving MRR 0.3635 and Hit@1 0.3077 at ~28 ms net rerank time.",
         pill: "frozen",
     },
     {
@@ -38,7 +38,7 @@ const FIGURES: FigureDef[] = [
         kicker: "Contrary evaluation · diagnostics",
         title: "Contrary Category Breakdown",
         blurb:
-            "Breaks down Contrary retrieval performance across satiric, monosemous, polysemous, and anachronism categories (gpt-4o reflects n=23 completed-query denominator after provider errors). Full bi-encoder and cross-encoder pipeline leads on satiric (0.3571 Hit@1) and monosemous (0.4167 Hit@1) queries, whereas claude-opus-5.5 currently leads in anachronism retrieval (0.3125 MRR).",
+            "Breaks down Contrary retrieval performance across satiric, monosemous, polysemous, and anachronism categories (gpt-4o reflects n=23 completed-query denominator after provider errors). Full bi-encoder and cross-encoder pipeline leads on satiric (0.3571 Hit@1) and monosemous (0.4167 Hit@1) queries, whereas claude-opus-4.5 currently leads in anachronism retrieval (0.3125 MRR).",
         pill: "slices",
     },
     {

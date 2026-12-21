@@ -30,7 +30,7 @@
 <circle cx="840.0" cy="178.8" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#2563eb" stroke-width="2"/>
 <text x="840.0" y="202.8" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">gpt-4o: 715ms, 0.2891, footprint n/a</text>
 <circle cx="1020.2" cy="144.5" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#7c3aed" stroke-width="2"/>
-<text x="1020.2" y="132.5" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">Claude Opus 5.5: 3582ms, 0.3397, footprint n/a</text>
+<text x="1020.2" y="132.5" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">Claude Opus 4.5: 3582ms, 0.3397, footprint n/a</text>
 <text x="620.0" y="427.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">Net rerank latency (log scale, ms)</text>
 <text x="105.0" y="450.0" font-size="18" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="700" fill="#1e293b">Hit@1</text>
 <line x1="105.0" y1="765.0" x2="1135.0" y2="765.0" stroke="#cbd5e1" stroke-width="1"/>
@@ -58,7 +58,7 @@
 <circle cx="840.0" cy="627.3" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#2563eb" stroke-width="2"/>
 <text x="840.0" y="651.3" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#2563eb">gpt-4o: 715ms, 0.1739, footprint n/a</text>
 <circle cx="1020.2" cy="582.3" r="8.0" fill="#ffffff" fill-opacity="1" stroke="#7c3aed" stroke-width="2"/>
-<text x="1020.2" y="570.3" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">Claude Opus 5.5: 3582ms, 0.2308, footprint n/a</text>
+<text x="1020.2" y="570.3" font-size="11" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#7c3aed">Claude Opus 4.5: 3582ms, 0.2308, footprint n/a</text>
 <text x="620.0" y="817.0" font-size="14" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="600" fill="#1e293b">Net rerank latency (log scale, ms)</text>
 <text x="55.0" y="853.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Bubble area: cumulative local model parameters; open markers: API footprint not disclosed.</text>
 <text x="55.0" y="875.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">Baseline rerank latency is shown at 1 ms to represent no post-graph reranker on a log axis.</text>
