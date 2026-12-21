@@ -1,3 +1,9 @@
+
+Echo to the Sense: Eighteenth-Century Satire, Early Cybernetics, and Lightweight Literary Retrieval
+
+Matthew Reilly · Working Paper (v0.1 — Timestamped December 21, 2026)
+Note: This working paper documents ongoing historical and empirical research extending Double Agent (under revise-and-resubmit at University of Virginia Press) alongside the open-source retrieval testbed at github.com.
+
 # Echo to the Sense [Draft-in-progress]	
 
 Despite its literary branding (Sonnet, Haiku, Muse, Fable, Mythos) and central emphasis on language, modern artificial intelligence is optimized in ways that systematically neglect entire registers of human expression. Literary satire is a prime casualty, and the following essay shows that contemporary models falter on the formal mechanisms through which the genre generates meaning. Specifically, it evaluates off-the-shelf models against a small, finely tuned and targeted challenger, demonstrating that the latter outperforms on head-to-head assessments of semantic opposition in non-literal and literary text. To borrow Edgar Allan Poe’s description of nineteenth-century American poets, this essay claims our current large language models are not so much readers of satire as subjects for it. Rather than debating whether commercial frontier systems embody the excesses satire was made to skewer, it reveals their sweeping claims to linguistic mastery as brute computation poorly scoped to interpretive tasks. Designed as general-purpose mass products, frontier chat models default to surface-level literalism, risk-averse smoothing, and post-training compliance, flattening rhetorical wit, artful negativity, and historical drift into unambiguous transactional speech. Worse, they enact this literalism at hyperscale, mobilizing immense computational resources to counterfeit a thinking machine while underperforming an expert-informed 22.7-million-parameter analytic model that runs on a local CPU in milliseconds.
@@ -59,3 +65,10 @@ By emphasizing the eerie persona-generating phenomena latent in textual systems,
 
 
 
+
+### Empirical Evaluation & Ablation Findings (In Progress — Benchmarks Live)
+
+While full narrative integration of the empirical chapters is underway, the underlying retrieval benchmarks, latency profiles, and ablation tables supporting this study are complete and viewable in the application's Figures panel and repository artifacts:
+• Specialist Small Models vs. Zero-Shot Frontier LLMs: On a frozen 26-query Contrary retrieval benchmark (2,010 curated pairs across 168 total queries), a compact fine-tuned bi-encoder (thenlper/gte-small) paired with a cross-encoder reranker lifts Mean Reciprocal Rank by +25.5% (0.2897 → 0.3635) and doubles Hit@1 (0.1538 → 0.3077) at ~28 ms local CPU latency—outperforming zero-shot gpt-4o (0.2891 MRR, ~715 ms) and claude-opus-5.5 (0.3397 MRR, ~3,582 ms), with the largest gains concentrated in satiric (2.5× Claude's Hit@1) and monosemous queries.
+• Prosodic Ranking Efficiency: Evaluated via leave-one-poem-out cross-validation, the decoupled Ridge prosody ranker outperforms gpt-4o-mini on prosodic intensity recognition at a fraction of the latency and zero per-query API cost.
+• Ongoing Work: Current experiments focus on expanding upstream recall on anachronism queries and evaluating multimodal fusion between the prosodic and contrary channels for irony detection.
