@@ -6,6 +6,7 @@
  */
 
 import { useRef, useState } from "react";
+import { TEAM_SHARING_UI } from "../teamSharing";
 
 const LAST_CHECK_KEY = "scribler:sense_check:last";
 
@@ -208,7 +209,7 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                 <section className="train-panel space-y-3">
                     <p className="train-panel-kicker">Measure only</p>
                     <p className="text-[0.72rem] leading-relaxed opacity-70">
-                        Run Sense@k on a Sense pad file (or the team baseline). This
+                        Run Sense@k on a Sense pad file{TEAM_SHARING_UI ? " (or the team baseline)" : ""}. This
                         reports whether stock MiniLM finds your Similar / Contrary
                         passages for held-out Asks. It does <strong>not</strong> change
                         Research ranking — unlike Calibrate Sound → Save mix.
@@ -241,13 +242,18 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                         <p className="text-[0.72rem] opacity-60 font-mono truncate">
                             {file.name}
                         </p>
-                    ) : (
+                    ) : TEAM_SHARING_UI ? (
                         <p className="text-[0.72rem] opacity-50">
                             Or score the team pad without uploading.
+                        </p>
+                    ) : (
+                        <p className="text-[0.72rem] opacity-50">
+                            Choose a pad file to score.
                         </p>
                     )}
 
                     <div className="space-y-3">
+                        {TEAM_SHARING_UI ? (
                         <div className="flex flex-wrap items-center gap-2">
                             <button
                                 type="button"
@@ -261,6 +267,7 @@ export default function SenseCheck({ onBack, onGoPad }: Props) {
                                 Uses the shared example pad; no upload needed.
                             </span>
                         </div>
+                        ) : null}
                         <div className="flex flex-wrap items-center gap-2">
                             <button
                                 type="button"

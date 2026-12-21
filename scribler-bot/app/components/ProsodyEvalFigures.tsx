@@ -42,14 +42,15 @@ const FEATURE_WEIGHTS = [
     { key: "Phone bigram", weight: -0.130228 },
 ];
 
+/** Line counts from the desk Sound corpus. Shortest held-out poem first. */
 const LOPO = [
-    { poem: "Addison", mrr: 0.3926, sound5: 0.4863 },
-    { poem: "Rape of the Lock", mrr: 0.6443, sound5: 0.5708 },
-    { poem: "Essay on Criticism", mrr: 0.7252, sound5: 0.5103 },
-    { poem: "Shepherd Monday", mrr: 0.625, sound5: 0.6848 },
-    { poem: "Shepherd Prologue", mrr: 0.6092, sound5: 0.6389 },
-    { poem: "Swift Shower", mrr: 0.8207, sound5: 0.6175 },
-    { poem: "Arbuthnot", mrr: 0.4217, sound5: 0.3748 },
+    { poem: "Essay on Criticism", lines: 47, mrr: 0.7252, sound5: 0.5103 },
+    { poem: "Swift Shower", lines: 63, mrr: 0.8207, sound5: 0.6175 },
+    { poem: "Shepherd Prologue", lines: 96, mrr: 0.6092, sound5: 0.6389 },
+    { poem: "Shepherd Monday", lines: 146, mrr: 0.625, sound5: 0.6848 },
+    { poem: "Rape of the Lock", lines: 148, mrr: 0.6443, sound5: 0.5708 },
+    { poem: "Arbuthnot", lines: 419, mrr: 0.4217, sound5: 0.3748 },
+    { poem: "Addison", lines: 476, mrr: 0.3926, sound5: 0.4863 },
 ];
 
 const TABLE_ROWS = [
@@ -249,7 +250,7 @@ function ParetoChart({ width, height }: { width: number; height: number }) {
 }
 
 function LopoChart({ width, height }: { width: number; height: number }) {
-    const margin = { top: 28, right: 16, bottom: 72, left: 44 };
+    const margin = { top: 28, right: 22, bottom: 112, left: 112 };
     const xMax = Math.max(0, width - margin.left - margin.right);
     const yMax = Math.max(0, height - margin.top - margin.bottom);
     const x = scalePoint({
@@ -300,6 +301,10 @@ function LopoChart({ width, height }: { width: number; height: number }) {
                     scale={x}
                     stroke={mute}
                     tickStroke={mute}
+                    tickFormat={(value) => {
+                        const row = LOPO.find((d) => d.poem === value);
+                        return row ? `${row.lines} lines · ${row.poem}` : String(value);
+                    }}
                     tickLabelProps={() => ({
                         ...tickProps(),
                         textAnchor: "end",
@@ -379,10 +384,15 @@ export default function ProsodyEvalFigures() {
             </figure>
 
             <figure className="train-prosody-eval-card">
-                <ChartFrame height={300}>
+                <ChartFrame height={340}>
                     {({ width, height }) => <LopoChart width={width} height={height} />}
                 </ChartFrame>
-                <figcaption>7-poem leave-one-poem-out generalization, rhyme-in.</figcaption>
+                <figcaption>
+                    7-poem leave-one-poem-out generalization, rhyme-in. Poems run
+                    left to right by sample length, shortest to longest. The two
+                    longest held-out works, Arbuthnot and Addison, sit at the low
+                    end of the MRR line.
+                </figcaption>
             </figure>
         </div>
     );

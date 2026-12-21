@@ -77,8 +77,6 @@ export default function InputArea(props: InputAreaProps) {
         relation: RelationMode;
     } | null>(null);
     const [soundActivity, setSoundActivity] = useState<SoundDeskActivity | null>(null);
-    /** Foldable about — closed by default so it does not eat the desk; auto-folds on Search. */
-    const [aboutOpen, setAboutOpen] = useState(false);
     const scope = buildSearchScope(availableSources, selectedWorks);
     const soundMode = searchMode === "sound";
 
@@ -157,12 +155,6 @@ export default function InputArea(props: InputAreaProps) {
         setShowSpinnerPrev(showSpinner);
         if (showSpinner) setSoundActivity(null);
     }
-    const [liveSearchingPrev, setLiveSearchingPrev] = useState(liveSearching);
-    if (liveSearching !== liveSearchingPrev) {
-        setLiveSearchingPrev(liveSearching);
-        if (liveSearching) setAboutOpen(false);
-    }
-
     useEffect(() => {
         textRef.current?.focus();
     }, []);
@@ -358,10 +350,6 @@ export default function InputArea(props: InputAreaProps) {
         liveResults.length ? liveResults : ((askResult?.citations as SearchHit[] | undefined) || [])
     );
 
-    const sendEmail = () => {
-        window.location.href = "mailto:matthewfreilly@gmail.com";
-    }
-
     return (
         <div
             className="flex flex-col w-full shrink-0 px-4 pb-3"
@@ -370,7 +358,7 @@ export default function InputArea(props: InputAreaProps) {
                 // Don't steal focus while selecting/copying held lines or using the aside.
                 if (
                     el.closest(
-                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .foil-desk, .research-desk-sources, .research-desk-works, .research-desk-rail, .research-about"
+                        "textarea, input, select, button, option, a, summary, .ask-tune, .research-live-desk, .foil-desk, .research-desk-sources, .research-desk-works, .research-desk-rail"
                     )
                 ) {
                     return;
@@ -378,37 +366,6 @@ export default function InputArea(props: InputAreaProps) {
                 requestAnimationFrame(focusTextarea);
             }}
         >
-            <details
-                className="research-about"
-                open={aboutOpen}
-                onToggle={(e) => {
-                    setAboutOpen((e.target as HTMLDetailsElement).open);
-                }}
-            >
-                <summary className="research-about-toggle">
-                    {aboutOpen ? "Hide about" : "About"}
-                </summary>
-                <div className="research-lede" id="textbar-instructions">
-                    <p>
-                        Echo to the Sense is a tool for human researchers. It is a Small Language Model 
-                        trained on web-scraped text written by pre-eminent eighteenth-century satirists 
-                        who collaborated in the Scriblerus Club. The site stacks unconventional search 
-                        methods with better-known counterparts, enabling contrary search for investigating
-                        couplets and prosodic search for exploring irony and parallelism. It includes links
-                        for internal self-analysis and connection to external elaborations. The fan-out of a 
-                        greater project is underway, but the foundation is here. 
-                        <br></br>
-                        <br></br>
-                        <button style={{
-                            background: "transparent",
-                            color: "rgb(30, 176, 185)",
-                            cursor: "pointer",
-                            textDecoration: "underline"
-                        }} onClick={sendEmail}>Contact me</button> for further information and inqueries.
-                    </p>
-                </div>
-            </details>
-
             <div
                 className={
                     showNotFollowedPane

@@ -19,6 +19,7 @@ import PairedReview from "./PairedReview";
 import SenseCheck from "./SenseCheck";
 import TrainFineTune from "./TrainFineTune";
 import ResearchFigures, { type FigureId } from "./ResearchFigures";
+import { AboutDialog, EssayDialog } from "./AboutReader";
 import { saveLastSearchLatency } from "./SearchLatencyFigure";
 import "../../app/globals.css";
 
@@ -99,6 +100,8 @@ export default function UIContainer() {
     const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
     const [figuresOpen, setFiguresOpen] = useState(false);
     const [figuresInitial, setFiguresInitial] = useState<FigureId | null>(null);
+    const [aboutOpen, setAboutOpen] = useState(false);
+    const [essayOpen, setEssayOpen] = useState(false);
     const [hopStack, setHopStack] = useState<HopFrame[]>([]);
     const [hopIndex, setHopIndex] = useState(0);
     const askAbortRef = useRef<AbortController | null>(null);
@@ -975,6 +978,14 @@ export default function UIContainer() {
                             >
                                 Figures
                             </button>
+                            <button
+                                type="button"
+                                id="about-link"
+                                className="workspace-nav-link"
+                                onClick={() => setAboutOpen(true)}
+                            >
+                                About
+                            </button>
                         </nav>
                     </div>
                 </header>
@@ -1072,11 +1083,6 @@ export default function UIContainer() {
                         }}
                         initialFigure={figuresInitial}
                         relation={askResult?.relation || "similar"}
-                        onOpenSenseCheck={() => {
-                            setFiguresOpen(false);
-                            setFiguresInitial(null);
-                            setAppMode("sensecheck");
-                        }}
                         hits={
                             searchMode === "sound"
                                 ? soundSearchHits.results
@@ -1094,6 +1100,23 @@ export default function UIContainer() {
                                   ""
                         }
                         latency={askResult?.latency || null}
+                    />
+                    <AboutDialog
+                        open={aboutOpen}
+                        onClose={() => setAboutOpen(false)}
+                        onOpenEssay={() => {
+                            setAboutOpen(false);
+                            setEssayOpen(true);
+                        }}
+                    />
+                    <EssayDialog
+                        open={essayOpen}
+                        onClose={() => setEssayOpen(false)}
+                        onOpenFigures={() => {
+                            setEssayOpen(false);
+                            setFiguresInitial(null);
+                            setFiguresOpen(true);
+                        }}
                     />
                 </div>
                 ) : appMode === "dataset" ? (
