@@ -641,7 +641,7 @@ button:disabled {
 
 .chart-axis {
   fill: #94a3b8;
-  font-size: 11px;
+  font-size: 14px;
 }
 
 .chart-axis-title {
@@ -3781,6 +3781,7 @@ button:disabled {
   column-gap: 1.15rem;
   row-gap: 0.65rem;
   width: 100%;
+  margin-top: 0.5rem;
 }
 
 .research-desk.has-aside-feed {
@@ -3823,6 +3824,7 @@ button:disabled {
   align-items: stretch;
   gap: 0.5rem 0.65rem;
   margin-bottom: 0.5rem;
+  /* margin-top: 0.5rem; */
 }
 
 .research-desk-ask-row .research-ask-input {
@@ -4711,7 +4713,7 @@ button:disabled {
 
 .lab-kicker {
   font-family: var(--font-inter), system-ui, sans-serif;
-  font-size: 0.68rem;
+  font-size: 0.78rem;
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: #1EB0B9;

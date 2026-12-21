@@ -275,13 +275,14 @@ export function EssayDialog({
         <ReaderShell labelledBy="research-essay-title" onClose={onClose} wide>
             <header className="research-figures-popup-head">
                 <div>
-                    <p className="lab-kicker" style={{ marginBottom: "0.2rem" }}>
-                        Working paper
+                    <p className="lab-kicker" style={{ display: "flex", flexDirection: "row", marginBottom: "0.2rem" }}>
+                        Working paper <span style={{ marginLeft: "0.5rem", marginRight: "0.5rem" }}> • </span>  
+                        <span className="research-essay-stamp"> December 21, 2026</span>
                     </p>
-                    <h2 id="research-essay-title" className="research-figures-title">
+                    {/* <h2 id="research-essay-title" className="research-figures-title">
                         Pope, Swift, and the Early History of AI
-                    </h2>
-                    <p className="research-essay-stamp">December 21, 2026</p>
+                    </h2> */}
+                  
                 </div>
                 <button
                     type="button"

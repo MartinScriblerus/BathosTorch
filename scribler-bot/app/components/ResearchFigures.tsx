@@ -80,7 +80,7 @@ const FIGURES: FigureDef[] = [
     {
         id: "prosody-eval",
         kicker: "Prosody evaluation · Ridge v4",
-        title: "Prosody Evaluation & Figures",
+        title: "Prosody Evaluation",
         blurb: "Matched-sample Sound ranking against gpt-4o-mini, learned Ridge weights, and 7-poem leave-one-poem-out generalization.",
         detail: [
             "The table and Pareto chart use the matched sample of 140 queries. Local rankers lead MRR and are about 90× faster than gpt-4o-mini.",
@@ -180,13 +180,13 @@ export default function ResearchFiguresDialog({
                             <p className="lab-kicker" style={{ marginBottom: "0.2rem" }}>
                                 Figures
                             </p>
-                            <h2 id="research-figures-title" className="research-figures-title">
+                            {/* <h2 id="research-figures-title" className="research-figures-title">
                                 Checks you can run
                             </h2>
                             <p className="research-figures-lede">
                                 Each card below opens a check on your marked data.
-                            </p>
-                            <FiguresChannelNote />
+                            </p> */}
+                            {/* <FiguresChannelNote /> */}
                         </div>
                         <button
                             type="button"

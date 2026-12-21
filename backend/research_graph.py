@@ -8347,6 +8347,13 @@ def _python_vet_self_vetted_poles(
     """
     ask0 = _interest_label(ask).strip()
     kept: list[dict[str, Any]] = []
+    foil_names = [
+        " ".join(str(rec.get("concept") or "").split()).strip()
+        for rec in concepts
+        if isinstance(rec, dict)
+    ]
+    _prefetch_text_embeds([ask0] + foil_names)
+    foil_sims = _text_cosine_matrix(ask0, foil_names)
     for rec in concepts:
         if not isinstance(rec, dict):
             continue
@@ -8367,7 +8374,9 @@ def _python_vet_self_vetted_poles(
             why = "pole repeats Ask"
         else:
             try:
-                sim = _text_cosine(ask0, name)
+                sim = foil_sims.get(name)
+                if sim is None:
+                    sim = _text_cosine(ask0, name)
             except Exception:
                 sim = None
             if (
@@ -8559,6 +8568,53 @@ def _contrary_pole_ask_content_pejorative(ask: str, pole: str) -> bool:
     return False
 
 
+_TEXT_EMBED_CACHE: dict[str, Any] = {}
+_TEXT_EMBED_CACHE_MAX = 1024
+
+
+def _prefetch_text_embeds(texts: list[str]) -> None:
+    """Batch-embed foil / Ask strings once; later cosines reuse the vectors."""
+    missing: list[str] = []
+    seen: set[str] = set()
+    for raw in texts:
+        key = " ".join(str(raw or "").split())
+        if not key or key in seen or key in _TEXT_EMBED_CACHE:
+            continue
+        seen.add(key)
+        missing.append(key)
+    if not missing:
+        return
+    try:
+        scriblerus_search.embed_texts(missing)
+        for key in missing:
+            vec = scriblerus_search.embed_text(key)
+            if vec is None:
+                continue
+            if len(_TEXT_EMBED_CACHE) >= _TEXT_EMBED_CACHE_MAX:
+                _TEXT_EMBED_CACHE.pop(next(iter(_TEXT_EMBED_CACHE)))
+            _TEXT_EMBED_CACHE[key] = vec
+    except Exception:
+        return
+
+
+def _text_embed(text: str):
+    key = " ".join((text or "").split())
+    cached = _TEXT_EMBED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        vec = scriblerus_search.embed_text(key) if key else None
+    except Exception:
+        vec = None
+    if vec is not None:
+        if len(_TEXT_EMBED_CACHE) >= _TEXT_EMBED_CACHE_MAX:
+            _TEXT_EMBED_CACHE.pop(next(iter(_TEXT_EMBED_CACHE)))
+        _TEXT_EMBED_CACHE[key] = vec
+        return vec
+    _prefetch_text_embeds([key])
+    return _TEXT_EMBED_CACHE.get(key)
+
+
 def _text_cosine(a: str, b: str) -> float | None:
     """Sense SLM (gte-small) cosine, or None when the model is unavailable."""
     left = " ".join((a or "").split())
@@ -8566,13 +8622,40 @@ def _text_cosine(a: str, b: str) -> float | None:
     if not left or not right:
         return None
     try:
+        import ml
+
+        va = _text_embed(left)
+        vb = _text_embed(right)
+        if va is None or vb is None:
+            return None
+        return float(ml.cosine_similarity(va, vb, dim=0))
+    except Exception:
+        return None
+
+
+def _text_cosine_matrix(ask: str, poles: list[str]) -> dict[str, float | None]:
+    """Ask × foil cosines from one batched embed + matrix multiply."""
+    ask0 = " ".join((ask or "").split())
+    names = [" ".join(str(p or "").split()) for p in poles if str(p or "").strip()]
+    out: dict[str, float | None] = {n: None for n in names}
+    if not ask0 or not names:
+        return out
+    try:
         import torch
         import ml
 
-        vecs = ml.embed([left, right]).detach().cpu()
-        return float(ml.cosine_similarity(vecs[0], vecs[1], dim=0))
+        _prefetch_text_embeds([ask0] + names)
+        ask_vec = _text_embed(ask0)
+        foil_vecs = [_text_embed(n) for n in names]
+        if ask_vec is None or any(v is None for v in foil_vecs):
+            return {n: _text_cosine(ask0, n) for n in names}
+        foil_mat = torch.stack(list(foil_vecs))
+        sims = ml.cosine_matrix(ask_vec.unsqueeze(0), foil_mat).view(-1)
+        for name, sim in zip(names, sims.tolist()):
+            out[name] = float(sim)
+        return out
     except Exception:
-        return None
+        return {n: _text_cosine(ask0, n) for n in names}
 
 
 def _poles_in_ask_sense(ask: str, poles: list[str]) -> list[str]:
@@ -12026,6 +12109,9 @@ def _archive_sql_maybe_present(db, pole: str) -> bool:
     key = " ".join((pole or "").lower().split())
     if not key:
         return False
+    cached = scriblerus_search.lexical_archive_maybe_present(key, db=db)
+    if cached is not None:
+        return bool(cached)
     spans = scriblerus_search.content_keyword_spans(key)
     # fetch_lexical_hits uses the multiword SQL only for 2+ content spans.
     multi = len(spans) >= 2
@@ -12154,6 +12240,12 @@ def _pole_in_archive(pole: str) -> bool:
         return False
     if key in _pole_archive_cache:
         return _pole_archive_cache[key]
+    # Single-word presence is a pure cache scan once the corpus text is warm.
+    if " " not in key and "-" not in key:
+        cached_present = scriblerus_search.lexical_archive_maybe_present(key)
+        if cached_present is not None:
+            _pole_archive_cache[key] = bool(cached_present)
+            return bool(cached_present)
     try:
         from database import SessionLocal
 
@@ -18055,10 +18147,20 @@ def _cosines_against(ask: str, texts: list[str]) -> list[float | None]:
     if not texts:
         return []
     try:
+        import torch
         import ml
 
-        vecs = ml.embed([ask, *texts]).detach().cpu()
-        sims = ml.cosine_similarity(vecs[0].unsqueeze(0), vecs[1:])
+        left = " ".join((ask or "").split())
+        rights = [" ".join(str(t or "").split()) for t in texts]
+        _prefetch_text_embeds([left, *rights])
+        q = _text_embed(left)
+        rows = [_text_embed(t) for t in rights]
+        if q is None or any(v is None for v in rows):
+            vecs = ml.embed([ask, *texts]).detach().cpu()
+            sims = ml.cosine_similarity(vecs[0].unsqueeze(0), vecs[1:])
+            return [float(x) for x in sims.tolist()]
+        mat = torch.stack(rows)
+        sims = ml.cosine_similarity(q.unsqueeze(0), mat)
         return [float(x) for x in sims.tolist()]
     except Exception:
         return [None] * len(texts)
@@ -24197,11 +24299,80 @@ def _contrary_normalized_probe_sim(
     )
     if not sent or not passage:
         return raw
+    cached = hit.get("_contrary_probe_sem")
+    cache_key = (sent, passage)
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 2
+        and cached[0] == cache_key
+        and cached[1] is not None
+    ):
+        return float(cached[1])
     sims = _cosines_against(sent, [passage])
     sem = sims[0] if sims else None
     if sem is None:
         return raw
+    hit["_contrary_probe_sem"] = (cache_key, float(sem))
     return float(sem)
+
+
+def _contrary_normalized_probe_sims(
+    items: list[dict[str, Any]],
+    raws: list[float],
+    record: dict[str, Any],
+) -> list[float]:
+    """Batch contrast-sentence cosines for a probe's lexical locks."""
+    out = [float(r or 0) for r in raws]
+    need_idx: list[int] = []
+    passages: list[str] = []
+    sent = ""
+    for i, (hit, raw) in enumerate(zip(items, raws)):
+        raw_f = float(raw or 0)
+        if hit.get("lexical_surface") is False or hit.get("contrary_semantic_only"):
+            continue
+        exact = hit.get("exact_surface")
+        if exact is not True and not (
+            hit.get("lexical_hit") and (hit.get("exact_match") or hit.get("probe_exact"))
+        ):
+            continue
+        if not sent:
+            sent = _short_field(record.get("contrast_sentence"), 220)
+            if not sent:
+                dense = _contrary_dense_query_for_pole(
+                    str(record.get("concept") or hit.get("probe_query") or ""),
+                    record,
+                )
+                sent = _short_field(dense, 160)
+        passage = " ".join(
+            str(
+                hit.get("match_text")
+                or hit.get("text")
+                or hit.get("full_text")
+                or ""
+            ).split()
+        )
+        if not sent or not passage:
+            continue
+        cached = hit.get("_contrary_probe_sem")
+        cache_key = (sent, passage)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 2
+            and cached[0] == cache_key
+            and cached[1] is not None
+        ):
+            out[i] = float(cached[1])
+            continue
+        need_idx.append(i)
+        passages.append(passage)
+    if sent and passages:
+        sims = _cosines_against(sent, passages)
+        for i, passage, sem in zip(need_idx, passages, sims):
+            if sem is None:
+                continue
+            items[i]["_contrary_probe_sem"] = ((sent, passage), float(sem))
+            out[i] = float(sem)
+    return out
 
 
 def _tag_contrary_concept(
@@ -25027,6 +25198,10 @@ def _retrieve_contrary_concept_hits(
                 # Dense Sense remains the fallback when lexical returns nothing.
                 lim = min(int(raw_limit) if raw_limit else 16, 16)
                 try:
+                    scriblerus_search.embed_texts([probe])
+                except Exception:
+                    pass
+                try:
                     raw_lex = list(
                         scriblerus_search.fetch_lexical_hits(
                             db,
@@ -25069,6 +25244,8 @@ def _retrieve_contrary_concept_hits(
                     concept=concept,
                     n=len(probe_hits[probe_key]),
                 )
+            kept_items: list[dict[str, Any]] = []
+            kept_raws: list[float] = []
             for hit in probe_hits[probe_key]:
                 item = _sense_item(hit, channel="sense", role="probe")
                 body = str(
@@ -25100,9 +25277,12 @@ def _retrieve_contrary_concept_hits(
                 # probe_surface / heap Motif ranking — do not lose it to the
                 # invent lemma at tag time.
                 item["probe_query"] = probe
-                probe_sim = _contrary_normalized_probe_sim(
-                    item, float(item.get("similarity") or 0), record
-                )
+                kept_items.append(item)
+                kept_raws.append(float(item.get("similarity") or 0))
+            for item, probe_sim in zip(
+                kept_items,
+                _contrary_normalized_probe_sims(kept_items, kept_raws, record),
+            ):
                 staged.append((probe_sim, item, concept, record))
         named_after = sum(
             1 for _s, _i, c, _r in staged if c.lower() == concept.lower()
@@ -25118,6 +25298,10 @@ def _retrieve_contrary_concept_hits(
         q = " ".join((dense_q or "").split()).strip()
         if not q:
             return 0
+        try:
+            scriblerus_search.embed_texts([q])
+        except Exception:
+            pass
         named_before = sum(
             1 for _s, _i, c, _r in staged if c.lower() == concept.lower()
         )
@@ -25210,6 +25394,26 @@ def _retrieve_contrary_concept_hits(
             [str(p).strip() for p in (user_first + rest) if str(p).strip()]
         )
     )[: max(1, int(_CONTRARY_PROBE_POLE_MAX))]
+    prefetch_q: list[str] = [ask]
+    for concept in probe_poles:
+        record = records.get(concept.lower()) or _contrary_concept_record(
+            ask, concept
+        )
+        try:
+            prefetch_q.extend(_contrary_queries_for_pole(ask, concept, record))
+        except Exception:
+            pass
+        try:
+            opp_q = _contrary_opposition_embed_query(ask, concept, record)
+            if opp_q:
+                prefetch_q.append(opp_q)
+        except Exception:
+            pass
+        for raw in record.get("cues") or []:
+            term = " ".join(str(raw or "").split()).strip()
+            if term:
+                prefetch_q.append(term)
+    _prefetch_text_embeds(prefetch_q)
     if len(poles) > len(probe_poles):
         print(
             TEAL,
@@ -25350,6 +25554,8 @@ def _retrieve_contrary_concept_hits(
                 item["display_unit"] = done["display_unit"]
             if done.get("work_title"):
                 item["work_title"] = done["work_title"]
+        for item in new_items:
+            item.pop("_contrary_probe_sem", None)
     return new_items
 
 
@@ -27453,6 +27659,7 @@ def reset_search_caches() -> None:
         _contrary_concept_meta,
     ):
         cache.clear()
+    _TEXT_EMBED_CACHE.clear()
     _contrary_contrast_log.clear()
     _last_contrary_tried.clear()
     _last_contrary_verify_rejected.clear()
