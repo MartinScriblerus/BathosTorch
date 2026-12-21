@@ -144,6 +144,15 @@ python -m training.eval_pipeline --report training/out/pipeline_eval/<run>
 python -m training.eval_sense_pad
 ```
 
+Canonical Contrary eval (`--mode full --relations opposite`):
+
+```
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+python -m training.eval_pipeline --mode full --relations opposite
+```
+
+`PYTHONHASHSEED=2` stabilizes the initial pole-probe ordering for **Balance**. `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` keep reranking on the local model cache, so a Hugging Face 403 or network stall does not interrupt the run.
+
 Shared metric helpers: `training/sense_ir_metrics.py`. Figure renderer: `training/sense_ir_figures.py`. **Ablations** (standard IR term; informal “peel” retired): markers only until pad freeze — RAG pipeline story, subphases, and leave-one-out protocol in [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md); registry `training/sense_ablation_markers.py` (A0–A7: synonym invent · period pull · concept poles · window gen). Prefer `retrieval` / pad-pool day-to-day; sample Asks for `--mode full` (~4–5 min/Ask with Ollama).
 
 Earlier retrieval-only result on all 159 Similar Asks: passage recall 0.40, MRR 0.187, Recall@10 0.33, and 1.7% of returned passages were ones marked as the opposite pole. Raw farthest-vector Contrary found 1 of 172 marked passages. Full-graph results will be added after the full run.

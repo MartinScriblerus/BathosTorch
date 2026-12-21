@@ -1359,8 +1359,21 @@ def _mac_memory() -> tuple[int, int] | None:
         return None
 
 
+_OLLAMA_READY_TTL_S = 60.0
+_ollama_ready_at: float = 0.0
+_ollama_ready_state: tuple[int | None, bool] | None = None
+
+
 def _ollama_model_state() -> tuple[int | None, bool]:
     """(pulled size in bytes or None if not pulled, already resident in /api/ps)."""
+    global _ollama_ready_at, _ollama_ready_state, _last_ollama_detail
+    now = time.monotonic()
+    if (
+        _ollama_ready_state is not None
+        and _ollama_ready_at
+        and now - _ollama_ready_at < _OLLAMA_READY_TTL_S
+    ):
+        return _ollama_ready_state
     size: int | None = None
     try:
         r = httpx.get(f"{OLLAMA_BASE}/api/tags", timeout=2.0)
@@ -1370,9 +1383,12 @@ def _ollama_model_state() -> tuple[int | None, bool]:
                 size = int(m.get("size") or 0)
                 break
     except Exception as exc:
+        _ollama_ready_at = 0.0
         _last_ollama_detail = str(exc)
         return None, False
     if size is None:
+        _ollama_ready_state = (None, False)
+        _ollama_ready_at = now
         return None, False
     loaded = False
     try:
@@ -1383,7 +1399,10 @@ def _ollama_model_state() -> tuple[int | None, bool]:
                 for m in r.json().get("models", []) or []
             )
     except Exception:
-        pass
+        _ollama_ready_at = 0.0
+        return size, False
+    _ollama_ready_state = (size, loaded)
+    _ollama_ready_at = now
     return size, loaded
 
 
@@ -17284,15 +17303,11 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
     if not sentence or sentence == "_":
         print(BRIGHT_RED, "FAILED CONCEPT SENTENCE! ", RESET)
         return False
-    if float(hit.get("concept_similarity") or 0) < 0.30:
-        print(
-            BRIGHT_RED,
-            "failed concept similarity bar! returning FALSE from contrary hold "
-            "to contrary claimworthy! >> ",
-            hit.get("match_text", ""),
-            RESET,
-        )
-        return False
+    concept_sim = float(hit.get("concept_similarity") or 0)
+    concept_short = concept_sim < 0.30
+    if concept_short:
+        # Collection stays open; the shortfall is a post-rank score penalty.
+        _contrary_add_gate_penalty(hit, 0.30 - concept_sim)
     body = str(hit.get("match_text") or hit.get("full_text") or hit.get("text") or "")
     concepts = [
         str(c).strip()
@@ -17317,6 +17332,8 @@ def _contrary_sentence_hold(hit: dict[str, Any]) -> bool:
         "passed TESTS! returning TRUE from contrary hold to contrary claimworthy!",
         RESET,
     )
+    if concept_short:
+        hit["contrary_gate_relaxed"] = True
     return True
 
 
@@ -19147,6 +19164,50 @@ def _prose_claim_sentence(
     return None
 
 
+def _contrary_add_gate_penalty(hit: dict[str, Any], penalty: float) -> None:
+    """Keep the larger gate penalty so stacked shortfalls do not double-count."""
+    if not isinstance(hit, dict):
+        return
+    try:
+        amount = float(penalty)
+    except (TypeError, ValueError):
+        return
+    if amount <= 0:
+        return
+    prior = hit.get("contrary_gate_penalty")
+    try:
+        prior_f = float(prior) if prior is not None else 0.0
+    except (TypeError, ValueError):
+        prior_f = 0.0
+    hit["contrary_gate_penalty"] = max(prior_f, amount)
+
+
+def _contrary_thin_rank_ok(hit: dict[str, Any]) -> bool:
+    """Thin Motif lines may reach the ranker with evidence, a tier, or Ask sim."""
+    if float(hit.get("similarity") or 0) >= 0.30:
+        return True
+    evidence = list(hit.get("contrary_evidence") or [])
+    tier = str(hit.get("contrary_tier") or "")
+    if not evidence and not tier:
+        verdict = _evaluate_contrary_hit(hit)
+        evidence = list(verdict.get("evidence") or [])
+        tier = str(verdict.get("tier") or "")
+    return bool(evidence) or tier in _CONTRARY_VALIDATED_TIERS
+
+
+def _contrary_admit_thin_claim(hit: dict[str, Any]) -> bool:
+    """Let a thin Motif line through to ranking; keep structural hard fails."""
+    if _pole_bound_to_other_object(hit) or _contrary_phrase_fragment(hit):
+        return False
+    if hit.get("_contrary_sense_ok") is False:
+        return False
+    if not _contrary_thin_rank_ok(hit):
+        return False
+    _contrary_add_gate_penalty(hit, 0.20)
+    hit["contrary_gate_relaxed"] = True
+    return True
+
+
 def _hit_contrary_claim_worthy(
     hit: dict[str, Any],
     *,
@@ -19166,6 +19227,8 @@ def _hit_contrary_claim_worthy(
     """
     if ceiling is None:
         ceiling = contrary_ceiling()
+    hit.pop("contrary_gate_relaxed", None)
+    hit.pop("contrary_gate_penalty", None)
     # Soft fill is the nearest-Ask backfill; it never claims a contrary.
     if hit.get("soft_fill"):
         return False
@@ -19319,8 +19382,11 @@ def _hit_contrary_claim_worthy(
 
     # Motif-probe lines that still name the Ask lemma without contrastive
     # framing are restatement / same-polarity junk, not Motif foils.
+    # Ask-surface contrast already returned above, and the overlap test
+    # itself exempts contrastive Ask naming.
     if _contrary_ask_lemma_overlap(hit, ask0):
-        return False
+        _contrary_add_gate_penalty(hit, 0.25)
+        hit["contrary_gate_relaxed"] = True
 
     # Sentence-boost only for invent-verified Motif poles — never lemma-band
     # Latin/Sense junk (talia/claremont) that skipped verify with empty meta.
@@ -19481,7 +19547,7 @@ def _hit_contrary_claim_worthy(
             and not dense_ok
         ):
             print("FAILED VERDICT TIER! ", verdict)
-            return False
+            return _contrary_admit_thin_claim(hit)
         # Dense/moderate semantic-only: embedding-only bar OR fall through to
         # Motif surface / evidence. High-Ask Sense near-misses (Burlington via
         # inefficiency) must not claim as Interpretive contrary with no pole
@@ -19578,7 +19644,7 @@ def _hit_contrary_claim_worthy(
             if sig not in _FAILED_COMPOUND_PRINTED:
                 _FAILED_COMPOUND_PRINTED.add(sig)
                 # print(RED, "FAILED COMPOUND HIT!", RESET)
-            return False
+            return _contrary_admit_thin_claim(hit)
         coupletish, poem, _compact = _antithesis_line_quality(hit)
         if not (coupletish or poem):
             body = str(
@@ -19591,7 +19657,7 @@ def _hit_contrary_claim_worthy(
                 min_words=1 if (head_named or phrase_verse_word) else 2,
             )
             if not sentence:
-                return False
+                return _contrary_admit_thin_claim(hit)
             # Never replace a healed sentence-start span with a mid-clause scrap
             # ("which is fine…" for Peri Bathous durable).
             if (
@@ -19644,7 +19710,7 @@ def _hit_contrary_claim_worthy(
                 if not _contrary_line_stages_ask_opposition(
                     ask_l, pole_l, body_l
                 ):
-                    return False
+                    return _contrary_admit_thin_claim(hit)
             elif motif_word and ask_l and pole_l and not _contrary_invent_motif_needs_ask_stage(
                 ask_l, pole_l, meta_ld, hit
             ):
@@ -19664,7 +19730,7 @@ def _hit_contrary_claim_worthy(
                 hit, str(hit.get("contrary_target") or "")
             )
     print(RED, "FAILED BY MAKING IT ALL THE WAY TO THE BOTTOM ", RESET)
-    return False
+    return _contrary_admit_thin_claim(hit)
 
 
 def _motif_derivational_root(word: str) -> str:
@@ -21267,7 +21333,7 @@ def _rerank_contrary_output(
             ms=int((time.perf_counter() - started) * 1000),
             status="unchanged",
         )
-        return list(hits)
+        return _apply_contrary_gate_penalties(list(hits))
 
     rank_scores: dict[int, list[float]] = {
         id(hit): [] for hit in hits
@@ -21302,6 +21368,7 @@ def _rerank_contrary_output(
         ),
         reverse=True,
     )
+    ranked = _apply_contrary_gate_penalties(ranked)
     _search_trace(
         "contrary.rerank.done",
         n=len(ranked),
@@ -21311,6 +21378,52 @@ def _rerank_contrary_output(
         ms=int((time.perf_counter() - started) * 1000),
     )
     return ranked
+
+
+def _contrary_rerank_score(hit: dict[str, Any]) -> float:
+    raw = hit.get("contrary_output_rerank_score")
+    if isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+        return float(raw)
+    try:
+        return float(hit.get("similarity") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _apply_contrary_gate_penalties(
+    hits: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Subtract gate penalties, then keep a relaxed line only near passers."""
+    if not hits:
+        return hits
+    for hit in hits:
+        if hit.get("contrary_output_rerank_score") is None:
+            hit["contrary_output_rerank_score"] = _contrary_rerank_score(hit)
+        try:
+            penalty = float(hit.get("contrary_gate_penalty") or 0)
+        except (TypeError, ValueError):
+            penalty = 0.0
+        if penalty and not hit.get("contrary_gate_penalty_applied"):
+            hit["contrary_output_rerank_score"] = (
+                float(hit["contrary_output_rerank_score"]) - penalty
+            )
+            hit["contrary_gate_penalty_applied"] = True
+    ranked = sorted(
+        hits,
+        key=lambda hit: float(hit.get("contrary_output_rerank_score") or 0),
+        reverse=True,
+    )
+    strict = [hit for hit in ranked if not hit.get("contrary_gate_relaxed")]
+    if not strict:
+        return ranked
+    floor = min(_contrary_rerank_score(hit) for hit in strict)
+    kept = [
+        hit
+        for hit in ranked
+        if (not hit.get("contrary_gate_relaxed"))
+        or _contrary_rerank_score(hit) >= floor
+    ]
+    return kept or ranked
 
 
 def _shortlist_with_exacts(
@@ -22577,6 +22690,49 @@ _CONTRARY_ASK_COMPAT_SCHEMA: dict[str, Any] = {
     },
     "required": ["compatible"],
 }
+# Same stance rules as the single-line prompt. Only the input and the JSON
+# envelope change: one verdict per candidate, keyed by the caller's id.
+_CONTRARY_ASK_COMPAT_BATCH_PROMPT = (
+    "Contrary Motif line stance check. "
+    "You see Ask and several candidates. Each candidate has a Motif lemma "
+    "(already invent-verified as a foil) and one line. "
+    "Ask: does this line use the Motif lemma to oppose, deny, or foil the Ask's "
+    "claim — not merely mention the Motif word? "
+    "compatible=false when the Motif word on this line is a polysemic false friend, "
+    "same-polarity neighbor, discourse filler, or unrelated sense that does NOT "
+    "foil the Ask — e.g. remainder 'the rest' / 'o'er the rest' (not repose); "
+    "discourse adverb 'still' ('yet'); geographic 'level plains' (not bringing low); "
+    "commercial 'interest'/'credit' when Ask is not money; business 'undertaking' "
+    "when Ask is not action; 'order' as command when Ask is structure; Motif named "
+    "without opposing the Ask — or any line where the word has no real opposing "
+    "relation to the Ask's meaning. "
+    "compatible=true when the Motif lemma (or inflection) on the line genuinely "
+    "reads as a foil / opposition to the Ask (including poetic or metaphorical "
+    "contrast). "
+    "Do NOT re-judge whether the Motif was a good invent pole — judge THIS line's "
+    "stance of the word against the Ask. When unsure, compatible=true. "
+    "Judge each candidate on its own. Return one verdict per candidate, "
+    "copying each id exactly. "
+    'JSON only: {"verdicts":[{"id":0,"compatible":true,"note":"..."}]}.'
+)
+_CONTRARY_ASK_COMPAT_BATCH_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "compatible": {"type": "boolean"},
+                    "note": {"type": "string"},
+                },
+                "required": ["id", "compatible"],
+            },
+        }
+    },
+    "required": ["verdicts"],
+}
 
 
 
@@ -23021,6 +23177,40 @@ def _soft_contrary_motif_sense_ok(
         hit["_contrary_sense_ok"] = True
         return True
     _motif_sense_ollama_used += 1
+    return _ask_compat_ollama_one(hit, ask0, motif, body)
+
+
+def _ask_compat_decision(data: Any) -> bool | None:
+    """Apply the Ask-compat keep rule. None means the model gave no usable verdict."""
+    if not isinstance(data, dict) or "compatible" not in data:
+        return None
+    # Block only an explicit false — unsure/true keep (old soft-sense contract).
+    # 3B often returns compatible=false with an empty note (rubber reject).
+    # Prompt says unsure→true; empty note is not a clear stance call.
+    note = str(data.get("note") or "").strip()
+    ok = data.get("compatible") is not False
+    if not ok and not note:
+        ok = True
+    return ok
+
+
+def _ask_compat_stamp(hit: dict[str, Any], ok: bool, motif: str, body: str, note: str) -> bool:
+    hit["_contrary_sense_ok"] = ok
+    if not ok:
+        print(
+            ORANGE,
+            f"ASK-COMPAT · {motif} · "
+            f"{_short_field(note, 80)} · "
+            f"{_clip_trace(body, 64)}",
+            RESET,
+        )
+    return ok
+
+
+def _ask_compat_ollama_one(
+    hit: dict[str, Any], ask0: str, motif: str, body: str
+) -> bool:
+    """Existing single-line Ask-compat call. Caller has already charged the budget."""
     raw = _chat(
         _CONTRARY_ASK_COMPAT_PROMPT,
         json.dumps(
@@ -23038,27 +23228,119 @@ def _soft_contrary_motif_sense_ok(
         num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
     )
     data = _parse_json(raw)
-    if not isinstance(data, dict) or "compatible" not in data:
+    decided = _ask_compat_decision(data)
+    if decided is None:
         # Parse/abstain → fail open (do not wipe Motif reading keeps).
         hit["_contrary_sense_ok"] = True
         return True
-    # Block only an explicit false — unsure/true keep (old soft-sense contract).
-    # 3B often returns compatible=false with an empty note (rubber reject).
-    # Prompt says unsure→true; empty note is not a clear stance call.
     note = str(data.get("note") or "").strip()
-    ok = data.get("compatible") is not False
-    if not ok and not note:
-        ok = True
-    hit["_contrary_sense_ok"] = ok
-    if not ok:
-        print(
-            ORANGE,
-            f"ASK-COMPAT · {motif} · "
-            f"{_short_field(note, 80)} · "
-            f"{_clip_trace(body, 64)}",
-            RESET,
+    return _ask_compat_stamp(hit, decided, motif, body, note)
+
+
+def _contrary_ask_compat_batch(
+    hits: list[dict[str, Any]], ask: str = "", *, force: bool = False
+) -> None:
+    """Ask-compat for a shortlist. ``force=True`` judges pending lines in one chat.
+
+    ``force=False`` keeps the deferred contract: heuristics only, no Ollama.
+    Heuristic holds and the per-tick budget stay as in the sequential path.
+    If the batch JSON does not parse into a verdicts list, fall back to the
+    existing one-line loop.
+    """
+    global _motif_sense_ollama_used
+    if not force:
+        for hit in hits:
+            if isinstance(hit, dict):
+                _soft_contrary_motif_sense_ok(hit, ask, force=False)
+        return
+    pending: list[tuple[dict[str, Any], str, str, str]] = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        if hit.get("_contrary_sense_ok") is not None:
+            continue
+        ask0 = (
+            ask
+            or str(hit.get("contrary_target") or "")
+            or ""
+        ).strip()
+        motif = _contrary_hit_motif_lemma(hit)
+        body = " ".join(
+            str(
+                hit.get("match_text") or hit.get("text") or hit.get("full_text") or ""
+            ).split()
         )
-    return ok
+        # force=False runs the same heuristics and does not chat. A hit whose
+        # cache is still empty afterwards is one the forced path would send.
+        decided = _soft_contrary_motif_sense_ok(hit, ask, force=False)
+        if hit.get("_contrary_sense_ok") is not None or not decided:
+            continue
+        if not motif or not body:
+            hit["_contrary_sense_ok"] = True
+            continue
+        pending.append((hit, ask0, motif, body))
+    if not pending:
+        return
+    room = max(0, _MOTIF_SENSE_OLLAMA_BUDGET - _motif_sense_ollama_used)
+    overflow = pending[room:]
+    pending = pending[:room]
+    for hit, _ask0, _motif, _body in overflow:
+        hit["_contrary_sense_ok"] = True
+    if not pending:
+        return
+    if _ollama_preflight() != "ok":
+        for hit, _ask0, _motif, _body in pending:
+            hit["_contrary_sense_ok"] = True
+        return
+    if len(pending) == 1:
+        hit, ask0, motif, body = pending[0]
+        _motif_sense_ollama_used += 1
+        _ask_compat_ollama_one(hit, ask0, motif, body)
+        return
+    ask0 = pending[0][1]
+    payload = {
+        "ask": ask0,
+        "candidates": [
+            {"id": i, "motif": motif, "line": body[:480]}
+            for i, (_hit, _a, motif, body) in enumerate(pending)
+        ],
+    }
+    _motif_sense_ollama_used += len(pending)
+    raw = _chat(
+        _CONTRARY_ASK_COMPAT_BATCH_PROMPT,
+        json.dumps(payload),
+        json_mode=True,
+        json_schema=_CONTRARY_ASK_COMPAT_BATCH_SCHEMA,
+        timeout=min(_OLLAMA_CONCEPT_TIMEOUT, 8.0),
+        temperature=0.0,
+        num_predict=max(80, 48 * len(pending)),
+        num_ctx=_OLLAMA_DEFAULT_NUM_CTX,
+    )
+    data = _parse_json(raw)
+    verdicts = data.get("verdicts") if isinstance(data, dict) else None
+    if not isinstance(verdicts, list):
+        # Batch charged the lines; sequential fallback must be allowed to run.
+        _motif_sense_ollama_used -= len(pending)
+        for hit, _ask0, _motif, _body in pending:
+            _soft_contrary_motif_sense_ok(hit, ask, force=True)
+        return
+    by_id: dict[int, dict[str, Any]] = {}
+    for row in verdicts:
+        if not isinstance(row, dict):
+            continue
+        try:
+            idx = int(row.get("id"))
+        except (TypeError, ValueError):
+            continue
+        by_id[idx] = row
+    for i, (hit, _ask0, motif, body) in enumerate(pending):
+        row = by_id.get(i)
+        decided = _ask_compat_decision(row) if row is not None else None
+        if decided is None:
+            hit["_contrary_sense_ok"] = True
+            continue
+        note = str((row or {}).get("note") or "").strip()
+        _ask_compat_stamp(hit, decided, motif, body, note)
 
 
 def _is_motif_lemma_lexical_hit(hit: dict[str, Any]) -> bool:

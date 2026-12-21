@@ -815,11 +815,14 @@ def run_sound_search(db, req) -> dict[str, Any]:
             score = min(1.0, float(score) + bump)
         return score, phonetic, lexical, name_echo, match_span, poetic, bump
 
+    collection_floor = 0.32 if from_line else (0.36 if cascade_query else 0.40)
+    display_floor = 0.42 if from_line else (0.50 if cascade_query else 0.55)
+
     def _clears_floor(phonetic, lexical, name_echo, bump) -> bool:
         # Explore no longer treats a common ending as half the score, so the
         # old 0.52 floor was sitting on top of that inflation.
-        floor = 0.42 if from_line else (0.50 if cascade_query else 0.55)
-        if phonetic >= floor or prosody_analyzer.bump_keeps_candidate(bump):
+        # Collection admits the lower band; display_floor still decides the desk.
+        if phonetic >= collection_floor or prosody_analyzer.bump_keeps_candidate(bump):
             return True
         if from_line:
             return False
@@ -858,6 +861,12 @@ def run_sound_search(db, req) -> dict[str, Any]:
             "_name_echo": name_echo,
             "_poetic": poetic,
             "_bump": bump,
+            "_collection_admit": bool(
+                phonetic < display_floor
+                and phonetic >= collection_floor
+                and (lexical or 0) < 0.5
+                and (name_echo or 0) < 0.55
+            ),
         })
 
     # Verse first. Paragraph tables only for named queries that need a window.
@@ -1101,12 +1110,12 @@ def run_sound_search(db, req) -> dict[str, Any]:
     total_candidates = len(scored_results)
     relation = (req.relation or "similar").lower()
     has_name_hits = any((r.get("_lexical") or 0) >= 0.5 for r in scored_results)
-    phonetic_floor = 0.42 if from_line else (0.50 if cascade_query else 0.55)
+    phonetic_floor = display_floor
     if from_line:
         scored_results = [
             r for r in scored_results
             if (
-                (r.get("_phonetic") or 0) >= phonetic_floor
+                (r.get("_phonetic") or 0) >= collection_floor
                 or prosody_analyzer.bump_keeps_candidate(r.get("_bump") or 0)
             )
             and (r.get("table"), r.get("id")) != exclude_key
@@ -1134,7 +1143,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 name_echo=r.get("_name_echo") or 0,
                 named_query=named_query,
                 has_name_hits=has_name_hits,
-                min_phonetic=phonetic_floor,
+                min_phonetic=collection_floor,
             )
             or (
                 prosody_analyzer.bump_keeps_candidate(r.get("_bump") or 0)
@@ -1142,6 +1151,22 @@ def run_sound_search(db, req) -> dict[str, Any]:
             )
         ]
     ranked = scriblerus_search.rank_by_relation(scored_results, relation, candidate_pool)
+    for r in ranked:
+        if not r.get("_collection_admit"):
+            continue
+        ph = float(r.get("_phonetic") or 0)
+        shortfall = max(0.0, display_floor - ph)
+        if shortfall:
+            r["similarity"] = float(r.get("similarity") or 0) - shortfall
+    ranked = [
+        r for r in ranked
+        if (
+            float(r.get("_phonetic") or 0) >= display_floor
+            or float(r.get("similarity") or 0) >= display_floor
+            or float(r.get("_lexical") or 0) >= 0.5
+            or float(r.get("_name_echo") or 0) >= 0.55
+        )
+    ]
     if ranked and relation == "similar" and not from_line:
         name_or_echo = [
             r for r in ranked
