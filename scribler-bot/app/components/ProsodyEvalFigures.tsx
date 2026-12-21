@@ -1,8 +1,8 @@
 "use client";
 
 /**
- * Ridge v4 prosody evaluation — Figures catalog.
- * Live visx charts from the locked matched-sample and LOPO numbers.
+ * Ridge v4 prosody evaluation — matched-sample + LOPO charts.
+ * Context lives in the Figures modal header; this file is visuals only.
  */
 
 import { Group } from "@visx/group";
@@ -321,7 +321,7 @@ function LopoChart({ width, height }: { width: number; height: number }) {
 export default function ProsodyEvalFigures() {
     return (
         <div className="prosody-eval-figures">
-            <div className="train-prosody-eval-table-wrap">
+            {/* <div className="train-prosody-eval-table-wrap">
                 <p className="train-prosody-eval-table-kicker">
                     gpt-4o-mini vs local Sound rankers
                 </p>
@@ -347,52 +347,30 @@ export default function ProsodyEvalFigures() {
                         ))}
                     </tbody>
                 </table>
-                <p className="train-prosody-eval-note">
-                    Matched sample: n=140 queries, pool of 12. The LLM row is
-                    openai/gpt-4o-mini via OpenRouter. Local rankers lead MRR and
-                    are about 90× faster. gpt-4o-mini leads nDCG@5 on this small
-                    pool. Full 7-poem leave-one-poem-out is the generalization
-                    chart below.
-                </p>
-            </div>
+            </div> */}
 
             <figure className="train-prosody-eval-card">
                 <ChartFrame height={280}>
                     {({ width, height }) => <ParetoChart width={width} height={height} />}
                 </ChartFrame>
-                <figcaption>
-                    Pareto view of matched-sample MRR against query latency. Local
-                    rankers sit upper-left of gpt-4o-mini.
-                </figcaption>
             </figure>
 
             <figure className="train-prosody-eval-card">
                 <ChartFrame height={280}>
                     {({ width, height }) => <AblationChart width={width} height={height} />}
                 </ChartFrame>
-                <figcaption>
-                    Rhyme-in vs rhyme-out on the matched sample. The gpt-4o-mini
-                    orange bar repeats its rhyme-in score.
-                </figcaption>
             </figure>
 
             <figure className="train-prosody-eval-card">
                 <ChartFrame height={340}>
                     {({ width, height }) => <WeightsChart width={width} height={height} />}
                 </ChartFrame>
-                <figcaption>Learned feature weights from the full 7-poem Ridge fit.</figcaption>
             </figure>
 
             <figure className="train-prosody-eval-card">
                 <ChartFrame height={340}>
                     {({ width, height }) => <LopoChart width={width} height={height} />}
                 </ChartFrame>
-                <figcaption>
-                    7-poem leave-one-poem-out generalization, rhyme-in. Poems run
-                    left to right by sample length, shortest to longest. The two
-                    longest held-out works, Arbuthnot and Addison, sit at the low
-                    end of the MRR line.
-                </figcaption>
             </figure>
         </div>
     );

@@ -1174,7 +1174,7 @@ export default function TrainFineTune({
                             <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
                         <p className="text-[0.72rem] opacity-65 leading-snug">
-                            Sound@k for this mix is on Figures, next to Sense@k. Ridge prosody evaluation is on Figures as well.
+                            Ridge prosody evaluation for Sound ranking is on Figures.
                         </p>
                         <button
                             type="button"

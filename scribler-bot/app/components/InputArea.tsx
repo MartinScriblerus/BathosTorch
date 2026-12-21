@@ -404,19 +404,11 @@ export default function InputArea(props: InputAreaProps) {
                                 }}
                                 placeholder={ghost ? "" : askPlaceholder}
                                 aria-describedby={ghost ? "ask-ghost" : undefined}
-                                className="
-                                    research-ask-input
-                                    rounded-sm
-                                    border border-zinc-600/50
-                                    bg-zinc-950/50
-                                    px-4
-                                    py-4
-                                    caret-teal-200
-                                    focus:outline-none
-                                    focus:ring-1
-                                    focus:ring-teal-700/60
-                                    focus:border-teal-700/40
-                                "
+                                spellCheck={false}
+                                autoComplete="off"
+                                autoCorrect="off"
+                                autoCapitalize="off"
+                                className="research-ask-input rounded-sm bg-zinc-950/50 px-4 py-4 caret-teal-200"
                             />
                             {ghost ? (
                                 <span id="ask-ghost" className="research-ask-ghost">

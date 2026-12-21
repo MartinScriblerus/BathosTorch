@@ -2154,6 +2154,10 @@ button:disabled {
 
 .research-ask-input {
   color: #e8ecf4;
+  border: 1px solid rgba(113, 113, 122, 0.5);
+  outline: none !important;
+  box-shadow: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .research-ask-input::placeholder {
@@ -2161,6 +2165,37 @@ button:disabled {
   font-family: inherit;
   font-size: inherit;
   letter-spacing: inherit;
+}
+
+/* Calm teal focus — kill native :invalid red, autofill yellow, and UA outlines. */
+.research-ask-input:invalid,
+.research-ask-input:user-invalid {
+  outline: none !important;
+  border-color: rgba(113, 113, 122, 0.5) !important;
+  box-shadow: none !important;
+}
+
+.research-ask-input:focus,
+.research-ask-input:focus-visible,
+.research-ask-input:invalid:focus,
+.research-ask-input:user-invalid:focus,
+.research-ask-input:invalid:focus-visible,
+.research-ask-input:user-invalid:focus-visible {
+  outline: none !important;
+  border-color: rgba(30, 176, 185, 0.55) !important;
+  box-shadow: 0 0 0 1px rgba(30, 176, 185, 0.45) !important;
+}
+
+.research-ask-input:-webkit-autofill,
+.research-ask-input:-webkit-autofill:hover,
+.research-ask-input:-webkit-autofill:focus,
+.research-ask-input:-webkit-autofill:active {
+  -webkit-text-fill-color: #e8ecf4 !important;
+  caret-color: #99f6e4;
+  box-shadow: 0 0 0 1000px rgba(9, 9, 11, 0.92) inset,
+    0 0 0 1px rgba(30, 176, 185, 0.45) !important;
+  transition: background-color 99999s ease-out;
+  border-color: rgba(30, 176, 185, 0.55) !important;
 }
 
 .research-ask-field {
@@ -2343,7 +2378,7 @@ button:disabled {
 
 .hit-verse-line.is-on {
   border-color: rgba(30, 176, 185, 0.7);
-  background: rgba(30, 176, 185, 0.12);
+  background: rgba(30, 176, 185, 0.06);
 }
 
 .hit-verse-line:disabled {
@@ -4948,10 +4983,10 @@ button:disabled {
 .research-figures-lede {
   font-family: var(--font-inter), system-ui, sans-serif;
   font-size: 0.72rem;
-  line-height: 1.4;
-  opacity: 0.65;
-  margin: 0;
-  max-width: 28rem;
+  line-height: 1.45;
+  opacity: 0.72;
+  margin: 0.15rem 0 0;
+  max-width: min(38rem, 100%);
 }
 
 .research-figures-more {
@@ -5001,6 +5036,8 @@ button:disabled {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem;
+  border-color: rgba(30, 176, 185, 0.65);
+  color: #1EB0B9;
 }
 
 .research-figure-pill {
@@ -5058,6 +5095,7 @@ button:disabled {
   font-size: 1.05rem;
   line-height: 1.25;
   color: #f2f4f8;
+  
 }
 
 .sound-sense-actions {
@@ -5466,6 +5504,14 @@ button:disabled {
   border-radius: 2px;
   background: rgba(0, 0, 0, 0.28);
   color: rgba(226, 232, 240, 0.9);
+}
+
+.sound-at-k-chart {
+  display: block;
+  width: 100%;
+  max-width: 40rem;
+  height: auto;
+  margin: 0.35rem 0 0.75rem;
 }
 
 .sound-sense-table-wrap {

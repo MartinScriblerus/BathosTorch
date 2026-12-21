@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-12-19 — Live Contrary invent appends corpus anchor lines; frozen eval stays bare-term. Prior: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
+Last updated: 2026-12-21 — Figures Sound@k popup removed (Prosody Evaluation stays). Prior same day: live-desk throughput + Figures header blurbs. Prior: 2026-12-19 — Live Contrary invent appends corpus anchor lines; frozen eval stays bare-term. Prior: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -53,6 +53,15 @@ See README § “Stabilization Contract (`Invent → foil_cache → Verify`)”.
 
 ### Deterministic Cache-Aside Evaluation
 To isolate retrieval and reranking performance (MRR, MAP, NDCG@k) from LLM generation variance, our evaluation harness implements a Cache-Aside (Lazy Loading) pattern over the generative foil module. During the frozen baseline run (r1_baseline), a local LLM (Ollama, fixed at temperature=0 and OLLAMA_SEED=42) populates a persistent JSON key-value store (foil_cache.json) keyed by exact model, prompt messages, and schema parameters. For all subsequent ablation rows (r2_biencoder, r3_biencoder_ce), the live LLM backend is disabled prior to execution; cache hits resolve deterministically at zero inference cost before preflight checks, while any divergent retry path fails open cleanly rather than introducing uncached generative drift.
+
+### Live-desk throughput & online–offline parity (2026-12-21)
+
+Cold Contrary wall time is dominated by Ollama invent + line reads; non-Ollama Sense work was trimmed without changing retrieval semantics, gates, invent prompts, or `num_predict` (still 512).
+
+- **In-memory Sense / lexical matrices** (`backend/scriblerus_search.py`) — each corpus table’s non-null embeddings load once into a normalized float32 matrix (`_SenseTableCache`); Motif cosine scans chunk that matrix instead of re-materializing vectors from Postgres per Ask. Parallel lexical caches cover Sound text tables. Bounded query-embed and display-text caches cut repeat work on warm Asks.
+- **Single structured invent + self-vet** (`backend/research_graph.py`) — live Contrary invent returns one JSON object that already carries `invent_self_vet`; Python gates (`_python_vet_self_vetted_poles`) run in-memory and skip the separate Ollama verify pass when the batch is self-vetted. `keep_alive` defaults to **15m** (`OLLAMA_KEEP_ALIVE`) so invent and the following search do not cold-load Qwen twice.
+- **SHA-256 `foil_cache.json` parity** — `_contrary_ollama_cache_key` / `_chat` hash model + messages + options + format with `hashlib.sha256` over canonical JSON. Offline eval (`training/eval_pipeline.py` via `SCRIBLER_OLLAMA_CACHE`) reads the same store; live desk and frozen bare-term keys stay aligned when prompts/options match.
+- **Figures UI consolidation** (`scribler-bot/` only) — each figure modal carries one 2–3 sentence summary in the fixed header; body captions removed. The live-mix **Sound@k** Figures card was removed as slop; frozen Ridge v4 **Prosody Evaluation** stays. Ask input uses a calm teal focus ring with spellcheck/autofill chrome suppressed.
 
 ### Prosody Evaluation
 
