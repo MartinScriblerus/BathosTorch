@@ -39,6 +39,9 @@ _MAX_EMBEDDING_CACHE = 512
 def load_model():
     global _model
     if _model is None:
+        import time
+
+        started = time.perf_counter()
         # CPU only. MPS copy on 8GB Apple Silicon has segfaulted the API
         # worker twice; uvicorn --reload then holds :8000 with no worker.
         # .float(): some checkpoints (gte-small) are stored in float16, which is slow and
@@ -59,6 +62,10 @@ def load_model():
         if local_only:
             kwargs["local_files_only"] = True
         _model = SentenceTransformer(MODEL_NAME, **kwargs).float()
+        print(
+            f"[timing] load_model ms={int((time.perf_counter() - started) * 1000)}",
+            flush=True,
+        )
     return _model
 
 CALIBRATION_FILE = _REPO_ROOT / "embed_calibration.json"

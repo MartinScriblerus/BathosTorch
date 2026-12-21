@@ -16,6 +16,7 @@ import json
 import os
 import re
 import threading
+import time
 
 from text_clean import (
     clean_display_text,
@@ -264,6 +265,10 @@ def _load_sense_table_cache(db: Session, table: str, text_col: str) -> Optional[
             break
     try:
         cache.matrix = torch.cat(blocks) if blocks else None
+        if cache.matrix is not None and cache.matrix.numel():
+            # Unit rows once at load. cosine_similarity normalizes again, so
+            # scores stay the same and the request path does not rebuild them.
+            cache.matrix = torch.nn.functional.normalize(cache.matrix, dim=1)
     except RuntimeError:
         return None
     cache.pos = {row_id: i for i, row_id in enumerate(cache.ids)}
@@ -286,8 +291,18 @@ def _sense_table_cache(
 
 
 def warm_sense_cache(db: Session) -> None:
-    for table, text_col, _ in SENSE_TABLES:
-        _sense_table_cache(db, table, text_col)
+    started = time.perf_counter()
+    for table, text_col, is_jsonb in SENSE_TABLES:
+        cache = _sense_table_cache(db, table, text_col)
+        if cache is None:
+            continue
+        # Text filters do not depend on the Ask. Pay them once at startup.
+        for i in range(len(cache.ids)):
+            _sense_similar_info(cache, i, table, is_jsonb)
+    print(
+        f"[timing] warm_sense_cache ms={int((time.perf_counter() - started) * 1000)}",
+        flush=True,
+    )
 
 
 def _sense_similar_info(
@@ -316,12 +331,27 @@ def _sense_similar_info(
     return info
 
 
+# Overlap checks re-normalize the same archive line thousands of times.
+# The 0.12 collect floor admits ~27k rows; cleaning each pair was the
+# multi-minute Similar stall. Cache the query-independent key.
+_NORMALIZE_CACHE: dict[str, str] = {}
+_NORMALIZE_CACHE_MAX = 60000
+
+
 def normalize_for_dedupe(text: str) -> str:
-    cleaned = clean_display_text(text).lower()
+    raw = text or ""
+    cached = _NORMALIZE_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    cleaned = clean_display_text(raw).lower()
     # Elision variants across editions: ador'd ≈ adored (Universal Prayer).
     cleaned = re.sub(r"(\w)'d\b", r"\1ed", cleaned)
     cleaned = re.sub(r"[^a-z0-9\s]", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    out = re.sub(r"\s+", " ", cleaned).strip()
+    if len(_NORMALIZE_CACHE) >= _NORMALIZE_CACHE_MAX:
+        _NORMALIZE_CACHE.clear()
+    _NORMALIZE_CACHE[raw] = out
+    return out
 
 
 def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -337,20 +367,33 @@ def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(best.values())
 
 
+_VERSE_LINE_CACHE: dict[str, List[str]] = {}
+_VERSE_LINE_CACHE_MAX = 60000
+
+
 def _significant_verse_lines(text: str, *, min_chars: int = 24) -> List[str]:
     """Normalized verse/prose lines long enough to mark nested-span kinship."""
+    raw = text or ""
+    if min_chars == 24:
+        cached = _VERSE_LINE_CACHE.get(raw)
+        if cached is not None:
+            return cached
     out: List[str] = []
     seen: set[str] = set()
-    for part in re.split(r"[\n/;]+", text or ""):
+    for part in re.split(r"[\n/;]+", raw):
         n = normalize_for_dedupe(part)
         if len(n) < min_chars or n in seen:
             continue
         seen.add(n)
         out.append(n)
+    if min_chars == 24:
+        if len(_VERSE_LINE_CACHE) >= _VERSE_LINE_CACHE_MAX:
+            _VERSE_LINE_CACHE.clear()
+        _VERSE_LINE_CACHE[raw] = out
     return out
 
 
-def text_overlap_ratio(a: str, b: str) -> float:
+def text_overlap_ratio(a: str, b: str, *, exact: bool = True) -> float:
     na = normalize_for_dedupe(a)
     nb = normalize_for_dedupe(b)
     if not na or not nb:
@@ -377,14 +420,44 @@ def text_overlap_ratio(a: str, b: str) -> float:
         shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
         if shorter in longer and len(shorter) >= 20:
             return max(len(shorter) / max(len(longer), 1), TEXT_OVERLAP_THRESHOLD)
-    return SequenceMatcher(None, na, nb).ratio()
+    span = len(na) + len(nb)
+    # Length alone is an upper bound on SequenceMatcher.ratio().
+    if (
+        not exact
+        and span
+        and (2.0 * min(len(na), len(nb)) / span) < TEXT_OVERLAP_THRESHOLD
+    ):
+        return 0.0
+    matcher = _overlap_matcher(nb) if not exact else SequenceMatcher(None, na, nb)
+    if not exact:
+        matcher.set_seq1(na)
+    # quick_ratio is an upper bound. Below the cluster bar, the pair cannot
+    # overlap, and the expensive ratio is unnecessary for a yes/no check.
+    if not exact and matcher.quick_ratio() < TEXT_OVERLAP_THRESHOLD:
+        return 0.0
+    return matcher.ratio()
+
+
+_OVERLAP_MATCHERS: dict[str, SequenceMatcher] = {}
+_OVERLAP_MATCHER_MAX = 4096
+
+
+def _overlap_matcher(nb: str) -> SequenceMatcher:
+    """Reuse the indexed right-hand line across overlap checks."""
+    matcher = _OVERLAP_MATCHERS.get(nb)
+    if matcher is None:
+        if len(_OVERLAP_MATCHERS) >= _OVERLAP_MATCHER_MAX:
+            _OVERLAP_MATCHERS.clear()
+        matcher = SequenceMatcher(None, "", nb)
+        _OVERLAP_MATCHERS[nb] = matcher
+    return matcher
 
 
 def results_overlap(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """One text each — never 3×3 SequenceMatcher (that made Similar crawl)."""
     ta = str(a.get("match_text") or a.get("text") or a.get("full_text") or "")
     tb = str(b.get("match_text") or b.get("text") or b.get("full_text") or "")
-    return text_overlap_ratio(ta, tb) >= TEXT_OVERLAP_THRESHOLD
+    return text_overlap_ratio(ta, tb, exact=False) >= TEXT_OVERLAP_THRESHOLD
 
 
 def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) -> str:
@@ -4798,9 +4871,15 @@ def _cached_sense_positions(
     cache = _sense_table_cache(db, table, text_col)
     if cache is None:
         return None
+    db_started = time.perf_counter()
     ids = db.execute(
         text(f"SELECT id FROM {table} WHERE {where_clause} ORDER BY id"), params
     ).scalars().all()
+    print(
+        f"[timing] db=sense_ids table={table} rows={len(ids)} "
+        f"ms={int((time.perf_counter() - db_started) * 1000)}",
+        flush=True,
+    )
     for attempt in range(2):
         positions = [cache.pos.get(row_id) for row_id in ids]
         if all(p is not None for p in positions):
@@ -4921,10 +5000,18 @@ def search_literature(
     """
     import literary_works
 
+    similar_timing = (relation or "similar").lower() == "similar"
+    search_started = time.perf_counter()
     query_embedding = embed_text(query)
     # Multi-word Motif: also embed each content token so tribe lines are not
     # underscored by a weak \"tribal horde\" phrase vector alone.
     motif_vecs = motif_query_embeddings(query, query_embedding=query_embedding)
+    if similar_timing:
+        print(
+            f"[timing] similar helper=embed_query q={query!r} "
+            f"ms={int((time.perf_counter() - search_started) * 1000)}",
+            flush=True,
+        )
     # Contrary heap: scan a wider pool, then diversify down to ``retain``.
     # Cutting to ``retain`` by score alone lets chapter prose evict verse
     # before a poem source gets a seat.
@@ -5173,6 +5260,7 @@ def search_literature(
             params["max_syl"] = max_syllables
         
         where_clause = " AND ".join(filters)
+        table_started = time.perf_counter()
         _ping(
             table,
             0,
@@ -5336,12 +5424,30 @@ def search_literature(
         # Collapse Motif-sentence + swamp duplicates first so prose Motif
         # exacts rank on the Motif sentence — not a diluted chapter blob.
         # Opposite already kept a bounded pool during the scan.
+        trim_started = time.perf_counter()
+        before_trim = len(results)
         results = collapse_duplicate_row_hits(results)
         if (not opposite_scan) and len(results) > candidate_cap * 3:
             pool = results
             trimmed = reserve_verse_hits(pool, relation, candidate_cap * 2)
             results = pin_lexical_motif_hits(pool, trimmed)
+        if similar_timing:
+            print(
+                f"[timing] similar db_scan table={table} kept={len(results)} "
+                f"before_trim={before_trim} "
+                f"trim_ms={int((time.perf_counter() - trim_started) * 1000)} "
+                f"ms={int((time.perf_counter() - table_started) * 1000)}",
+                flush=True,
+            )
         # print("oy vey 1 : ", [i for i in results])
+
+    if similar_timing:
+        print(
+            f"[timing] similar helper=corpus_scan q={query!r} "
+            f"ms={int((time.perf_counter() - search_started) * 1000)}",
+            flush=True,
+        )
+    rank_started = time.perf_counter()
     
     if on_progress:
         _ping(
@@ -5525,6 +5631,17 @@ def search_literature(
 
     final = finalize_results(enriched, include_vectors=include_vectors)
     _search_debug(f"[##search_literature] final: {len(final)}")
+    if similar_timing:
+        print(
+            f"[timing] similar helper=rank_cluster q={query!r} "
+            f"ms={int((time.perf_counter() - rank_started) * 1000)} hits={len(final)}",
+            flush=True,
+        )
+        print(
+            f"[timing] similar helper=search_literature q={query!r} "
+            f"ms={int((time.perf_counter() - search_started) * 1000)} hits={len(final)}",
+            flush=True,
+        )
     return final
 
 

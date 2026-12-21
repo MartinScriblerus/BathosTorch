@@ -27,14 +27,19 @@ models.Base.metadata.create_all(bind=engine)  # no-op since tables already exist
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Do not warm MiniLM here — it holds ~1GB+ RSS. Sense search lazy-loads via ml.load_model().
-    # The Sense row matrix (~65MB float32) is cheap; load it off the request path.
-    import threading
+    # Pin the Sense encoder, the archive matrix, and the period caches before
+    # the first Ask. A cold load on the request path is what stalls search.
+    from database import SessionLocal
+    import ml
+    import scriblerus_search
+    from training import dnb_aliases, period_vocab
 
-    def _warm_sense_rows():
-        from database import SessionLocal
-        import scriblerus_search
-
+    started = time.perf_counter()
+    try:
+        ml.load_model()
+    except Exception as exc:
+        print(f"[lifespan] Sense encoder warm failed: {exc}")
+    if os.environ.get("SCRIBLER_WARM_SENSE_ROWS", "1") != "0":
         db = SessionLocal()
         try:
             scriblerus_search.warm_sense_cache(db)
@@ -42,9 +47,18 @@ async def lifespan(app: FastAPI):
             print(f"[lifespan] Sense row cache warm failed: {exc}")
         finally:
             db.close()
-
-    if os.environ.get("SCRIBLER_WARM_SENSE_ROWS", "1") != "0":
-        threading.Thread(target=_warm_sense_rows, name="warm-sense-rows", daemon=True).start()
+    try:
+        period_vocab.ensure_cached(download=False)
+        period_vocab._get_ecco()
+        period_vocab._get_eebo()
+    except Exception as exc:
+        print(f"[lifespan] ECCO cache warm failed: {exc}")
+    try:
+        dnb_aliases.ensure_cached(download=False)
+        dnb_aliases._load_index()
+    except Exception as exc:
+        print(f"[lifespan] DNB cache warm failed: {exc}")
+    print(f"[lifespan] search caches ready in {int((time.perf_counter() - started) * 1000)} ms")
     yield
 
 
@@ -1206,6 +1220,8 @@ def ask_corpus(req: AskRequest, request: Request):
         raise HTTPException(status_code=400, detail="question is required")
     payload = req.model_dump()
     accept = (request.headers.get("accept") or "").lower()
+    route_started = time.perf_counter()
+    relation = str(payload.get("relation") or "similar")
     if "text/event-stream" in accept:
         def gen():
             try:
@@ -1225,6 +1241,13 @@ def ask_corpus(req: AskRequest, request: Request):
                         "preview": "Search stream cut",
                     }
                 )
+            finally:
+                if relation.lower() == "similar":
+                    print(
+                        f"[timing] route=/scriblerus/ask relation=similar "
+                        f"ms={int((time.perf_counter() - route_started) * 1000)}",
+                        flush=True,
+                    )
         return StreamingResponse(
             gen(),
             media_type="text/event-stream",
@@ -1235,7 +1258,14 @@ def ask_corpus(req: AskRequest, request: Request):
             },
         )
     try:
-        return research_graph.step_research(req.thread_id, payload)
+        snap = research_graph.step_research(req.thread_id, payload)
+        if relation.lower() == "similar":
+            print(
+                f"[timing] route=/scriblerus/ask relation=similar "
+                f"ms={int((time.perf_counter() - route_started) * 1000)}",
+                flush=True,
+            )
+        return snap
     except Exception as e:
         import traceback
         print(f"ERROR in ask_corpus: {e}")

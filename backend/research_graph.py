@@ -317,15 +317,15 @@ def _latency_print_summary(state: dict[str, Any] | None) -> dict[str, Any]:
     ask = snap.get("ask") or "?"
     total_ms = int(snap.get("total_ms") or 0)
     marks = list(snap.get("marks") or [])
-    print("", flush=True)
-    print(
+    _BUILTIN_PRINT("", flush=True)
+    _BUILTIN_PRINT(
         f"=== Search latency · “{ask}” · "
         f"{(state or {}).get('relation') or 'similar'} · "
         f"total {total_ms / 1000:.2f}s ===",
         flush=True,
     )
     if not marks:
-        print("  (no marks)", flush=True)
+        _BUILTIN_PRINT("  (no marks)", flush=True)
     else:
         width = max((len(str(m.get("name") or "")) for m in marks), default=8)
         for m in marks:
@@ -338,12 +338,12 @@ def _latency_print_summary(state: dict[str, Any] | None) -> dict[str, Any]:
                     continue
                 extra.append(f"{key}={value}")
             tail = f"  ({', '.join(extra)})" if extra else ""
-            print(
+            _BUILTIN_PRINT(
                 f"  {name:<{width}}  +{dt / 1000:6.2f}s  cumulative {tot / 1000:6.2f}s{tail}",
                 flush=True,
             )
-    print("=== end latency ===", flush=True)
-    print("", flush=True)
+    _BUILTIN_PRINT("=== end latency ===", flush=True)
+    _BUILTIN_PRINT("", flush=True)
     _search_trace(
         "latency.summary",
         ask=ask,
@@ -1414,6 +1414,12 @@ def _ollama_preflight() -> str:
     Never loads weights.
     """
     global _last_ollama_status, _last_ollama_detail
+    if _similar_ask_active():
+        # Similar uses a cached reply or the deterministic ladder. Do not
+        # call /api/tags or /api/ps on this path.
+        _last_ollama_status = "skipped"
+        _last_ollama_detail = "similar"
+        return "skipped"
     size, loaded = _ollama_model_state()
     if size is None:
         _last_ollama_status = "down"
@@ -1458,6 +1464,32 @@ def _classify_ollama_error(body: str, *, http_status: int | None = None) -> str:
 _ask_progress_state: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "ask_progress_state", default=None
 )
+# Set for the whole Similar Ask, including helpers that run before a node binds.
+_similar_ask: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "similar_ask", default=False
+)
+_OLLAMA_MEM_CACHE: dict[str, str] = {}
+
+
+def _similar_ask_active() -> bool:
+    if _similar_ask.get():
+        return True
+    progress = _ask_progress_state.get()
+    return (
+        isinstance(progress, dict)
+        and str(progress.get("relation") or "").strip().lower() == "similar"
+    )
+
+
+def _similar_timing(name: str, started: float, **fields: Any) -> None:
+    if not _similar_ask_active():
+        return
+    extra = " ".join(f"{key}={value}" for key, value in fields.items() if value not in (None, ""))
+    tail = f" {extra}" if extra else ""
+    _BUILTIN_PRINT(
+        f"[timing] similar helper={name} ms={int((time.perf_counter() - started) * 1000)}{tail}",
+        flush=True,
+    )
 # How often to nudge the Ask desk while a blocking Ollama POST is in flight.
 _OLLAMA_PROGRESS_PULSE_S = float(os.environ.get("OLLAMA_PROGRESS_PULSE_S", "8"))
 
@@ -1634,26 +1666,46 @@ def _chat(
         payload["format"] = "json"
 
     cache_key = ""
+    cache_request = {
+        "model": payload["model"],
+        "messages": payload["messages"],
+        "options": options,
+        "format": payload.get("format"),
+    }
+    cache_key = hashlib.sha256(
+        json.dumps(
+            cache_request,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    mem = _OLLAMA_MEM_CACHE.get(cache_key)
+    if isinstance(mem, str):
+        _last_ollama_status = "cache"
+        _last_ollama_detail = "memory"
+        return mem
     if _OLLAMA_CACHE_PATH is not None:
-        cache_request = {
-            "model": payload["model"],
-            "messages": payload["messages"],
-            "options": options,
-            "format": payload.get("format"),
-        }
-        cache_key = hashlib.sha256(
-            json.dumps(
-                cache_request,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
         cached = _load_ollama_disk_cache().get(cache_key)
         if isinstance(cached, dict) and isinstance(cached.get("response"), str):
             _last_ollama_status = "cache"
             _last_ollama_detail = str(_OLLAMA_CACHE_PATH)
+            _OLLAMA_MEM_CACHE[cache_key] = str(cached["response"])
             return str(cached["response"])
+
+    progress = _ask_progress_state.get()
+    relation = ""
+    if isinstance(progress, dict):
+        relation = str(progress.get("relation") or "").strip().lower()
+    if relation == "similar" or _similar_ask_active():
+        # Similar never waits on a live model. A cache miss uses the
+        # deterministic ladder instead.
+        _last_ollama_status = "skipped"
+        _last_ollama_detail = "similar cache miss"
+        _search_trace("ollama.skip", relation="similar", reason="cache-miss")
+        return ""
+    if relation in {"opposite", "contrary"}:
+        timeout = min(float(timeout), _OLLAMA_CONTRARY_TIMEOUT)
 
     pre = _ollama_preflight()
     if pre != "ok":
@@ -1688,6 +1740,7 @@ def _chat(
             text = str(msg.get("content") or "").strip()
             _last_ollama_status = "ok" if text else "empty"
             if text and cache_key:
+                _OLLAMA_MEM_CACHE[cache_key] = text
                 _load_ollama_disk_cache()[cache_key] = {
                     "ask": user,
                     "model": OLLAMA_MODEL,
@@ -4148,14 +4201,12 @@ DIRECT_FALLBACK = ASK_GUIDANCE
 
 # Consideration floor for Similar: retrieve / rank / Not Followed edge.
 # 0.40 ≈ 99.9th percentile of Ask vs a random archive line. Clearing it is
-# eligibility, not Match credential. Motif/period/DNB may seat at this floor;
-# Motif-less bare cosine needs ``UNSUPPORTED_APPROVE_SIM``.
+# eligibility. Motif/period/DNB may seat at this floor, and a Motif-less
+# line that clears the same Consider floor is a Match.
 # ABLATION: claim bar is the end of pull→sift→claim — measured by baselines
 # A0/A1/A2, not a separate matrix row. Markers only until pad freeze.
 # SENSE_IR_ABLATIONS.md · training.sense_ablation_markers.
 RESEARCH_MIN_SIM = 0.40
-# Motif-less Match approval for bare Ask-cosine (no Motif/period/DNB seat).
-UNSUPPORTED_APPROVE_SIM = 0.55
 # Contrary Matches — embedding-only (dense) ceiling: Ask Sense cosine with no
 # Motif/pole lexical evidence. Real Motif antonyms (war↔peace) share vector
 # space; they claim by naming the pole, not by living under this ceiling.
@@ -4190,8 +4241,12 @@ def claim_sim() -> float:
 
 
 def unsupported_approve_sim() -> float:
-    """Bare Ask-cosine may enter Matches only at/above this (Motif-less desks)."""
-    return max(claim_sim(), UNSUPPORTED_APPROVE_SIM)
+    """Similar Matches use the reader's Consider floor.
+
+    Motif / period / DNB seats still rank first. A Motif-less line that clears
+    the floor is a Match, not a Not-followed drop.
+    """
+    return claim_sim()
 
 
 def contrary_ceiling() -> float:
@@ -5325,6 +5380,11 @@ _CONTRARY_POLE_FORK_PROMPT = (
     "stillness/rest only when the TARGET is motion/activity — never for "
     "feeling/emotion/passion Asks (prefer reason, indifference, apathy, "
     "composure). "
+    "If the TARGET is modern or rare in the archive (unconstitutional), "
+    "return 2–3 distinct 18th-century conceptual poles on different senses "
+    "(political: arbitrary prerogative, lawful liberty; and the literal or "
+    "humoral sense). Never collapse onto the morphological stem "
+    "(constitutional) or a single peeled root. "
     "ignorance/doubt/uncertainty only when the TARGET is bare knowledge/"
     "certainty/belief — NEVER when the TARGET's primary axis is timing of "
     "knowing / foresight (do not reduce that Motif to knowledge and invent "
@@ -5364,6 +5424,9 @@ _CONTRARY_POLE_PERIOD_PROMPT = (
     "periodize that whole batch in one response — one Motif lemma (and "
     "cues) per candidate when possible, plus any further period foils "
     "needed to reach three distinct axes. "
+    "If the TARGET is modern or rare in the archive, return 2–3 distinct "
+    "period conceptual poles on different senses, never the morphological "
+    "stem alone. "
     "A pole is wrong if it is the same kind as the target, a near-synonym, "
     "a part, or a habitat, or if it fails contrast (binary incompatibility "
     "or salient dimension). "
@@ -5561,7 +5624,9 @@ _CONTRARY_EXPLAIN_CHECK_PROMPT = (
     "(stagnate↔flow, not ascend; orthogonal verb vs abstract noun); "
     "(c) empty handwaving; dictionary paste; sentence never engages the pair. "
     "Do NOT set is_true_antonym false merely for hedging, imperfect wording, "
-    "calling a foil a state of inactivity, or mild redundancy. "
+    "calling a foil a state of inactivity, mild redundancy, or because the "
+    "contrast is binary rather than salient. A binary negation on the shared "
+    "axis is Motif-grade contrast. "
     "CRITICAL: if the concept truly opposes the Ask on the shared axis, "
     "is_true_antonym MUST be true — never write a note like "
     "'same direction (opposite of Ask)' while flipping the boolean. "
@@ -5618,6 +5683,10 @@ _OLLAMA_CONCEPT_NUM_PREDICT = max(
 )
 _OLLAMA_CONCEPT_NUM_CTX = int(os.environ.get("OLLAMA_CONCEPT_NUM_CTX", "3072"))
 _OLLAMA_CONCEPT_TIMEOUT = float(os.environ.get("OLLAMA_CONCEPT_TIMEOUT", "60"))
+# Live Contrary foil generation: one pass. Verify of a multi-pole batch.
+# needs the same window as other concept calls; 20s timed out and left
+# only the peeled stem on the desk.
+_OLLAMA_CONTRARY_TIMEOUT = float(os.environ.get("OLLAMA_CONTRARY_TIMEOUT", "60"))
 
 # Sterile Similar semantic_neighbor meaning gate (fail-open when Ollama is down).
 _SEMANTIC_NEIGHBOR_VERIFY_PROMPT = (
@@ -5712,6 +5781,7 @@ def _llm_period_forks(
     q = _interest_label(ask).strip()
     if not q or len(q) > 64:
         return []
+    _fork_started = time.perf_counter()
     if _ollama_preflight() == "ok":
         _emit_ollama_wait(state, _OLLAMA_WAIT_FORK, step="ollama-period-fork")
     banned = [
@@ -5789,6 +5859,7 @@ def _llm_period_forks(
         if not _widen_query_ok(q, t, semantic=True):
             continue
         deduped.append(t)
+    _similar_timing("period_fork", _fork_started, n=len(deduped))
     return deduped
 
 
@@ -6479,7 +6550,7 @@ def _apply_live_keeps(state: "ResearchState") -> list[str]:
         pick = _contrary_fair_desk_holds(
             merged,
             state=state,
-            limit=max(contrary_pole_min() * 2, min(len(merged), 12)),
+            limit=max(contrary_pole_min() * 2, len(merged), 12),
         )
         # Promote Keep Matches — do not shrink the desk to the fair pick
         # (that wiped fine early Results when Keep stamped mid-Ask).
@@ -6996,6 +7067,20 @@ def _contrary_invent_user(
         # Entity only: merge DNB/ECCO Motif kin when verify-example kin hung.
         kin = list(dict.fromkeys(kin + dnb_ecco))
     parts = [f"Target term: {ask}"]
+    # Live invent only. Eval / FOIL_CACHE_ONLY stay bare-term so cached
+    # invent keys keep hitting. A modern Ask otherwise collapses onto the
+    # peeled stem (unconstitutional → constitutional) and never seats a
+    # second period pole.
+    if not _FOIL_CACHE_ONLY:
+        parts.append(
+            "Return 2–3 distinct 18th-century conceptual poles on different "
+            "senses of the target. Do not collapse onto one morphological "
+            "stem or a single peeled root. For a modern political Ask such "
+            "as unconstitutional, include period political poles such as "
+            "arbitrary prerogative and lawful liberty alongside any literal "
+            "or humoral sense. A peeled stem alone (constitutional) is not "
+            "enough, and same-side negatives (unlawful, unjust) are not foils."
+        )
     if _contrary_anchor_invent_enabled():
         anchor_texts = _contrary_active_anchor_texts(state, max_n=2)
         if anchor_texts:
@@ -9545,6 +9630,38 @@ def _check_contrary_contrast_explanations(
         else:
             ok = v.get("convincing") is True
         note = _short_field(v.get("note"), 120)
+        # 3B rejects a clean Ask-negation as "binary, not salient".
+        # Binary contrast on the shared axis is enough when both sides
+        # are named and the pole is not same-polarity with the Ask.
+        if not ok:
+            row = next(
+                (
+                    r
+                    for r in rows
+                    if str(r.get("concept") or "").strip().lower() == c
+                ),
+                None,
+            )
+            sentence = str((row or {}).get("sentence") or "")
+            sent_l = sentence.lower()
+            thin_neg = bool(
+                re.search(r"\b(?:is|are|was|were)\s+not\b", sent_l)
+            ) and "opposite of" not in sent_l
+            if (
+                thin_neg
+                and _contrast_explain_engages_pair(
+                    ask,
+                    c,
+                    sentence,
+                    aliases=_contrary_explain_aliases(ask, c),
+                    ask_aliases=_contrary_ask_explain_aliases(ask, c),
+                )
+                and not _contrast_sentence_same_direction(ask, c, sentence)
+                and not _contrary_pole_same_polarity_ask_content(ask, c)
+                and not _contrary_dual_negation_same_polarity(ask, c)
+            ):
+                ok = True
+                note = "Ask-negation names both sides"
         axis = _short_field(v.get("axis"), 40)
         if axis and note:
             note = f"{axis} | {note}"
@@ -9650,12 +9767,17 @@ def _contrary_ask_explain_aliases(ask: str, pole: str) -> list[str]:
     rec = (_contrary_concept_meta.get(key) or {}).get(
         (pole or "").strip().lower()
     )
+    out: list[str] = []
+    # A negated Ask is often explained via the peeled stem
+    # (unconstitutional → constitutional). That stem still names the Ask.
+    aff = _affirmative_stem_of_negated_lemma(key)
+    if aff and aff != key and len(aff) >= 5:
+        out.append(aff)
     if not isinstance(rec, dict):
-        return []
+        return out[:8]
     gloss = str(rec.get("target_definition") or "").strip()
     if not gloss:
-        return []
-    out: list[str] = []
+        return out[:8]
     # Prefer multi-word gloss chunks before bare tokens.
     for chunk in re.split(r"\s+or\s+|[,;/]", gloss, flags=re.I):
         t = " ".join(str(chunk or "").split()).strip()
@@ -9812,6 +9934,17 @@ def _contrary_contrast_explain_ok(
         and thin_neg
     ):
         return True, kind, axis, sentence
+    # 3B often leaves binary/salient false while writing "Ask is not foil".
+    # That sentence names both sides and is Motif contrast, not a rubber stamp.
+    if (
+        engages
+        and thin_neg
+        and not same_dir
+        and sentence
+        and not _contrary_pole_same_polarity_ask_content(ask, pole)
+        and not _contrary_dual_negation_same_polarity(ask, pole)
+    ):
+        return True, kind or "binary", axis, sentence
     if len(sentence.split()) < 8:
         if binary and ask_linked and (
             prefix_foil or cue_para or (engages and elaborated)
@@ -11136,7 +11269,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
             # contrast flags alone used to soft-keep invent synonym trash.
             if why == "weak_anti_paraphrase" and len(out) < contrary_pole_min():
                 rescue = _contrary_weak_anti_may_floor_rescue(key, name)
-            elif len(out) >= 1:
+            elif len(out) >= contrary_pole_min():
                 rescue = False
             # salient_weak: flags/invent may pad Motif floor. contrast_explain
             # structural fail must NOT rescue on flags alone (sedate junk
@@ -14296,11 +14429,9 @@ def _contrary_word_blocked(word: str, state: "ResearchState | None") -> bool:
 
 # Reassess invent-again budget. Allow a second reinvent when the desk is
 # still below ``contrary_pole_min()`` (one junk foil must not freeze Search).
-_CONTRARY_REINVENT_MAX = 2
-# Invent→vet rounds inside discover. Each spin is a full Ollama invent
-# (~45–90s on 3B). Three is reserved for a two-miss Foil-floor recovery;
-# reject-bag recycling still aborts after one retry.
-_CONTRARY_INVENT_SPIN_MAX = 2
+_CONTRARY_REINVENT_MAX = 0
+# One invent pass. A miss serves the foil cache or the poles already seated.
+_CONTRARY_INVENT_SPIN_MAX = 1
 _CONTRARY_HOLD_MIN = 3
 # Distinct Motif foils (invent poles, not cue probes) before Contrary search
 # is "full." One high-frequency foil (rest for active) flooding three lines
@@ -14327,8 +14458,9 @@ _CONTRARY_LEMMA_BAND_LO = 0.14
 _CONTRARY_LEMMA_BAND_HI = 0.40
 _CONTRARY_LEMMA_BAND_K = 8
 # Soft cap so one Motif cannot fill the Contrary heap alone.
-# 6–7 keeps interpretive + period-lexical poles without flooding Matches.
-_CONTRARY_CONCEPT_DESK_CAP = 7
+# 12 lets a lone seated foil surface every line that cleared the claim
+# floor. Empty Foils=N seats must not shrink that share (12 / 3 = 4).
+_CONTRARY_CONCEPT_DESK_CAP = 12
 _CONTRARY_BARREN_MAX = 1
 # One pool for every contrary concept in this search. Each concept is a
 # Similar scan; the heap keeps the best of those scans together.
@@ -15351,10 +15483,21 @@ def _contrary_pole_queries_inner(
     # Productive Ask flips before invent — guidance→misguidance; invent often
     # parks preventer stock (obstruction) that Motif-probes as Iliad junk.
     morph = _morphological_antonym_contrary_poles(ask, state)
-    if morph:
+    # A lone peeled stem (unconstitutional → constitutional) is not a
+    # finished roster. Invent the period poles first, then keep the flip.
+    if morph and len(morph) >= contrary_pole_min():
         return _cache_and_return(morph[:8], status="morph")
     discovered = _discover_contrary_poles(ask, state=state)
-    merged = (discovered or [])[:8]
+    merged = []
+    seen_m: set[str] = set()
+    for p in list(discovered or []) + list(morph or []):
+        name = " ".join(str(p).split()).strip()
+        low = name.lower()
+        if not name or low in seen_m:
+            continue
+        seen_m.add(low)
+        merged.append(name)
+    merged = merged[:8]
     print("THESE WILL BE KEPT: ", merged)
     kept_poles = done(merged, ask_neighbors)
     # Discover returned names, then reject-ban wiped the roster — spin invent
@@ -15634,7 +15777,9 @@ def _compress_to_sense_motif(
         return "", "as-is"
     if not _ask_is_long(label):
         return label, "as-is"
-    if _ollama_preflight() == "ok":
+    progress = _ask_progress_state.get()
+    similar = isinstance(progress, dict) and str(progress.get("relation") or "").lower() == "similar"
+    if similar or _ollama_preflight() == "ok":
         _emit_ollama_wait(
             state, _OLLAMA_WAIT_COMPRESS, step="ollama-compress"
         )
@@ -18772,9 +18917,11 @@ def _expand_verse_hit_for_gates(
 def _expand_verse_hits_for_gates(
     db, hits: list[dict[str, Any]], *, query: str = ""
 ) -> list[dict[str, Any]]:
+    started = time.perf_counter()
     for hit in hits or []:
         if isinstance(hit, dict):
             _expand_verse_hit_for_gates(db, hit, query=query)
+    _similar_timing("expand_verse", started, n=len(hits or []))
     return hits
 
 
@@ -19047,8 +19194,7 @@ def _similar_aside_reason(
     )
     if sim < claim_sim() and not seated:
         return "below_floor"
-    # A Motif-less line under 0.55 missed the Match bar. Say that first:
-    # the consideration floor is not why a 0.52 line stayed out.
+    # A Motif-less line under the Consider floor missed the Match bar.
     if (
         not seated
         and not motif_on_desk
@@ -19183,8 +19329,10 @@ def _contrary_add_gate_penalty(hit: dict[str, Any], penalty: float) -> None:
 
 
 def _contrary_thin_rank_ok(hit: dict[str, Any]) -> bool:
-    """Thin Motif lines may reach the ranker with evidence, a tier, or Ask sim."""
-    if float(hit.get("similarity") or 0) >= 0.30:
+    """Thin Motif lines may reach the ranker with evidence, a tier, or a floor score."""
+    if float(hit.get("similarity") or 0) >= claim_sim():
+        return True
+    if float(hit.get("probe_similarity") or 0) >= claim_sim():
         return True
     evidence = list(hit.get("contrary_evidence") or [])
     tier = str(hit.get("contrary_tier") or "")
@@ -19409,10 +19557,16 @@ def _hit_contrary_claim_worthy(
     # Line reading is the retain bar for Motif evidence.
     if hit.get("contrary_read"):
         reading_keep = False
+        if _keep_latched_other_word(hit):
+            # Same-stem archive surface (constitution for constitutional):
+            # keep the line rankable. A hard latch here parked every
+            # singular constitution hit and left one plural Match.
+            _contrary_add_gate_penalty(hit, 0.15)
+            hit["contrary_gate_relaxed"] = True
+            hit["contrary_latched_surface"] = True
         if not (
             _contrary_phrase_fragment(hit)
             or _keep_is_only_ask_neighbors(hit)
-            or _keep_latched_other_word(hit)
             or _pole_bound_to_other_object(hit)
         ):
             verdict = _evaluate_contrary_hit(hit)
@@ -19514,10 +19668,13 @@ def _hit_contrary_claim_worthy(
             return False
         # Attributive Motif-of-X / neighbors / fragments still block here after
         # reading-keep fallthrough (order of providence under Ask=contrast).
+        if _keep_latched_other_word(hit):
+            _contrary_add_gate_penalty(hit, 0.15)
+            hit["contrary_gate_relaxed"] = True
+            hit["contrary_latched_surface"] = True
         if (
             _contrary_phrase_fragment(hit)
             or _keep_is_only_ask_neighbors(hit)
-            or _keep_latched_other_word(hit)
             or _pole_bound_to_other_object(hit)
         ):
             return False
@@ -21393,7 +21550,7 @@ def _contrary_rerank_score(hit: dict[str, Any]) -> float:
 def _apply_contrary_gate_penalties(
     hits: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Subtract gate penalties, then keep a relaxed line only near passers."""
+    """Subtract gate penalties so relaxed lines rank below strict passers."""
     if not hits:
         return hits
     for hit in hits:
@@ -21413,17 +21570,9 @@ def _apply_contrary_gate_penalties(
         key=lambda hit: float(hit.get("contrary_output_rerank_score") or 0),
         reverse=True,
     )
-    strict = [hit for hit in ranked if not hit.get("contrary_gate_relaxed")]
-    if not strict:
-        return ranked
-    floor = min(_contrary_rerank_score(hit) for hit in strict)
-    kept = [
-        hit
-        for hit in ranked
-        if (not hit.get("contrary_gate_relaxed"))
-        or _contrary_rerank_score(hit) >= floor
-    ]
-    return kept or ranked
+    # Penalties reorder Matches. A relaxed line that already cleared the
+    # claim gate stays on the desk instead of falling back into aside.
+    return ranked
 
 
 def _shortlist_with_exacts(
@@ -21492,7 +21641,9 @@ def _shortlist_with_exacts(
             )
             # Cap the desk to the Ask shortlist size — HEAP-sized picks let
             # rest monopolize before the UI ever sees passivity/inactivity.
-            pick_n = max(int(limit), contrary_pole_min() * 2)
+            # 12 matches the Contrary Matches cap so claim-floor lines are
+            # not cut to a reserved empty-foil share before reassess.
+            pick_n = max(int(limit), contrary_pole_min() * 2, 12)
             picked_poles = _pick_antithesis_holds(
                 poles, pick_n, invent_n=invent_n
             )
@@ -22426,10 +22577,13 @@ def _pick_antithesis_holds(
     for ck in order:
         by_concept[ck].sort(key=_antithesis_sort_key, reverse=True)
 
-    foil_slots = max(int(invent_n or 0), len(order), 1)
+    # Share the desk across foils that actually have lines. Reserving
+    # empty Foils=N seats (invent_n) capped a lone foil at limit/3 and
+    # parked claim-floor lines as motif_claim_thin.
+    foil_slots = max(len(order), 1)
     per_cap = min(
-        _CONTRARY_CONCEPT_DESK_CAP,
-        max(1, limit // foil_slots),
+        max(_CONTRARY_CONCEPT_DESK_CAP, int(limit)),
+        max(1, int(limit) // foil_slots),
     )
     counts: dict[str, int] = {ck: 0 for ck in order}
     concept_cap: dict[str, int] = {}
@@ -23429,10 +23583,13 @@ def _filter_contrary_soft_sense(
             kept.append(h)
             continue
         if _contrary_ask_lemma_overlap(h, ask):
-            h["_contrary_sense_ok"] = False
+            # Soft penalty: the line stays rankable. A hard demotion here
+            # parked nearly every retrieved Contrary candidate.
+            _contrary_add_gate_penalty(h, 0.25)
+            h["contrary_gate_relaxed"] = True
             h["contrary_ask_lemma_demoted"] = True
             h.setdefault("aside_reason", "ask_lemma_overlap")
-            demoted_overlap.append(h)
+            kept.append(h)
             continue
         ask_sim = float(h.get("similarity") or 0)
         # Ask-band only for Motif-word NN *without* strong Motif evidence.
@@ -25544,6 +25701,7 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             skipped="contrary_probe_only",
         )
     else:
+        _sense_started = time.perf_counter()
         for hit in scriblerus_search.search_literature(
             db,
             query=query.strip(),
@@ -25591,6 +25749,12 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
             ):
                 candidates.append(item)
             # Do not break early — finish the over-fetch so Not Followed has real asides.
+        _similar_timing(
+            "sense_retrieve",
+            _sense_started,
+            q=query.strip(),
+            n=len(neighbors),
+        )
 
     seed_q: list[str] = []
     motif_q: list[str] = []
@@ -25607,10 +25771,18 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         )
     ):
         ask0 = str(state.get("research_interest") or query).strip()
+        _motif_started = time.perf_counter()
         motif_q = _motif_synonym_queries(ask0)
+        _similar_timing("motif_synonym", _motif_started, n=len(motif_q))
+        _dnb_started = time.perf_counter()
         dnb_q = _dnb_alias_queries(ask0)
+        _similar_timing("dnb_alias", _dnb_started, n=len(dnb_q))
+        _spell_started = time.perf_counter()
         spell_q = _period_spelling_queries(ask0)
+        _similar_timing("period_spelling", _spell_started, n=len(spell_q))
+        _period_started = time.perf_counter()
         period_q = _period_vocab_queries(ask0)
+        _similar_timing("period_vocab", _period_started, n=len(period_q))
         neighbor_q = _filter_sterile_neighbors(
             ask0, _lexical_synonym_queries(ask0), state=state
         )
@@ -25638,8 +25810,12 @@ def _run_sense(db, query: str, state: ResearchState, limit: int) -> list[dict[st
         if not seed_q:
             motif_q = _motif_synonym_queries(query)
             dnb_q = _dnb_alias_queries(query)
+            _spell_started = time.perf_counter()
             spell_q = _period_spelling_queries(query)
+            _similar_timing("period_spelling", _spell_started, n=len(spell_q))
+            _period_started = time.perf_counter()
             period_q = _period_vocab_queries(query)
+            _similar_timing("period_vocab", _period_started, n=len(period_q))
             neighbor_q = _filter_sterile_neighbors(
                 query, _lexical_synonym_queries(query), state=state
             )
@@ -27618,6 +27794,14 @@ def _with_sound_revision(
 ) -> list[dict[str, Any]]:
     """Sense order first. Sound labels/groups for the desk — never blends rank."""
     relation = (state.get("relation") or "similar").lower()
+    # Sense Similar does not run Find Sound Match unless the reader asked
+    # for a sound query. Phonetic scoring stays on the Sound route.
+    if (
+        score
+        and relation == "similar"
+        and not str(state.get("sound_query") or "").strip()
+    ):
+        score = False
     ranked = _rank_hits_by_sense(hits, relation=relation)
     ask = (state.get("sense_query") or state.get("research_interest") or "").strip()
     try:
@@ -27847,10 +28031,12 @@ def _search(state: ResearchState) -> ResearchState:
     _emit_custom_progress(state, step="search-start")
     nodes: list[dict[str, Any]] = []
     db = SessionLocal()
+    _sense_node_started = time.perf_counter()
     try:
         nodes = _run_sense(db, node_q, state, limit_n)
     finally:
         db.close()
+    _similar_timing("run_sense", _sense_node_started, q=node_q, n=len(nodes))
     _latency_mark(
         state,
         "search.done",
@@ -27914,7 +28100,7 @@ def _search(state: ResearchState) -> ResearchState:
             # CONTRARY_CE enabled or disabled.
             early = _pick_antithesis_holds(
                 early,
-                max(contrary_pole_min() * 2, min(len(early), 8)),
+                max(contrary_pole_min() * 2, min(len(early), 12)),
                 invent_n=_contrary_desk_foil_slots(state),
             )
             fresh = _approve_hits(state, early)
@@ -28706,7 +28892,7 @@ def _reassess(state: ResearchState) -> ResearchState:
             # CE on per-pole shortlist, then fair desk across ALL foils
             # (this pass + prior Keeps + asides). Never let one Motif wipe
             # the others when replacing approved_hits.
-            desk_limit = max(contrary_pole_min() * 2, min(max(len(poles), 8), 12))
+            desk_limit = max(contrary_pole_min() * 2, len(poles), 12)
             poles = _filter_contrary_soft_sense(poles, ask_q)
             pool: list[dict[str, Any]] = list(poles)
             pool_keys = {_hit_key(h) for h in pool}
@@ -28854,7 +29040,8 @@ def _reassess(state: ResearchState) -> ResearchState:
                 )
                 desk_limit = max(
                     contrary_pole_min() * 2,
-                    min(max(len(rescued_surface), 8), 12),
+                    len(rescued_surface),
+                    12,
                 )
                 hold = _contrary_fair_desk_holds(
                     list(rescued_surface), state=state, limit=desk_limit
@@ -28925,7 +29112,7 @@ def _reassess(state: ResearchState) -> ResearchState:
                         pool,
                         state=state,
                         limit=max(
-                            contrary_pole_min() * 2, min(len(pool), 12)
+                            contrary_pole_min() * 2, len(pool), 12
                         ),
                     )
                     hold_keys = {_hit_key(h) for h in hold}
@@ -31800,18 +31987,33 @@ def _snapshot(tid: str, state: ResearchState) -> dict[str, Any]:
 def step_research(thread_id: Optional[str], payload: dict[str, Any]) -> dict[str, Any]:
     """Advance one user turn. Returns UI-facing snapshot."""
     tokens = bind_ask_bars(payload)
+    similar_tok = _similar_ask.set(
+        str(payload.get("relation") or "similar").strip().lower() == "similar"
+    )
+    started = time.perf_counter()
     try:
         tid, state = _prepare_turn(thread_id, payload)
         state = _run_until_wait(state)
         _remember_thread(tid, state)
         return _snapshot(tid, state)
     finally:
+        if _similar_ask.get():
+            _BUILTIN_PRINT(
+                f"[timing] similar helper=step_research ms={int((time.perf_counter() - started) * 1000)}",
+                flush=True,
+            )
+        _similar_ask.reset(similar_tok)
         release_ask_bars(tokens)
 
 
 def iter_research(thread_id: Optional[str], payload: dict[str, Any]):
     """Yield status/preview/partial events, then a final snapshot (`type=done`)."""
     tokens = bind_ask_bars(payload)
+    similar = str(payload.get("relation") or "similar").strip().lower() == "similar"
+    # SSE resumes this generator on another context, so a ContextVar token
+    # from the first chunk cannot be reset here. The flag is request-scoped.
+    _similar_ask.set(similar)
+    started = time.perf_counter()
     try:
         yield from _iter_research(thread_id, payload)
     except Exception as exc:
@@ -31823,6 +32025,12 @@ def iter_research(thread_id: Optional[str], payload: dict[str, Any]):
             "preview": "Search stream cut",
         }
     finally:
+        if similar:
+            _BUILTIN_PRINT(
+                f"[timing] similar helper=iter_research ms={int((time.perf_counter() - started) * 1000)}",
+                flush=True,
+            )
+        _similar_ask.set(False)
         release_ask_bars(tokens)
 
 
@@ -31996,13 +32204,20 @@ def _lg_node(fn):
             result = payload if out is None else dict(out)
         finally:
             _ask_progress_state.reset(tok)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        _BUILTIN_PRINT(
+            f"[timing] node={name} relation={result.get('relation') or payload.get('relation')} "
+            f"ms={elapsed_ms} held="
+            f"{len([h for h in (result.get('approved_hits') or []) if h.get('approved')])}",
+            flush=True,
+        )
         _search_trace(
             f"node.{name}.out",
             phase=result.get("phase"),
             verdict=result.get("verdict"),
             hits=len(result.get("hits") or []),
             held=len([h for h in (result.get("approved_hits") or []) if h.get("approved")]),
-            ms=int((time.perf_counter() - started) * 1000),
+            ms=elapsed_ms,
         )
         return result
     wrapped.__name__ = getattr(fn, "__name__", "node")

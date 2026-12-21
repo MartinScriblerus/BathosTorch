@@ -1928,6 +1928,11 @@ export function ResearchLiveDesk({
     if (settledUnfollowed?.length > 0) {
         console.log("SHIT!! SETTLED UNFOLLOW: ", settledUnfollowed);
     }
+
+    if (lookingAt && lookingAt?.length && Object.values(lookingAt).length > 0) {
+        console.log("looking at...", lookingAt);
+    }
+
     return (
         <div
             className={
@@ -2005,9 +2010,8 @@ export function ResearchLiveDesk({
                                             askResult?.retrieval?.claim_sim != null
                                             ? ` · floor ≥ ${Number(
                                                 askResult.retrieval.claim_sim,
-                                            ).toFixed(2)} · Motif-less match ≥ ${Math.max(
-                                                Number(askResult.retrieval.claim_sim),
-                                                0.55,
+                                            ).toFixed(2)} · Consider ≥ ${Number(
+                                                askResult.retrieval.claim_sim,
                                             ).toFixed(2)}`
                                             : ""}
                                         {relation === "similar" &&
