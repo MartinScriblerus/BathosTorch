@@ -614,9 +614,9 @@ _OLLAMA_INVENT_TIMEOUT = float(os.environ.get("OLLAMA_INVENT_TIMEOUT", "25"))
 _OLLAMA_INVENT_NUM_PREDICT = int(os.environ.get("OLLAMA_INVENT_NUM_PREDICT", "64"))
 _OLLAMA_INVENT_NUM_CTX = int(os.environ.get("OLLAMA_INVENT_NUM_CTX", "512"))
 _OLLAMA_DEFAULT_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "1024"))
-# Brief residency after an invent so a same-Ask neighbor-retry does not cold-load
-# twice. Override with OLLAMA_KEEP_ALIVE=0 to unload immediately.
-_OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "5m")
+# Keep Qwen resident across a cold Contrary invent and the search that follows.
+# Override with OLLAMA_KEEP_ALIVE=0 to unload immediately.
+_OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "15m")
 # Metal buffers are wired (unswappable) on Apple Silicon. A load that pushes
 # wired memory past physical RAM freezes or reboots the machine, so refuse a
 # cold load unless this much non-wired memory remains after the weights.
@@ -2094,8 +2094,10 @@ def _stem_attested_fail_closed(stem: str) -> bool:
     if cached is False:
         return False
     try:
-        words, _vecs = _hf_word_bank()
-        if words is not None and s in {w.lower() for w in words}:
+        # Membership only. ``_hf_word_bank`` embeds ~30k words (~40s) and
+        # orthography-twin checks were paying that on the first cold Ask.
+        words = _hf_word_lexicon()
+        if words is not None and s in words:
             return True
     except Exception:
         pass
@@ -2112,9 +2114,7 @@ def _stem_attested_fail_closed(stem: str) -> bool:
 
         db = SessionLocal()
         try:
-            found = bool(
-                scriblerus_search.fetch_lexical_hits(db, s, limit_per_table=1)
-            )
+            found = _archive_sql_maybe_present(db, s)
         finally:
             db.close()
         _pole_archive_cache[s] = found
@@ -5023,9 +5023,12 @@ def _contrary_ensure_anchor_lines(
     if state is None:
         return _contrary_corpus_anchor_lines(ask, limit=3)
     existing = state.get("_contrary_anchor_lines")
-    if isinstance(existing, list) and existing:
+    # Empty is a finished probe (Ask lemma absent). A falsy check re-scanned
+    # every Contrary invent step and burned ~1s per miss on ``unconstitutional``.
+    if isinstance(existing, list) and state.get("_contrary_anchor_ready"):
         return list(existing)
     lines = _contrary_corpus_anchor_lines(ask, limit=3, state=state)
+    state["_contrary_anchor_ready"] = True
     state["_contrary_anchor_lines"] = list(lines)
     if "_contrary_anchor_index" not in state:
         state["_contrary_anchor_index"] = 0
@@ -5293,12 +5296,14 @@ _CONTRARY_CONCEPT_FIELDS = (
     "the TARGET on shared_axis — never the opposite of an intermediate "
     "concept X that you used while defining the target. "
     "Do NOT chain: target involves X → output opposite of X. "
-    "Each pole object: concept (1–2 period words; noun/adjective matching "
-    "the target's POS; NEVER a bare -ing gerund), pos (noun|adjective|verb "
-    "matching the target), quality (= shared_axis or a facet of it), "
-    "relation (antonym|contrary), rationale (≤8 words: binary or salient "
-    "vs the TARGET), cues (2–3: 18th-century synonyms and morphological "
-    "variants of {concept} ONLY — NEVER words related to the TARGET / Ask). "
+    "Each pole object: foil (1–2 period words; noun/adjective matching "
+    "the target's POS; NEVER a bare -ing gerund), pole_sense (the foil's "
+    "sense on shared_axis), is_double_negative (true only when BOTH the "
+    "target and the foil are negations, such as unlawful beside "
+    "unconstitutional), polarity_rationale (≤12 words: why the foil "
+    "reverses the target). Also fill concept with the same string as foil, "
+    "pos, quality, relation, rationale, and cues. "
+    "Self-vet every foil in this same JSON. Do not wait for a second check. "
     "Never use discourse adverbs (still/yet/even/just/only) as concepts — "
     "use Motif nouns (stillness). No modern -lessness/-ization coinages. "
     + _CONTRARY_CONTRAST_RULE
@@ -5308,8 +5313,13 @@ _CONTRARY_CONCEPT_FIELDS = (
     '"synonym":"","poles":['
     '{"concept":"confusion","pos":"noun","quality":"order/arrangement",'
     '"relation":"contrary","rationale":"binary: order ruled out",'
+    '"foil":"confusion","pole_sense":"disorder of rank",'
+    '"is_double_negative":false,'
+    '"polarity_rationale":"confusion reverses ordered rank",'
     '"cues":["disorder","tumult"]},'
-    '{"concept":"chaos","pos":"noun","quality":"order/arrangement",'
+    '{"concept":"chaos","foil":"chaos","pos":"noun","quality":"order/arrangement",'
+    '"pole_sense":"absence of arrangement","is_double_negative":false,'
+    '"polarity_rationale":"chaos is the contrary of order",'
     '"relation":"contrary","rationale":"salient on order",'
     '"cues":["anarchy","discord"]}]}'
 )
@@ -5476,6 +5486,10 @@ _CONTRARY_CONCEPT_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "concept": {"type": "string"},
+                    "foil": {"type": "string"},
+                    "pole_sense": {"type": "string"},
+                    "is_double_negative": {"type": "boolean"},
+                    "polarity_rationale": {"type": "string"},
                     "pos": {
                         "type": "string",
                         "enum": ["noun", "adjective", "verb"],
@@ -5488,7 +5502,12 @@ _CONTRARY_CONCEPT_SCHEMA: dict[str, Any] = {
                     "rationale": {"type": "string"},
                     "cues": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["concept", "pos", "quality", "cues"],
+                "required": [
+                    "foil",
+                    "pole_sense",
+                    "is_double_negative",
+                    "polarity_rationale",
+                ],
             },
             "minItems": 3,
         },
@@ -5680,6 +5699,10 @@ _CONTRARY_CUE_MAX = 5
 _OLLAMA_CONCEPT_NUM_PREDICT = max(
     512,
     int(os.environ.get("OLLAMA_CONCEPT_NUM_PREDICT", "768")),
+)
+# One invent+self-vet JSON object. Tight enough that Qwen stops at the poles..
+_OLLAMA_CONTRARY_INVENT_NUM_PREDICT = int(
+    os.environ.get("OLLAMA_CONTRARY_INVENT_NUM_PREDICT", "512")
 )
 _OLLAMA_CONCEPT_NUM_CTX = int(os.environ.get("OLLAMA_CONCEPT_NUM_CTX", "3072"))
 _OLLAMA_CONCEPT_TIMEOUT = float(os.environ.get("OLLAMA_CONCEPT_TIMEOUT", "60"))
@@ -5958,6 +5981,12 @@ def _contrary_items_from_payload(data: dict[str, Any]) -> tuple[list[Any], str, 
             for pole in poles:
                 if isinstance(pole, dict):
                     row = dict(pole)
+                    if not str(row.get("concept") or "").strip():
+                        row["concept"] = row.get("foil") or ""
+                    if row.get("pole_sense") and not row.get("sense"):
+                        row["sense"] = row.get("pole_sense")
+                    if row.get("polarity_rationale") and not row.get("rationale"):
+                        row["rationale"] = row.get("polarity_rationale")
                     pos = _short_field(row.get("pos"), 16).lower()
                     if pos in {"verb", "noun"}:
                         row["pos"] = pos
@@ -6046,7 +6075,9 @@ def _parse_contrary_concepts(raw: str, ask: str) -> list[dict[str, Any]]:
             item = {"concept": item}
         if not isinstance(item, dict):
             continue
-        concept = " ".join(str(item.get("concept") or "").split()).strip(" .,;:\"'")
+        concept = " ".join(
+            str(item.get("concept") or item.get("foil") or "").split()
+        ).strip(" .,;:\"'")
         if not concept or len(concept) > 40 or len(concept.split()) > 4:
             continue
         if not re.fullmatch(r"[A-Za-z][A-Za-z' -]*", concept):
@@ -6107,6 +6138,19 @@ def _parse_contrary_concepts(raw: str, ask: str) -> list[dict[str, Any]]:
                 "verified": False,
                 "target_definition": target_def,
                 "shared_axis": shared_axis or quality,
+                "pole_sense": _short_field(
+                    item.get("pole_sense") or quality, 80
+                ),
+                "is_double_negative": item.get("is_double_negative") is True,
+                "polarity_rationale": _short_field(
+                    item.get("polarity_rationale") or item.get("rationale"),
+                    160,
+                ),
+                "invent_self_vet": (
+                    "is_double_negative" in item
+                    or bool(str(item.get("polarity_rationale") or "").strip())
+                    or bool(str(item.get("foil") or "").strip())
+                ),
             }
         )
         if len(out) >= concept_limit:
@@ -8197,7 +8241,7 @@ def _llm_contrary_concepts(
         json_mode=True,
         json_schema=_CONTRARY_CONCEPT_SCHEMA,
         temperature=0.0,
-        num_predict=_OLLAMA_CONCEPT_NUM_PREDICT,
+        num_predict=_OLLAMA_CONTRARY_INVENT_NUM_PREDICT,
         num_ctx=_OLLAMA_CONCEPT_NUM_CTX,
         repeat_penalty=1.0,
     )
@@ -8236,6 +8280,7 @@ def _llm_contrary_concepts(
         concepts, anchor_forks + list(_period_fork_cache.get(q.lower(), []))
     )
     concepts = _drop_related_invent_concepts(q, concepts)
+    concepts = _python_vet_self_vetted_poles(q, concepts)
     if state is not None:
         state["_contrary_fast_seat"] = False
     # Do NOT mark invented concepts as "rejected same-kind neighbors" before
@@ -8290,6 +8335,64 @@ def _llm_contrary_concepts(
         mark, tag = "A1", "invent/generic"
     _contrary_step_kept(mark, tag, [c.get("concept") for c in concepts])
     return concepts
+
+
+def _python_vet_self_vetted_poles(
+    ask: str, concepts: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """In-memory gates for a single invent+self-vet response.
+
+    Drops double negatives, same-polarity neighbors, Ask restatements, and
+    poles with no shared Sense axis. No second Ollama call.
+    """
+    ask0 = _interest_label(ask).strip()
+    kept: list[dict[str, Any]] = []
+    for rec in concepts:
+        if not isinstance(rec, dict):
+            continue
+        name = " ".join(str(rec.get("concept") or "").split()).strip()
+        if not name:
+            continue
+        if not rec.get("invent_self_vet"):
+            kept.append(rec)
+            continue
+        why = ""
+        if rec.get("is_double_negative") is True:
+            why = "self-vet double negative"
+        elif _contrary_dual_negation_same_polarity(ask0, name):
+            why = "dual-negation same polarity"
+        elif _contrary_pole_same_polarity_ask_content(ask0, name):
+            why = "same-polarity Ask content"
+        elif _pole_repeats_ask(ask0, name):
+            why = "pole repeats Ask"
+        else:
+            try:
+                sim = _text_cosine(ask0, name)
+            except Exception:
+                sim = None
+            if (
+                sim is not None
+                and float(sim) < _DISTANT_ORTHOGONAL_ASK_POLE
+                and " " not in name
+            ):
+                why = f"orthogonal Ask cosine {float(sim):.2f}"
+        if why:
+            print(BRIGHT_RED, f"[SELF-VET DROP] {name!r}: {why}", RESET)
+            _remember_contrary_tried([name], why=why)
+            continue
+        rationale = str(
+            rec.get("polarity_rationale") or rec.get("rationale") or ""
+        ).strip()
+        rec["verified"] = True
+        rec["contrast_check_ok"] = True
+        rec["reverses_target"] = True
+        rec["binary_incompatible"] = True
+        rec["same_kind"] = False
+        if rationale:
+            rec["contrast_sentence"] = rationale
+            rec["rationale"] = rec.get("rationale") or rationale
+        kept.append(rec)
+    return kept
 
 
 def _llm_contrary_pole_forks(
@@ -10153,6 +10256,28 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
         )
         _remember_contrary_tried(poles)
         return []
+    # Invent already self-vetted this batch. Python gates ran in memory.
+    if recs and all(isinstance(r, dict) and r.get("invent_self_vet") for r in recs):
+        kept_self: list[str] = []
+        for p in poles:
+            rec = bucket.get(str(p).strip().lower())
+            if not isinstance(rec, dict) or not rec.get("invent_self_vet"):
+                continue
+            if rec.get("is_double_negative") is True:
+                continue
+            if _contrary_dual_negation_same_polarity(key, p):
+                continue
+            if _contrary_pole_same_polarity_ask_content(key, p):
+                continue
+            rec["verified"] = True
+            rec["contrast_check_ok"] = True
+            kept_self.append(p)
+        print(
+            TEAL,
+            f"self-vet invent kept {kept_self[:6]} — skip verify Ollama",
+            RESET,
+        )
+        return kept_self
     if _ollama_preflight() != "ok":
         morph = [p for p in poles if _is_morphological_contrary(key, p)]
         print(
@@ -11888,6 +12013,102 @@ def _prune_unverified_ask_neighbor_poles(ask: str, poles: list[str]) -> list[str
 _pole_archive_cache: dict[str, bool] = {}
 
 
+def _archive_sql_maybe_present(db, pole: str) -> bool:
+    """Cheap raw-SQL presence check. False means fetch_lexical_hits is also empty.
+
+    Multiword archive seating still requires the phrase (or hyphen twin /
+    hyphen head). Token-only co-occurrence used to force a full fetch that
+    then rejected every row. A miss here cannot hide a phrase the later
+    check would accept. A hit falls through to the existing fetch.
+    """
+    from sqlalchemy import text
+
+    key = " ".join((pole or "").lower().split())
+    if not key:
+        return False
+    spans = scriblerus_search.content_keyword_spans(key)
+    # fetch_lexical_hits uses the multiword SQL only for 2+ content spans.
+    multi = len(spans) >= 2
+    for table, col in scriblerus_search.SOUND_TEXT_TABLES:
+        params: dict[str, str] = {}
+        if multi:
+            # Same predicate fetch_lexical_hits uses, including head-hyphen
+            # rows the later phrase check may still accept or reject.
+            where, _order = scriblerus_search._multiword_lexical_sql(
+                col, key, params
+            )
+            clauses = [where]
+        else:
+            patterns = [
+                (pat or "").strip()
+                for pat in (scriblerus_search.lexical_fetch_patterns(key) or [key])
+                if (pat or "").strip()
+            ]
+            if not patterns:
+                return True
+            clauses = []
+            for i, raw_pat in enumerate(patterns):
+                clauses.append(f"CAST({col} AS TEXT) ILIKE :p{i}")
+                params[f"p{i}"] = f"%{raw_pat}%"
+            # ILIKE is the cheap prefilter. Word boundaries are checked in
+            # Python so ``able`` does not attest ``unaccountable``.
+            sql = (
+                f"SELECT CAST({col} AS TEXT) FROM {table} WHERE ("
+                + " OR ".join(clauses)
+                + ") LIMIT 40"
+            )
+            rows = db.execute(text(sql), params).fetchall()
+            if not rows:
+                continue
+            bound = [
+                re.compile(
+                    rf"(?<![A-Za-z0-9]){re.escape(pat)}(?![A-Za-z0-9])",
+                    re.I,
+                )
+                for pat in patterns
+                if not pat.endswith("-")
+            ]
+            hyphen = [pat for pat in patterns if pat.endswith("-")]
+            for row in rows:
+                body = str(row[0] or "")
+                if any(rx.search(body) for rx in bound):
+                    return True
+                low = body.lower()
+                if any(pat.lower() in low for pat in hyphen):
+                    return True
+            if len(rows) < 40:
+                continue
+            # Substring flood filled the sample. Fall back to the same
+            # word-boundary regex fetch uses, still LIMIT 1.
+            rx_clauses = []
+            rx_params: dict[str, str] = {}
+            for i, raw_pat in enumerate(patterns):
+                if raw_pat.endswith("-"):
+                    rx_clauses.append(f"CAST({col} AS TEXT) ILIKE :p{i}")
+                    rx_params[f"p{i}"] = f"%{raw_pat}%"
+                else:
+                    rx_clauses.append(f"CAST({col} AS TEXT) ~* :p{i}")
+                    rx_params[f"p{i}"] = (
+                        r"[[:<:]]" + re.escape(raw_pat) + r"[[:>:]]"
+                    )
+            rx_sql = (
+                f"SELECT 1 FROM {table} WHERE ("
+                + " OR ".join(rx_clauses)
+                + ") LIMIT 1"
+            )
+            if db.execute(text(rx_sql), rx_params).fetchone():
+                return True
+            continue
+        sql = (
+            f"SELECT 1 FROM {table} WHERE ("
+            + " OR ".join(clauses)
+            + ") LIMIT 1"
+        )
+        if db.execute(text(sql), params).fetchone():
+            return True
+    return False
+
+
 def _archive_row_writes_pole(pole: str, hit: dict[str, Any]) -> bool:
     """True when the row actually writes this Motif — not a head-hyphen false friend.
 
@@ -11942,18 +12163,20 @@ def _pole_in_archive(pole: str) -> bool:
     try:
         # Phrase foils need a few candidates — head-hyphen OR can rank junk first.
         lim = 5 if (" " in key or "-" in key) else 1
-        hits = scriblerus_search.fetch_lexical_hits(
-            db, key, limit_per_table=lim
-        ) or []
-        if not hits:
+        if " " not in key and "-" not in key:
+            # Single-word presence matches fetch_lexical_hits, without
+            # cleaning every returned row.
+            found = _archive_sql_maybe_present(db, key)
+        elif not _archive_sql_maybe_present(db, key):
             found = False
-        elif " " in key or "-" in key:
+        else:
+            hits = scriblerus_search.fetch_lexical_hits(
+                db, key, limit_per_table=lim
+            ) or []
             found = any(
                 isinstance(h, dict) and _archive_row_writes_pole(key, h)
                 for h in hits
             )
-        else:
-            found = True
     except Exception:
         return True
     finally:
@@ -13340,7 +13563,17 @@ def _drop_poles_absent_from_archive(
         # that same contrary; Motif-end gate blocks Ask-side neighbors.
         # Cap periodize Ollama per archive pass (each call ~8–25s).
         period_extra: list[str] = []
-        if ask and periodize_n < _CONTRARY_PERIODIZE_PER_ARCHIVE:
+        self_vet = False
+        if ask:
+            meta = (_contrary_concept_meta.get(ask.strip().lower()) or {}).get(
+                raw.lower()
+            )
+            self_vet = bool(isinstance(meta, dict) and meta.get("invent_self_vet"))
+        if self_vet:
+            # Self-vet already judged the foil. Do not spend a per-foil
+            # periodize call; archive-absent poles stay semantic-only.
+            _mark_contrary_semantic_only(ask, raw)
+        elif ask and periodize_n < _CONTRARY_PERIODIZE_PER_ARCHIVE:
             period_extra = _seat_period_foils_alongside_semantic(ask, raw)
             periodize_n += 1
         elif ask:
@@ -15861,6 +16094,8 @@ def _emphasize_words(hits: list[dict[str, Any]], extra: list[str] | None = None)
 
 
 _WORD_BANK: list[str] | None = None
+_WORD_LEXICON: set[str] | None = None
+_WORD_LEXICON_ORDER: list[str] | None = None
 _WORD_VECS = None
 
 
@@ -15913,27 +16148,19 @@ def _load_word_vecs(ml, words: list[str]):
     return vecs
 
 
-def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
-    """The model's whole word vocabulary, plus ECCO words it never learned.
+def _hf_word_lexicon() -> set[str] | None:
+    """Word-bank membership without embedding the ~30k vectors.
 
-    The first 3,500 tokens are the most common words, so a bank cut there can
-    only ever suggest common words. A rare or period word never gets proposed
-    as a probe, and the line that names it stays in Not followed. The full
-    vocabulary is about 20,000 words.
-
-    The vocabulary is modern, so a period word such as ``flatulence`` is not
-    in it at all. ECCO words the model has no token for are added here, so a
-    period word can be a neighbor of a modern Ask. About 30,000 words in all,
-    embedded once, the first time an Ask needs it.
-
-    ABLATION A4_no_period_pull (ECCO channel): typed ``period_vocab`` neighbors
-    are a *pull* channel into the same sift stack as DNB — not Motif-fork invent
-    (A3) and not Contrary poles (A5). Optional light sub-cut vs DNB when wiring.
-    SENSE_IR_ABLATIONS.md §2 / §4.
+    Stem attestation only needs to know whether a token exists. Building the
+    vector bank is a separate, optional neighbor step.
     """
-    global _WORD_BANK, _WORD_VECS
-    if _WORD_BANK is not None and _WORD_VECS is not None:
-        return _WORD_BANK, _WORD_VECS
+    global _WORD_LEXICON, _WORD_LEXICON_ORDER
+    if _WORD_LEXICON is not None:
+        return _WORD_LEXICON
+    if _WORD_BANK is not None:
+        _WORD_LEXICON_ORDER = list(_WORD_BANK)
+        _WORD_LEXICON = {w.lower() for w in _WORD_BANK}
+        return _WORD_LEXICON
     try:
         import ml
 
@@ -15971,6 +16198,41 @@ def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
                     words.append(w)
         except Exception:
             pass
+        _WORD_LEXICON_ORDER = words
+        _WORD_LEXICON = seen
+        return _WORD_LEXICON
+    except Exception:
+        return None
+
+
+def _hf_word_bank() -> tuple[list[str], Any] | tuple[None, None]:
+    """The model's whole word vocabulary, plus ECCO words it never learned.
+
+    The first 3,500 tokens are the most common words, so a bank cut there can
+    only ever suggest common words. A rare or period word never gets proposed
+    as a probe, and the line that names it stays in Not followed. The full
+    vocabulary is about 20,000 words.
+
+    The vocabulary is modern, so a period word such as ``flatulence`` is not
+    in it at all. ECCO words the model has no token for are added here, so a
+    period word can be a neighbor of a modern Ask. About 30,000 words in all,
+    embedded once, the first time an Ask needs it.
+
+    ABLATION A4_no_period_pull (ECCO channel): typed ``period_vocab`` neighbors
+    are a *pull* channel into the same sift stack as DNB — not Motif-fork invent
+    (A3) and not Contrary poles (A5). Optional light sub-cut vs DNB when wiring.
+    SENSE_IR_ABLATIONS.md §2 / §4.
+    """
+    global _WORD_BANK, _WORD_VECS, _WORD_LEXICON
+    if _WORD_BANK is not None and _WORD_VECS is not None:
+        return _WORD_BANK, _WORD_VECS
+    try:
+        import ml
+
+        lexicon = _hf_word_lexicon()
+        words = list(_WORD_LEXICON_ORDER or [])
+        if not lexicon or not words:
+            return None, None
         vecs = _load_word_vecs(ml, words)
         _WORD_BANK, _WORD_VECS = words, vecs
         return _WORD_BANK, _WORD_VECS

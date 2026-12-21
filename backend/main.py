@@ -54,6 +54,18 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         print(f"[lifespan] ECCO cache warm failed: {exc}")
     try:
+        # Stem attestation used to build this set on the first Contrary Ask.
+        import research_graph
+
+        research_graph._hf_word_lexicon()
+    except Exception as exc:
+        print(f"[lifespan] word lexicon warm failed: {exc}")
+    try:
+        # First Contrary Ask otherwise pays the WordNet corpus load.
+        research_graph._wn_ask_content_synonym_band("order")
+    except Exception as exc:
+        print(f"[lifespan] WordNet warm failed: {exc}")
+    try:
         dnb_aliases.ensure_cached(download=False)
         dnb_aliases._load_index()
     except Exception as exc:
