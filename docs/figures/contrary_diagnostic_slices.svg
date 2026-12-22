@@ -115,6 +115,6 @@
 <rect x="730.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#2563eb"/>
 <text x="754.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">gpt-4o</text>
 <rect x="950.0" y="900.0" width="16.0" height="16.0" rx="0.0" fill="#7c3aed"/>
-<text x="974.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Claude Opus 5.5</text>
+<text x="974.0" y="913.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#1e293b">Claude Opus 4.5</text>
 <text x="55.0" y="945.0" font-size="12" text-anchor="start" font-family="Arial, Helvetica, sans-serif" font-weight="400" fill="#475569">gpt-4o uses its saved n=23 non-empty query denominator; other rows use n=26.</text>
 </svg>

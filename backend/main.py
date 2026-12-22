@@ -27,7 +27,50 @@ models.Base.metadata.create_all(bind=engine)  # no-op since tables already exist
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Do not warm MiniLM here — it holds ~1GB+ RSS. Sense search lazy-loads via ml.load_model().
+    # Pin the Sense encoder, the archive matrix, and the period caches before
+    # the first Ask. A cold load on the request path is what stalls search.
+    from database import SessionLocal
+    import ml
+    import scriblerus_search
+    from training import dnb_aliases, period_vocab
+
+    started = time.perf_counter()
+    try:
+        ml.load_model()
+    except Exception as exc:
+        print(f"[lifespan] Sense encoder warm failed: {exc}")
+    if os.environ.get("SCRIBLER_WARM_SENSE_ROWS", "1") != "0":
+        db = SessionLocal()
+        try:
+            scriblerus_search.warm_sense_cache(db)
+        except Exception as exc:
+            print(f"[lifespan] Sense row cache warm failed: {exc}")
+        finally:
+            db.close()
+    try:
+        period_vocab.ensure_cached(download=False)
+        period_vocab._get_ecco()
+        period_vocab._get_eebo()
+    except Exception as exc:
+        print(f"[lifespan] ECCO cache warm failed: {exc}")
+    try:
+        # Stem attestation used to build this set on the first Contrary Ask.
+        import research_graph
+
+        research_graph._hf_word_lexicon()
+    except Exception as exc:
+        print(f"[lifespan] word lexicon warm failed: {exc}")
+    try:
+        # First Contrary Ask otherwise pays the WordNet corpus load.
+        research_graph._wn_ask_content_synonym_band("order")
+    except Exception as exc:
+        print(f"[lifespan] WordNet warm failed: {exc}")
+    try:
+        dnb_aliases.ensure_cached(download=False)
+        dnb_aliases._load_index()
+    except Exception as exc:
+        print(f"[lifespan] DNB cache warm failed: {exc}")
+    print(f"[lifespan] search caches ready in {int((time.perf_counter() - started) * 1000)} ms")
     yield
 
 
@@ -324,12 +367,22 @@ class SoundSearchRequest(BaseModel):
     min_syllables: int | None = None
     max_syllables: int | None = None
     from_line: bool = False
+    # Focus line inside a couplet hop. Query may carry the displayed verse cell.
+    seed_line: str | None = None
+    # Cold Sound Search defaults to thorough (score every eligible line).
+    # Sense-card follow-ups send thorough=false to keep the 2,500 shortlist.
+    # Explore-from-line ignores this and stays on the hop shortlist.
+    thorough: bool | None = None
     exclude_table: str | None = None
     exclude_id: int | None = None
     exclude_source: str | None = None
-    # Optional override; otherwise active training round weights are used.
-    # Explore-from-line ignores active_round unless this is set (Train smoke-test).
+    # Optional Mix-bar override; otherwise active training round weights are used.
+    # Explore-from-line ignores auto Mix-bar weights unless this is set.
     sound_weights: dict[str, float] | None = None
+    # Optional channel-level ranker override. When omitted, both Sound search
+    # and Explore-from-line load active_round.json → sound_ranker, then fall
+    # back to builtin Defaults if that pointer is absent.
+    sound_ranker: dict | None = None
 
 
 @app.post("/scriblerus/search-by-sound")
@@ -1179,6 +1232,8 @@ def ask_corpus(req: AskRequest, request: Request):
         raise HTTPException(status_code=400, detail="question is required")
     payload = req.model_dump()
     accept = (request.headers.get("accept") or "").lower()
+    route_started = time.perf_counter()
+    relation = str(payload.get("relation") or "similar")
     if "text/event-stream" in accept:
         def gen():
             try:
@@ -1198,6 +1253,13 @@ def ask_corpus(req: AskRequest, request: Request):
                         "preview": "Search stream cut",
                     }
                 )
+            finally:
+                if relation.lower() == "similar":
+                    print(
+                        f"[timing] route=/scriblerus/ask relation=similar "
+                        f"ms={int((time.perf_counter() - route_started) * 1000)}",
+                        flush=True,
+                    )
         return StreamingResponse(
             gen(),
             media_type="text/event-stream",
@@ -1208,7 +1270,14 @@ def ask_corpus(req: AskRequest, request: Request):
             },
         )
     try:
-        return research_graph.step_research(req.thread_id, payload)
+        snap = research_graph.step_research(req.thread_id, payload)
+        if relation.lower() == "similar":
+            print(
+                f"[timing] route=/scriblerus/ask relation=similar "
+                f"ms={int((time.perf_counter() - route_started) * 1000)}",
+                flush=True,
+            )
+        return snap
     except Exception as e:
         import traceback
         print(f"ERROR in ask_corpus: {e}")

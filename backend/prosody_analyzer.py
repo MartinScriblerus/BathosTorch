@@ -19,6 +19,7 @@ def _sound_words(text: str) -> List[str]:
     return re.findall(_SOUND_WORD_PATTERN, (text or "").lower())
 
 
+@lru_cache(maxsize=65536)
 def _pronunciation_spelling(word: str) -> str:
     """Expand common verse elisions into a spelling CMU Pronouncing can use."""
     w = str(word or "").lower().replace("’", "'")
@@ -194,6 +195,7 @@ def _vowel_nucleus_count(word: str) -> int:
     return max(1, count)
 
 
+@lru_cache(maxsize=65536)
 def count_syllables(word: str) -> int:
     """Count syllables in a word using CMU, then careful OOV nuclei."""
     raw = str(word or "").lower().replace("’", "'")
@@ -341,6 +343,7 @@ def _possessive_phones(word: str) -> Optional[str]:
     return f"{phones} {_possessive_suffix(phones)}"
 
 
+@lru_cache(maxsize=65536)
 def phones_for_word_safe(word: str) -> Optional[str]:
     spelled = _pronunciation_spelling(word)
     hit = _cmu_phones(spelled)
@@ -433,6 +436,11 @@ def get_metrical_stress_pattern(text: str) -> List[int]:
     on function / modal monosyllables is demoted so iambic tetra/pentameter
     reads as 0/1/0/1/… instead of 1/1/0/1/1/1/….
     """
+    return list(_metrical_stress_tuple(text))
+
+
+@lru_cache(maxsize=65536)
+def _metrical_stress_tuple(text: str) -> tuple[int, ...]:
     words = _sound_words(text)
     pattern: List[int] = []
     for word in words:
@@ -464,7 +472,7 @@ def get_metrical_stress_pattern(text: str) -> List[int]:
         if n == 1:
             binary = [1]
         pattern.extend(binary)
-    return pattern
+    return tuple(pattern)
 
 
 def get_stress_pattern(text: str) -> List[int]:
@@ -940,9 +948,8 @@ def internal_rhyme_score(text_a: str, text_b: str) -> float:
     Mid-line chime between two lines. Last-word vs last-word is end rhyme
     and does not count here.
 
-    Train check: bare vowel assonance (no shared coda) was scoring no-match
-    pairs above strong echoes — require at least a near rhyme (shared coda)
-    or an exact rhyme-part hit.
+    Shared coda, shared vowel with two real codas, or an exact rhyme-part
+    all count. A bare vowel (he, be) still does not assonate.
     """
     a = _content_rhyme_parts(text_a)
     b = _content_rhyme_parts(text_b)
@@ -952,17 +959,17 @@ def internal_rhyme_score(text_a: str, text_b: str) -> float:
     a_all, b_all = set(a), set(b)
     a_mid_set, b_mid_set = set(a_mid), set(b_mid)
     # A word inside the line against the other line's rhyme word.
-    # Shared coda (near) or exact rhyme-part — not bare vowel assonance.
+    # Near rhyme, assonance with two real codas, or exact rhyme-part.
     graded = 0.0
     if b:
         for part in a_mid:
             g = rhyme_grade(part, b[-1])
-            if g >= NEAR_RHYME_GRADE:
+            if g >= ASSONANCE_RHYME_GRADE:
                 graded = max(graded, g)
     if a:
         for part in b_mid:
             g = rhyme_grade(part, a[-1])
-            if g >= NEAR_RHYME_GRADE:
+            if g >= ASSONANCE_RHYME_GRADE:
                 graded = max(graded, g)
     cross = (a_mid_set & b_all) | (b_mid_set & a_all)
     if not cross and not (a_mid_set & b_mid_set):
@@ -1342,6 +1349,272 @@ def _line_tape_channel_scores(
     }
 
 
+_FOOT_STRESS = {
+    "iamb": (0, 1),
+    "trochee": (1, 0),
+    "spondee": (1, 1),
+    "pyrrhic": (0, 0),
+    "anapest": (0, 0, 1),
+    "dactyl": (1, 0, 0),
+    "amphibrach": (0, 1, 0),
+    "molossus": (1, 1, 1),
+    "tribrach": (0, 0, 0),
+}
+_VOWEL_PHONE = re.compile(r"^([A-Z]+)([012])$")
+_DESK_LINE_INDEX: Optional[Dict[str, Dict[str, Any]]] = None
+
+
+def _norm_line_key(text: str) -> str:
+    return " ".join(str(text or "").lower().split())
+
+
+def _desk_line_index() -> Dict[str, Dict[str, Any]]:
+    """Gold desk rows, keyed by line id and by normalized text. Read-only."""
+    global _DESK_LINE_INDEX
+    if _DESK_LINE_INDEX is not None:
+        return _DESK_LINE_INDEX
+    import json
+    from pathlib import Path
+
+    index: Dict[str, Dict[str, Any]] = {}
+    root = Path(__file__).resolve().parent.parent
+    for path in (
+        root / "training" / "data" / "sound-corpus-7" / "annotated.jsonl",
+        root / "sound_corpus.jsonl",
+    ):
+        if not path.exists():
+            continue
+        try:
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                if row.get("record_type") != "line":
+                    continue
+                lid = str(row.get("id") or "")
+                key = _norm_line_key(str(row.get("text") or ""))
+                if lid and f"id:{lid}" not in index:
+                    index[f"id:{lid}"] = row
+                if key and f"text:{key}" not in index:
+                    index[f"text:{key}"] = row
+        except Exception:
+            continue
+        if index:
+            break
+    _DESK_LINE_INDEX = index
+    return index
+
+
+def resolve_desk_line(
+    text: str,
+    line: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Attach desk words/feet when the caller only has a pair side or raw text."""
+    row = dict(line) if isinstance(line, Mapping) else {}
+    if row.get("words") and (row.get("feet") or not text):
+        row.setdefault("text", text)
+        return row
+    index = _desk_line_index()
+    gold = None
+    lid = str(row.get("id") or "")
+    if lid:
+        gold = index.get(f"id:{lid}")
+    if gold is None:
+        gold = index.get(f"text:{_norm_line_key(text or row.get('text') or '')}")
+    if not gold:
+        row.setdefault("text", text)
+        return row
+    merged = dict(gold)
+    for key, value in row.items():
+        if value not in (None, "", [], {}):
+            merged[key] = value
+    if not row.get("words"):
+        merged["words"] = gold.get("words")
+    if not row.get("feet") and gold.get("feet"):
+        merged["feet"] = gold.get("feet")
+    merged["text"] = str(text or merged.get("text") or "")
+    return merged
+
+
+def _feet_stress_bits(feet: Optional[List]) -> List[int]:
+    bits: List[int] = []
+    rows = [
+        f
+        for f in (feet or [])
+        if isinstance(f, Mapping) and not f.get("removed") and not f.get("synthetic")
+    ]
+    rows.sort(key=lambda f: int(f.get("position") or 0))
+    for foot in rows:
+        pattern = _FOOT_STRESS.get(str(foot.get("foot_type") or "").strip().lower())
+        if pattern:
+            bits.extend(pattern)
+    return bits
+
+
+def _align_bits(bits: List[int], n: int, text: str) -> List[int]:
+    if n <= 0:
+        return []
+    if len(bits) == n:
+        return list(bits)
+    if len(bits) < n:
+        tail = [1 if int(s) > 0 else 0 for s in get_metrical_stress_pattern(text)]
+        pad = tail[len(bits) :] if len(tail) >= n else []
+        while len(pad) < n - len(bits):
+            pad.append(0)
+        return list(bits) + pad[: n - len(bits)]
+    return list(bits[:n])
+
+
+def line_stress_bits(
+    text: str,
+    *,
+    line: Optional[Mapping[str, Any]] = None,
+    feet: Optional[List] = None,
+    meter: Optional[str] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+) -> List[int]:
+    """Line stress from desk feet. Unmarked lines use the meter overlay, not raw CMU."""
+    desk = resolve_desk_line(text, line)
+    marked = _feet_stress_bits(
+        feet if feet is not None else desk.get("feet")
+    )
+    if marked:
+        return marked
+    body = str(text or desk.get("text") or "")
+    try:
+        from training.scansion import predict_feet_for_line
+
+        prior = scansion_prior if isinstance(scansion_prior, Mapping) else None
+        by_form = (prior or {}).get("by_form") or {}
+        follow = (prior or {}).get("follow") or {}
+        form = "couplet" if "couplet" in by_form else None
+        predicted = predict_feet_for_line(
+            {
+                "text": body,
+                "meter": meter or desk.get("meter") or "iambic",
+            },
+            prior_by_pos=(by_form.get(form) if form else None),
+            follow_by_pos=(follow.get(form) if form else None),
+        )
+        bits = _feet_stress_bits(predicted)
+        if bits:
+            return bits
+    except Exception:
+        pass
+    return [1 if int(s) > 0 else 0 for s in get_metrical_stress_pattern(body)]
+
+
+def _line_syllable_phones(text: str) -> List[List[str]]:
+    syllables: List[List[str]] = []
+    for word in _sound_words(text):
+        phones = phones_for_word_safe(word)
+        if not phones:
+            continue
+        current: List[str] = []
+        seen_vowel = False
+        for tok in phones.split():
+            is_vowel = bool(_VOWEL_PHONE.match(tok))
+            if is_vowel and seen_vowel:
+                if current:
+                    syllables.append(current)
+                current = [tok]
+            else:
+                current.append(tok)
+                if is_vowel:
+                    seen_vowel = True
+        if current:
+            syllables.append(current)
+    return syllables
+
+
+def _desk_syllable_phones(line: Mapping[str, Any]) -> List[List[str]]:
+    """CMU phones aligned to the desk syllable split, not raw dictionary nuclei."""
+    if not (line.get("words") or []):
+        return []
+    try:
+        from training.scansion import line_syllable_features
+    except Exception:
+        return []
+    out: List[List[str]] = []
+    for feat in line_syllable_features(line):
+        out.append([str(tok) for tok in (feat.get("phones") or [])])
+    return out
+
+
+def _align_cmu_syllables(syllables: List[List[str]], n: int) -> List[List[str]]:
+    if n <= 0 or not syllables:
+        return syllables
+    if len(syllables) == n:
+        return syllables
+    if len(syllables) > n:
+        head = syllables[: n - 1]
+        tail = [tok for group in syllables[n - 1 :] for tok in group]
+        return head + [tail]
+    return syllables + [[] for _ in range(n - len(syllables))]
+
+
+def line_stress_phone_sequences(
+    text: str,
+    *,
+    line: Optional[Mapping[str, Any]] = None,
+    feet: Optional[List] = None,
+    meter: Optional[str] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, List[str]]:
+    """Phonemes on line-stressed syllables, kept in desk syllable order."""
+    desk = resolve_desk_line(text, line)
+    body = str(text or desk.get("text") or "")
+    desk_syllables = _desk_syllable_phones(desk)
+    syllables = desk_syllables or _line_syllable_phones(body)
+    bits = line_stress_bits(
+        body,
+        line=desk,
+        feet=feet if feet is not None else desk.get("feet"),
+        meter=meter or desk.get("meter"),
+        scansion_prior=scansion_prior,
+    )
+    vowels: List[str] = []
+    consonants: List[str] = []
+    if not syllables or not bits:
+        return {"vowels": vowels, "consonants": consonants}
+    if desk_syllables:
+        # Desk syllable count is the line. Fit the stress tape to it.
+        bits = _align_bits(bits, len(syllables), body)
+    elif len(syllables) != len(bits):
+        syllables = _align_cmu_syllables(syllables, len(bits))
+        bits = _align_bits(bits, len(syllables), body)
+    for stressed, syl in zip(bits, syllables):
+        if not stressed:
+            continue
+        for tok in syl:
+            match = _VOWEL_PHONE.match(tok)
+            if match:
+                vowels.append(match.group(1))
+            else:
+                consonants.append(re.sub(r"[0-2]$", "", tok))
+    return {"vowels": vowels, "consonants": consonants}
+
+
+def phone_sequence_score(left: List[str], right: List[str]) -> float:
+    """Longest common subsequence over max length. Order is the match."""
+    a = [str(x) for x in left if str(x)]
+    b = [str(x) for x in right if str(x)]
+    if not a or not b:
+        return 0.0
+    n, m = len(a), len(b)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        row = dp[i]
+        prev = dp[i - 1]
+        ai = a[i - 1]
+        for j in range(1, m + 1):
+            if ai == b[j - 1]:
+                row[j] = prev[j - 1] + 1
+            else:
+                row[j] = prev[j] if prev[j] >= row[j - 1] else row[j - 1]
+    return float(dp[n][m] / max(n, m))
+
+
 def phonetic_similarity(
     query: Dict,
     candidate_text: str,
@@ -1538,6 +1811,35 @@ def phonetic_similarity(
         candidate_line=candidate_line,
         scansion_prior=scansion_prior,
     )
+    ranker_keys = set((sound_ranker or {}).get("feature_keys") or [])
+    need_line_seq = bool(
+        return_parts
+        or "line_consonance" in ranker_keys
+        or "line_assonance" in ranker_keys
+    )
+    line_consonance = 0.0
+    line_assonance = 0.0
+    if need_line_seq:
+        q_line_phones = line_stress_phone_sequences(
+            q_text_early or str(query.get("text") or ""),
+            line=query_line,
+            feet=query_feet if query_feet is not None else query.get("feet"),
+            meter=str(query.get("meter") or "") or None,
+            scansion_prior=scansion_prior,
+        )
+        c_line_phones = line_stress_phone_sequences(
+            candidate_text,
+            line=candidate_line,
+            feet=candidate_feet,
+            meter=candidate_meter,
+            scansion_prior=scansion_prior,
+        )
+        line_consonance = phone_sequence_score(
+            q_line_phones["consonants"], c_line_phones["consonants"]
+        )
+        line_assonance = phone_sequence_score(
+            q_line_phones["vowels"], c_line_phones["vowels"]
+        )
     parts = {
         "end_rhyme": float(rhyme_score),
         "internal_rhyme": float(internal_score),
@@ -1556,6 +1858,8 @@ def phonetic_similarity(
         "contour": float(tape.get("contour") or 0.0),
         "caesura": float(tape.get("caesura") or 0.0),
         "enjambment": float(tape.get("enjambment") or 0.0),
+        "line_consonance": float(line_consonance),
+        "line_assonance": float(line_assonance),
         "rhyme_family": float(rhyme_family),
         "partial_family": float(partial_family),
         "inline_sound": inline_sound,
@@ -1834,6 +2138,10 @@ def windowed_phonetic_match(
     sound_ranker: Optional[Mapping[str, Any]] = None,
     scansion_prior: Optional[Mapping[str, Any]] = None,
     defer_inline: bool = False,
+    query_feet: Optional[List] = None,
+    candidate_feet: Optional[List] = None,
+    query_line: Optional[Mapping[str, Any]] = None,
+    candidate_line: Optional[Mapping[str, Any]] = None,
 ) -> tuple[float, str]:
     """
     Score the whole candidate. Windowing is only for name-in-paragraph
@@ -1849,9 +2157,13 @@ def windowed_phonetic_match(
         poetic=poetic,
         sound_weights=sound_weights,
         rhyme_prior=rhyme_prior,
+        query_feet=query_feet,
+        candidate_feet=candidate_feet,
         sound_ranker=sound_ranker,
         scansion_prior=scansion_prior,
         defer_inline=defer_inline,
+        query_line=query_line,
+        candidate_line=candidate_line,
     )
     if not allow_windows:
         return float(whole), text

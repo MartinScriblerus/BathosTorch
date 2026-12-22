@@ -183,6 +183,37 @@ function hitDisplayText(hit: SearchHit | SearchHitVariant): string {
     return clipToSentenceEnd(raw || "");
 }
 
+/** Verse lines on the card that Find Sound Match may start from. */
+function verseHopLines(hit: SearchHit | SearchHitVariant): string[] {
+    const unit =
+        "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
+            ? (hit.display_unit as { display_kind?: string })
+            : null;
+    const verseish =
+        unit?.display_kind === "verse" ||
+        hit.table === "poem_nodes" ||
+        hit.table === "play_nodes";
+    const fallback = (hit.match_text || hit.text || "").split("\n")[0].trim();
+    if (!verseish) return fallback ? [fallback] : [];
+    const lines = hitDisplayText(hit)
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+    if (lines.length) return lines;
+    return fallback ? [fallback] : [];
+}
+
+/** Prefer the unique displayed line that carries the Ask; otherwise line 1. */
+function defaultHopLineIndex(lines: string[], query?: string): number {
+    const ask = (query || "").trim().toLowerCase();
+    if (!ask || lines.length < 2) return 0;
+    const hits: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().includes(ask)) hits.push(i);
+    }
+    return hits.length === 1 ? hits[0] : 0;
+}
+
 /** True when every Match is an exact-token ceiling (lexical blend → 1.0). */
 function allExactTokenMatches(hits: SearchHit[]): boolean {
     if (hits.length < 2) return false;
@@ -610,20 +641,43 @@ function HitCard({
         orthogonal: true,
     });
     const echo = hit.role === "echo";
-    const seedLine = (hit.match_text || hit.text || "").split("\n")[0].trim();
+    const hopLines = verseHopLines(hit);
+    const [hopLineIndex, setHopLineIndex] = useState(() =>
+        defaultHopLineIndex(hopLines, query),
+    );
+    const safeHopIndex = Math.max(
+        0,
+        Math.min(hopLineIndex, Math.max(0, hopLines.length - 1)),
+    );
+    const seedLine = hopLines[safeHopIndex] || "";
+
+    const selectHopLine = (index: number) => {
+        if (index === safeHopIndex || loadingSound) return;
+        setHopLineIndex(index);
+        setSoundHits([]);
+        setSoundOpen(false);
+        setSoundError("");
+        setEchoHops([]);
+        setPassNote("");
+        setSoundBlendNote("");
+        setShowFrameOrder(false);
+        onSoundEchoes?.(hit, []);
+    };
 
     /** Blended Sound similarity (prosody) — not Sense MiniLM cosine. */
     const topSoundSim = useMemo(() => {
         const pool = soundHits.length
             ? soundHits
-            : ((hit.sound_echoes as SearchHit[] | undefined) || []);
+            : safeHopIndex === defaultHopLineIndex(hopLines, query)
+              ? ((hit.sound_echoes as SearchHit[] | undefined) || [])
+              : [];
         let best = 0;
         for (const r of pool) {
             const s = Number(r.similarity) || 0;
             if (s > best) best = s;
         }
         return best;
-    }, [soundHits, hit.sound_echoes]);
+    }, [soundHits, hit.sound_echoes, safeHopIndex, hopLines, query]);
     // Highlight only after the reader opened Explore sound — no canned Irony gloss.
     const strongEcho =
         soundOpen && (echo || topSoundSim >= 0.46);
@@ -682,12 +736,13 @@ function HitCard({
         setEchoHops([]);
         onSoundActivity?.({
             phase: "start",
-            message: "Sound · listening for cadence neighbors…",
+            message: "Find Sound Match · listening from this line…",
             glances: [],
         });
         try {
             const res = await fetchData("scriblerus/search-by-sound", POST, {
-                query: seedLine,
+                query: hopLines.join("\n") || seedLine,
+                seed_line: seedLine,
                 limit: 8,
                 relation: "similar",
                 from_line: true,
@@ -704,7 +759,7 @@ function HitCard({
                 onSoundEchoes?.(hit, rows);
                 onSoundActivity?.({
                     phase: "done",
-                    message: `Sound · ${rows.length} ranked neighbor${rows.length === 1 ? "" : "s"}`,
+                    message: `Find Sound Match · ${rows.length} ranked neighbor${rows.length === 1 ? "" : "s"}`,
                     glances: rows.slice(0, 12).map((r) => ({
                         text: (r.match_text || r.text || "").split("\n")[0].trim(),
                         similarity: r.sound_score ?? r.similarity,
@@ -719,7 +774,7 @@ function HitCard({
                 setSoundError("No distinct Sound neighbors for this line.");
                 onSoundActivity?.({
                     phase: "done",
-                    message: "Sound · no neighbors",
+                    message: "Find Sound Match · no neighbors",
                     glances: [],
                 });
             }
@@ -730,7 +785,12 @@ function HitCard({
             } else {
                 setPassNote("");
             }
-            if (res?.sound_weights) {
+            if (res?.sound_ranker_fit) {
+                const src = res.sound_weights_source || "active_round";
+                setSoundBlendNote(
+                    `Sound ridge (${src}${res.sound_weights_round_id ? ` · ${res.sound_weights_round_id}` : ""})`,
+                );
+            } else if (res?.sound_weights) {
                 const w = res.sound_weights;
                 const src = res.sound_weights_source || "defaults";
                 setSoundBlendNote(
@@ -786,10 +846,35 @@ function HitCard({
                     {context ? (
                         <p className="hit-verse hit-verse--variant mb-2 opacity-90">{context}</p>
                     ) : null}
-                    <p className="hit-verse select-text">
-                        {highlightHit}
-                        {/* {highlightHit.length > 0 ? highlightHit.map((word: any) => word !== "inline" && word): ""} */}
-                    </p>
+                    {hopLines.length > 1 ? (
+                        <div
+                            className="hit-verse hit-verse--pick select-text"
+                            role="listbox"
+                            aria-label="Line for sound match"
+                        >
+                            {hopLines.map((line, i) => (
+                                <button
+                                    key={`${i}-${line.slice(0, 24)}`}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={i === safeHopIndex}
+                                    className={
+                                        i === safeHopIndex
+                                            ? "hit-verse-line is-on"
+                                            : "hit-verse-line"
+                                    }
+                                    disabled={loadingSound}
+                                    onClick={() => selectHopLine(i)}
+                                >
+                                    {line}
+                                </button>
+                            ))}
+                        </div>
+                    ) : (
+                        <p className="hit-verse select-text">
+                            {highlightHit}
+                        </p>
+                    )}
                     {/* INSPECT HERE */}
                     <p className="hit-meta-secondary">
                         {hitMeta(hit)}
@@ -812,11 +897,7 @@ function HitCard({
                             onClick={exploreSound}
                             disabled={loadingSound}
                             aria-busy={loadingSound}
-                            title={
-                                strongEcho
-                                    ? "Strong cadence lock — find Sound neighbors (prosody score, not Sense)"
-                                    : "Find lines that sound like this one (prosody, not Sense)"
-                            }
+                            title={`Find Sound Match from: ${seedLine}`}
                             className={[
                                 "hit-sound-btn",
                                 loadingSound ? "is-loading" : "",
@@ -830,12 +911,10 @@ function HitCard({
                                 <CircularProgress size={12} sx={{ color: "#e0f2fe" }} />
                             ) : null}
                             {loadingSound
-                                ? "Searching for Sound neighbors…"
+                                ? "Finding Sound Match…"
                                 : soundHits.length
-                                    ? (soundOpen ? "Hide sound" : `Sound · ${soundHits.length}`)
-                                    : strongEcho
-                                        ? "Explore sound"
-                                        : "Find similar sounds"}
+                                    ? (soundOpen ? "Hide sound" : `Find Sound Match · ${soundHits.length}`)
+                                    : "Find Sound Match"}
                         </button>
                     ) : null}
                 </div>
@@ -867,8 +946,10 @@ function HitCard({
                         <p className="hit-sound-panel-title">
                             {loadingSound && !soundHits.length
                                 ? "Sound listening…"
-                                : `Sound · Pass A frame → Pass B in-line${soundHits.length ? ` · ${soundHits.length}` : ""
-                                }`}
+                                : `${soundBlendNote.startsWith("Sound ridge")
+                                    ? "Sound · ridge"
+                                    : "Sound · Pass A frame → Pass B in-line"
+                                }${soundHits.length ? ` · ${soundHits.length}` : ""}`}
                         </p>
                         {passNote ? (
                             <details className="hit-sound-passes" open>
@@ -1008,7 +1089,7 @@ function HitCard({
                                                             ? "hit-sound-rank is-top"
                                                             : "hit-sound-rank"
                                                     }
-                                                    title="Strict Sound rank after Pass B (prosody score descending)"
+                                                    title="Strict Sound rank (prosody score descending)"
                                                 >
                                                     #{rank}
                                                 </span>
@@ -1077,7 +1158,11 @@ function HitCard({
                                                             onClick={async () => {
                                                                 setBridgingRel(rel);
                                                                 try {
-                                                                    await onBridgeSense(echoHit, rel, hit);
+                                                                    await onBridgeSense(echoHit, rel, {
+                                                                        ...hit,
+                                                                        match_text: seedLine,
+                                                                        text: seedLine,
+                                                                    });
                                                                 } finally {
                                                                     setBridgingRel(null);
                                                                 }
@@ -1542,8 +1627,12 @@ export function NotFollowedFeed({
 
     const reasonLabel = (r?: string) => {
         if (!r || r === "scoring") return "";
-        if (r === "not_held") return "not held";
-        if (r === "below_floor") return "below floor";
+        if (r === "not_held" || r === "not_held 1" || r === "not_held 2") return "not held";
+        if (r === "below_floor" || (r || "").startsWith("below_floor")) return "below consideration floor";
+        if (r === "below_match") return "below Match bar";
+        if (r === "lone_word") return "one Ask word only";
+        if (r === "thin_sentence") return "sentence too thin";
+        if (r === "kinship_leak") return "kinship leak";
         if (r === "not_contrary") return "Ask cosine too high";
         if (r === "below_claim") return "below claim";
         if (r === "fragment") return "fragment";
@@ -1591,6 +1680,7 @@ export function NotFollowedFeed({
                                             type="button"
                                             onClick={() => onTuneAsk?.(g.text)}
                                             className="not-followed-row-btn"
+                                            title="Search from this line"
                                         >
                                             <p
                                                 className="not-followed-row-text"
@@ -1838,6 +1928,11 @@ export function ResearchLiveDesk({
     if (settledUnfollowed?.length > 0) {
         console.log("SHIT!! SETTLED UNFOLLOW: ", settledUnfollowed);
     }
+
+    if (lookingAt && lookingAt?.length && Object.values(lookingAt).length > 0) {
+        console.log("looking at...", lookingAt);
+    }
+
     return (
         <div
             className={
@@ -1913,7 +2008,9 @@ export function ResearchLiveDesk({
                                             : ""}
                                         {relation === "similar" &&
                                             askResult?.retrieval?.claim_sim != null
-                                            ? ` · claim ≥ ${Number(
+                                            ? ` · floor ≥ ${Number(
+                                                askResult.retrieval.claim_sim,
+                                            ).toFixed(2)} · Consider ≥ ${Number(
                                                 askResult.retrieval.claim_sim,
                                             ).toFixed(2)}`
                                             : ""}

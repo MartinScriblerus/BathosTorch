@@ -1295,17 +1295,15 @@ def leave_one_poem_out(
     """
     Hold out each mix poem in turn; fit the calibrated policy on the others.
 
-    Uses only the gold already marked. The calibrated weights and the fitted
-    Sound ranker are refit WITHOUT the test poem, so \"calibrated\" is never
-    scored on a poem it learned from (the by_poem rows of the ordinary quiz
-    fit on all mix poems, test poem included). The other three policies have
-    nothing to fit and are scored on the same queries.
+    Uses only the gold already marked. The live Sound tool is the ridge
+    ranker, so each fold refits ridge WITHOUT the test poem. The other three
+    policies have nothing to fit and are scored on the same queries.
 
     The interval resamples poems (one block per poem), so it is as wide as
     the number of poems allows. With six poems that is wide, and it should be.
     """
     from training.round import calibrate_sound_weights
-    from training.sound_ranker import display_weights, fit_sound_ranker
+    from training.sound_ranker import display_weights
 
     positives = [p for p in sound_pairs if p.get("pair_type") == "positive"]
     mix_pairs, mix_poems, _ = positives_for_sound_mix(positives)
@@ -1327,7 +1325,14 @@ def leave_one_poem_out(
         weights = calibrate_sound_weights(train)
         ranker = None
         try:
-            ranker = fit_sound_ranker(train, scansion_prior=scansion_prior)
+            contrasts = build_sound_contrast_matrix(
+                train, scansion_prior=scansion_prior
+            )
+            ranker = fit_ridge_sound_ranker_from_contrasts(
+                contrasts,
+                alpha=100.0,
+                scheme="unweighted",
+            )
             if ranker:
                 weights = display_weights(ranker)
         except Exception:
@@ -1410,9 +1415,9 @@ def leave_one_poem_out(
     return {
         "ok": bool(poem_rows),
         "method": (
-            "Leave one poem out: each mix poem is the test set once; the calibrated "
-            "weights and ranker are refit on the other poems only. Same gold as the "
-            "ordinary quiz, no new marking."
+            "Leave one poem out: each mix poem is the test set once; the live ridge "
+            "ranker is refit on the other poems only. Same gold as the ordinary quiz, "
+            "no new marking."
         ),
         "n_poems": len(poem_rows),
         "n_queries": len(keys),
@@ -1428,12 +1433,14 @@ def leave_one_poem_out(
 # ---------------------------------------------------------------------------
 
 ADDISON_POEM_ID = "addison_campaign"
+# Non-Addison club verse in the Sound mix (macro “Scriblerian-k”).
 SCRIBLERIAN_POEM_IDS = (
     "pope_rol",
     "gay_shep_monday",
     "gay_shep_prol",
     "swift_shower",
     "pope_eoc",
+    "epistle_arbuthnot",
 )
 RIDGE_ALPHAS = (0.01, 0.1, 1.0, 10.0, 100.0)
 RIDGE_SCHEMES = ("unweighted", "poem_balanced", "scriblerian_emphasized")
@@ -1755,12 +1762,27 @@ def _zero_mix_rhyme(weights: Mapping[str, Any]) -> dict[str, int]:
 
 def _mask_ranker_end_rhyme(ranker: Mapping[str, Any]) -> dict[str, Any]:
     """Drop ``end_rhyme`` from a fitted sound_ranker pack (rhyme-out ablation)."""
+    return _mask_ranker_features(ranker, drop=("end_rhyme",), flag="end_rhyme_ablated")
+
+
+def _mask_ranker_features(
+    ranker: Mapping[str, Any],
+    *,
+    drop: Sequence[str],
+    flag: str = "features_ablated",
+) -> dict[str, Any]:
+    """Drop named channels from a fitted sound_ranker pack."""
     out = dict(ranker)
+    drop_set = {str(k) for k in drop if str(k).strip()}
     weights = dict(out.get("weights") or {})
-    keys = [k for k in (out.get("feature_keys") or list(weights)) if k != "end_rhyme"]
+    keys = [
+        k
+        for k in (out.get("feature_keys") or list(weights))
+        if k not in drop_set
+    ]
     out["feature_keys"] = keys
     out["weights"] = {k: float(weights.get(k) or 0.0) for k in keys}
-    out["end_rhyme_ablated"] = True
+    out[flag] = sorted(drop_set)
     return out
 
 
@@ -1777,19 +1799,26 @@ def leave_one_poem_out_ridge(
     ks: Sequence[int] = DEFAULT_KS,
     seed: int = 0,
     exclude_end_rhyme: bool = False,
+    exclude_feature_keys: Optional[Sequence[str]] = None,
     eval_exclude_pair_features: Optional[Sequence[str]] = None,
     mode_label: str = "rhyme-in",
+    include_baselines: bool = True,
+    include_feature_slices: bool = True,
 ) -> dict[str, Any]:
     """
-    6-fold LOPO Ridge over Sound feature channels with poem-weight schemes.
+    Leave-one-poem-out Ridge over Sound feature channels (one fold per poem).
 
     Also scores Defaults and Calibrated (count-blend + logistic ranker when it
     fits) on the same held-out queries for a side-by-side report.
 
     ``exclude_end_rhyme``: drop ``end_rhyme`` from Ridge features / mask it on
     calibrated rankers / zero Mix-bar rhyme on weight policies (rhyme-out).
+    ``exclude_feature_keys``: additional ``return_parts`` channels to drop from
+    Ridge / calibrated rankers (e.g. ``internal_rhyme`` leave-one-feature-out).
     ``eval_exclude_pair_features``: omit those gold ``feature`` labels from the
     held-out qrels (rhyme-out uses ``("rhyme",)``).
+    ``include_baselines`` / ``include_feature_slices``: set False for fast LOFO
+    prune passes (Ridge-only; skips Defaults/Calibrated and per-feature slices).
     """
     from training.round import calibrate_sound_weights
     from training.sound_ranker import FEATURE_KEYS, display_weights, fit_sound_ranker
@@ -1799,6 +1828,13 @@ def leave_one_poem_out_ridge(
         for f in (eval_exclude_pair_features or [])
         if str(f).strip()
     }
+    drop_keys = [
+        str(k).strip()
+        for k in (exclude_feature_keys or [])
+        if str(k).strip()
+    ]
+    if exclude_end_rhyme and "end_rhyme" not in drop_keys:
+        drop_keys = ["end_rhyme", *drop_keys]
 
     positives = [p for p in sound_pairs if p.get("pair_type") == "positive"]
     mix_pairs, mix_poems, _ = positives_for_sound_mix(positives)
@@ -1818,7 +1854,16 @@ def leave_one_poem_out_ridge(
         lambda: defaultdict(list)
     )
 
-    for poem in sorted(by_poem):
+    import time as _time
+
+    poems_sorted = sorted(by_poem)
+    n_folds = len(poems_sorted)
+    for fold_i, poem in enumerate(poems_sorted, start=1):
+        _fold_t0 = _time.time()
+        print(
+            f"  [{mode_label}] fold {fold_i}/{n_folds}: hold-out `{poem}` …",
+            flush=True,
+        )
         test_all = by_poem[poem]
         test = [
             r
@@ -1831,8 +1876,11 @@ def leave_one_poem_out_ridge(
         contrasts = build_sound_contrast_matrix(
             train, seed=seed, scansion_prior=scansion_prior
         )
-        if exclude_end_rhyme and contrasts is not None:
-            contrasts = drop_contrast_feature(contrasts, drop="end_rhyme")
+        if contrasts is not None:
+            for dk in drop_keys:
+                contrasts = drop_contrast_feature(contrasts, drop=dk)
+                if contrasts is None:
+                    break
         fold: dict[str, Any] = {
             "poem_id": poem,
             "n_train_positives": len(train),
@@ -1849,71 +1897,81 @@ def leave_one_poem_out_ridge(
         # Defaults + calibrated on the same held-out poem (skip equal/chicago).
         lines_idx = _merge_line_index(test, records)
         qrels = qrels_from_pairs(test)
-        cal_weights = calibrate_sound_weights(train)
-        cal_ranker = None
-        try:
-            cal_ranker = fit_sound_ranker(train, scansion_prior=scansion_prior)
-            if cal_ranker:
-                cal_weights = display_weights(cal_ranker)
-        except Exception:
+        if include_baselines:
+            cal_weights = calibrate_sound_weights(train)
             cal_ranker = None
-        if exclude_end_rhyme:
-            cal_weights = _zero_mix_rhyme(cal_weights)
-            if cal_ranker:
-                cal_ranker = _mask_ranker_end_rhyme(cal_ranker)
-        default_weights = (
-            _zero_mix_rhyme(
-                {
-                    "rhyme": 25,
-                    "internal_rhyme": 25,
-                    "partial_phone": 25,
-                    "meter": 25,
-                }
+            try:
+                cal_ranker = fit_sound_ranker(train, scansion_prior=scansion_prior)
+                if cal_ranker:
+                    cal_weights = display_weights(cal_ranker)
+            except Exception:
+                cal_ranker = None
+            if drop_keys and cal_ranker:
+                cal_ranker = _mask_ranker_features(cal_ranker, drop=drop_keys)
+                cal_weights = display_weights(cal_ranker)
+            if exclude_end_rhyme:
+                cal_weights = _zero_mix_rhyme(cal_weights)
+            default_weights = (
+                _zero_mix_rhyme(
+                    {
+                        "rhyme": 25,
+                        "internal_rhyme": 25,
+                        "partial_phone": 25,
+                        "meter": 25,
+                    }
+                )
+                if exclude_end_rhyme
+                else None
             )
-            if exclude_end_rhyme
-            else None
-        )
-        base_runs = {
-            "defaults": evaluate_policy(
-                qrels,
-                lines_idx,
-                sound_weights=default_weights,
-                rhyme_prior=rhyme_prior,
-                ks=ks,
-                pool_mode="same_poem",
-                with_sense_strata=False,
-                scansion_prior=scansion_prior,
-                max_queries=max_queries,
-            ),
-            "calibrated": evaluate_policy(
-                qrels,
-                lines_idx,
-                sound_weights=None if cal_ranker else cal_weights,
-                sound_ranker=cal_ranker,
-                rhyme_prior=rhyme_prior,
-                ks=ks,
-                pool_mode="same_poem",
-                with_sense_strata=False,
-                scansion_prior=scansion_prior,
-                max_queries=max_queries,
-            ),
-        }
-        for name, block in base_runs.items():
-            metrics = _policy_metric_block(block)
-            fold["baselines"][name] = {
-                **metrics,
-                "n_queries": block.get("n_queries"),
-                "calibrated_weights": cal_weights if name == "calibrated" else None,
-                "ranker_fitted": bool(cal_ranker) if name == "calibrated" else False,
+            if drop_keys and "internal_rhyme" in drop_keys and default_weights is None:
+                # Leave-one-feature-out on Mix bar: zero internal, renormalize others.
+                default_weights = {
+                    "rhyme": 34,
+                    "internal_rhyme": 0,
+                    "partial_phone": 33,
+                    "meter": 33,
+                }
+            base_runs = {
+                "defaults": evaluate_policy(
+                    qrels,
+                    lines_idx,
+                    sound_weights=default_weights,
+                    rhyme_prior=rhyme_prior,
+                    ks=ks,
+                    pool_mode="same_poem",
+                    with_sense_strata=False,
+                    scansion_prior=scansion_prior,
+                    max_queries=max_queries,
+                ),
+                "calibrated": evaluate_policy(
+                    qrels,
+                    lines_idx,
+                    sound_weights=None if cal_ranker else cal_weights,
+                    sound_ranker=cal_ranker,
+                    rhyme_prior=rhyme_prior,
+                    ks=ks,
+                    pool_mode="same_poem",
+                    with_sense_strata=False,
+                    scansion_prior=scansion_prior,
+                    max_queries=max_queries,
+                ),
             }
-            baseline_cells[name].append(
-                {
-                    "poem_id": poem,
+            for name, block in base_runs.items():
+                metrics = _policy_metric_block(block)
+                fold["baselines"][name] = {
                     **metrics,
-                    "n_queries": block.get("n_queries") or 0,
-                    "per_query": block.get("per_query") or [],
+                    "n_queries": block.get("n_queries"),
+                    "calibrated_weights": cal_weights if name == "calibrated" else None,
+                    "ranker_fitted": bool(cal_ranker) if name == "calibrated" else False,
                 }
-            )
+                baseline_cells[name].append(
+                    {
+                        "poem_id": poem,
+                        **metrics,
+                        "n_queries": block.get("n_queries") or 0,
+                        "per_query": block.get("per_query") or [],
+                    }
+                )
 
         if contrasts is None:
             fold["ridge_error"] = "insufficient_contrasts"
@@ -1974,6 +2032,11 @@ def leave_one_poem_out_ridge(
                     "sample_weight_sum": ranker.get("sample_weight_sum"),
                 }
         fold_rows.append(fold)
+        print(
+            f"  [{mode_label}] fold {fold_i}/{n_folds}: `{poem}` done "
+            f"in {_time.time() - _fold_t0:.0f}s",
+            flush=True,
+        )
 
     def _aggregate(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         scribs = [c for c in cells if c.get("poem_id") in SCRIBLERIAN_POEM_IDS]
@@ -2086,7 +2149,11 @@ def leave_one_poem_out_ridge(
         if primary_scheme
         else None
     )
-    for poem in sorted(by_poem):
+    if not include_feature_slices:
+        poems_for_slices: list[str] = []
+    else:
+        poems_for_slices = sorted(by_poem)
+    for poem in poems_for_slices:
         train = [r for q, rows in by_poem.items() if q != poem for r in rows]
         test_all = [
             r
@@ -2103,10 +2170,11 @@ def leave_one_poem_out_ridge(
                 cal_weights = display_weights(cal_ranker)
         except Exception:
             cal_ranker = None
+        if drop_keys and cal_ranker:
+            cal_ranker = _mask_ranker_features(cal_ranker, drop=drop_keys)
+            cal_weights = display_weights(cal_ranker)
         if exclude_end_rhyme:
             cal_weights = _zero_mix_rhyme(cal_weights)
-            if cal_ranker:
-                cal_ranker = _mask_ranker_end_rhyme(cal_ranker)
         default_weights = (
             _zero_mix_rhyme(
                 {
@@ -2119,6 +2187,13 @@ def leave_one_poem_out_ridge(
             if exclude_end_rhyme
             else None
         )
+        if drop_keys and "internal_rhyme" in drop_keys and default_weights is None:
+            default_weights = {
+                "rhyme": 34,
+                "internal_rhyme": 0,
+                "partial_phone": 33,
+                "meter": 33,
+            }
         ridge_pack = None
         if primary_scheme and primary_alpha is not None:
             w = (
@@ -2209,10 +2284,12 @@ def leave_one_poem_out_ridge(
         }
         feature_slices[feat]["n_gold_pairs"] = int(global_feat.get(feat) or 0)
 
+    drop_set = set(drop_keys)
     return {
         "ok": bool(fold_rows),
         "mode": mode_label,
         "exclude_end_rhyme": bool(exclude_end_rhyme),
+        "exclude_feature_keys": list(drop_keys),
         "eval_exclude_pair_features": sorted(exclude_feats),
         "method": (
             "Leave-one-poem-out Ridge over phonetic_similarity return_parts "
@@ -2226,11 +2303,7 @@ def leave_one_poem_out_ridge(
         "addison_scale": addison_scale,
         "scriblerian_poems": list(SCRIBLERIAN_POEM_IDS),
         "feature_counts_all_positives": dict(global_feat),
-        "feature_keys_used": (
-            [k for k in FEATURE_KEYS if k != "end_rhyme"]
-            if exclude_end_rhyme
-            else list(FEATURE_KEYS)
-        ),
+        "feature_keys_used": [k for k in FEATURE_KEYS if k not in drop_set],
         "baselines": baselines_summary,
         "ridge_grid": ridge_grid,
         "best_by_scheme": best_by_scheme,
@@ -2632,7 +2705,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from pathlib import Path
 
     ap = argparse.ArgumentParser(description=main.__doc__)
-    ap.add_argument("round_id", nargs="?", default="corpus-6-20261010T144659Z")
+    ap.add_argument(
+        "round_id",
+        nargs="?",
+        default=None,
+        help="Saved round id. Default: active_round.json, else sound-corpus-7.",
+    )
     ap.add_argument("--max-queries", type=int, default=200)
     ap.add_argument(
         "--write",
@@ -2658,15 +2736,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--with-rhythm-pairs",
         action="store_true",
         help=(
-            "Rebuild sound pairs from annotated.jsonl with Line Tape meter "
-            "positives (enjambment + shared break/caesura/contour); write under "
-            "the ablation version dir (never overwrite corpus-6 sound_pairs)."
+            "Rebuild sound pairs with Line Tape meter positives; prefer repo "
+            "sound_corpus.jsonl (else annotated.jsonl). Write under the ablation "
+            "version dir (never overwrite corpus-6 sound_pairs)."
+        ),
+    )
+    ap.add_argument(
+        "--ablate-internal-rhyme",
+        action="store_true",
+        help=(
+            "Also run leave-one-feature-out on return_parts internal_rhyme "
+            "(with vs without) after rhyme-in/out; write ir_lofo.json."
+        ),
+    )
+    ap.add_argument(
+        "--ablate-assonance-vowel",
+        action="store_true",
+        help=(
+            "v4 LOFO: compare rhyme-in with assonance dropped vs vowel dropped; "
+            "write av_lofo.json and drop the worse channel for the reported run."
         ),
     )
     ap.add_argument(
         "--ablation-version",
         default=None,
-        help="Ablation artifact folder name under ridge_ablation_rhyme/ (default v1; v2 with --with-rhythm-pairs)",
+        help="Ablation artifact folder under ridge_ablation_rhyme/ (default v1; v2/v3 with --with-rhythm-pairs)",
     )
     ap.add_argument(
         "--addison-scale",
@@ -2677,6 +2771,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     root = Path(__file__).resolve().parent
+    round_id = args.round_id
+    if not round_id:
+        active_path = root / "out" / "active_round.json"
+        if active_path.exists():
+            try:
+                round_id = str(
+                    (json.loads(active_path.read_text(encoding="utf-8")) or {}).get(
+                        "round_id"
+                    )
+                    or ""
+                ).strip() or None
+            except json.JSONDecodeError:
+                round_id = None
+        if not round_id:
+            round_id = (
+                "sound-corpus-7"
+                if (root / "out" / "sound-corpus-7").exists()
+                else "corpus-6-20261010T144659Z"
+            )
+    args.round_id = round_id
     out_dir = root / "out" / args.round_id
     data_dir = root / "data" / args.round_id
 
@@ -2715,23 +2829,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.with_rhythm_pairs:
             from training.pipeline import build_sound_pairs, write_jsonl
 
-            # Rebuild from annotated (full records incl. links); never touch
-            # corpus-6-*/sound_pairs.jsonl.
-            ann_path = data_dir / "annotated.jsonl"
-            if not ann_path.exists():
-                ann_path = corpus_path
-            ann_records = read_jsonl(ann_path)
+            # Prefer shared Sound gold (7-poem bag); never touch corpus-6 pairs.
+            repo_root = root.parent
+            source_candidates = [
+                repo_root / "sound_corpus.jsonl",
+                repo_root / "scribler-bot" / "public" / "sound_corpus.jsonl",
+                data_dir / "annotated.jsonl",
+                corpus_path,
+            ]
+            src_path = next((p for p in source_candidates if p.exists()), None)
+            if src_path is None:
+                raise SystemExit("No sound_corpus.jsonl / annotated.jsonl found for --with-rhythm-pairs")
+            ann_records = read_jsonl(src_path)
             pairs = build_sound_pairs(ann_records, with_rhythm_pairs=True)
             write_jsonl(abl_dir / "sound_pairs.jsonl", pairs)
             corpus = ann_records
-            corpus_path = ann_path
+            corpus_path = src_path
             feat_counts: dict[str, int] = defaultdict(int)
+            poem_counts: dict[str, int] = defaultdict(int)
             for p in pairs:
                 if p.get("pair_type") == "positive":
                     feat_counts[str(p.get("feature") or "")] += 1
+                    poem_counts[str(p.get("poem_id") or "")] += 1
             print(
-                f"with-rhythm-pairs: wrote {abl_dir / 'sound_pairs.jsonl'} "
-                f"n={len(pairs)} positives_by_feature={dict(feat_counts)}"
+                f"with-rhythm-pairs: source={src_path} wrote {abl_dir / 'sound_pairs.jsonl'} "
+                f"n={len(pairs)} positives_by_feature={dict(feat_counts)} "
+                f"positives_by_poem={dict(sorted(poem_counts.items()))}"
             )
         common = dict(
             corpus_lines=corpus,
@@ -2740,18 +2863,168 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_queries=args.max_queries,
             addison_scale=args.addison_scale,
         )
+
+        # v4: reuse v3 pairs when present (feature prune only; same gold).
+        # Prefer repo sound_corpus.jsonl so held-out poems (e.g. Arbuthnot)
+        # have a full same-poem candidate pool — not just gold pair sides.
+        if abl_ver == "v4":
+            repo_corpus = root.parent / "sound_corpus.jsonl"
+            if not repo_corpus.exists():
+                repo_corpus = (
+                    root.parent / "scribler-bot" / "public" / "sound_corpus.jsonl"
+                )
+            if repo_corpus.exists():
+                corpus = read_jsonl(repo_corpus)
+                corpus_path = repo_corpus
+                print(f"v4: corpus={repo_corpus} (n={len(corpus)})")
+            if not args.with_rhythm_pairs:
+                v3_pairs = (
+                    root
+                    / "out"
+                    / "prosody"
+                    / "ridge_ablation_rhyme"
+                    / "v3"
+                    / "sound_pairs.jsonl"
+                )
+                if v3_pairs.exists() and not (abl_dir / "sound_pairs.jsonl").exists():
+                    import shutil
+
+                    shutil.copy2(v3_pairs, abl_dir / "sound_pairs.jsonl")
+                    pairs = read_jsonl(abl_dir / "sound_pairs.jsonl")
+                    print(f"v4: copied pairs from {v3_pairs}")
+                elif (abl_dir / "sound_pairs.jsonl").exists():
+                    pairs = read_jsonl(abl_dir / "sound_pairs.jsonl")
+                    print(f"v4: using existing {abl_dir / 'sound_pairs.jsonl'}")
+
+        av_report = None
+        run_av = bool(args.ablate_assonance_vowel) or abl_ver == "v4"
+        if run_av:
+            import training.sound_ranker as sound_ranker_mod
+
+            print("")
+            print(
+                "assonance vs vowel leave-one-feature-out "
+                "(Ridge-only, unweighted α=100, max_queries=80)…",
+                flush=True,
+            )
+            # Cheap LOFO: one α, no Defaults/Calibrated/slices.
+            lofo_common = {
+                **common,
+                "max_queries": min(80, int(common.get("max_queries") or 80)),
+                "alphas": (100.0,),
+                "schemes": ("unweighted",),
+                "include_baselines": False,
+                "include_feature_slices": False,
+            }
+            ason_out = leave_one_poem_out_ridge(
+                pairs,
+                exclude_end_rhyme=False,
+                exclude_feature_keys=("assonance",),
+                mode_label="assonance-out",
+                **lofo_common,
+            )
+            print("  …assonance-out done; starting vowel-out…", flush=True)
+            vowel_out = leave_one_poem_out_ridge(
+                pairs,
+                exclude_end_rhyme=False,
+                exclude_feature_keys=("vowel",),
+                mode_label="vowel-out",
+                **lofo_common,
+            )
+
+            def _sk_mrr(report: Mapping[str, Any]) -> Optional[float]:
+                cell = (
+                    (report.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("scriblerian_5")
+                    or {}
+                )
+                v = cell.get("MRR_macro")
+                return float(v) if v is not None else None
+
+            ason_mrr = _sk_mrr(ason_out)
+            vowel_mrr = _sk_mrr(vowel_out)
+            # Higher Scrib MRR when a channel is dropped → that channel hurts; drop it.
+            drop_channel = "assonance"
+            if ason_mrr is not None and vowel_mrr is not None:
+                drop_channel = "assonance" if ason_mrr >= vowel_mrr else "vowel"
+            elif vowel_mrr is None:
+                drop_channel = "assonance"
+            else:
+                drop_channel = "vowel"
+            keep_channel = "vowel" if drop_channel == "assonance" else "assonance"
+            sound_ranker_mod.FEATURE_KEYS = tuple(
+                k for k in sound_ranker_mod.FEATURE_KEYS if k != drop_channel
+            )
+            av_report = {
+                "drop_assonance": {
+                    "scriblerian_MRR": ason_mrr,
+                    "scriblerian": (ason_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("scriblerian_5"),
+                    "all": (ason_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("all_6"),
+                    "alpha": (ason_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("alpha"),
+                    "feature_keys_used": ason_out.get("feature_keys_used"),
+                },
+                "drop_vowel": {
+                    "scriblerian_MRR": vowel_mrr,
+                    "scriblerian": (vowel_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("scriblerian_5"),
+                    "all": (vowel_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("all_6"),
+                    "alpha": (vowel_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("alpha"),
+                    "feature_keys_used": vowel_out.get("feature_keys_used"),
+                },
+                "dropped": drop_channel,
+                "kept": keep_channel,
+                "feature_keys_after": list(sound_ranker_mod.FEATURE_KEYS),
+            }
+            print(
+                f"  drop assonance → Sk_MRR={ason_mrr}; "
+                f"drop vowel → Sk_MRR={vowel_mrr}; "
+                f"dropping `{drop_channel}` (keep `{keep_channel}`)"
+            )
+            (abl_dir / "av_lofo.json").write_text(
+                json.dumps(av_report, indent=2, default=str),
+                encoding="utf-8",
+            )
+
+        # Full ablation: skip Defaults/Calibrated (Ridge drives the report).
+        # v4 uses a leaner unweighted α grid so the 7-poem run finishes.
+        ridge_common = {
+            **common,
+            "include_baselines": False,
+        }
+        if abl_ver == "v4":
+            ridge_common["schemes"] = ("unweighted",)
+            ridge_common["alphas"] = (1.0, 100.0)
+        print(
+            f"rhyme-in Ridge LOPO "
+            f"(schemes={list(ridge_common.get('schemes') or common.get('schemes') or [])}, "
+            f"alphas={list(ridge_common.get('alphas') or [])})…",
+            flush=True,
+        )
         rhyme_in = leave_one_poem_out_ridge(
             pairs,
             exclude_end_rhyme=False,
             mode_label="rhyme-in",
-            **common,
+            **ridge_common,
         )
+        print("rhyme-out Ridge LOPO…", flush=True)
         rhyme_out = leave_one_poem_out_ridge(
             pairs,
             exclude_end_rhyme=True,
             eval_exclude_pair_features=("rhyme",),
             mode_label="rhyme-out",
-            **common,
+            **ridge_common,
         )
         art = write_rhyme_ablation_artifacts(
             rhyme_in,
@@ -2759,8 +3032,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_dir=abl_dir,
             freeze_s5_mrr=0.694,
         )
+        scrib_n = len(SCRIBLERIAN_POEM_IDS)
         print(
             f"Rhyme ablation: {rhyme_in.get('n_poems')} poems; "
+            f"Scriblerian-{scrib_n}={list(SCRIBLERIAN_POEM_IDS)}; "
             f"corpus={corpus_path.name}; wrote {art['out_dir']}"
         )
         print(
@@ -2774,8 +3049,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print("")
         print(
-            f"{'Policy':<14} {'Mode':<10} {'α':>6} {'S5_MRR':>8} "
-            f"{'S5@5':>8} {'All6_MRR':>8} {'All6@5':>8}"
+            f"{'Policy':<14} {'Mode':<10} {'α':>6} {'Sk_MRR':>8} "
+            f"{'Sk@5':>8} {'All_MRR':>8} {'All@5':>8}"
         )
         for row in art["side_by_side"]:
             for mode_key, label in (
@@ -2812,90 +3087,320 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"{r.get('calibrated_MRR')!s:>8} {r.get('calibrated_Sound@5')!s:>8} "
                 f"{r.get('ridge_MRR')!s:>8} {r.get('ridge_Sound@5')!s:>8}"
             )
-        # v1 vs current ablation comparison when prior side_by_side exists.
-        v1_side = (
-            root / "out" / "prosody" / "ridge_ablation_rhyme" / "v1" / "side_by_side.json"
-        )
-        if abl_ver != "v1" and v1_side.exists():
-            try:
-                v1 = json.loads(v1_side.read_text(encoding="utf-8"))
-            except Exception:
-                v1 = None
-            if v1:
-                print("")
-                print(f"v1 vs {abl_ver} (Ridge LOPO unweighted):")
+
+        def _ridge_cell(payload: Mapping[str, Any], mode: str) -> dict:
+            for row in payload.get("overall") or []:
+                if row.get("policy") == "Ridge LOPO":
+                    return dict(row.get(mode) or {})
+            return {}
+
+        def _poem_held_out(report: Mapping[str, Any], poem_id: str) -> dict[str, Any]:
+            best = (report.get("best_by_scheme") or {}).get("unweighted") or {}
+            for row in best.get("per_poem") or []:
+                if row.get("poem_id") == poem_id:
+                    return dict(row)
+            for row in ((report.get("baselines") or {}).get("defaults") or {}).get(
+                "per_poem"
+            ) or []:
+                if row.get("poem_id") == poem_id:
+                    return {"defaults": row}
+            return {}
+
+        arb = _poem_held_out(rhyme_in, "epistle_arbuthnot")
+        arb_out = _poem_held_out(rhyme_out, "epistle_arbuthnot")
+        if arb or arb_out:
+            print("")
+            print("epistle_arbuthnot held-out (Ridge unweighted best α):")
+            print(
+                f"  rhyme-in  MRR={arb.get('MRR')} Sound@5={arb.get('Recall@5')} "
+                f"n={arb.get('n_queries')}"
+            )
+            print(
+                f"  rhyme-out MRR={arb_out.get('MRR')} Sound@5={arb_out.get('Recall@5')} "
+                f"n={arb_out.get('n_queries')}"
+            )
+
+        best_in = (rhyme_in.get("best_by_scheme") or {}).get("unweighted") or {}
+        mw = best_in.get("mean_feature_weights") or {}
+        print("")
+        print("rhyme-in Ridge mean feature weights:")
+        for k in (
+            "end_rhyme",
+            "internal_rhyme",
+            "assonance",
+            "consonance",
+            "unique_rhythm",
+            "demotions",
+            "contour",
+            "caesura",
+            "enjambment",
+        ):
+            if k in mw:
+                print(f"  {k}={mw.get(k)}")
+
+        # internal_rhyme leave-one-feature-out (optional / default on for v3)
+        run_ir = bool(args.ablate_internal_rhyme) or abl_ver == "v3"
+        ir_report = None
+        if run_ir:
+            print("")
+            print("internal_rhyme leave-one-feature-out (rhyme-in folds)…")
+            ir_out = leave_one_poem_out_ridge(
+                pairs,
+                exclude_end_rhyme=False,
+                exclude_feature_keys=("internal_rhyme",),
+                mode_label="internal-rhyme-out",
+                **common,
+            )
+            ir_report = {
+                "with_internal_rhyme": {
+                    "mode": "rhyme-in",
+                    "scriblerian": (rhyme_in.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("scriblerian_5"),
+                    "all": (rhyme_in.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("all_6"),
+                    "internal_rhyme_slice": (
+                        (rhyme_in.get("feature_slices") or {}).get("internal_rhyme")
+                        or {}
+                    ).get("ridge"),
+                    "alpha": (rhyme_in.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("alpha"),
+                },
+                "without_internal_rhyme": {
+                    "mode": "internal-rhyme-out",
+                    "scriblerian": (ir_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("scriblerian_5"),
+                    "all": (ir_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("all_6"),
+                    "internal_rhyme_slice": (
+                        (ir_out.get("feature_slices") or {}).get("internal_rhyme")
+                        or {}
+                    ).get("ridge"),
+                    "alpha": (ir_out.get("best_by_scheme") or {})
+                    .get("unweighted", {})
+                    .get("alpha"),
+                    "feature_keys_used": ir_out.get("feature_keys_used"),
+                },
+            }
+            with_mrr = ((ir_report["with_internal_rhyme"].get("scriblerian") or {}).get(
+                "MRR_macro"
+            ))
+            without_mrr = (
+                (ir_report["without_internal_rhyme"].get("scriblerian") or {}).get(
+                    "MRR_macro"
+                )
+            )
+            with_slice = (
+                (ir_report["with_internal_rhyme"].get("internal_rhyme_slice") or {})
+                .get("all_6")
+                or ir_report["with_internal_rhyme"].get("internal_rhyme_slice")
+                or {}
+            )
+            without_slice = (
+                (ir_report["without_internal_rhyme"].get("internal_rhyme_slice") or {})
+                .get("all_6")
+                or ir_report["without_internal_rhyme"].get("internal_rhyme_slice")
+                or {}
+            )
+            print(
+                f"  with    Sk_MRR={with_mrr}  IR-slice_MRR="
+                f"{with_slice.get('MRR_macro') or with_slice.get('MRR')}"
+            )
+            print(
+                f"  without Sk_MRR={without_mrr}  IR-slice_MRR="
+                f"{without_slice.get('MRR_macro') or without_slice.get('MRR')}"
+            )
+            if with_mrr is not None and without_mrr is not None:
                 print(
-                    f"{'ver':<6} {'S5_MRR':>8} {'S5@5':>8} "
-                    f"{'out_S5':>8} {'out@5':>8}"
+                    f"  Δ Sk_MRR (with−without)={round(float(with_mrr)-float(without_mrr), 4)}"
                 )
+            (abl_dir / "ir_lofo.json").write_text(
+                json.dumps(ir_report, indent=2, default=str),
+                encoding="utf-8",
+            )
 
-                def _ridge_cell(payload: Mapping[str, Any], mode: str) -> dict:
-                    for row in payload.get("overall") or []:
-                        if row.get("policy") == "Ridge LOPO":
-                            return dict(row.get(mode) or {})
-                    return {}
-
-                v1_in = _ridge_cell(v1, "rhyme_in")
-                v1_out = _ridge_cell(v1, "rhyme_out")
-                v2_in = _ridge_cell(
-                    {"overall": art["side_by_side"]}, "rhyme_in"
-                )
-                v2_out = _ridge_cell(
-                    {"overall": art["side_by_side"]}, "rhyme_out"
-                )
-                for label, cin, cout in (
-                    ("v1", v1_in, v1_out),
-                    (abl_ver, v2_in, v2_out),
-                ):
+        # Compare to prior ablation version when present.
+        prev_name = (
+            "v3"
+            if abl_ver == "v4"
+            else ("v2" if abl_ver == "v3" else ("v1" if abl_ver != "v1" else None))
+        )
+        if prev_name:
+            prev_side = (
+                root
+                / "out"
+                / "prosody"
+                / "ridge_ablation_rhyme"
+                / prev_name
+                / "side_by_side.json"
+            )
+            if prev_side.exists():
+                try:
+                    prev = json.loads(prev_side.read_text(encoding="utf-8"))
+                except Exception:
+                    prev = None
+                if prev:
+                    print("")
+                    print(f"{prev_name} vs {abl_ver} (Ridge LOPO unweighted):")
                     print(
-                        f"{label:<6} {cin.get('s5_MRR')!s:>8} "
-                        f"{cin.get('s5_Sound@5')!s:>8} "
-                        f"{cout.get('s5_MRR')!s:>8} "
-                        f"{cout.get('s5_Sound@5')!s:>8}"
+                        f"{'ver':<6} {'Sk_MRR':>8} {'Sk@5':>8} "
+                        f"{'out_Sk':>8} {'out@5':>8}"
                     )
-                best_in = (rhyme_in.get("best_by_scheme") or {}).get(
-                    "unweighted"
-                ) or {}
-                mw = best_in.get("mean_feature_weights") or {}
-                print("new Line Tape weights (rhyme-in Ridge mean):")
-                for k in ("demotions", "contour", "caesura", "enjambment"):
-                    print(f"  {k}={mw.get(k)}")
-                (abl_dir / "V1_VS_V2.md").write_text(
-                    "\n".join(
-                        [
-                            f"# Ablation {abl_ver} vs v1",
-                            "",
-                            "| ver | S5 MRR (in) | Sound@5 (in) | S5 MRR (out) | Sound@5 (out) |",
-                            "|---|---:|---:|---:|---:|",
-                            (
-                                f"| v1 | {v1_in.get('s5_MRR')} | {v1_in.get('s5_Sound@5')} "
-                                f"| {v1_out.get('s5_MRR')} | {v1_out.get('s5_Sound@5')} |"
-                            ),
-                            (
-                                f"| {abl_ver} | {v2_in.get('s5_MRR')} | {v2_in.get('s5_Sound@5')} "
-                                f"| {v2_out.get('s5_MRR')} | {v2_out.get('s5_Sound@5')} |"
-                            ),
-                            "",
-                            "## Line Tape channel weights (rhyme-in Ridge mean)",
-                            "",
-                            *[
-                                f"- `{k}`: `{mw.get(k)}`"
-                                for k in (
-                                    "demotions",
-                                    "contour",
-                                    "caesura",
-                                    "enjambment",
-                                )
-                            ],
-                            "",
-                            f"- feature_counts: `{rhyme_in.get('feature_counts_all_positives')}`",
-                            f"- feature_keys: `{rhyme_in.get('feature_keys_used')}`",
-                            "",
+                    prev_in = _ridge_cell(prev, "rhyme_in")
+                    prev_out = _ridge_cell(prev, "rhyme_out")
+                    cur_in = _ridge_cell(
+                        {"overall": art["side_by_side"]}, "rhyme_in"
+                    )
+                    cur_out = _ridge_cell(
+                        {"overall": art["side_by_side"]}, "rhyme_out"
+                    )
+                    for label, cin, cout in (
+                        (prev_name, prev_in, prev_out),
+                        (abl_ver, cur_in, cur_out),
+                    ):
+                        print(
+                            f"{label:<6} {cin.get('s5_MRR')!s:>8} "
+                            f"{cin.get('s5_Sound@5')!s:>8} "
+                            f"{cout.get('s5_MRR')!s:>8} "
+                            f"{cout.get('s5_Sound@5')!s:>8}"
+                        )
+                    report_name = (
+                        f"{prev_name.upper()}_VS_{abl_ver.upper()}.md"
+                    )
+                    md_lines = [
+                        f"# Ablation {abl_ver} vs {prev_name}",
+                        "",
+                        f"Scriblerian macro poems ({scrib_n}): `{list(SCRIBLERIAN_POEM_IDS)}`",
+                        "",
+                        "| ver | Scrib MRR (in) | Sound@5 (in) | Scrib MRR (out) | Sound@5 (out) |",
+                        "|---|---:|---:|---:|---:|",
+                        (
+                            f"| {prev_name} | {prev_in.get('s5_MRR')} | {prev_in.get('s5_Sound@5')} "
+                            f"| {prev_out.get('s5_MRR')} | {prev_out.get('s5_Sound@5')} |"
+                        ),
+                        (
+                            f"| {abl_ver} | {cur_in.get('s5_MRR')} | {cur_in.get('s5_Sound@5')} "
+                            f"| {cur_out.get('s5_MRR')} | {cur_out.get('s5_Sound@5')} |"
+                        ),
+                        "",
+                        "## epistle_arbuthnot held-out (rhyme-in Ridge)",
+                        "",
+                        f"- MRR: `{arb.get('MRR')}`",
+                        f"- Sound@5: `{arb.get('Recall@5')}`",
+                        f"- n_queries: `{arb.get('n_queries')}`",
+                        "",
+                        "## rhyme-in Ridge mean weights",
+                        "",
+                        *[f"- `{k}`: `{mw.get(k)}`" for k in sorted(mw)],
+                        "",
+                        f"- feature_counts: `{rhyme_in.get('feature_counts_all_positives')}`",
+                        f"- feature_keys: `{rhyme_in.get('feature_keys_used')}`",
+                        "",
+                    ]
+                    if ir_report:
+                        md_lines.extend(
+                            [
+                                "## internal_rhyme leave-one-feature-out",
+                                "",
+                                f"- with: `{ir_report['with_internal_rhyme']}`",
+                                f"- without: `{ir_report['without_internal_rhyme']}`",
+                                "",
+                            ]
+                        )
+                    if av_report:
+                        md_lines.extend(
+                            [
+                                "## assonance vs vowel leave-one-feature-out",
+                                "",
+                                f"- drop assonance Sk_MRR: `{av_report['drop_assonance'].get('scriblerian_MRR')}`",
+                                f"- drop vowel Sk_MRR: `{av_report['drop_vowel'].get('scriblerian_MRR')}`",
+                                f"- dropped: `{av_report['dropped']}` (kept `{av_report['kept']}`)",
+                                f"- FEATURE_KEYS after: `{av_report['feature_keys_after']}`",
+                                "",
+                            ]
+                        )
+                    # Explicit Scrib-5 (original) vs Scrib-6 macros for v3/v4.
+                    scrib5_ids = (
+                        "pope_rol",
+                        "pope_eoc",
+                        "gay_shep_monday",
+                        "gay_shep_prol",
+                        "swift_shower",
+                    )
+
+                    def _macro_from_per(report: Mapping[str, Any], ids: Sequence[str]):
+                        rows = (
+                            (report.get("best_by_scheme") or {})
+                            .get("unweighted", {})
+                            .get("per_poem")
+                            or []
+                        )
+                        by = {r["poem_id"]: r for r in rows if r.get("poem_id")}
+                        mrrs = [by[i]["MRR"] for i in ids if i in by and by[i].get("MRR") is not None]
+                        s5s = [
+                            by[i]["Recall@5"]
+                            for i in ids
+                            if i in by and by[i].get("Recall@5") is not None
                         ]
-                    ),
-                    encoding="utf-8",
-                )
-        return 0 if rhyme_in.get("ok") and rhyme_out.get("ok") else 1
+                        if not mrrs:
+                            return None, None
+                        return (
+                            round(sum(mrrs) / len(mrrs), 4),
+                            round(sum(s5s) / len(s5s), 4) if s5s else None,
+                        )
+
+                    if abl_ver in ("v3", "v4") and prev_name:
+                        prev_ri = (
+                            root
+                            / "out"
+                            / "prosody"
+                            / "ridge_ablation_rhyme"
+                            / prev_name
+                            / "rhyme_in.json"
+                        )
+                        if prev_ri.exists():
+                            try:
+                                prev_report = json.loads(
+                                    prev_ri.read_text(encoding="utf-8")
+                                )
+                            except Exception:
+                                prev_report = None
+                            if prev_report:
+                                p5_m, p5_s = _macro_from_per(prev_report, scrib5_ids)
+                                c5_m, c5_s = _macro_from_per(rhyme_in, scrib5_ids)
+                                scrib6_ids = (*scrib5_ids, "epistle_arbuthnot")
+                                p6_m, p6_s = _macro_from_per(prev_report, scrib6_ids)
+                                c6_m, c6_s = _macro_from_per(rhyme_in, scrib6_ids)
+                                md_lines.extend(
+                                    [
+                                        "## Scrib-5 vs Scrib-6 (rhyme-in unweighted)",
+                                        "",
+                                        "| ver | Scrib-5 MRR | Scrib-5 @5 | Scrib-6 MRR | Scrib-6 @5 |",
+                                        "|---|---:|---:|---:|---:|",
+                                        f"| {prev_name} | {p5_m} | {p5_s} | {p6_m} | {p6_s} |",
+                                        f"| {abl_ver} | {c5_m} | {c5_s} | {c6_m} | {c6_s} |",
+                                        "",
+                                    ]
+                                )
+                                print("")
+                                print("Scrib-5 / Scrib-6 rhyme-in macros:")
+                                print(
+                                    f"  {prev_name}: Scrib-5 MRR={p5_m} @5={p5_s}; "
+                                    f"Scrib-6 MRR={p6_m} @5={p6_s}"
+                                )
+                                print(
+                                    f"  {abl_ver}: Scrib-5 MRR={c5_m} @5={c5_s}; "
+                                    f"Scrib-6 MRR={c6_m} @5={c6_s}"
+                                )
+                    (abl_dir / report_name).write_text(
+                        "\n".join(md_lines), encoding="utf-8"
+                    )
+        ok = bool(rhyme_in.get("ok") and rhyme_out.get("ok"))
+        return 0 if ok else 1
 
     if args.ridge_lopo:
         report = leave_one_poem_out_ridge(

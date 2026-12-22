@@ -2,7 +2,7 @@
 
 /**
  * Calibrate Sound — upload JSONL, inspect, dry-run, write rhyme weights.
- * Explore sound still uses the legacy scorer unless a round is activated.
+ * Explore sound loads the active Sound ranker unless the client overrides it.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1174,7 +1174,7 @@ export default function TrainFineTune({
                             <MixBars weights={active.sound_weights as Record<string, number>} />
                         ) : null}
                         <p className="text-[0.72rem] opacity-65 leading-snug">
-                            Sound@k for this mix is on Figures, next to Sense@k.
+                            Ridge prosody evaluation for Sound ranking is on Figures.
                         </p>
                         <button
                             type="button"

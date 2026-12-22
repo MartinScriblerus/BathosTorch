@@ -594,6 +594,34 @@ def load_active_round() -> dict[str, Any] | None:
         return None
 
 
+_ACTIVE_ROUND_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+
+
+def load_active_round_cached() -> dict[str, Any] | None:
+    """Shared parse of active_round.json, re-read when its mtime or size changes.
+
+    Read-only: every caller gets the same dict. Use ``load_active_round`` to edit.
+    """
+    path = ACTIVE_PATH
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    hit = _ACTIVE_ROUND_CACHE.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError:
+        parsed = None
+    _ACTIVE_ROUND_CACHE[key] = (stamp, parsed)
+    return parsed
+
+
 def prepare_smoke_test(*, query_text: str | None = None) -> dict[str, Any]:
     """
     Resolve seed line + weights for a Sound smoke test.

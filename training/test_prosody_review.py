@@ -30,9 +30,11 @@ def test_split_is_by_whole_work_and_matches_the_freeze():
     )
     assert SPLIT_OF_WORK["gay_shep_monday"] == "test_in_domain"
     assert SPLIT_OF_WORK["addison_campaign"] == "test_ood_addison"
+    assert SPLIT_OF_WORK["epistle_arbuthnot"] == "test_ood_arbuthnot"
     assert sum(EXPECTED_RECORDS[work] for work in SPLIT_WORKS["train"]) == 761
     assert EXPECTED_RECORDS["gay_shep_monday"] == 265
     assert EXPECTED_RECORDS["addison_campaign"] == 917
+    assert EXPECTED_RECORDS["epistle_arbuthnot"] == 935
     try:
         records = load_corpus()
     except FileNotFoundError:
@@ -42,12 +44,15 @@ def test_split_is_by_whole_work_and_matches_the_freeze():
     assert manifest["splits"]["train"]["records"] == 761
     assert manifest["splits"]["test_in_domain"]["records"] == 265
     assert manifest["splits"]["test_ood_addison"]["records"] == 917
+    assert manifest["splits"]["test_ood_arbuthnot"]["records"] == 935
     train_ids = set(manifest["splits"]["train"]["line_ids"])
     held = set(manifest["splits"]["test_in_domain"]["line_ids"])
     ood = set(manifest["splits"]["test_ood_addison"]["line_ids"])
     assert train_ids.isdisjoint(held)
     assert train_ids.isdisjoint(ood)
     assert held.isdisjoint(ood)
+    arbuthnot = set(manifest["splits"]["test_ood_arbuthnot"]["line_ids"])
+    assert arbuthnot.isdisjoint(train_ids | held | ood)
 
 
 def test_tiers_keep_top_mid_and_hard_negatives_apart():

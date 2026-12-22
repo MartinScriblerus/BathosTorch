@@ -38,6 +38,9 @@ def _clean_caches(monkeypatch, request):
     rg._ask_neighbor_stem_cache.clear()
     rg._ask_neighbor_checked.clear()
     monkeypatch.setattr(rg, "_measure_ask_neighbor_stems", lambda *a, **k: set())
+    # Contract tests stay off Postgres. Invent-prompt tests that need lines
+    # put them on state themselves.
+    monkeypatch.setattr(rg, "_contrary_corpus_anchor_lines", lambda *a, **k: [])
     yield
     rg._contrary_pole_cache.clear()
     rg._contrary_concept_meta.clear()
@@ -547,6 +550,63 @@ def test_invent_does_not_feed_similar_use_lines():
     assert "Target term: attribution" in user
 
 
+def test_live_invent_uses_corpus_anchor_lines(monkeypatch):
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "Blest paper-credit! last and best supply!"},
+            {"text": "And books for Mead, and butterflies for Sloane."},
+        ]
+    }
+    user = rg._contrary_invent_user("paper credit", state)
+    assert "Corpus anchor lines" in user
+    assert "Blest paper-credit!" in user
+    assert "butterflies for Sloane" in user
+    assert "use line" not in user
+
+
+def test_eval_invent_stays_bare_term(monkeypatch):
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "0")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "Blest paper-credit! last and best supply!"},
+        ]
+    }
+    user = rg._contrary_invent_user("paper credit", state)
+    assert "Corpus anchor lines" not in user
+    assert "Blest paper-credit!" not in user
+    assert user.startswith("Target term: paper credit")
+
+
+def test_foil_cache_only_invent_stays_bare_term(monkeypatch):
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    monkeypatch.setenv("FOIL_CACHE_ONLY", "1")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "Blest paper-credit! last and best supply!"},
+        ]
+    }
+    user = rg._contrary_invent_user("paper credit", state)
+    assert "Corpus anchor lines" not in user
+    assert "Blest paper-credit!" not in user
+    assert user.startswith("Target term: paper credit")
+
+
+def test_anchor_span_match_rejects_inflected_false_friends():
+    assert rg._contrary_span_in_text("land", "not thus the land appeared")
+    assert not rg._contrary_span_in_text("land", "tales from foreign lands")
+    assert rg._contrary_span_in_text("bank", "the bank of england")
+    assert not rg._contrary_span_in_text("bank", "while on thy banks sicilian muses sing")
+    assert rg._contrary_span_in_text("paper credit", "blest paper-credit! last and best supply")
+    snippet = rg._contrary_anchor_snippet(
+        "prefix " * 40 + "Has he burnt any bank-bills today?",
+        ["bank"],
+    )
+    assert "bank-bills" in snippet
+    assert len(snippet) <= 321
+
+
 def test_collect_contrary_uses_stops_at_five(monkeypatch):
     def fake_search(db, *, query, limit, **k):
         assert limit == 5
@@ -932,8 +992,12 @@ def test_contrast_explain_engages_ask_gloss():
     assert kind == "both"
 
 
-def test_invent_timeout_gets_one_retry_not_hard_abort(monkeypatch):
-    """First invent timeout still retries — no curated poles required."""
+@pytest.mark.parametrize("spin_max", [1, 3])
+def test_invent_timeout_retries_only_within_spin_budget(monkeypatch, spin_max):
+    """Product budget is one spin; a larger budget allows one timeout retry."""
+    assert rg._CONTRARY_INVENT_SPIN_MAX == 1
+    monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *a, **k: [])
     calls = {"n": 0}
 
     def fake_forks(ask, state=None, *, retry=False, period=False):
@@ -949,13 +1013,23 @@ def test_invent_timeout_gets_one_retry_not_hard_abort(monkeypatch):
     monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
     state: dict = {}
     out = rg._discover_generic_contrary_poles("ambivalence", state)
-    assert calls["n"] == 2
-    assert out == ["certainty", "resolution", "decision"]
-    assert state.get("_contrary_invent") == "ok"
+    if spin_max == 1:
+        assert calls["n"] == 1
+        assert out == []
+        assert state.get("_contrary_invent") == "timeout"
+    else:
+        assert calls["n"] == 2
+        assert out == ["certainty", "resolution", "decision"]
+        assert state.get("_contrary_invent") == "ok"
 
 
-def test_invent_spins_until_vet_keeps_a_foil(monkeypatch):
-    """Empty vet must not close invent — keep proposing with rejects banned."""
+@pytest.mark.parametrize(
+    "spin_max, expected", [(1, []), (3, ["irregularity"])]
+)
+def test_invent_vet_empty_batch_respects_spin_budget(monkeypatch, spin_max, expected):
+    """One spin in product; a larger budget keeps proposing until vet keeps."""
+    assert rg._CONTRARY_INVENT_SPIN_MAX == 1
+    monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
     calls = {"n": 0}
 
     def fake_forks(ask, state=None, *, retry=False, period=False):
@@ -978,8 +1052,8 @@ def test_invent_spins_until_vet_keeps_a_foil(monkeypatch):
     monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
     state: dict = {}
     out = rg._discover_generic_contrary_poles("geometry", state)
-    assert out == []
-    assert calls["n"] == 2
+    assert out == expected
+    assert calls["n"] == spin_max
     assert state.get("_contrary_invent") == "ok"
 
 
@@ -1421,8 +1495,10 @@ def test_conceptual_opposition_without_lexical_overlap_claims_and_outranks():
         probe_sim=0.41,
     )
     assert rg._evaluate_contrary_hit(head)["tier"] == "strong"
-    # Unstamped concept lemma alone is not a hold; cue-pair permanence is.
-    assert not rg._hit_contrary_claim_worthy(head)
+    # Thin-admit: Motif-named concept lemma claims (gate_relaxed); cue-pair
+    # marble still outranks the bare lemma on sense rank.
+    assert rg._hit_contrary_claim_worthy(head)
+    assert head.get("contrary_gate_relaxed")
     assert rg._rank_hits_by_sense([marble, head], relation="contrary")[0] is marble
 
     dense_hit = {
@@ -1546,10 +1622,10 @@ def test_contrary_motif_probe_uses_cheap_lexical(monkeypatch):
         }
         for i in range(40)
     ]
-    seen = {}
+    seen: dict = {"queries": [], "max_total": None}
 
     def fake_lex(db, query, **kwargs):
-        seen["query"] = query
+        seen["queries"].append(query)
         seen["max_total"] = kwargs.get("max_total")
         return [dict(r) for r in rows]
 
@@ -1571,7 +1647,9 @@ def test_contrary_motif_probe_uses_cheap_lexical(monkeypatch):
         known_texts=set(),
         existing=[],
     )
-    assert seen["query"] == "improve"
+    # Cheap Motif must probe the archive stem, not only invent lemma / plural.
+    assert "improve" in seen["queries"]
+    assert seen["queries"][0] == "improve"
     assert seen["max_total"] == 16
     # Cap Motif lexical shortlist; dedupe/surface filtering may retain less.
     assert 0 < len(out) <= 16
@@ -2086,7 +2164,7 @@ def test_pole_that_contains_the_ask_is_not_the_search_string(monkeypatch):
 
 
 def test_motif_lemma_needs_one_word_ok_stamp_to_claim():
-    """Motif lemma on the line alone must not claim — invent stamp required."""
+    """Thin-admit: Motif-named strong lemma claims without one_word_ok stamp."""
     hit = _pole(
         "Your love of pleasure, or desire of rest:\nBlends, in exception to all general rules,",
         "rest",
@@ -2102,10 +2180,13 @@ def test_motif_lemma_needs_one_word_ok_stamp_to_claim():
     assert verdict["tier"] == "strong"
     assert hit.get("contrary_evidence_kind") == "concept"
     assert rg._keep_needs_two_evidence(hit)
-    assert not rg._hit_contrary_claim_worthy(hit)
-    hit["contrary_one_word_ok"] = True
-    assert not rg._keep_needs_two_evidence(hit)
     assert rg._hit_contrary_claim_worthy(hit)
+    assert hit.get("contrary_gate_relaxed")
+    hit["contrary_one_word_ok"] = True
+    hit2 = dict(hit)
+    hit2.pop("contrary_gate_relaxed", None)
+    assert not rg._keep_needs_two_evidence(hit2)
+    assert rg._hit_contrary_claim_worthy(hit2)
 
 
 def test_surface_names_pole_rejects_short_stem_false_friends():
@@ -2388,12 +2469,12 @@ def test_one_pole_keeps_its_exact_lines():
         hit["contrary_pole_kind"] = "direct"
         hit["contrary_one_word_ok"] = True
     picked = rg._pick_antithesis_holds(lines, 8)
-    # One Motif foil never floods the desk (undertaking×N / rest×N).
-    assert len(picked) == rg._CONTRARY_CONCEPT_DESK_CAP
+    # A lone foil keeps every line up to the limit.
+    assert sorted(h["id"] for h in picked) == list(range(8))
 
 
 def test_one_content_word_above_ceiling_is_not_a_hold():
-    """Unstamped Motif lemma is not a hold; Ask-linked one_word_ok is."""
+    """Empty-evidence multiword still refuses; Motif-named lemmas thin-admit."""
     common = _pole(
         "Barbarian, stay! that bloody stroke restrain;\n"
         "The crime was common, common be the pain.",
@@ -2414,7 +2495,8 @@ def test_one_content_word_above_ceiling_is_not_a_hold():
         probe_sim=1.0,
     )
     assert rg._evaluate_contrary_hit(fast)["tier"] == "strong"
-    assert not rg._hit_contrary_claim_worthy(fast)
+    assert rg._hit_contrary_claim_worthy(fast)
+    assert fast.get("contrary_gate_relaxed")
     for word, line in (
         ("abundant", "O early ripe! to thy abundant store"),
         ("plastic", "See plastic nature working to this end,"),
@@ -2422,7 +2504,7 @@ def test_one_content_word_above_ceiling_is_not_a_hold():
     ):
         hit = _pole(line, word, ["cue"], target="coins", ask_sim=0.08, probe_sim=1.0)
         assert rg._evaluate_contrary_hit(hit)["tier"] == "strong"
-        assert not rg._hit_contrary_claim_worthy(hit)
+        assert rg._hit_contrary_claim_worthy(hit)
     paper = _pole(
         "Blest paper-credit!",
         "paper",
@@ -2431,7 +2513,8 @@ def test_one_content_word_above_ceiling_is_not_a_hold():
         ask_sim=0.21,
         probe_sim=0.51,
     )
-    assert not rg._hit_contrary_claim_worthy(paper)
+    # Motif-named paper lemma thin-admits even before invent stamp.
+    assert rg._hit_contrary_claim_worthy(paper)
     paper["contrary_read"] = True
     paper["contrary_pole_kind"] = "direct"
     paper["contrary_one_word_ok"] = True
@@ -2445,7 +2528,9 @@ def test_one_content_word_above_ceiling_is_not_a_hold():
         probe_sim=1.0,
     )
     note["contrary_read"] = True
-    assert not rg._hit_contrary_claim_worthy(note)
+    # Thin-admit: Motif-named plastic on the gloss still claims (gate_relaxed).
+    assert rg._hit_contrary_claim_worthy(note)
+    assert note.get("contrary_gate_relaxed")
 
 
 def test_line_reading_is_the_retain_bar(monkeypatch):
@@ -2669,13 +2754,26 @@ def test_motif_probe_stops_search_invent_even_when_claim_fails(monkeypatch):
         )
         is False
     )
-    # Reassess: one Keep Motif-hit must NOT freeze invent — diversity floor
-    # still wants contrary_pole_min() distinct foils.
+    # Product reinvent budget is zero, so reassess cannot open either.
+    assert rg._CONTRARY_REINVENT_MAX == 0
     monkeypatch.setattr(
         rg,
         "_live_steer",
         lambda _s=None: {"banned": [], "locked": ["privacy"]},
     )
+    assert (
+        rg._contrary_retries_open(
+            state,
+            [hit],
+            ask="self-exposure",
+            reinvents=0,
+            search_phase=False,
+        )
+        is False
+    )
+    # With a budget, one Keep Motif-hit must NOT freeze invent — diversity
+    # floor still wants contrary_pole_min() distinct foils.
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     assert (
         rg._contrary_retries_open(
             state,
@@ -2756,13 +2854,15 @@ def test_embedding_only_line_does_not_count_as_an_evidenced_hold():
     )
     assert rg._contrary_evidenced_hold([geo, held])
     assert not rg._contrary_search_satisfied([geo, held])
-    # Latency: reinvent budget is intentionally small (1) so Motif-hit desks
-    # do not invent-spin for minutes; still must be a positive budget.
-    assert rg._CONTRARY_REINVENT_MAX >= 1
+    # Latency: reassess does not reinvent at all in the current product.
+    assert rg._CONTRARY_REINVENT_MAX == 0
 
 
-def test_cosine_bar_keeps_are_preserved_through_reinvent(monkeypatch):
+@pytest.mark.parametrize("reinvent_max", [0, 2])
+def test_cosine_bar_keeps_are_preserved_through_reinvent(monkeypatch, reinvent_max):
     """A failed line-reading must not drop a passage that already cleared −0.14."""
+    assert rg._CONTRARY_REINVENT_MAX == 0
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", reinvent_max)
     geo = {
         "table": "poem_nodes",
         "id": 41,
@@ -2812,9 +2912,13 @@ def test_cosine_bar_keeps_are_preserved_through_reinvent(monkeypatch):
     aside_ids = {h.get("id") for h in (out.get("_unfollowed") or [])}
     assert 41 not in aside_ids
     assert 42 not in aside_ids
-    assert out.get("phase") == "search"
-    assert "reinventing" in str(out.get("preview") or "")
-    assert "cosine hold" in str(out.get("preview") or "")
+    if reinvent_max == 0:
+        assert out.get("phase") == "brief"
+        assert "reinventing" not in str(out.get("preview") or "")
+    else:
+        assert out.get("phase") == "search"
+        assert "reinventing" in str(out.get("preview") or "")
+        assert "cosine hold" in str(out.get("preview") or "")
 
 
 def test_verb_and_noun_senses_are_both_searched():
@@ -2916,7 +3020,7 @@ def test_incidental_pole_word_is_not_a_contrary_hold():
 
 
 def test_idle_is_not_a_one_word_antonym_of_the_ask():
-    """Direct stamp without one_word_ok does not hold on idle alone."""
+    """Thin-admit: direct Motif lemma claims without one_word_ok (gate_relaxed)."""
     idle = _pole(
         "Encouraged thus, no idle scout I go,\nFulfil thy wish, their whole intention know.",
         "idle",
@@ -2932,7 +3036,8 @@ def test_idle_is_not_a_one_word_antonym_of_the_ask():
     idle["contrary_concepts"] = ["idle", "stagnant"]
     idle["contrary_cue_map"] = {"idle": ["still"], "stagnant": ["idle", "still"]}
     assert rg._evaluate_contrary_hit(idle)["evidence"] == ["idle"]
-    assert not rg._hit_contrary_claim_worthy(idle)
+    assert rg._hit_contrary_claim_worthy(idle)
+    assert idle.get("contrary_gate_relaxed")
 
 
 def test_stagnant_side_trait_does_not_hold_for_active():
@@ -3110,7 +3215,7 @@ def test_verb_and_noun_poles_survive_verify(monkeypatch):
 
 
 def test_side_trait_one_word_is_not_a_reading_keep():
-    """Unstamped side trait is not a keep; Ask-linked one_word_ok is."""
+    """Characteristic side-traits refuse; direct Motif lemmas thin-admit."""
     shade = _pole(
         "Our bolder talents in full light displayed;\n"
         "Your virtues open fairest in the shade.",
@@ -3161,7 +3266,10 @@ def test_side_trait_one_word_is_not_a_reading_keep():
     standing["contrary_read"] = True
     standing["contrary_pole_kind"] = "direct"
     standing["contrary_pole_pos"] = "verb"
-    assert not rg._hit_contrary_claim_worthy(standing)
+    # Thin-admit: direct Motif lemma on the line claims (characteristic
+    # side-traits above still refuse).
+    assert rg._hit_contrary_claim_worthy(standing)
+    assert standing.get("contrary_gate_relaxed")
 
 
 def test_bullion_does_not_take_bulls_and_paper_stays_in_the_window():
@@ -3272,7 +3380,7 @@ def test_chimera_is_not_a_hold_on_a_neighbor_pole():
     )
     moth["contrary_read"] = True
     moth["contrary_pole_kind"] = "characteristic"
-    assert rg._evaluate_contrary_hit(moth)["tier"] == "semantic"
+    assert rg._evaluate_contrary_hit(moth)["tier"] == "association"
     assert not rg._hit_contrary_claim_worthy(moth)
 
 
@@ -3576,6 +3684,11 @@ def test_pre_close_invent_asks_ollama_once_for_fresh_poles(monkeypatch):
         rg, "_contrary_pole_queries", lambda ask, state=None: ["paper money"]
     )
     monkeypatch.setattr(rg, "_motif_antonym_queries", lambda ask: [])
+    # Product budget is zero: close without asking.
+    assert rg._CONTRARY_REINVENT_MAX == 0
+    assert not rg._contrary_pre_close_invent(dict(state), "coins", [])
+
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 2)
     assert rg._contrary_pre_close_invent(state, "coins", [])
     assert state["_contrary_retries_open"] is True
     assert state["_contrary_reinvents"] == 2
@@ -3601,10 +3714,11 @@ def test_pre_close_invent_asks_ollama_once_for_fresh_poles(monkeypatch):
 
 def test_pre_close_reinvent_uses_retry_prompt(monkeypatch):
     """Close-path invent is a reinvent (retry prompt), not a first invent."""
-    seen: dict[str, bool | None] = {"retry": None}
+    seen: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
 
-    def fake_forks(ask, state=None, *, retry=False):
-        seen["retry"] = retry
+    def fake_forks(ask, state=None, *, retry=False, period=False):
+        seen.append((retry, period))
         rg._last_ollama_status = "ok"
         return ["paper money"]
 
@@ -3621,7 +3735,8 @@ def test_pre_close_reinvent_uses_retry_prompt(monkeypatch):
         "_contrary_concepts": [],
     }
     assert rg._contrary_pre_close_invent(state, "coins", [])
-    assert seen["retry"] is True
+    # The reinvent call comes first; a period pad may follow it.
+    assert seen[0] == (True, False)
 
 
 def test_closing_the_desk_does_not_invent_again(monkeypatch):
@@ -3642,13 +3757,18 @@ def test_closing_the_desk_does_not_invent_again(monkeypatch):
     assert rg._next_sense_query(state) == ""
 
 
-def test_repeated_pole_does_not_end_the_reinvent_budget():
+def test_repeated_pole_does_not_end_the_reinvent_budget(monkeypatch):
     """Empty fresh poles do not special-case-close; only the reinvent cap does.
 
-    Latency: ``_CONTRARY_REINVENT_MAX`` is 1 — Motif-hit desks must not invent
-    for minutes. Under budget (reinvents=0) a barren round stays open.
+    Latency: ``_CONTRARY_REINVENT_MAX`` is 0 in product, so no round opens.
+    Given a budget, a barren round under it stays open.
     """
     state = {"_contrary_invent": "ok", "_contrary_poles": []}
+    assert rg._CONTRARY_REINVENT_MAX == 0
+    assert not rg._contrary_another_round(
+        state, [], ask="contrast", reinvents=0, fresh_poles=[]
+    )
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     assert rg._contrary_another_round(
         state, [], ask="contrast", reinvents=0, fresh_poles=[]
     )
@@ -3661,9 +3781,13 @@ def test_repeated_pole_does_not_end_the_reinvent_budget():
     )
 
 
-def test_desk_stays_open_while_another_antonym_round_is_possible():
+def test_desk_stays_open_while_another_antonym_round_is_possible(monkeypatch):
     """An empty coin desk must not close if Ollama can still be asked again."""
     state = {"_contrary_invent": "ok", "_contrary_poles": []}
+    # Product budget is zero, so no round is possible.
+    assert rg._CONTRARY_REINVENT_MAX == 0
+    assert not rg._contrary_retries_open(state, [], ask="coin", reinvents=0)
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     assert rg._contrary_retries_open(state, [], ask="coin", reinvents=0)
     assert not rg._contrary_retries_open(
         state, [], ask="coin", reinvents=rg._CONTRARY_REINVENT_MAX
@@ -3747,11 +3871,11 @@ def test_one_kept_line_does_not_end_the_search():
     assert rg._contrary_search_satisfied(more)
 
 
-def test_one_foil_flood_does_not_satisfy_when_invent_named_several():
+def test_one_foil_flood_does_not_satisfy_when_invent_named_several(monkeypatch):
     """rest×N is evidence for one Motif — not a full Contrary desk.
 
     Invent named inactive / passive / rest. Three rest lines must not close
-    the search or stop reassess from reinventing.
+    the search, or stop reassess from reinventing when it has a budget.
     """
     rests = [
         _pole(
@@ -3779,6 +3903,8 @@ def test_one_foil_flood_does_not_satisfy_when_invent_named_several():
     }
     assert rg._contrary_evidenced_hold(rests)
     assert not rg._contrary_search_satisfied(rests, state)
+    assert not rg._contrary_retries_open(state, rests, ask="active", reinvents=0)
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     assert rg._contrary_retries_open(state, rests, ask="active", reinvents=0)
     # A lone invent foil may still fill on line count (roster seats Foils=N;
     # requiring N Motif holds here reinvented forever / stuck 2/3).
@@ -5089,7 +5215,9 @@ def test_ask_linked_motif_lemma_claims_without_second_cue():
     junk["probe_query"] = "injustice"
     junk["text"] = "Constant they follow, where injustice flies."
     junk["match_text"] = junk["text"]
-    assert not rg._hit_contrary_claim_worthy(junk)
+    # Thin-admit: Motif-named strong lemma without stamp still claims.
+    assert rg._hit_contrary_claim_worthy(junk)
+    assert junk.get("contrary_gate_relaxed")
 
 
 def test_verify_drops_when_contrast_explain_fails(monkeypatch):
@@ -6224,8 +6352,8 @@ def test_entity_ask_does_not_phrase_promote_or_wipe_motif_foils():
     assert "pagan" in names or "heresy" in names
 
 
-def test_pick_antithesis_holds_respects_invent_foil_slots():
-    """Foils=3 → per-Motif cap leaves room; one Motif must not fill the desk."""
+def test_pick_antithesis_holds_shares_desk_only_across_foils_with_lines():
+    """Empty invent seats are not reserved; a second foil takes its share."""
     hits = []
     for i in range(8):
         hits.append(
@@ -6241,7 +6369,21 @@ def test_pick_antithesis_holds_respects_invent_foil_slots():
             }
         )
     picked = rg._pick_antithesis_holds(hits, limit=6, invent_n=3)
-    assert len(picked) <= 2  # 6 // 3 slots
+    assert len(picked) == 6
+    other = [
+        dict(
+            h,
+            id=100 + h["id"],
+            probe_query="ease",
+            contrary_concepts=["ease"],
+            contrary_concept="ease",
+        )
+        for h in hits
+    ]
+    mixed = rg._pick_antithesis_holds(hits + other, limit=6, invent_n=3)
+    names = [h["contrary_concept"] for h in mixed]
+    assert names.count("rest") == 3
+    assert names.count("ease") == 3
 
 
 def test_fair_desk_holds_shares_matches_across_two_foils():
@@ -6333,7 +6475,9 @@ def test_shortlist_does_not_backfill_dominant_motif():
     assert "instability" in concepts
     # Empty invent seat (unsteadiness) must stay empty — not more inconstancy.
     assert "unsteadiness" not in concepts
-    assert sum(1 for h in picked if h.get("contrary_concept") == "inconstancy") <= 2
+    # Two foils with lines split the 12-line desk: six each at most.
+    assert sum(1 for h in picked if h.get("contrary_concept") == "inconstancy") == 6
+    assert sum(1 for h in picked if h.get("contrary_concept") == "instability") == 2
 
 
 def test_cap_display_shares_matches_across_foils():
@@ -6805,12 +6949,15 @@ def test_motif_name_one_word_skips_ollama_sense(monkeypatch):
     assert calls["n"] == 0
 
 
-def test_generic_invent_keeps_spinning_until_pole_min(monkeypatch):
-    """One vetted foil must not freeze invent below contrary_pole_min().
+@pytest.mark.parametrize("spin_max", [1, 5])
+def test_generic_invent_fills_pole_min_only_within_spin_budget(monkeypatch, spin_max):
+    """Product budget returns a thin desk after one spin.
 
-    sleep→wakefulness alone used to return after the first non-empty vet and
-    leave the other foil slots empty for the whole search.
+    With budget to spare, one vetted foil must not freeze invent below
+    contrary_pole_min().
     """
+    assert rg._CONTRARY_INVENT_SPIN_MAX == 1
+    monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
     floor = rg.contrary_pole_min()
     assert floor >= 2
     calls = {"n": 0}
@@ -6843,6 +6990,10 @@ def test_generic_invent_keeps_spinning_until_pole_min(monkeypatch):
     out = rg._discover_generic_contrary_poles("sleep", st)
     lows = {o.lower() for o in out}
     assert "wakefulness" in lows
+    if spin_max == 1:
+        assert lows == {"wakefulness"}
+        assert calls["n"] == 1
+        return
     assert len(out) >= floor
     assert calls["n"] >= 2
     assert "vigilance" in lows or "restlessness" in lows or "stir" in lows
@@ -7101,8 +7252,9 @@ def test_invent_synonym_paste_does_not_thin_neg_promote():
     assert not out or out[0].get("reverses_target") is not True
 
 
-def test_explain_rejected_ghosts_do_not_block_retry_invent():
+def test_explain_rejected_ghosts_do_not_block_retry_invent(monkeypatch):
     """Failed CONTRAST CHECK poles must not count as verified Motifs."""
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     rg._contrary_concept_meta.clear()
     rg._last_contrary_verify_rejected.clear()
     rg._remember_contrary_concepts(
@@ -8363,8 +8515,8 @@ def test_ce_rejected_hit_not_claim_worthy():
     assert rg._hit_contrary_claim_worthy(hit) is False
 
 
-def test_ask_lemma_overlap_drops_motif_probe_restatement():
-    """Motif-probe lines that still name Ask without Motif foil are junk."""
+def test_ask_lemma_overlap_penalizes_motif_probe_restatement():
+    """Ask named without the Motif foil is flagged and penalized, not dropped."""
     junk = _pole(
         "Habit and chance walk together through the year.",
         "accident",
@@ -8377,7 +8529,9 @@ def test_ask_lemma_overlap_drops_motif_probe_restatement():
     junk["contrary_read"] = True
     assert rg._line_names_ask_lemma("habit", junk["text"])
     assert rg._contrary_ask_lemma_overlap(junk, "habit")
-    assert rg._hit_contrary_claim_worthy(junk) is False
+    rg._hit_contrary_claim_worthy(junk)
+    assert junk["contrary_gate_relaxed"] is True
+    assert junk["contrary_gate_penalty"] >= 0.25
 
     # Both poles named → not hard-dropped by Ask-lemma gate.
     both = _pole(
@@ -8415,7 +8569,9 @@ def test_ask_lemma_overlap_drops_motif_probe_restatement():
         probe_sim=0.9,
     )
     assert rg._contrary_ask_lemma_overlap(variety_junk, "order in variety")
-    assert rg._hit_contrary_claim_worthy(variety_junk) is False
+    rg._hit_contrary_claim_worthy(variety_junk)
+    assert variety_junk["contrary_gate_relaxed"] is True
+    assert variety_junk["contrary_gate_penalty"] >= 0.25
 
     # Inflection: accidents ↔ accident when Ask is the Motif source term.
     acc = _pole(
@@ -8428,7 +8584,9 @@ def test_ask_lemma_overlap_drops_motif_probe_restatement():
     )
     assert rg._line_names_ask_lemma("accident", acc["text"])
     assert rg._contrary_ask_lemma_overlap(acc, "accident")
-    assert rg._hit_contrary_claim_worthy(acc) is False
+    rg._hit_contrary_claim_worthy(acc)
+    assert acc["contrary_gate_relaxed"] is True
+    assert acc["contrary_gate_penalty"] >= 0.25
 
 
 def _mid_ask_motif_lexical_hit():
@@ -8650,8 +8808,8 @@ def test_contrary_close_note_empty_desk_not_filler():
     assert "habit" in note.lower()
 
 
-def test_filter_soft_sense_drops_ask_lemma_and_ce_rejected():
-    """Ask-overlap demotes below foils; CE-rejected stays out; fail-open if empty."""
+def test_filter_soft_sense_penalizes_ask_lemma_and_drops_ce_rejected():
+    """Ask-overlap is kept with a penalty; CE-rejected stays out."""
     overlap = _pole(
         "Habit and chance walk together through the year.",
         "accident",
@@ -8666,15 +8824,14 @@ def test_filter_soft_sense_drops_ask_lemma_and_ce_rejected():
     )
     rejected["contrary_ce_rejected"] = True
     rejected["aside_reason"] = "ce_unavailable"
-    # Alone, target-only is fail-open rescued rather than emptying the desk.
     kept = rg._filter_contrary_soft_sense([overlap, rejected], "habit")
     assert len(kept) == 1
     assert kept[0] is overlap
-    assert overlap.get("_contrary_sense_ok") is False
     assert overlap.get("contrary_ask_lemma_demoted") is True
-    assert overlap.get("contrary_ask_lemma_rescued") is True
+    assert overlap.get("contrary_gate_penalty") >= 0.25
+    assert overlap.get("aside_reason") == "ask_lemma_overlap"
     assert rg._contrary_aside_reason(rejected) == "ce_unavailable"
-    # With a foil-bearing Motif line, target-only stays demoted off the desk.
+    # A foil-bearing Motif line does not push the penalized line off the desk.
     foil = _pole(
         "Chance alone directs the idle hour.",
         "accident",
@@ -8684,11 +8841,13 @@ def test_filter_soft_sense_drops_ask_lemma_and_ce_rejected():
     foil["contrary_one_word_ok"] = True
     kept2 = rg._filter_contrary_soft_sense([overlap, foil], "habit")
     assert foil in kept2
-    assert overlap not in kept2
+    assert overlap in kept2
 
 
 def test_retry_skipped_when_dropdown_floor_verified(monkeypatch):
     """Retry closes only after the configured dropdown foil floor is verified."""
+    # Give retries a budget so the foil floor, not the zero cap, decides.
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     rg._contrary_concept_meta.clear()
     rg._remember_contrary_concepts(
         "attribution",
@@ -10316,21 +10475,11 @@ def test_morphological_foil_seeds_guidance_before_invent(monkeypatch):
     assert surface in {"misguide", "misguided", "misguidance"}
     floor = rg.contrary_pole_min()
 
-    def boom(*_a, **_k):
-        raise AssertionError("discover invent must not replace morph seed")
+    def fake_discover(ask, state=None):
+        # Invent pads the empty slots; the lone morph flip is merged back in.
+        return ["misdirection", "bewilderment", "confusion"]
 
-    def fake_generic(ask, state=None):
-        have = [
-            " ".join(str(p).split()).strip()
-            for p in ((state or {}).get("_contrary_have_poles") or [])
-            if str(p).strip()
-        ]
-        # Pad empty Motif slots only — keep morph seed, no preventer stock.
-        pad = ["misdirection", "bewilderment", "confusion"]
-        return list(dict.fromkeys(have + pad))
-
-    monkeypatch.setattr(rg, "_discover_contrary_poles", boom)
-    monkeypatch.setattr(rg, "_discover_generic_contrary_poles", fake_generic)
+    monkeypatch.setattr(rg, "_discover_contrary_poles", fake_discover)
     monkeypatch.setattr(rg, "_discover_period_contrary_poles", lambda *_a, **_k: [])
     monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *_a, **_k: [])
     st: dict = {"relation": "opposite", "research_interest": "guidance"}
@@ -11359,11 +11508,11 @@ def test_foreign_antonym_axis_keeps_same_domain_motif_foils():
 
 
 def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
-    """Soft invent characteristic Motifs still need Ask staging.
+    """Thin-admit seats bare characteristic Motif; staged Ask↔foil still claims.
 
-    GUARDRAIL: Contrary ≠ Similar. Bare humility Motif-probes are
-    Similar-on-pole under pretensions when verify never stamped Ask reverse.
-    Verified Motif opposition (reverses_target) does NOT need Ask on the line.
+    GUARDRAIL: hard Similar-on-pole refuse would drop single-match desks.
+    Bare humility thin-admits with gate_relaxed; verified Motif opposition
+    (reverses_target) does NOT need Ask on the line.
     """
     rg._contrary_concept_meta["pretensions"] = {
         "humility": {
@@ -11417,11 +11566,15 @@ def test_invent_motif_claim_needs_ask_staging_not_similar_on_pole():
         "contrary_tier": "strong",
         "contrary_read": True,
     }
-    assert not rg._hit_contrary_claim_worthy(bare)
+    # Thin-admit: characteristic Motif name-only claims with gate_relaxed
+    # rather than hard Similar-on-pole refuse; staged Ask↔foil still claims.
+    assert rg._hit_contrary_claim_worthy(bare)
+    assert bare.get("contrary_gate_relaxed")
     staged = dict(bare)
     staged["match_text"] = "The monk's humility, the hero's pride,"
     staged["text"] = staged["match_text"]
     staged["full_text"] = staged["match_text"]
+    staged.pop("contrary_gate_relaxed", None)
     assert rg._hit_contrary_claim_worthy(staged)
 
     # Clean Motif foil: naming inconstancy is enough — Ask need not appear.
@@ -11735,7 +11888,7 @@ def test_semantic_only_empty_cues_do_not_meet_retry_floor():
 
 
 def test_cue_only_probe_does_not_mint_motif_head():
-    """Probing completion via cue 'conclusion' must not READING-KEEP the line."""
+    """Cue-only probe stays non-strong; thin-admit still seats Motif desk recall."""
     rg._remember_contrary_concepts(
         "initiation",
         [
@@ -11769,7 +11922,10 @@ def test_cue_only_probe_does_not_mint_motif_head():
     hit["contrary_one_word_ok"] = True
     verdict = rg._evaluate_contrary_hit(hit)
     assert verdict["tier"] != "strong"
-    assert not rg._hit_contrary_claim_worthy(hit)
+    # Gate tweak for cue-only mint would risk single-match desks — keep
+    # thin-admit seating (gate_relaxed) instead of hard refuse.
+    assert rg._hit_contrary_claim_worthy(hit)
+    assert hit.get("contrary_gate_relaxed")
 
 
 def test_verify_drops_hypernym_sibling_pole(monkeypatch):

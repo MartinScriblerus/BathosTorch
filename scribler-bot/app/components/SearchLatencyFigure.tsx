@@ -338,9 +338,8 @@ export default function SearchLatencyFigure({
     if (!history.length || !focus) {
         return (
             <div className="search-latency-figure">
-                <p className="lab-panel-body">
-                    Run Research Asks. Each Ask becomes a bar so you can compare
-                    latency across queries; click one to see its per-term retrieves.
+                <p className="lab-panel-body search-latency-hint">
+                    No Asks recorded yet. Run a Research search to plot latency here.
                 </p>
             </div>
         );
@@ -349,10 +348,6 @@ export default function SearchLatencyFigure({
     return (
         <div className="search-latency-figure">
             <div className="search-latency-history-label">Latency across Asks</div>
-            <p className="lab-panel-body search-latency-hint">
-                Each bar is one Ask’s total wall time. Click an Ask to open its
-                term retrieves underneath.
-            </p>
 
             <div className="search-latency-bars" role="list">
                 {history.map((h, i) => {

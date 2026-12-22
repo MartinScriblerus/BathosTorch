@@ -1275,6 +1275,181 @@ def test_short_exact_horror_verse_is_admitted():
     )
 
 
+def test_two_pointer_reads_enjambment_and_caesura_in_context():
+    """Look back to an open line; look forward to the close; keep caesura hemistichs."""
+    from scriblerus_search import (
+        verse_caesura_hemistichs,
+        verse_sense_two_pointer,
+    )
+
+    closed = "a finished line closes here."
+    open_line = "the sense runs on without a stop"
+    close_next = "and closes on the following line."
+    lines = [closed, open_line, close_next]
+    lo, hi = verse_sense_two_pointer(lines, 1)
+    assert lines[lo:hi] == [open_line, close_next]
+    lo, hi = verse_sense_two_pointer(lines, 2)
+    assert lines[lo:hi] == [open_line, close_next]
+    lo, hi = verse_sense_two_pointer(lines, 0)
+    assert lines[lo:hi] == [closed]
+
+    caesura_line = "drink deep, or taste the further spring:"
+    hemistichs = verse_caesura_hemistichs(caesura_line)
+    assert hemistichs[0].endswith(",")
+    assert hemistichs[0] != caesura_line
+    assert hemistichs[-1].endswith(":")
+    shard = ["drink deep,", "or taste the further spring:"]
+    lo, hi = verse_sense_two_pointer(shard, 1)
+    assert shard[lo:hi] == shard
+    paused = "the brain takes a shallow draught,"
+    close_after_pause = "And drinking largely sobers us again."
+    paused_lines = [paused, close_after_pause]
+    lo, hi = verse_sense_two_pointer(paused_lines, 0)
+    assert paused_lines[lo:hi] == [paused]
+
+
+def test_gate_join_keeps_exact_claim_on_seed_line():
+    """A neighbor word that entered through lookback does not stamp exact."""
+    from research_graph import _exact_claim_hit
+
+    hit = {
+        "table": "poem_nodes",
+        "text": "the following line carries the asked motif.",
+        "full_text": (
+            "the seed line runs on without a stop\n"
+            "the following line carries the asked motif."
+        ),
+        "match_text": "the seed line runs on without a stop",
+        "display_unit": {"span": "two_pointer", "display_kind": "verse"},
+    }
+    assert not _exact_claim_hit("motif", hit)
+    hit["match_text"] = "the following line carries the asked motif."
+    assert _exact_claim_hit("motif", hit)
+
+
+def test_joined_enjambed_verse_is_not_cut():
+    """An unjoined run-on line is open. The joined unit is a finished reading."""
+    from research_graph import _is_cut_sentence
+
+    open_line = "the sense runs on without a stop"
+    joined = open_line + "\nand closes on the following line."
+    shard = {
+        "table": "poem_nodes",
+        "text": open_line,
+        "full_text": open_line,
+        "match_text": open_line,
+    }
+    unit = {
+        "table": "poem_nodes",
+        "text": joined,
+        "full_text": joined,
+        "match_text": open_line,
+        "display_unit": {"span": "two_pointer", "display_kind": "verse"},
+    }
+    note = {
+        "table": "poem_annotation_nodes",
+        "text": "the note stops mid-phrase with a full",
+        "full_text": "the note stops mid-phrase with a full",
+        "match_text": "the note stops mid-phrase with a full",
+    }
+    assert _is_cut_sentence(shard)
+    assert not _is_cut_sentence(unit)
+    assert _is_cut_sentence(note)
+
+
+def _poem_hit(row) -> dict:
+    seed = (row.line or "").strip()
+    return {
+        "table": "poem_nodes",
+        "id": row.id,
+        "source": row.source,
+        "category": row.category,
+        "text": seed,
+        "full_text": seed,
+        "match_text": seed,
+        "similarity": 0.5,
+    }
+
+
+def test_failing_verse_shards_expand_before_sense_gates():
+    """Unjoined verse crumbs and enjambed lines join before keep / cut / admit."""
+    import pytest
+    from sqlalchemy import text
+    from research_graph import (
+        _expand_verse_hit_for_gates,
+        _exact_admit_ok,
+        _heuristic_legible,
+        _is_cut_sentence,
+        _keep_sense,
+        _verse_hit_needs_reading_unit,
+    )
+    from scriblerus_search import is_searchable_sense_text
+
+    try:
+        from db import SessionLocal
+    except Exception as exc:
+        pytest.skip(f"search stack unavailable: {exc}")
+
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            text(
+                """
+                SELECT id, source, category, line
+                FROM poem_nodes
+                WHERE line IS NOT NULL
+                  AND btrim(line) <> ''
+                ORDER BY id
+                LIMIT 800
+                """
+            )
+        ).fetchall()
+        crumb_recovered = 0
+        enjambed_recovered = 0
+        finished = None
+        for row in rows:
+            hit = _poem_hit(row)
+            seed = hit["text"]
+            if finished is None and is_searchable_sense_text(
+                seed, table="poem_nodes"
+            ) and not _is_cut_sentence(hit) and _heuristic_legible(hit):
+                finished = dict(hit)
+            if not _verse_hit_needs_reading_unit(hit):
+                continue
+            was_searchable = is_searchable_sense_text(seed, table="poem_nodes")
+            was_cut = _is_cut_sentence(hit)
+            _expand_verse_hit_for_gates(db, hit, query=seed)
+            shown = hit.get("full_text") or hit.get("text") or ""
+            seed_line = hit.get("match_text") or ""
+            if shown == seed or not seed_line:
+                continue
+            gates_ok = (
+                is_searchable_sense_text(shown, table="poem_nodes")
+                and _keep_sense(hit)
+                and not _is_cut_sentence(hit)
+                and _heuristic_legible(hit)
+                and _exact_admit_ok(hit)
+            )
+            if not gates_ok:
+                continue
+            if not was_searchable:
+                crumb_recovered += 1
+            elif was_cut:
+                enjambed_recovered += 1
+            if crumb_recovered and enjambed_recovered and finished is not None:
+                break
+        assert crumb_recovered >= 1
+        assert enjambed_recovered >= 1
+        assert finished is not None
+        before = finished["text"]
+        assert not _verse_hit_needs_reading_unit(finished)
+        _expand_verse_hit_for_gates(db, finished, query=before)
+        assert finished["text"] == before
+        assert finished["match_text"] == before
+    finally:
+        db.close()
+
+
 def test_desunt_lacuna_is_not_a_sense_line():
     """A starred 'Desunt cœtera' gap is the rest missing, not a neighbor."""
     from scriblerus_search import is_searchable_sense_text
@@ -1293,7 +1468,7 @@ def test_desunt_lacuna_is_not_a_sense_line():
 
 def test_probe_fanout_keeps_ask_proximity_on_desk():
     # Probe surfaces the line; desk Sense % stays Ask-cosine (not probe 1.00).
-    # Modern neighbor probes need unsupported Ask-cosine (≥0.55) to prepare.
+    # Modern neighbor probes need the Match floor (0.40) on Ask cosine.
     hit = {
         "text": "Dulness o'er all possessed her ancient right",
         "similarity": 0.56,  # ask-anchored, clears unsupported bar
@@ -1315,7 +1490,7 @@ def test_probe_fanout_keeps_ask_proximity_on_desk():
     assert _hit_claim_worthy(prepared[0])
     # Below unsupported: probe-strong but Ask-thin rows stay out of prepare.
     thin = dict(hit)
-    thin["similarity"] = 0.42
+    thin["similarity"] = 0.39
     assert _prepare_probe_claim_hits([thin], "Dulness", ask="anachronism") == []
 
 
@@ -1532,8 +1707,8 @@ def test_prune_keeps_claim_bar_cosine_when_motif_on_desk():
     assert ids == {99, 11147, 2326}
 
 
-def test_similar_pass_does_not_unlock_floor_neighbors_via_motif_seat():
-    """Motif exact must not promote Motif-less Ask-floor neighbors (enters/begun)."""
+def test_similar_pass_keeps_floor_neighbors_beside_motif_seat():
+    """A Motif-less line at the floor is a Match; one below it is not."""
     from research_graph import (
         _similar_pass_for_matches,
         claim_sim,
@@ -1559,9 +1734,10 @@ def test_similar_pass_does_not_unlock_floor_neighbors_via_motif_seat():
         "legible": True,
         "valid": True,
     }
-    assert max(claim_sim(), 0.42) < unsupported_approve_sim()
-    kept = _similar_pass_for_matches([motif, junk], "initiation")
-    assert {h["id"] for h in kept} == {1}
+    below = dict(junk, id=3, similarity=claim_sim() - 0.01)
+    assert unsupported_approve_sim() == claim_sim()
+    kept = _similar_pass_for_matches([motif, junk, below], "initiation")
+    assert {h["id"] for h in kept} == {1, 2}
 
 
 def test_next_query_stops_after_period_forks_lexically_tried(monkeypatch):
@@ -1991,8 +2167,8 @@ def test_mid_cosine_neighbor_is_not_a_match():
     assert [h["id"] for h in state["approved_hits"]] == [9]
 
 
-def test_hold_floor_pool_stays_in_not_followed():
-    """0.40 clears. Lines under the claim bar stay in Not followed."""
+def test_hold_floor_pool_splits_at_the_match_floor():
+    """0.40 clears as a Match. Lines under it stay in Not followed."""
     from research_graph import _reassess
 
     pool = [
@@ -2028,11 +2204,15 @@ def test_hold_floor_pool_stays_in_not_followed():
     out = _reassess(state)
     held = [h for h in (out.get("approved_hits") or []) if h.get("approved")]
     held_sims = {round(float(h["similarity"]), 2) for h in held}
-    # Claim bar (0.40) is consideration only — Matches need unsupported ≥0.55.
-    assert held_sims == set()
+    assert held_sims == {0.41, 0.40}
     asides = out.get("_unfollowed") or []
     aside_sims = {round(float(h["similarity"]), 2) for h in asides}
-    assert {0.41, 0.40, 0.39} <= aside_sims
+    assert 0.39 in aside_sims
+    assert not aside_sims & {0.41, 0.40}
+    reasons = {
+        round(float(h["similarity"]), 2): h.get("aside_reason") for h in asides
+    }
+    assert reasons[0.39] == "below_floor"
 
 
 def test_soft_fill_does_not_admit_neighbors_under_the_claim_bar():

@@ -34,11 +34,16 @@ python scripts/enrich_gold.py \
 
 ## Ablations
 
+Canonical Contrary eval. Pin the hash seed and keep the reranker offline:
+
 ```bash
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 python -m training.eval_pipeline \
   --mode full \
   --relations opposite
 ```
+
+`PYTHONHASHSEED=2` stabilizes the initial pole-probe ordering for **Balance**. `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` keep reranking on the local model cache, so a Hugging Face 403 or network stall does not interrupt the run.
 
 Tag later passes consistently, for example:
 

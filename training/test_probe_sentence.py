@@ -402,7 +402,7 @@ def test_not_followed_line_is_boosted_by_its_sentence():
 
 
 def test_sentence_check_does_not_lower_a_line():
-    """Lower sentence scores never reduce Ask cosine; below unsupported stays aside."""
+    """Lower sentence scores never reduce Ask cosine; below the floor stays aside."""
     rg._sentence_clip_cache.clear()
     state = {
         "relation": "similar",
@@ -430,14 +430,16 @@ def test_sentence_check_does_not_lower_a_line():
     n = rg._sentence_boost_considered(
         state, score_against=lambda _anchor, texts: [0.20 for _ in texts]
     )
-    assert n == 0
-    assert state["approved_hits"] == []
+    # 0.50 clears the 0.40 Match floor on its own Ask cosine; 0.30 does not.
+    assert n == 1
+    approved = state["approved_hits"]
+    assert [h["id"] for h in approved] == [4]
+    assert approved[0]["similarity"] == 0.50
+    assert "concept_similarity" not in approved[0]
     aside = state["_unfollowed"]
-    assert [h["id"] for h in aside] == [4, 5]
-    assert aside[0]["similarity"] == 0.50
+    assert [h["id"] for h in aside] == [5]
+    assert aside[0]["similarity"] == 0.30
     assert "concept_similarity" not in aside[0]
-    assert aside[1]["similarity"] == 0.30
-    assert "concept_similarity" not in aside[1]
 
 
 def test_unsigned_floor_clear_moves_onto_matches():

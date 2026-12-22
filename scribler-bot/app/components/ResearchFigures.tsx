@@ -2,128 +2,68 @@
 
 import { useEffect, useState } from "react";
 import type { SearchGlance, SearchHit } from "../constants";
-import SoundAtKFigure from "./SoundAtKFigure";
-import SoundSenseFigure from "./SoundSenseFigure";
 import SearchLatencyFigure, {
     type SearchLatencySnapshot,
 } from "./SearchLatencyFigure";
 import ContraryEvaluationFigure, {
     type ContraryEvaluationFigureId,
 } from "./ContraryEvaluationFigures";
-import { loadLastSenseCheck } from "./SenseCheck";
-import { loadTrainPrefs } from "./trainPrefs";
+import ProsodyEvalFigures from "./ProsodyEvalFigures";
 
 export type FigureId =
-    | "sound-sense"
-    | "sound-k"
     | "search-latency"
+    | "prosody-eval"
     | ContraryEvaluationFigureId;
-
-function FiguresChannelNote() {
-    const [note, setNote] = useState("");
-    useEffect(() => {
-        const mix = loadTrainPrefs().lastMix;
-        const sense = loadLastSenseCheck();
-        const soundOk = Boolean(mix?.savedAt || mix?.roundId);
-        const senseOk = Boolean(sense?.at && sense.similarMrr != null);
-        if (soundOk && senseOk) {
-            setNote(
-                `Your Sound mix is saved, and the last Sense check scored a Similar MRR of ${sense!.similarMrr}.`
-            );
-        } else if (soundOk) {
-            setNote(
-                "Your Sound mix is saved. Run Check Sense on the pad to measure your marked passages too."
-            );
-        } else if (senseOk) {
-            setNote(
-                `The last Sense check scored a Similar MRR of ${sense!.similarMrr}. Save a Sound mix from the Sound desk to check Sound as well.`
-            );
-        } else {
-            setNote(
-                "Neither check has been run yet. Calibrate and save a Sound mix on the Sound desk, then run Check Sense."
-            );
-        }
-    }, []);
-    if (!note) return null;
-    return <p className="research-figures-channel-note">{note}</p>;
-}
 
 type FigureDef = {
     id: FigureId;
     kicker: string;
     title: string;
     blurb: string;
-    detail: string[];
     pill?: string;
 };
 
-/** Research desk figures — live Sense scores (+ Sound after Explore). */
+/** Research desk figures — Sense / Contrary / Prosody scoring HUD. */
 const FIGURES: FigureDef[] = [
     {
         id: "contrary-pareto",
         kicker: "Contrary evaluation · 26 Ask / 98 passage",
-        title: "Reranker Pareto frontier",
-        blurb: "Compares local rerankers and frontier LLMs on quality, net latency, and known parameter footprint.",
-        detail: [
-            "All local rows score the same frozen candidate pool. API latency subtracts the 1500 ms pacing delay; API parameter counts remain undisclosed.",
-            "Row 3 is the fastest measured quality leader: MRR 0.3635 and Hit@1 0.3077 at approximately 28 ms net rerank time.",
-        ],
+        title: "Reranker vs. Frontier Benchmarks",
+        blurb:
+            "Compares local rerankers and zero-shot frontier LLMs (gpt-4o, claude-opus-4.5) on ranking quality, net inference latency, and disclosed parameter footprint across same frozen 26-query candidate pool (API latency subtracts the 1,500 ms pacing delay; provider parameter counts remain undisclosed). Row 3 (fine-tuned bi-encoder + repaired cross-encoder) wins on speed and quality, achieving MRR 0.3635 and Hit@1 0.3077 at ~28 ms net rerank time.",
         pill: "frozen",
     },
     {
         id: "contrary-slices",
         kicker: "Contrary evaluation · diagnostics",
-        title: "Contrary slice breakdown",
-        blurb: "Compares satiric, monosemous, polysemous, and anachronism performance.",
-        detail: [
-            "Row 3 leads satiric Hit@1 at 0.3571 and monosemous Hit@1 at 0.4167.",
-            "Claude Opus 5.5 is strongest on the anachronism slice (MRR 0.3125); gpt-4o uses its saved n=23 completed-query denominator.",
-        ],
+        title: "Contrary Category Breakdown",
+        blurb:
+            "Breaks down Contrary retrieval performance across satiric, monosemous, polysemous, and anachronism categories (gpt-4o reflects n=23 completed-query denominator after provider errors). Full bi-encoder and cross-encoder pipeline leads on satiric (0.3571 Hit@1) and monosemous (0.4167 Hit@1) queries, whereas claude-opus-4.5 currently leads in anachronism retrieval (0.3125 MRR).",
         pill: "slices",
     },
     {
         id: "contrary-progression",
         kicker: "Contrary evaluation · same pool",
-        title: "Ablation step progression",
-        blurb: "Shows the lift from baseline graph to bi-encoder to repaired cross-encoder.",
-        detail: [
-            "Every row keeps 98 passages across 26 queries, mean 3.8 returned passages, three zero-result queries, and zero errors.",
-            "MRR rises 25.5%, Hit@1 doubles, and nDCG@10 rises 16.5% from the baseline graph to the full local reranker.",
-        ],
+        title: "Ablation Step Progression",
+        blurb:
+            "Traces Contrary ranking lift from baseline (Row 1) to fine-tuned bi-encoder (Row 2) to repaired cross-encoder (Row 3). Tests a fixed candidate pool of 98 passages across 26 queries (mean 3.8 returned, 3 zero-result queries, 0 errors). Moving from baseline to the full local reranker lifts MRR by +25.5% (0.2897 → 0.3635), doubles Hit@1 (0.1538 → 0.3077), and lifts nDCG@10 by +16.5%.",
         pill: "ablation",
     },
     {
-        id: "sound-sense",
-        kicker: "Archive · verse",
-        title: "Sound neighbors and sense",
-        blurb: "Tests whether couplets that repeat each other sit closer in meaning than random lines.",
-        detail: [
-            "This test asks whether another instance of a poetic couplet is closer in meaning than a randomly selected line.",
-            // "The highest pairs are couplets the same printing says again. A second edition is left off. The Similar bar is a floor, so a cosine near 1 still clears 0.56 and 0.70.",
-            // "Real poem lines and stored MiniLM vectors. Nothing here changes Search. The reserved fifth is not scored.",
-        ],
-    },
-    {
-        id: "sound-k",
-        kicker: "Measure",
-        title: "Sound@k",
-        blurb: "Shows where the line you marked as a sound partner ranks, for each quiz line.",
-        detail: [
-            "The marked partner should land near the top of the sound ranking for that line.",
-            "Each mix is scored on the same quiz lines, and you can open a work or a line to see the rank.",
-            "This reads the saved Calibrate Sound mix and does not change how Research orders results.",
-        ],
+        id: "prosody-eval",
+        kicker: "Prosody evaluation · Ridge v4",
+        title: "Prosody Evaluation",
+        blurb:
+            "Evaluates local Sound ranking against gpt-4o-mini across a 140-query matched sample, alongside learned Ridge weights (α=100) and 7-poem leave-one-poem-out generalization ordered by poem sample length. Local rankers lead overall MRR (0.8819–0.8929 vs. 0.8615) and full-list nDCG (0.800 for Ridge) while running ~90× faster (~14 ms vs. 1.25 s) at zero API cost.",
+        pill: "frozen",
     },
     {
         id: "search-latency",
         kicker: "Measure",
-        title: "Search latency",
-        // blurb: "Compare total latency across Research Asks; click one to drill into its per-term retrieves.",
-        blurb: "",
-        detail: [
-            // "Top bars are Asks side-by-side (wall time). Click an Ask to see Motif / DNB / period term retrieves for that run.",
-            // "History stays in the browser. The same numbers print in the API terminal as a paste block.",
-        ],
+        title: "Latency Across Asks",
+        blurb:
+            "Displays total wall-clock latency per Ask across live search runs—click any bar to inspect its underlying term-retrieval breakdown.",
+        pill: "live",
     },
 ];
 
@@ -138,7 +78,6 @@ export default function ResearchFiguresDialog({
     query = "",
     relation = "similar",
     initialFigure = null,
-    onOpenSenseCheck,
     latency = null,
 }: {
     open: boolean;
@@ -148,7 +87,6 @@ export default function ResearchFiguresDialog({
     query?: string;
     relation?: "similar" | "opposite" | "orthogonal";
     initialFigure?: FigureId | null;
-    onOpenSenseCheck?: () => void;
     latency?: SearchLatencySnapshot | null;
 }) {
     const [active, setActive] = useState<FigureId | null>(null);
@@ -197,13 +135,6 @@ export default function ResearchFiguresDialog({
                             <p className="lab-kicker" style={{ marginBottom: "0.2rem" }}>
                                 Figures
                             </p>
-                            <h2 id="research-figures-title" className="research-figures-title">
-                                Checks you can run
-                            </h2>
-                            <p className="research-figures-lede">
-                                Each card below opens a check on your marked data.
-                            </p>
-                            <FiguresChannelNote />
                         </div>
                         <button
                             type="button"
@@ -227,7 +158,9 @@ export default function ResearchFiguresDialog({
                                     >
                                         <span className="research-figure-card-kicker">
                                             {f.kicker}
-                                            <span className="research-figure-pill on">{f.pill || "run"}</span>
+                                            {/* <span className="research-figure-pill on">
+                                                {f.pill || "run"}
+                                            </span> */}
                                         </span>
                                         <span className="research-figure-card-title">
                                             {f.title}
@@ -238,22 +171,6 @@ export default function ResearchFiguresDialog({
                                     </button>
                                 );
                             })}
-                            {onOpenSenseCheck ? (
-                                <button
-                                    type="button"
-                                    className="research-figure-card"
-                                    onClick={onOpenSenseCheck}
-                                >
-                                    <span className="research-figure-card-kicker">
-                                        Measure
-                                        <span className="research-figure-pill on">pad</span>
-                                    </span>
-                                    <span className="research-figure-card-title">Check Sense</span>
-                                    <span className="research-figure-card-blurb">
-                                        Scores how highly the embedding model ranks the passages you marked. It does not change Research.
-                                    </span>
-                                </button>
-                            ) : null}
                         </div>
                     </div>
 
@@ -261,16 +178,7 @@ export default function ResearchFiguresDialog({
                 </div>
             ) : (
                 <div
-                    className={
-                        fig.id === "sound-sense" ||
-                        fig.id === "sound-k" ||
-                        fig.id === "search-latency" ||
-                        fig.id === "contrary-pareto" ||
-                        fig.id === "contrary-slices" ||
-                        fig.id === "contrary-progression"
-                            ? "research-figures-popup research-figures-popup--figure research-figures-popup--wide"
-                            : "research-figures-popup research-figures-popup--figure"
-                    }
+                    className="research-figures-popup research-figures-popup--figure research-figures-popup--wide"
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="research-figure-active-title"
@@ -309,24 +217,15 @@ export default function ResearchFiguresDialog({
 
                     <div className="research-figures-popup-body">
                         <article className="research-figure-detail">
-                            <div className="research-figure-detail-copy">
-                                {fig.detail.map((p) => (
-                                    <p key={p.slice(0, 48)} className="lab-panel-body">
-                                        {p}
-                                    </p>
-                                ))}
-                            </div>
                             <div className="research-figure-detail-chart">
-                                {fig.id === "sound-sense" ? (
-                                    <SoundSenseFigure />
-                                ) : fig.id === "search-latency" ? (
+                                {fig.id === "search-latency" ? (
                                     <SearchLatencyFigure live={latency} />
                                 ) : fig.id === "contrary-pareto" ||
                                   fig.id === "contrary-slices" ||
                                   fig.id === "contrary-progression" ? (
                                     <ContraryEvaluationFigure figure={fig.id} />
                                 ) : (
-                                    <SoundAtKFigure />
+                                    <ProsodyEvalFigures />
                                 )}
                             </div>
                         </article>

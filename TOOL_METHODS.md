@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding. Prior: 2026-12-01 — C7 Motif-surface polysemy. Prior: 2026-11-26 — Contrary phrase-foil / A5 gate ablations.
+Last updated: 2026-12-21 — Figures Sound@k popup removed (Prosody Evaluation stays). Prior same day: live-desk throughput + Figures header blurbs. Prior: 2026-12-19 — Live Contrary invent appends corpus anchor lines; frozen eval stays bare-term. Prior: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -44,7 +44,7 @@ Keeping the engines separate—paired with human-verified desk gold—is also wh
 
 Full-pad MRR loops are the wrong tool for invent/cache regressions. Touch these surfaces in `backend/research_graph.py`:
 
-1. **`_contrary_invent_user` / `_llm_contrary_concepts`** — **bare-term only** (`Target term: {Ask}` + lifecycle bags). Do not append corpus `anchor_lines` into the invent user string (UI may stash them separately). Cache keys hash model + messages + options + format.
+1. **`_contrary_invent_user` / `_llm_contrary_concepts`** — Live desk invent appends up to two corpus `anchor_lines` after `Target term: {Ask}` so foil invention can follow the archive sense. Frozen eval, gold harvest (`scripts/enrich_gold.py`), and `FOIL_CACHE_ONLY` stay **bare-term only** (`SCRIBLER_CONTRARY_ANCHOR_INVENT=0`) so push_040 cache keys keep hitting. Cache keys hash model + messages + options + format.
 2. **`_chat` + `SCRIBLER_OLLAMA_CACHE=foil_cache.json`** — hit before Ollama preflight. `FOIL_CACHE_ONLY=1` hard-fails on miss (including **retry** invent keys, which differ from the first fork).
 3. **`_vet_invented_poles` → `_verify_contrary_concepts`** — fast-seat, explain-shield, and thin-desk pad decide whether a **retry invent** (different prompt, different cache key) runs.
 4. **Smoke before pad** — one Ask with `SCRIBLER_OLLAMA_CACHE` set: confirm invent (and any retry) hits cache, then verify poles. Do not re-run 26 Asks to debug a prompt hash.
@@ -53,6 +53,15 @@ See README § “Stabilization Contract (`Invent → foil_cache → Verify`)”.
 
 ### Deterministic Cache-Aside Evaluation
 To isolate retrieval and reranking performance (MRR, MAP, NDCG@k) from LLM generation variance, our evaluation harness implements a Cache-Aside (Lazy Loading) pattern over the generative foil module. During the frozen baseline run (r1_baseline), a local LLM (Ollama, fixed at temperature=0 and OLLAMA_SEED=42) populates a persistent JSON key-value store (foil_cache.json) keyed by exact model, prompt messages, and schema parameters. For all subsequent ablation rows (r2_biencoder, r3_biencoder_ce), the live LLM backend is disabled prior to execution; cache hits resolve deterministically at zero inference cost before preflight checks, while any divergent retry path fails open cleanly rather than introducing uncached generative drift.
+
+### Live-desk throughput & online–offline parity (2026-12-21)
+
+Cold Contrary wall time is dominated by Ollama invent + line reads; non-Ollama Sense work was trimmed without changing retrieval semantics, gates, invent prompts, or `num_predict` (still 512).
+
+- **In-memory Sense / lexical matrices** (`backend/scriblerus_search.py`) — each corpus table’s non-null embeddings load once into a normalized float32 matrix (`_SenseTableCache`); Motif cosine scans chunk that matrix instead of re-materializing vectors from Postgres per Ask. Parallel lexical caches cover Sound text tables. Bounded query-embed and display-text caches cut repeat work on warm Asks.
+- **Single structured invent + self-vet** (`backend/research_graph.py`) — live Contrary invent returns one JSON object that already carries `invent_self_vet`; Python gates (`_python_vet_self_vetted_poles`) run in-memory and skip the separate Ollama verify pass when the batch is self-vetted. `keep_alive` defaults to **15m** (`OLLAMA_KEEP_ALIVE`) so invent and the following search do not cold-load Qwen twice.
+- **SHA-256 `foil_cache.json` parity** — `_contrary_ollama_cache_key` / `_chat` hash model + messages + options + format with `hashlib.sha256` over canonical JSON. Offline eval (`training/eval_pipeline.py` via `SCRIBLER_OLLAMA_CACHE`) reads the same store; live desk and frozen bare-term keys stay aligned when prompts/options match.
+- **Figures UI consolidation** (`scribler-bot/` only) — each figure modal carries one 2–3 sentence summary in the fixed header; body captions removed. The live-mix **Sound@k** Figures card was removed as slop; frozen Ridge v4 **Prosody Evaluation** stays. Ask input uses a calm teal focus ring with spellcheck/autofill chrome suppressed.
 
 ### Prosody Evaluation
 
@@ -143,6 +152,15 @@ caffeinate -i python -m training.eval_pipeline --mode full --sample 40
 python -m training.eval_pipeline --report training/out/pipeline_eval/<run>
 python -m training.eval_sense_pad
 ```
+
+Canonical Contrary eval (`--mode full --relations opposite`):
+
+```
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+python -m training.eval_pipeline --mode full --relations opposite
+```
+
+`PYTHONHASHSEED=2` stabilizes the initial pole-probe ordering for **Balance**. `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` keep reranking on the local model cache, so a Hugging Face 403 or network stall does not interrupt the run.
 
 Shared metric helpers: `training/sense_ir_metrics.py`. Figure renderer: `training/sense_ir_figures.py`. **Ablations** (standard IR term; informal “peel” retired): markers only until pad freeze — RAG pipeline story, subphases, and leave-one-out protocol in [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md); registry `training/sense_ablation_markers.py` (A0–A7: synonym invent · period pull · concept poles · window gen). Prefer `retrieval` / pad-pool day-to-day; sample Asks for `--mode full` (~4–5 min/Ask with Ollama).
 
@@ -263,13 +281,38 @@ Quality gates on the pad light for Distinct Asks + Similar + Contrary — see **
 
 ---
 
+## Two-tier Sound search
+
+Cold **Sound Search** and a Sense-card hop are different jobs.
+
+| Path | Trigger | Full phonetic score | Form |
+|---|---|---|---|
+| **Thorough** | Cold click on Sound Search | Every eligible line. No 2,500 cap. | Verse by default. Prose stays out until a Sound-sentence channel exists. |
+| **Shortlist** | Sound search started from a Sense card, not Explore | 2,500 cheap-gate rows | Same form rules as typed search |
+| **Hop** | **Explore sound** on a held line (`from_line=true`) | 2,500 shortlist, Pass A then Pass B | Poem + play only |
+
+The reader who opens Sound Search from the start has opted to be thorough. A second hop from a Sense card stays fast. Poetry-with-prose Sound matching is not an easy win on the verse scorer: short prose flooded weak floors, and `SOUND_TODO.md` keeps verse↔prose on a later sentence channel.
+
+Live payload fields: `search_tier` (`thorough` \| `shortlist` \| `hop`), `examined_count`, `score_cap` (`null` when thorough, else `2500`).
+
 ## Dual hops
+
+Live chips still use the internal ids. Paired Review marks the two binaries first; the literary names are glosses.
+
+| Test cell | Sound | Sense of the Ask | Live / literary gloss |
+|---|---|---|---|
+| Sound + Sense of the Ask | locks | Similar or Contrary | `echo_fit` / `echo_contrary` |
+| Sound without Sense | locks | neither, or another Motif | `ironic_sound`; `bridge_out` if another Motif is named |
+| Sense without Sound | does not lock | Similar or Contrary | `sense_only` · muted Sense |
+| Neither | does not lock | neither | distractor |
 
 - `echo_fit` — cadence locks with the Ask axis  
 - `echo_contrary` — opposite idea, yet sounds alike  
 - `bridge_out` — idea sits aside, yet cadence locks  
 - `sense_only` — meaning without any cadence locks  
 - `aside_unfollowed` — Sense opened the line; the graph dropped it  
+
+A Sense **false friend** (surface word present, period sense wrong) is a Sense diagnostic on the mark, not a fifth Sound × Sense cell. Create Data → **Paired Review** collects Ask, optional seed line, candidate, form, search tier, the two judgments, optional other Motif, and that false-friend flag. Marks stay in the browser until `paired_review.jsonl` is downloaded.  
 
 ---
 
@@ -607,6 +650,7 @@ The UI and API must both be running **this code**. Old API + new UI will omit bo
 3. **Frontend:** `cd scribler-bot && npm run dev` (port 3000). Hard-refresh if Intensity/arch or Calibrate copy looks stale. Build stamp on Calibrate: `0.3.5-sound-tape`.
 4. **Desk gold into live Sound:** Create Data → **Sound desk** → export `corpus.jsonl` → Calibrate → **Try quiz** (read the “Shared variation” exam) → **Save mix** if you want this file’s prior and ranker in Research. Until Save, Research still uses the previous round.
 5. **Sense@k pad (eval, not live rank):** Create Data → **Sense pad** → mark Similar / Contrary Motif golds → watch quality gates → **Download `sense_pad.jsonl`** and commit to repo root + `scribler-bot/public/` when promoting shared. Local overlay grows without deploy. Orthogonal / Neither is Research + eval, not a pad mark. Does not change Ask ranking until a separate hermetic eval consumes the file.
+5b. **Paired Review:** Create Data → **Paired Review** → mark Sound lock and Sense of the Ask on a candidate → **Download `paired_review.jsonl`**. Does not write Sound gold or the Sense pad.
 6. **See the tape working:** Research Ask as usual (Sense order unchanged). Cards may show a gold line of box labels. **Explore sound** on a verse card ranks neighbors with phonetic + tape; `#n` is still Sound, not Sense. `tape 0.xx` in the small score row is the overlap.
 7. **Intensity arch** is already on the desk (Intensity mode, click a word). Mark it if you want crests in the JSONL; the scanner reads contour when present. It does not need a re-scrape.
 8. Do not re-embed Sense SLM (gte-small). Do not treat the new quiz as a couplet score. Do not ingest EEBO/ECCO passages into Club Sense. Do not treat Sense pad rows as Save-mix or Sense SLM (gte-small) fine-tune fuel.
@@ -809,6 +853,18 @@ Paired differences in MRR, resampling poems: fitted against equal +0.008 (0.002 
 - Sound@k with six held-out poems rests on six poems. The interval resamples poems, and six blocks give a percentile interval that is probably still a little narrow. The 1-point gain for the fitted ranker is small, and it is not the same size in every poem (see the table above).
 - The contrary and widen tests (`test_contrary_*`) use canned model replies. They check code paths when Ollama answers a certain way and say nothing about whether the model answers that way. One test in that file currently fails (`test_two_word_later_prompt_is_still_searched`) and predates this review.
 - The seed-word test (`sound_sense_hypothesis`) and the cross-couplet test were not rebuilt in this review. The seed-word result is withdrawn. The cross-couplet table is the 19 Oct run on the poem-group split.
+
+## Line-order sound sequences (20 Dec 2026)
+
+Question: does keeping consonance and assonance in line order help the Sound ranker? The v4 ranker reads them as unordered bags. The test channels (`line_consonance`, `line_assonance`) take the desk-marked syllables of each line and keep their phonemes in left-to-right order. Leave-one-poem-out Ridge, α = 100, up to 200 queries per held-out poem, unweighted. MRR is the macro over the five Scriblerian poems. Rhyme out drops end rhyme from both the features and the gold pairs. `python -m training.eval_line_stress_seq` writes `training/out/prosody/ridge_line_stress_seq/`.
+
+| Channels | MRR, rhyme in | MRR, rhyme out | Sound@5, rhyme in |
+|---|---|---|---|
+| v4 bags (live) | 0.6413 | 0.1975 | 0.5662 |
+| Line sequences replace the bags | 0.6327 | 0.1914 | 0.5807 |
+| Bags plus line sequences | 0.6330 | 0.1909 | 0.5839 |
+
+Verdict: not wired. In sample, the line-order channels separate gold pairs that share only some phones from distractors in the same poem. Held out, strict left-to-right order lowers MRR by 0.6 to 0.9 points with rhyme in and with rhyme out. The likely causes are that an echo across feet is often inverted or shifted, so line order misses it, and that the extra channels overfit five training poems. Sound@5 rises slightly while MRR falls, so the sequences move some gold into the top five without putting it first. The live v4 Sound ranker keeps the bags and leaves out both sequence channels.
 
 ## How to extend this file
 

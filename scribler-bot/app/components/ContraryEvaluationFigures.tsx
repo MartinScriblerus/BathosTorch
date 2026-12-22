@@ -69,7 +69,7 @@ const MODELS: ModelRow[] = [
     },
     {
         id: "claude-opus",
-        short: "Claude 5.5",
+        short: "Claude Opus 4.5",
         color: "#c084fc",
         latency: 3582,
         paramsM: null,
@@ -228,9 +228,6 @@ function ParetoFrontierFigure() {
                 </text>
             </svg>
             <FigureLegend />
-            <p className="contrary-eval-note">
-                Solid bubble area reflects local parameter footprint; open bubbles mean the API footprint is undisclosed. LLM latency subtracts 1500 ms pacing.
-            </p>
         </div>
     );
 }
@@ -319,9 +316,6 @@ function DiagnosticSliceFigure() {
                 })}
             </svg>
             <FigureLegend />
-            <p className="contrary-eval-note">
-                Cross-encoder Hit@1 reaches 35.7% on satiric cases. Claude Opus 5.5 is strongest on anachronism (MRR 0.3125). GPT-4o uses n=23.
-            </p>
         </div>
     );
 }
@@ -424,12 +418,6 @@ function ProgressionFigure() {
                     </g>
                 ))}
             </svg>
-            <div className="contrary-eval-callout">
-                <strong>Row 1 → Row 3:</strong> MRR +25.5%, Hit@1 +100.0%, nDCG@10 +16.5%.
-            </div>
-            <p className="contrary-eval-note">
-                Exact pool parity: 98 passages, 26 queries, mean 3.8, 3 zero-result queries, 0 errors.
-            </p>
         </div>
     );
 }

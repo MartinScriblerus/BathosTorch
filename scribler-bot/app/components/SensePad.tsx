@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { TEAM_SHARING_UI } from "../teamSharing";
 import {
     clubWorkGroups,
     ILIAD_SOURCE,
@@ -1297,6 +1298,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 retrieve science.
             </p>
 
+            {TEAM_SHARING_UI ? (
             <section className="sense-pad-howto" aria-label="How to save and share">
                 <p className="sense-pad-panel-title">How to save &amp; share</p>
                 <ol className="sense-pad-howto-list">
@@ -1333,6 +1335,17 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                     </p>
                 ) : null}
             </section>
+            ) : onGoSenseCheck ? (
+                <p className="sense-pad-howto-cta">
+                    <button
+                        type="button"
+                        className="desk-export-strip-btn"
+                        onClick={onGoSenseCheck}
+                    >
+                        Check Sense →
+                    </button>
+                </p>
+            ) : null}
 
             <div className="desk-export-strip" role="region" aria-label="Sense pad bag">
                 <span className="desk-export-strip-status">
@@ -1340,7 +1353,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                         ? "Loading…"
                         : `${padBag.length} example${padBag.length === 1 ? "" : "s"}`}
                     {localCount ? ` · ${localCount} only in this browser` : ""}
-                    {sharedCount
+                    {TEAM_SHARING_UI && sharedCount
                         ? ` · ${
                               bag.filter(
                                   (r) =>
@@ -1360,6 +1373,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 >
                     Download my pad file
                 </button>
+                {TEAM_SHARING_UI ? (
                 <button
                     type="button"
                     className="desk-export-strip-btn"
@@ -1369,6 +1383,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                 >
                     Save as project baseline
                 </button>
+                ) : null}
                 <label
                     className="desk-export-strip-btn desk-export-strip-btn--quiet"
                     style={{ cursor: "pointer", position: "relative" }}
@@ -1970,7 +1985,7 @@ export default function SensePad({ onGoSenseCheck }: Props) {
                                         className="sense-pad-x"
                                         onClick={() => removeRow(r.id)}
                                         title={
-                                            r.origin === "shared"
+                                            TEAM_SHARING_UI && r.origin === "shared"
                                                 ? "Hide shared row here (Download to promote)"
                                                 : "Remove local row"
                                         }

@@ -22,6 +22,8 @@ export OLLAMA_MODEL
 # a cold miss still writes the new request back into this file.
 export SCRIBLER_OLLAMA_CACHE="${SCRIBLER_OLLAMA_CACHE:-$PWD/foil_cache.json}"
 export OLLAMA_SEED="${OLLAMA_SEED:-42}"
+# Live Contrary invent reads corpus anchor lines. Eval turns this off.
+export SCRIBLER_CONTRARY_ANCHOR_INVENT="${SCRIBLER_CONTRARY_ANCHOR_INVENT:-1}"
 # Live Contrary search defaults to final post-graph bi-encoder + repaired CE.
 # Early stage-1 CE sift is opt-in. Explicit 0 values remain intact for ablations.
 export SCRIBLER_CONTRARY_RERANK="${SCRIBLER_CONTRARY_RERANK:-1}"

@@ -25,7 +25,7 @@ export type SearchGlance = {
     id?: number;
     /** aside = dropped · scoring = still under consideration · held = match */
     stage?: "aside" | "scoring" | "held" | string;
-    /** not_held | below_floor | illegible | unsigned | scoring */
+    /** not_held | below_floor | below_match | lone_word | thin_sentence | illegible | unsigned | scoring */
     reason?: string;
 };
 
@@ -83,7 +83,7 @@ export type SearchDecision = {
     phase?: string;
 };
 
-/** Corpus line grounding the Ask sense for Contrary invent / desk UI. */
+/** Corpus line grounding the Ask sense for live Contrary invent and the desk UI. */
 export type CorpusAnchorLine = {
     text: string;
     source?: string;
@@ -314,6 +314,7 @@ export type InputAreaProps = {
     searchMode?: "sense" | "sound";
     soundQuery?: string;
     soundError?: string | null;
+    soundMeta?: SoundSearchMeta | null;
     onReturnToSense?: () => void;
     updateAvailableSources: (nextMap: Map<string, boolean>) => void;
     startSpinner: () => void;
@@ -531,10 +532,26 @@ export type SoundQuery = {
     min_syllables?: number;
     max_syllables?: number;
     from_line?: boolean;
+    /** Focus line inside the couplet window of a hot hop. */
+    seed_line?: string;
+    /** Cold Sound Search scores every eligible line. A hot hop sets from_line. */
+    thorough?: boolean;
     exclude_table?: string;
     exclude_id?: number;
     exclude_source?: string;
 };
+
+export type SoundSearchMeta = {
+    search_tier?: "thorough" | "shortlist" | "hop";
+    examined_count?: number;
+    score_cap?: number | null;
+    candidate_gate?: string;
+};
+
+/** UI path: cold scores every eligible line; hop and shortlist are hot. */
+export function isColdSoundTier(tier?: string | null): boolean {
+    return tier !== "hop" && tier !== "shortlist" && tier !== "hot";
+}
 
 export const API_BASE_URL = "/api-backend/";
 

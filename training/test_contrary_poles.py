@@ -61,8 +61,9 @@ def _clear_pole_cache():
 
 
 def test_motif_pole_claims_mid_minilm_couplet_not_prose(monkeypatch):
-    """Unstamped one lemma does not hold; cue pairs hold in verse or prose."""
+    """Bare antithesis_probe lemma does not hold; cue pairs hold in verse/prose."""
     monkeypatch.setattr(rg, "_contrary_pole_weak_anti_paraphrase", lambda *a, **k: False)
+    # No Motif desk stamp → not a thin Motif near-miss (scary/bubble class).
     one_word = {
         "contrary_via": "antithesis_probe",
         "probe_query": "substance",
@@ -125,7 +126,9 @@ def test_motif_pole_claims_mid_minilm_couplet_not_prose(monkeypatch):
     assert _hit_contrary_claim_worthy(couplet)
     assert _hit_contrary_claim_worthy(prose)
     assert _hit_contrary_claim_worthy(play)
-    assert not _hit_contrary_claim_worthy(split)
+    # Split-sentence cue pair thin-admits (desk recall) rather than hard refuse.
+    assert _hit_contrary_claim_worthy(split)
+    assert split.get("contrary_gate_relaxed")
     assert _hit_contrary_claim_worthy(buried)
     assert buried["text"].startswith("If white and black")
     assert "preface" not in buried["text"]
@@ -404,8 +407,14 @@ def test_session_poles_skip_invent(monkeypatch):
     assert _contrary_pole_queries("butterfly", state=state) == ["moth", "spider", "bird"]
 
 
-def test_discover_retries_when_neighbors_only(monkeypatch):
+@pytest.mark.parametrize("spin_max", [1, 2])
+def test_discover_retries_when_neighbors_only(monkeypatch, spin_max):
+    """Product budget is one spin; a second spin recovers from neighbor junk."""
+    import research_graph as rg
     from research_graph import _discover_contrary_poles
+
+    assert rg._CONTRARY_INVENT_SPIN_MAX == 1
+    monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
 
     _allow_size_foils(monkeypatch)
     neighbors = {"moth", "bird", "wings"}
@@ -425,8 +434,9 @@ def test_discover_retries_when_neighbors_only(monkeypatch):
     )
     poles = _discover_contrary_poles("butterfly")
     lows = {p.lower() for p in poles}
-    assert "giant" in lows and "moth" not in lows
-    assert calls["n"] == 2
+    assert "moth" not in lows
+    assert calls["n"] == spin_max
+    assert ("giant" in lows) is (spin_max == 2)
 
 
 def test_ollama_pole_wait_preview_when_inventing(monkeypatch):

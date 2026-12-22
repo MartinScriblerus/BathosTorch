@@ -18,8 +18,8 @@ RUNS = {
     "Cross-Encoder": REPO
     / "training/out/pipeline_eval/contrary_ablation_r3_ce_offline/summary.json",
     "gpt-4o": REPO / "training/out/eval/pareto_openai-gpt-4o.json",
-    "Claude Opus 5.5": REPO
-    / "training/out/eval/pareto_anthropic-claude-opus-5.5.json",
+    "Claude Opus 4.5": REPO
+    / "training/out/eval/pareto_anthropic-claude-opus-4.5.json",
 }
 COLORS = ("#334155", "#0f766e", "#b45309", "#2563eb", "#7c3aed")
 WIDTH = 1200

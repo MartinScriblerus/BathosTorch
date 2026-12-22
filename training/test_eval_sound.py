@@ -205,7 +205,17 @@ def test_leave_one_poem_out_never_fits_on_the_test_poem(monkeypatch):
         assert es.poem_id_of(test[0]) not in {es.poem_id_of(p) for p in train}
         return real(train, test, **kw)
 
-    monkeypatch.setattr(sr, "fit_sound_ranker", fake_fit)
+    monkeypatch.setattr(
+        es,
+        "build_sound_contrast_matrix",
+        lambda train, **_: {"poem_ids": [es.poem_id_of(p) for p in train]},
+    )
+
+    def fake_ridge(contrasts, **_):
+        fitted_on.append(set(contrasts.get("poem_ids") or []))
+        return None
+
+    monkeypatch.setattr(es, "fit_ridge_sound_ranker_from_contrasts", fake_ridge)
     monkeypatch.setattr(es, "compare_policies", spy)
     pairs = _three_poems()
     corpus = [s for p in pairs for s in (p["a"], p["b"])]

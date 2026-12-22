@@ -67,6 +67,9 @@ os.environ.setdefault(
     str(Path(__file__).resolve().parents[1] / "foil_cache.json"),
 )
 os.environ.setdefault("OLLAMA_SEED", "42")
+# Frozen Contrary eval hashes bare-term invent prompts. Live desk invent
+# may append corpus anchor lines; this harness must not.
+os.environ["SCRIBLER_CONTRARY_ANCHOR_INVENT"] = "0"
 KS = SENSE_IR_KS
 CURVE_KS = (1, 2, 3, 5, 10, 20, 40, 80)
 EMBEDDER_NOTE = (

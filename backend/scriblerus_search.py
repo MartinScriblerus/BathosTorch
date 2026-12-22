@@ -15,6 +15,8 @@ from typing import List, Optional, Dict, Any, Callable, TYPE_CHECKING
 import json
 import os
 import re
+import threading
+import time
 
 from text_clean import (
     clean_display_text,
@@ -31,6 +33,24 @@ from text_clean import (
 )
 import literary_works
 
+_CLEAN_DISPLAY_CACHE: dict[str, str] = {}
+_CLEAN_DISPLAY_CACHE_MAX = 30000
+_clean_display_text_uncached = clean_display_text
+
+
+def clean_display_text(text: str) -> str:  # noqa: F811
+    """Cached display clean — Motif scoring re-reads the same archive lines."""
+    key = text if isinstance(text, str) else ("" if text is None else str(text))
+    cached = _CLEAN_DISPLAY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cleaned = _clean_display_text_uncached(text)
+    if len(_CLEAN_DISPLAY_CACHE) >= _CLEAN_DISPLAY_CACHE_MAX:
+        _CLEAN_DISPLAY_CACHE.clear()
+    _CLEAN_DISPLAY_CACHE[key] = cleaned
+    return cleaned
+
+
 if TYPE_CHECKING:
     import torch
     from sentence_transformers import SentenceTransformer
@@ -39,7 +59,7 @@ if TYPE_CHECKING:
 _model = None
 _embedding_cache: dict[str, Any] = {}
 # Cap in-memory caches so repeated searches can't grow without bound.
-_MAX_EMBEDDING_CACHE = 512
+_MAX_EMBEDDING_CACHE = 2048
 # Process DB vectors in chunks instead of materializing the whole corpus.
 
 
@@ -175,18 +195,716 @@ def embed_text(text: str):
     return vec
 
 
+def remember_embeddings(texts: List[str], vecs) -> None:
+    """Store already-computed vectors in the query embed cache."""
+    cleaned = [" ".join(str(t or "").split()) for t in texts]
+    for text, vec in zip(cleaned, vecs):
+        if not text or vec is None:
+            continue
+        if len(_embedding_cache) >= _MAX_EMBEDDING_CACHE:
+            _embedding_cache.pop(next(iter(_embedding_cache)))
+        _embedding_cache[text] = vec
+
+
+def embed_texts(texts: List[str]):
+    """Batch-embed unique strings into the bounded query cache."""
+    cleaned = [" ".join(str(t or "").split()) for t in texts if str(t or "").strip()]
+    missing = [t for t in dict.fromkeys(cleaned) if t not in _embedding_cache]
+    if missing:
+        import ml
+
+        # Length buckets keep a long prose row from padding every short line
+        # in the same encode call. Cosines match a single padded batch.
+        order = sorted(range(len(missing)), key=lambda i: len(missing[i]))
+        vecs_out: list[Any] = [None] * len(missing)
+        start = 0
+        while start < len(order):
+            end = start + 1
+            base = len(missing[order[start]])
+            while (
+                end < len(order)
+                and (end - start) < 8
+                and len(missing[order[end]]) <= max(48, int(base * 1.35))
+            ):
+                end += 1
+            idxs = order[start:end]
+            part = ml.embed([missing[k] for k in idxs]).detach().cpu()
+            for k, vec in zip(idxs, part):
+                vecs_out[k] = vec
+            start = end
+        remember_embeddings(missing, vecs_out)
+    return [embed_text(t) for t in cleaned]
+
+
 def clear_cache():
     """Clear embedding cache (useful after data changes)."""
     _embedding_cache.clear()
     _work_rhyme_unit_cache.clear()
+    _LEXICAL_SCORE_CACHE.clear()
+    _SCORE_WINDOW_CACHE.clear()
+    _INFLECTION_VARIANT_CACHE.clear()
+    _TOKEN_RX_CACHE.clear()
+    _HYPHEN_HEAD_RX_CACHE.clear()
+    _CLEAN_DISPLAY_CACHE.clear()
+    with _sense_cache_lock:
+        _sense_table_caches.clear()
+    with _lexical_cache_lock:
+        _lexical_table_caches.clear()
+
+
+SENSE_TABLES = (
+    ('poem_nodes',            'line', False),
+    ('play_nodes',            'line', False),
+    ('poem_annotation_nodes', 'text', False),
+    ('short_general_nodes',   'text', False),
+    ('chapter_prose_nodes',   'text', False),
+    ('general_nodes',         'text', True),
+)
+
+
+class _SenseTableCache:
+    """Every ``embedding IS NOT NULL`` row of one table, in ``ORDER BY id``.
+
+    ``matrix`` holds the non-empty embeddings as float32, built with the same
+    ``torch.tensor(..., dtype=float32)`` cast the SQL scan used, so cosines
+    match it bit for bit. ``similar_info`` memoises the query-independent
+    text filters per row. Re-embeds or text edits to existing ids are not
+    detected — call ``clear_cache()`` after them.
+    """
+
+    __slots__ = (
+        "ids", "pos", "source", "category", "txt", "syllables",
+        "emb_row", "matrix", "similar_info",
+    )
+
+
+_sense_table_caches: Dict[str, _SenseTableCache] = {}
+_sense_cache_lock = threading.Lock()
+_MOTIF_COSINE_CHUNK = 8192
+
+
+def _load_sense_table_cache(db: Session, table: str, text_col: str) -> Optional[_SenseTableCache]:
+    import torch
+
+    has_syllables = table in TABLES_WITH_SYLLABLES
+    syllable_select = ", syllable_count" if has_syllables else ""
+    cache = _SenseTableCache()
+    cache.ids, cache.source, cache.category, cache.txt = [], [], [], []
+    cache.syllables, cache.emb_row = [], []
+    blocks = []
+    n_vecs = 0
+    last_id = None
+    while True:
+        after = "" if last_id is None else "AND id > :after"
+        rows = db.execute(
+            text(
+                f"""
+                SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
+                FROM {table}
+                WHERE embedding IS NOT NULL {after}
+                ORDER BY id
+                LIMIT :lim
+                """
+            ),
+            {"lim": _VECTOR_BATCH, "after": last_id},
+        ).fetchall()
+        if not rows:
+            break
+        vecs = []
+        for row in rows:
+            row_map = row._mapping
+            cache.ids.append(row_map["id"])
+            cache.source.append(row_map["source"])
+            cache.category.append(row_map["category"] or "")
+            cache.txt.append(row_map["txt"])
+            cache.syllables.append(row_map["syllable_count"] if has_syllables else None)
+            emb = row_map["embedding"]
+            if emb:
+                cache.emb_row.append(n_vecs + len(vecs))
+                vecs.append(emb)
+            else:
+                cache.emb_row.append(-1)
+        if vecs:
+            blocks.append(torch.tensor(vecs, dtype=torch.float32))
+            n_vecs += len(vecs)
+        last_id = rows[-1]._mapping["id"]
+        if len(rows) < _VECTOR_BATCH:
+            break
+    try:
+        cache.matrix = torch.cat(blocks) if blocks else None
+        if cache.matrix is not None and cache.matrix.numel():
+            # Unit rows once at load. cosine_similarity normalizes again, so
+            # scores stay the same and the request path does not rebuild them.
+            cache.matrix = torch.nn.functional.normalize(cache.matrix, dim=1)
+    except RuntimeError:
+        return None
+    cache.pos = {row_id: i for i, row_id in enumerate(cache.ids)}
+    cache.similar_info = [None] * len(cache.ids)
+    return cache
+
+
+def _sense_table_cache(
+    db: Session, table: str, text_col: str, *, reload: bool = False
+) -> Optional[_SenseTableCache]:
+    with _sense_cache_lock:
+        cache = None if reload else _sense_table_caches.get(table)
+        if cache is None:
+            cache = _load_sense_table_cache(db, table, text_col)
+            if cache is None:
+                _sense_table_caches.pop(table, None)
+            else:
+                _sense_table_caches[table] = cache
+        return cache
+
+
+def warm_sense_cache(db: Session) -> None:
+    started = time.perf_counter()
+    for table, text_col, is_jsonb in SENSE_TABLES:
+        cache = _sense_table_cache(db, table, text_col)
+        if cache is None:
+            continue
+        # Text filters do not depend on the Ask. Pay them once at startup.
+        for i in range(len(cache.ids)):
+            _sense_similar_info(cache, i, table, is_jsonb)
+    warm_lexical_cache(db)
+    # Verse expand asks each work's rhyme cell once. Pay that at startup.
+    warm_rhyme_unit_cache(db)
+    # First dense scan pays matmul setup and long-note overlap compares.
+    # Do that here so a cold Contrary Ask reuses the warmed path.
+    try:
+        search_literature(
+            db,
+            query="sense warmup",
+            limit=8,
+            retain=32,
+            candidate_cap=32,
+            enrich_results=False,
+            relation="similar",
+            min_similarity=0.12,
+            name_lock=False,
+            inject_lexical=False,
+            lexical_strict=False,
+        )
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    print(
+        f"[timing] warm_sense_cache ms={int((time.perf_counter() - started) * 1000)}",
+        flush=True,
+    )
+
+
+class _LexicalTableCache:
+    """Every non-null text row of one SOUND table, in ``ORDER BY id``.
+
+    ``cast_txt`` is ``CAST(col AS TEXT)`` so ILIKE / word-boundary checks match
+    Postgres, including JSONB quotes on ``general_nodes``. ``txt`` is the
+    selected column fetch_lexical_hits returns.
+    """
+
+    __slots__ = (
+        "ids",
+        "pos",
+        "source",
+        "category",
+        "txt",
+        "cast_txt",
+        "cast_lower",
+        "tokens",
+        "trigrams",
+        "by_work",
+        "meter",
+        "syllables",
+        "stress",
+        "book",
+        "line_no",
+        "speaker",
+        "act",
+        "scene",
+    )
+
+
+_lexical_table_caches: Dict[str, _LexicalTableCache] = {}
+_lexical_cache_lock = threading.Lock()
+_LEXICAL_BOUND_RX: dict[str, re.Pattern[str]] = {}
+_LEXICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_LEXICAL_ASCII_WORD = re.compile(r"^[A-Za-z0-9]+$")
+
+
+def _load_lexical_table_cache(
+    db: Session, table: str, text_col: str
+) -> Optional[_LexicalTableCache]:
+    cache = _LexicalTableCache()
+    cache.ids, cache.source, cache.category = [], [], []
+    cache.txt, cache.cast_txt, cache.cast_lower = [], [], []
+    cache.tokens, cache.trigrams, cache.by_work, cache.pos = {}, {}, {}, {}
+    cache.meter, cache.syllables, cache.stress = [], [], []
+    cache.book, cache.line_no = [], []
+    cache.speaker, cache.act, cache.scene = [], [], []
+    has_syllables = table in TABLES_WITH_SYLLABLES
+    syllable_select = (
+        ", meter, syllable_count, stress_notation" if has_syllables else ""
+    )
+    extra_select = ""
+    if table == "poem_nodes":
+        extra_select = ", book_number, line_number"
+    elif table == "play_nodes":
+        extra_select = ", speaker, act_number, scene_number"
+    last_id = None
+    while True:
+        after = "" if last_id is None else "AND id > :after"
+        rows = db.execute(
+            text(
+                f"""
+                SELECT id, source, category, {text_col} AS txt,
+                       CAST({text_col} AS TEXT) AS cast_txt{syllable_select}{extra_select}
+                FROM {table}
+                WHERE {text_col} IS NOT NULL {after}
+                ORDER BY id
+                LIMIT :lim
+                """
+            ),
+            {"lim": _VECTOR_BATCH, "after": last_id},
+        ).fetchall()
+        if not rows:
+            break
+        for row in rows:
+            row_map = row._mapping
+            raw_txt = row_map["txt"]
+            cast_txt = str(row_map["cast_txt"] or "")
+            low = cast_txt.lower()
+            idx = len(cache.ids)
+            row_id = row_map["id"]
+            source = row_map["source"]
+            category = row_map["category"]
+            cache.ids.append(row_id)
+            cache.pos[int(row_id)] = idx
+            cache.source.append(source)
+            cache.category.append(category)
+            cache.txt.append(raw_txt)
+            cache.cast_txt.append(cast_txt)
+            cache.cast_lower.append(low)
+            cache.meter.append(row_map["meter"] if has_syllables else None)
+            cache.syllables.append(
+                row_map["syllable_count"] if has_syllables else None
+            )
+            cache.stress.append(
+                row_map["stress_notation"] if has_syllables else None
+            )
+            cache.book.append(row_map["book_number"] if table == "poem_nodes" else None)
+            cache.line_no.append(
+                row_map["line_number"] if table == "poem_nodes" else None
+            )
+            cache.speaker.append(row_map["speaker"] if table == "play_nodes" else None)
+            cache.act.append(row_map["act_number"] if table == "play_nodes" else None)
+            cache.scene.append(
+                row_map["scene_number"] if table == "play_nodes" else None
+            )
+            cache.by_work.setdefault((source, category), []).append(idx)
+            seen_tok: set[str] = set()
+            for tok in _LEXICAL_TOKEN_RE.findall(cast_txt):
+                key = tok.lower()
+                if key in seen_tok:
+                    continue
+                seen_tok.add(key)
+                cache.tokens.setdefault(key, []).append(idx)
+            if len(low) >= 3:
+                seen_tri: set[str] = set()
+                for j in range(len(low) - 2):
+                    gram = low[j : j + 3]
+                    if gram in seen_tri:
+                        continue
+                    seen_tri.add(gram)
+                    cache.trigrams.setdefault(gram, []).append(idx)
+        last_id = rows[-1]._mapping["id"]
+        if len(rows) < _VECTOR_BATCH:
+            break
+    return cache
+
+
+def _lexical_table_cache(
+    db: Session, table: str, text_col: str, *, reload: bool = False
+) -> Optional[_LexicalTableCache]:
+    with _lexical_cache_lock:
+        cache = None if reload else _lexical_table_caches.get(table)
+        if cache is None:
+            try:
+                cache = _load_lexical_table_cache(db, table, text_col)
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _lexical_table_caches.pop(table, None)
+                return None
+            _lexical_table_caches[table] = cache
+        return cache
+
+
+def warm_lexical_cache(db: Session) -> None:
+    started = time.perf_counter()
+    n_rows = 0
+    for table, text_col in SOUND_TEXT_TABLES:
+        cache = _lexical_table_cache(db, table, text_col)
+        if cache is not None:
+            n_rows += len(cache.ids)
+    print(
+        f"[timing] warm_lexical_cache rows={n_rows} "
+        f"ms={int((time.perf_counter() - started) * 1000)}",
+        flush=True,
+    )
+
+
+def _lexical_caches_ready() -> bool:
+    return all(table in _lexical_table_caches for table, _col in SOUND_TEXT_TABLES)
+
+
+def _ensure_lexical_caches(db: Session) -> bool:
+    if _lexical_caches_ready():
+        return True
+    if db is None:
+        return False
+    for table, text_col in SOUND_TEXT_TABLES:
+        if _lexical_table_cache(db, table, text_col) is None:
+            return False
+    return _lexical_caches_ready()
+
+
+def _lexical_bound_rx(pat: str) -> re.Pattern[str]:
+    cached = _LEXICAL_BOUND_RX.get(pat)
+    if cached is not None:
+        return cached
+    # Postgres [[:<:]] / [[:>:]] — alnum word edges, case-insensitive.
+    rx = re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(pat)}(?![A-Za-z0-9])",
+        re.I,
+    )
+    _LEXICAL_BOUND_RX[pat] = rx
+    return rx
+
+
+def _lexical_ilike_contains(cast_lower: str, needle: str) -> bool:
+    n = (needle or "").lower()
+    return bool(n) and n in (cast_lower or "")
+
+
+def _intersect_sorted_idx(left: List[int], right: List[int]) -> List[int]:
+    i = j = 0
+    out: List[int] = []
+    while i < len(left) and j < len(right):
+        a, b = left[i], right[j]
+        if a == b:
+            out.append(a)
+            i += 1
+            j += 1
+        elif a < b:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _lexical_substring_indices(
+    cache: _LexicalTableCache, needle: str
+) -> List[int]:
+    """Rows whose CAST text contains ``needle`` (ILIKE %needle%)."""
+    n = (needle or "").lower()
+    if not n:
+        return []
+    trigrams = getattr(cache, "trigrams", None) or {}
+    if len(n) < 3 or not trigrams:
+        return [i for i, low in enumerate(cache.cast_lower) if n in low]
+    grams: List[str] = []
+    seen: set[str] = set()
+    for j in range(len(n) - 2):
+        gram = n[j : j + 3]
+        if gram in seen:
+            continue
+        seen.add(gram)
+        grams.append(gram)
+    postings: List[List[int]] = []
+    for gram in grams:
+        posting = trigrams.get(gram)
+        if not posting:
+            return []
+        postings.append(posting)
+    postings.sort(key=len)
+    cand = postings[0]
+    for other in postings[1:]:
+        cand = _intersect_sorted_idx(cand, other)
+        if not cand:
+            return []
+    return [i for i in cand if n in cache.cast_lower[i]]
+
+
+def _lexical_sql_row_matches(
+    query: str,
+    cast_txt: str,
+    cast_lower: str,
+    patterns: List[str],
+    spans: List[str],
+) -> bool:
+    """Python equivalent of fetch_lexical_hits SQL WHERE for one row."""
+    if len(spans) >= 2:
+        phrase = " ".join(spans)
+        joined = "-".join(spans)
+        if _lexical_ilike_contains(cast_lower, phrase) or _lexical_ilike_contains(
+            cast_lower, joined
+        ):
+            return True
+        head = spans[0]
+        if "-" not in head and len(head) >= 4 and _lexical_ilike_contains(
+            cast_lower, f"{head}-"
+        ):
+            return True
+        for span in spans:
+            forms = (
+                _english_inflection_variants(span) if "-" not in span else [span]
+            )
+            if not any(_lexical_ilike_contains(cast_lower, form) for form in forms):
+                return False
+        return True
+    for pat in patterns:
+        raw_pat = (pat or "").strip()
+        if not raw_pat:
+            continue
+        if raw_pat.endswith("-") and " " not in raw_pat:
+            if _lexical_ilike_contains(cast_lower, raw_pat):
+                return True
+        elif _lexical_bound_rx(raw_pat).search(cast_txt or ""):
+            return True
+    return False
+
+
+def _lexical_sql_order_key(
+    query: str,
+    cast_lower: str,
+    row_id: Any,
+    patterns: List[str],
+    spans: List[str],
+) -> tuple:
+    if len(spans) >= 2:
+        phrase = " ".join(spans)
+        joined = "-".join(spans)
+        head = spans[0]
+        has_head = "-" not in head and len(head) >= 4
+        if _lexical_ilike_contains(cast_lower, phrase) or _lexical_ilike_contains(
+            cast_lower, joined
+        ):
+            rank = 0
+        elif has_head and _lexical_ilike_contains(cast_lower, f"{head}-"):
+            rank = 1
+        else:
+            rank = 2 if has_head else 1
+        return (rank, row_id)
+    hyphen_pats = [p for p in patterns if p.endswith("-") and " " not in p]
+    if hyphen_pats:
+        hit = any(_lexical_ilike_contains(cast_lower, pat) for pat in hyphen_pats)
+        return (0 if hit else 1, row_id)
+    return (row_id,)
+
+
+def _lexical_candidate_indices(
+    cache: _LexicalTableCache,
+    query: str,
+    patterns: List[str],
+    spans: List[str],
+) -> List[int]:
+    """Cheap posting-list / substring candidates; exact SQL filter follows."""
+    if len(spans) >= 2:
+        # Multiword SQL is ILIKE substring. Trigram postings are a cheap
+        # superset; the exact row filter still runs after this.
+        idx: set[int] = set()
+        phrase = " ".join(spans)
+        joined = "-".join(spans)
+        idx.update(_lexical_substring_indices(cache, phrase))
+        idx.update(_lexical_substring_indices(cache, joined))
+        head = spans[0]
+        if "-" not in head and len(head) >= 4:
+            idx.update(_lexical_substring_indices(cache, f"{head}-"))
+        span_hits: Optional[set[int]] = None
+        for span in spans:
+            forms = (
+                _english_inflection_variants(span) if "-" not in span else [span]
+            )
+            form_idx: set[int] = set()
+            for form in forms:
+                form_idx.update(_lexical_substring_indices(cache, form))
+            span_hits = form_idx if span_hits is None else (span_hits & form_idx)
+            if not span_hits:
+                break
+        if span_hits:
+            idx.update(span_hits)
+        return sorted(idx)
+    idx: set[int] = set()
+    for pat in patterns:
+        raw_pat = (pat or "").strip()
+        if not raw_pat:
+            continue
+        if raw_pat.endswith("-") and " " not in raw_pat:
+            idx.update(_lexical_substring_indices(cache, raw_pat))
+            continue
+        if _LEXICAL_ASCII_WORD.fullmatch(raw_pat):
+            idx.update(cache.tokens.get(raw_pat.lower(), ()))
+            continue
+        # Spaced / hyphen compounds are not ASCII tokens. Trigram candidates
+        # plus the same word-boundary regex avoid a 41k-row scan.
+        for i in _lexical_substring_indices(cache, raw_pat):
+            if i in idx:
+                continue
+            if _lexical_bound_rx(raw_pat).search(cache.cast_txt[i] or ""):
+                idx.add(i)
+    return sorted(idx) if idx else []
+
+
+def _lexical_cached_table_rows(
+    db: Session,
+    table: str,
+    text_col: str,
+    query: str,
+    patterns: List[str],
+    spans: List[str],
+    lim: int,
+) -> Optional[List[Dict[str, Any]]]:
+    if not _ensure_lexical_caches(db):
+        return None
+    cache = _lexical_table_caches.get(table)
+    if cache is None:
+        return None
+    candidate_idx = _lexical_candidate_indices(cache, query, patterns, spans)
+    matched: List[tuple[tuple, int]] = []
+    for i in candidate_idx:
+        cast_txt = cache.cast_txt[i]
+        if not _lexical_sql_row_matches(
+            query, cast_txt, cache.cast_lower[i], patterns, spans
+        ):
+            continue
+        matched.append(
+            (
+                _lexical_sql_order_key(
+                    query, cache.cast_lower[i], cache.ids[i], patterns, spans
+                ),
+                i,
+            )
+        )
+    matched.sort(key=lambda item: item[0])
+    out: List[Dict[str, Any]] = []
+    for _key, i in matched[: max(0, int(lim))]:
+        out.append(
+            {
+                "id": cache.ids[i],
+                "source": cache.source[i],
+                "category": cache.category[i],
+                "text": cache.txt[i],
+                "meter": cache.meter[i],
+                "syllable_count": cache.syllables[i],
+                "stress_notation": cache.stress[i],
+            }
+        )
+    return out
+
+
+def lexical_archive_maybe_present(
+    pole: str, db: Optional[Session] = None
+) -> Optional[bool]:
+    """In-memory stand-in for ``_archive_sql_maybe_present``. None → use SQL."""
+    key = " ".join((pole or "").lower().split())
+    if not key:
+        return False
+    if db is not None and not _ensure_lexical_caches(db):
+        return None
+    if not _lexical_caches_ready():
+        return None
+    spans = content_keyword_spans(key)
+    multi = len(spans) >= 2
+    patterns = [
+        (pat or "").strip()
+        for pat in (lexical_fetch_patterns(key) or [key])
+        if (pat or "").strip()
+    ]
+    if not multi and not patterns:
+        return True
+    for table, _col in SOUND_TEXT_TABLES:
+        cache = _lexical_table_caches.get(table)
+        if cache is None:
+            return None
+        if multi:
+            for i in _lexical_candidate_indices(cache, key, patterns, spans):
+                if _lexical_sql_row_matches(
+                    key, cache.cast_txt[i], cache.cast_lower[i], patterns, spans
+                ):
+                    return True
+            continue
+        for pat in patterns:
+            raw_pat = (pat or "").strip()
+            if not raw_pat:
+                continue
+            if raw_pat.endswith("-") and " " not in raw_pat:
+                if _lexical_substring_indices(cache, raw_pat):
+                    return True
+                continue
+            if _LEXICAL_ASCII_WORD.fullmatch(raw_pat):
+                if cache.tokens.get(raw_pat.lower()):
+                    return True
+                continue
+            rx = _lexical_bound_rx(raw_pat)
+            if any(
+                rx.search(cache.cast_txt[i] or "")
+                for i in _lexical_substring_indices(cache, raw_pat)
+            ):
+                return True
+    return False
+
+
+def _sense_similar_info(
+    cache: _SenseTableCache, i: int, table: str, is_jsonb: bool
+):
+    """``(text_content, syllable_count)`` if the row passes Sense text filters, else False."""
+    info = cache.similar_info[i]
+    if info is None:
+        raw_text = cache.txt[i]
+        extracted = extract_text_from_row(
+            {'text': raw_text} if is_jsonb else {'line': raw_text}
+        )
+        text_content = clean_display_text(extracted)
+        if not is_searchable_sense_text(
+            text_content, table=table, category=cache.category[i]
+        ) or is_prose_fragment_or_heading(extracted, table):
+            info = False
+        else:
+            syllable_count = (
+                cache.syllables[i]
+                if table in TABLES_WITH_SYLLABLES
+                else cheap_syllable_count(text_content)
+            )
+            info = (text_content, syllable_count)
+        cache.similar_info[i] = info
+    return info
+
+
+# Overlap checks re-normalize the same archive line thousands of times.
+# The 0.12 collect floor admits ~27k rows; cleaning each pair was the
+# multi-minute Similar stall. Cache the query-independent key.
+_NORMALIZE_CACHE: dict[str, str] = {}
+_NORMALIZE_CACHE_MAX = 60000
 
 
 def normalize_for_dedupe(text: str) -> str:
-    cleaned = clean_display_text(text).lower()
+    raw = text or ""
+    cached = _NORMALIZE_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    cleaned = clean_display_text(raw).lower()
     # Elision variants across editions: ador'd ≈ adored (Universal Prayer).
     cleaned = re.sub(r"(\w)'d\b", r"\1ed", cleaned)
     cleaned = re.sub(r"[^a-z0-9\s]", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    out = re.sub(r"\s+", " ", cleaned).strip()
+    if len(_NORMALIZE_CACHE) >= _NORMALIZE_CACHE_MAX:
+        _NORMALIZE_CACHE.clear()
+    _NORMALIZE_CACHE[raw] = out
+    return out
 
 
 def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -202,22 +920,53 @@ def dedupe_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(best.values())
 
 
+_VERSE_LINE_CACHE: dict[str, List[str]] = {}
+_VERSE_LINE_CACHE_MAX = 60000
+
+
 def _significant_verse_lines(text: str, *, min_chars: int = 24) -> List[str]:
     """Normalized verse/prose lines long enough to mark nested-span kinship."""
+    raw = text or ""
+    if min_chars == 24:
+        cached = _VERSE_LINE_CACHE.get(raw)
+        if cached is not None:
+            return cached
     out: List[str] = []
     seen: set[str] = set()
-    for part in re.split(r"[\n/;]+", text or ""):
+    for part in re.split(r"[\n/;]+", raw):
         n = normalize_for_dedupe(part)
         if len(n) < min_chars or n in seen:
             continue
         seen.add(n)
         out.append(n)
+    if min_chars == 24:
+        if len(_VERSE_LINE_CACHE) >= _VERSE_LINE_CACHE_MAX:
+            _VERSE_LINE_CACHE.clear()
+        _VERSE_LINE_CACHE[raw] = out
     return out
 
 
-def text_overlap_ratio(a: str, b: str) -> float:
+_OVERLAP_RATIO_CACHE: dict[tuple[str, str, bool], float] = {}
+_OVERLAP_RATIO_CACHE_MAX = 20000
+
+
+def text_overlap_ratio(a: str, b: str, *, exact: bool = True) -> float:
     na = normalize_for_dedupe(a)
     nb = normalize_for_dedupe(b)
+    cache_key = (na, nb, bool(exact))
+    cached = _OVERLAP_RATIO_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    ratio = _text_overlap_ratio_uncached(na, nb, a, b, exact=exact)
+    if len(_OVERLAP_RATIO_CACHE) >= _OVERLAP_RATIO_CACHE_MAX:
+        _OVERLAP_RATIO_CACHE.clear()
+    _OVERLAP_RATIO_CACHE[cache_key] = ratio
+    return ratio
+
+
+def _text_overlap_ratio_uncached(
+    na: str, nb: str, a: str, b: str, *, exact: bool
+) -> float:
     if not na or not nb:
         return 0.0
     shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
@@ -242,14 +991,44 @@ def text_overlap_ratio(a: str, b: str) -> float:
         shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
         if shorter in longer and len(shorter) >= 20:
             return max(len(shorter) / max(len(longer), 1), TEXT_OVERLAP_THRESHOLD)
-    return SequenceMatcher(None, na, nb).ratio()
+    span = len(na) + len(nb)
+    # Length alone is an upper bound on SequenceMatcher.ratio().
+    if (
+        not exact
+        and span
+        and (2.0 * min(len(na), len(nb)) / span) < TEXT_OVERLAP_THRESHOLD
+    ):
+        return 0.0
+    matcher = _overlap_matcher(nb) if not exact else SequenceMatcher(None, na, nb)
+    if not exact:
+        matcher.set_seq1(na)
+    # quick_ratio is an upper bound. Below the cluster bar, the pair cannot
+    # overlap, and the expensive ratio is unnecessary for a yes/no check.
+    if not exact and matcher.quick_ratio() < TEXT_OVERLAP_THRESHOLD:
+        return 0.0
+    return matcher.ratio()
+
+
+_OVERLAP_MATCHERS: dict[str, SequenceMatcher] = {}
+_OVERLAP_MATCHER_MAX = 4096
+
+
+def _overlap_matcher(nb: str) -> SequenceMatcher:
+    """Reuse the indexed right-hand line across overlap checks."""
+    matcher = _OVERLAP_MATCHERS.get(nb)
+    if matcher is None:
+        if len(_OVERLAP_MATCHERS) >= _OVERLAP_MATCHER_MAX:
+            _OVERLAP_MATCHERS.clear()
+        matcher = SequenceMatcher(None, "", nb)
+        _OVERLAP_MATCHERS[nb] = matcher
+    return matcher
 
 
 def results_overlap(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """One text each — never 3×3 SequenceMatcher (that made Similar crawl)."""
     ta = str(a.get("match_text") or a.get("text") or a.get("full_text") or "")
     tb = str(b.get("match_text") or b.get("text") or b.get("full_text") or "")
-    return text_overlap_ratio(ta, tb) >= TEXT_OVERLAP_THRESHOLD
+    return text_overlap_ratio(ta, tb, exact=False) >= TEXT_OVERLAP_THRESHOLD
 
 
 def clip_to_sentence_end(text: str, soft_max: int = 480, hard_max: int = 900) -> str:
@@ -508,19 +1287,26 @@ def expand_to_period(
     # Empty string from Sense items must not filter as category='' — that
     # misses peri_bathous rows (category=source) and leaves mid-clause scrapes.
     cat = str(category or "").strip() or None
+    cache = _lexical_cache_for_table(db, table)
     if cat is None and prose_join:
-        try:
-            looked = db.execute(
-                text(
-                    f"SELECT category FROM {table} "
-                    "WHERE id = :id AND source = :source LIMIT 1"
-                ),
-                {"id": row_id, "source": source},
-            ).fetchone()
-            if looked is not None and looked[0] is not None:
-                cat = str(looked[0]).strip() or None
-        except Exception:
-            cat = None
+        looked_cat = None
+        if cache is not None and cache.pos.get(int(row_id)) is not None:
+            looked_cat = cache.category[cache.pos[int(row_id)]]
+        else:
+            try:
+                looked = db.execute(
+                    text(
+                        f"SELECT category FROM {table} "
+                        "WHERE id = :id AND source = :source LIMIT 1"
+                    ),
+                    {"id": row_id, "source": source},
+                ).fetchone()
+                if looked is not None:
+                    looked_cat = looked[0]
+            except Exception:
+                looked_cat = None
+        if looked_cat is not None:
+            cat = str(looked_cat).strip() or None
 
     def _neighbor_filters(direction: str) -> tuple[list[str], Dict[str, Any]]:
         params: Dict[str, Any] = {
@@ -538,22 +1324,48 @@ def expand_to_period(
             params["category"] = cat
         return filters, params
 
+    def _cached_period_rows(direction: str, lim: int):
+        if cache is None or cache.pos.get(int(row_id)) is None:
+            return None
+        idxs = _lexical_work_indices(
+            cache, source, cat, filter_category=False
+        )
+        ordered = list(reversed(idxs)) if direction == "before" else idxs
+        rows_out = []
+        for j in ordered:
+            rid = int(cache.ids[j])
+            if direction == "before" and rid >= int(row_id):
+                continue
+            if direction == "after" and rid <= int(row_id):
+                continue
+            if cat is not None and cache.category[j] != cat:
+                continue
+            rows_out.append(_lexical_cache_row_map(cache, j))
+            if len(rows_out) >= max(0, int(lim)):
+                break
+        return rows_out
+
     if prose_join and seed[:1].islower():
         before_filters, before_params = _neighbor_filters("before")
-        try:
-            previous_rows = db.execute(
-                text(
-                    f"SELECT id, {text_field} AS text FROM {table} "
-                    f"WHERE {' AND '.join(before_filters)} "
-                    "ORDER BY id DESC LIMIT :lim"
-                ),
-                before_params,
-            ).fetchall()
-        except Exception:
-            previous_rows = []
+        previous_rows = _cached_period_rows(
+            "before", max(1, max_extra_lines)
+        )
+        if previous_rows is None:
+            try:
+                previous_rows = db.execute(
+                    text(
+                        f"SELECT id, {text_field} AS text FROM {table} "
+                        f"WHERE {' AND '.join(before_filters)} "
+                        "ORDER BY id DESC LIMIT :lim"
+                    ),
+                    before_params,
+                ).fetchall()
+            except Exception:
+                previous_rows = []
 
         for row in previous_rows:
-            prev = clean_display_text(row._mapping["text"] or "")
+            raw_prev = row.get("text") if isinstance(row, dict) else row._mapping["text"]
+            prev = clean_display_text(raw_prev or "")
             if not prev or not _looks_like_display_line(prev, prose_crumb=True):
                 break
             # Absorb the prior chunk first. Stopping *before* insert left Pope
@@ -570,22 +1382,25 @@ def expand_to_period(
 
     filters, params = _neighbor_filters("after")
 
-    sql = f"""
-        SELECT id, {text_field} AS text
-        FROM {table}
-        WHERE {' AND '.join(filters)}
-        ORDER BY id ASC
-        LIMIT :lim
-    """
-    try:
-        rows = db.execute(text(sql), params).fetchall()
-    except Exception:
-        if prose_join:
-            return " ".join(re.sub(r"\s+", " ", part).strip() for part in parts)
-        return "\n".join(parts)
+    rows = _cached_period_rows("after", max_extra_lines)
+    if rows is None:
+        sql = f"""
+            SELECT id, {text_field} AS text
+            FROM {table}
+            WHERE {' AND '.join(filters)}
+            ORDER BY id ASC
+            LIMIT :lim
+        """
+        try:
+            rows = db.execute(text(sql), params).fetchall()
+        except Exception:
+            if prose_join:
+                return " ".join(re.sub(r"\s+", " ", part).strip() for part in parts)
+            return "\n".join(parts)
 
     for row in rows:
-        nxt = clean_display_text(row._mapping["text"] or "")
+        raw_nxt = row.get("text") if isinstance(row, dict) else row._mapping["text"]
+        nxt = clean_display_text(raw_nxt or "")
         if not nxt:
             continue
         prev = parts[-1]
@@ -804,6 +1619,10 @@ SWAMP_CHAR_FLOOR = 320
 MOTIF_INJECT_CAP = 32
 
 
+_SCORE_WINDOW_CACHE: dict[tuple[str, str, str, str], str] = {}
+_SCORE_WINDOW_CACHE_MAX = 20000
+
+
 def score_window_for_ask(
     text: str,
     query: str,
@@ -819,6 +1638,26 @@ def score_window_for_ask(
     ABLATION A6_no_window_gen: prose/note Motif-sentence window (pair with
     ``expand_verse_rhyme_unit``). SENSE_IR_ABLATIONS.md.
     """
+    cache_key = (text or "", query or "", table or "", category or "")
+    cached = _SCORE_WINDOW_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    window = _score_window_for_ask_uncached(
+        text, query, table=table, category=category
+    )
+    if len(_SCORE_WINDOW_CACHE) >= _SCORE_WINDOW_CACHE_MAX:
+        _SCORE_WINDOW_CACHE.clear()
+    _SCORE_WINDOW_CACHE[cache_key] = window
+    return window
+
+
+def _score_window_for_ask_uncached(
+    text: str,
+    query: str,
+    *,
+    table: Optional[str] = None,
+    category: Optional[str] = None,
+) -> str:
     t = clean_display_text(text)
     q = (query or "").strip()
     if not t or not q:
@@ -1523,6 +2362,82 @@ def _work_rhyme_cache_key(table: str, source: str, category: Optional[str]) -> s
     return f"{table}|{source}|{category or ''}"
 
 
+def warm_rhyme_unit_cache(db: Session) -> None:
+    """Infer each poem/play rhyme cell once so enrich does not do it cold."""
+    started = time.perf_counter()
+    n = 0
+    if not _ensure_lexical_caches(db):
+        return
+    for table in ("poem_nodes", "play_nodes"):
+        cache = _lexical_table_caches.get(table)
+        if cache is None:
+            continue
+        seen: set[tuple[Any, Any]] = set()
+        for i, source in enumerate(cache.source):
+            category = cache.category[i]
+            key = (source, category)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                rhyme_unit_for_work(db, table, source or "", category)
+                n += 1
+            except Exception:
+                continue
+    print(
+        f"[timing] warm_rhyme_unit_cache works={n} "
+        f"ms={int((time.perf_counter() - started) * 1000)}",
+        flush=True,
+    )
+
+
+def _lexical_cache_for_table(
+    db: Optional[Session], table: str
+) -> Optional[_LexicalTableCache]:
+    if not table:
+        return None
+    if db is not None:
+        if not _ensure_lexical_caches(db):
+            return None
+    elif not _lexical_caches_ready():
+        return None
+    return _lexical_table_caches.get(table)
+
+
+def _lexical_work_indices(
+    cache: _LexicalTableCache,
+    source: str,
+    category: Optional[str],
+    *,
+    filter_category: bool,
+) -> List[int]:
+    if filter_category:
+        return list(cache.by_work.get((source, category), ()))
+    out: List[int] = []
+    for (src, _cat), idxs in cache.by_work.items():
+        if src == source:
+            out.extend(idxs)
+    out.sort()
+    return out
+
+
+def _lexical_cache_row_map(cache: _LexicalTableCache, i: int) -> Dict[str, Any]:
+    return {
+        "id": cache.ids[i],
+        "source": cache.source[i],
+        "category": cache.category[i],
+        "text": cache.txt[i],
+        "book_number": cache.book[i],
+        "line_number": cache.line_no[i],
+        "speaker": cache.speaker[i],
+        "act_number": cache.act[i],
+        "scene_number": cache.scene[i],
+        "meter": cache.meter[i],
+        "syllable_count": cache.syllables[i],
+        "stress_notation": cache.stress[i],
+    }
+
+
 def fetch_work_verse_lines(
     db: Session,
     table: str,
@@ -1535,6 +2450,32 @@ def fetch_work_verse_lines(
     text_field = TABLE_TEXT_FIELDS.get(table)
     if not text_field or not source:
         return []
+    cache = _lexical_cache_for_table(db, table)
+    if cache is not None:
+        filter_cat = category is not None and category != ""
+        idxs = _lexical_work_indices(
+            cache, source, category, filter_category=filter_cat
+        )
+        if table == "poem_nodes":
+            idxs = sorted(
+                idxs,
+                key=lambda i: (
+                    cache.book[i] is not None,
+                    cache.book[i] if cache.book[i] is not None else 0,
+                    cache.line_no[i] is not None,
+                    cache.line_no[i] if cache.line_no[i] is not None else 0,
+                    cache.ids[i],
+                ),
+            )
+        out: list[str] = []
+        for i in idxs[: max(0, int(limit))]:
+            t = clean_display_text(cache.txt[i] or "")
+            if not t or not _looks_like_display_line(t):
+                continue
+            if is_apparatus_line(t) or is_title_or_contents_line(t):
+                continue
+            out.append(t)
+        return out
     params: Dict[str, Any] = {"source": source, "lim": limit}
     filters = ["source = :source", f"{text_field} IS NOT NULL"]
     if category is not None and category != "":
@@ -1687,6 +2628,26 @@ def _immediate_following_line(
     text_field = TABLE_TEXT_FIELDS.get(table)
     if not text_field or row_id is None or not source:
         return ""
+    cache = _lexical_cache_for_table(db, table)
+    if cache is not None:
+        if cache.pos.get(int(row_id)) is None:
+            cache = None
+        else:
+            filter_cat = bool(category)
+            idxs = _lexical_work_indices(
+                cache, source, category, filter_category=filter_cat
+            )
+            taken = 0
+            for i in idxs:
+                if int(cache.ids[i]) <= int(row_id):
+                    continue
+                taken += 1
+                nxt = clean_display_text(cache.txt[i] or "").strip()
+                if nxt:
+                    return nxt
+                if taken >= 4:
+                    break
+            return ""
     params: Dict[str, Any] = {"source": source, "id": int(row_id)}
     filters = ["source = :source", "id > :id", f"{text_field} IS NOT NULL"]
     if category:
@@ -1875,6 +2836,170 @@ def expand_verse_rhyme_unit(
     return text, meta
 
 
+_MIDLINE_CAESURA = re.compile(r'[,;:—–]["\'\u201d\u2019)\]]*(?=\s+\S)')
+
+
+def verse_caesura_hemistichs(line: str) -> list[str]:
+    """Split a reconstructed verse line at midline caesurae.
+
+    Line-final punctuation is a line end, not a caesura. The first hemistich
+    is the line-to-caesura span; later pieces are caesura-to-end.
+    """
+    text = clean_display_text(line or "").strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    start = 0
+    for match in _MIDLINE_CAESURA.finditer(text):
+        rest = text[match.end() :].strip()
+        if not rest:
+            break
+        piece = text[start : match.end()].strip()
+        if piece:
+            parts.append(piece)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts or [text]
+
+
+_VERSE_LINE_PAUSE = re.compile(r'[,—–]["\'\u201d\u2019)\]]*\s*$')
+
+
+def _verse_line_open(line: str) -> bool:
+    """True when Sense is still running at the end of this line.
+
+    A comma or dash is a pause, not an automatic run-on. An unpunctuated
+    line, or a dangling function-word edge, is still open.
+    """
+    text = (line or "").strip()
+    if not text:
+        return False
+    if line_ends_dangling(text):
+        return True
+    if _strong_verse_stop(text):
+        return False
+    if _VERSE_LINE_PAUSE.search(text):
+        return False
+    return True
+
+
+def verse_sense_two_pointer(lines: list[str], seed_i: int) -> tuple[int, int]:
+    """Look back and forward from the seed to the surrounding sense stops.
+
+    Returns ``[lo, hi)``. A closed neighbor stays out. An open previous line,
+    a lowercase continuation, or a crumb join pulls that neighbor in so a
+    line-to-caesura shard is read with the rest of its line.
+    """
+    n = len(lines)
+    if n <= 0:
+        return 0, 0
+    seed_i = max(0, min(int(seed_i), n - 1))
+    lo = seed_i
+    while lo > 0:
+        prev = lines[lo - 1]
+        cur = lines[lo]
+        continues = should_join_verse_crumb(prev, cur) or (
+            bool(cur[:1].islower()) and _verse_line_open(prev)
+        )
+        if _verse_line_open(prev) or continues:
+            lo -= 1
+            continue
+        break
+    hi = seed_i + 1
+    while hi < n:
+        prev = lines[hi - 1]
+        nxt = lines[hi]
+        continues = should_join_verse_crumb(prev, nxt) or (
+            bool(nxt[:1].islower()) and _verse_line_open(prev)
+        )
+        if _verse_line_open(prev) or continues:
+            hi += 1
+            continue
+        break
+    return lo, hi
+
+
+def _relocate_verse_seed(neighborhood: list[str], seed: str, before_n: int) -> tuple[list[str], int, str]:
+    if seed and neighborhood:
+        for i, line in enumerate(neighborhood):
+            if line == seed or seed in line:
+                return neighborhood, i, line
+        return neighborhood, min(before_n, len(neighborhood) - 1), seed
+    if neighborhood:
+        return neighborhood, min(before_n, len(neighborhood) - 1), seed
+    return neighborhood, 0, seed
+
+
+def expand_verse_sense_span(
+    db: Session,
+    table: str,
+    row_id: int,
+    source: str,
+    category: Optional[str],
+    seed_text: str,
+) -> tuple[str, dict[str, Any]]:
+    """Join a verse hit to its sense span with lookback and a forward pointer.
+
+    Crumbs coalesce first so a line-to-caesura shard is rebuilt as one line.
+    Two pointers then walk to the previous and next sense stops. Caesura
+    hemistichs are recorded on that reconstructed line.
+    """
+    seed = clean_display_text(seed_text)
+    period, _scheme = rhyme_unit_for_work(db, table, source, category)
+    period = max(2, min(int(period or 2), _MAX_RHYME_PERIOD))
+    pad = max(period * 3, 10)
+    before, after, seed_row = _fetch_line_run(
+        db, table, row_id, source, category, before=pad, after=pad
+    )
+    if seed_row:
+        seed = seed_row
+    needs_next = bool(seed) and (
+        short_exclamation_head(seed)
+        or _verse_line_open(seed)
+        or seed[:1].islower()
+        or not is_searchable_sense_text(seed, table=table, category=category)
+    )
+    if needs_next:
+        nxt = _immediate_following_line(db, table, row_id, source, category)
+        if nxt and nxt not in after:
+            after = [nxt, *after]
+    raw_neighborhood = before + ([seed] if seed else []) + after
+    neighborhood = coalesce_verse_crumbs(raw_neighborhood)
+    neighborhood, seed_i, seed = _relocate_verse_seed(neighborhood, seed, len(before))
+    if not neighborhood:
+        text = seed
+        unit_lines = [seed] if seed else []
+        seed_i = 0
+    else:
+        lo, hi = verse_sense_two_pointer(neighborhood, seed_i)
+        unit_lines = [line for line in neighborhood[lo:hi] if (line or "").strip()]
+        text = "\n".join(unit_lines).strip() or seed
+    seed_line = seed
+    if unit_lines:
+        for line in unit_lines:
+            if seed and (line == seed or seed in line):
+                seed_line = line
+                break
+        else:
+            seed_line = unit_lines[min(seed_i, len(unit_lines) - 1)]
+    hemistichs = verse_caesura_hemistichs(seed_line)
+    cell_closed = bool(unit_lines) and not _verse_line_open(unit_lines[-1])
+    meta = {
+        "display_kind": "verse",
+        "rhyme_unit": period,
+        "line_count": len(unit_lines),
+        "cut": "sense_stop" if cell_closed else "open",
+        "span": "two_pointer",
+        "seed_line": seed_line,
+        "caesura_hemistichs": hemistichs,
+        "line_to_caesura": hemistichs[0] if hemistichs else seed_line,
+        "has_sentence": bool(re.search(r"[.!?…]", text or "")),
+    }
+    return text, meta
+
+
 def ensure_sentence_unit(text: str) -> str:
     """Sense chunk: every prose-facing output contains at least one sentence span.
 
@@ -1934,6 +3059,74 @@ def expand_play_speech_unit(
     }
     if not text_field or not seed:
         return seed, empty_meta
+
+    cache = _lexical_cache_for_table(db, table)
+    if cache is not None and cache.pos.get(int(row_id)) is not None:
+        seed_i = cache.pos[int(row_id)]
+        if str(cache.source[seed_i] or "") == source and (
+            category is None or cache.category[seed_i] == category
+        ):
+            sm = _lexical_cache_row_map(cache, seed_i)
+            speaker = _normalize_speaker(sm.get("speaker"))
+            act = sm.get("act_number")
+            scene = sm.get("scene_number")
+            parts = [seed]
+            empty_meta["speaker"] = speaker
+            if ends_with_sentence_punct(seed) and not speaker:
+                return seed, empty_meta
+            filter_cat = category is not None
+            idxs = _lexical_work_indices(
+                cache, source, category, filter_category=filter_cat
+            )
+            taken = 0
+            for j in idxs:
+                if int(cache.ids[j]) <= int(row_id):
+                    continue
+                taken += 1
+                if taken > max_extra_lines:
+                    break
+                rm = _lexical_cache_row_map(cache, j)
+                nxt = clean_display_text(rm.get("text") or "")
+                if not nxt:
+                    continue
+                if not _looks_like_display_line(nxt):
+                    break
+                nxt_speaker = _normalize_speaker(rm.get("speaker"))
+                if speaker and nxt_speaker and nxt_speaker != speaker:
+                    break
+                if speaker and not nxt_speaker:
+                    break
+                if not speaker and nxt_speaker:
+                    break
+                if (
+                    act is not None
+                    and rm.get("act_number") is not None
+                    and rm.get("act_number") != act
+                ):
+                    break
+                if (
+                    scene is not None
+                    and rm.get("scene_number") is not None
+                    and rm.get("scene_number") != scene
+                ):
+                    break
+                parts.append(nxt)
+                joined = "\n".join(parts)
+                if ends_with_sentence_punct(nxt) or len(joined) >= max_chars:
+                    break
+            text_out = "\n".join(parts).strip() or seed
+            text_out = ensure_sentence_unit(text_out)
+            return text_out, {
+                "display_kind": "speech",
+                "speaker": speaker,
+                "rhyme_unit": None,
+                "rhyme_scheme": None,
+                "line_count": len(parts),
+                "has_sentence": ends_with_sentence_punct(text_out)
+                or bool(re.search(r"[.!?…]", text_out)),
+                "act_number": act,
+                "scene_number": scene,
+            }
 
     # Local alias — module ``text`` is often shadowed by display-span locals
     # elsewhere; keep SQLAlchemy ``text()`` bound for pyright.
@@ -2235,6 +3428,55 @@ def passage_neighbors_for_hit(
     if not text_field or row_id is None or not source:
         return empty
 
+    cache = _lexical_cache_for_table(db, table)
+    category = hit.get("category")
+    if cache is not None and cache.pos.get(int(row_id)) is not None:
+        seed_i = cache.pos[int(row_id)]
+        if str(cache.source[seed_i] or "") == source:
+            sm = _lexical_cache_row_map(cache, seed_i)
+            seed = _row_to_passage_line(
+                sm,
+                seed_text or clean_display_text(sm.get("text") or ""),
+            )
+            filter_cat = category is not None
+            idxs = _lexical_work_indices(
+                cache, source, category, filter_category=filter_cat
+            )
+
+            def _cached_side(direction: str, limit: int) -> list[Dict[str, Any]]:
+                ordered = list(reversed(idxs)) if direction == "before" else idxs
+                out: list[Dict[str, Any]] = []
+                total = 0
+                taken = 0
+                for j in ordered:
+                    rid = int(cache.ids[j])
+                    if direction == "before" and rid >= int(row_id):
+                        continue
+                    if direction == "after" and rid <= int(row_id):
+                        continue
+                    taken += 1
+                    if taken > max(0, int(limit)):
+                        break
+                    rm = _lexical_cache_row_map(cache, j)
+                    nxt = clean_display_text(rm.get("text") or "")
+                    if not nxt or (
+                        not include_short_lines and not _looks_like_display_line(nxt)
+                    ):
+                        continue
+                    if is_apparatus_line(nxt) or is_title_or_contents_line(nxt):
+                        continue
+                    if total and total + len(nxt) > max_chars_each:
+                        break
+                    out.append(_row_to_passage_line(rm, nxt))
+                    total += len(nxt)
+                return out
+
+            return {
+                "seed": seed,
+                "before": _cached_side("before", before),
+                "after": _cached_side("after", after),
+            }
+
     extra = _passage_extra_select(table)
     params: Dict[str, Any] = {"source": source, "id": int(row_id)}
     filters = ["source = :source", f"{text_field} IS NOT NULL"]
@@ -2327,6 +3569,90 @@ def neighbor_window_for_hit(
     return "\n\n".join(parts)
 
 
+def _enrich_contain_query(item: Dict[str, Any], ask: Optional[str]) -> Optional[str]:
+    probe = (
+        str(item.get("widen_probe") or item.get("probe_query") or "").strip()
+        or None
+    )
+    claim_form = str(item.get("sense_claim_form") or "").strip() or None
+    claim_kind = str(item.get("sense_claim") or "")
+    if (
+        claim_kind in {"exact", "dnb_alias"}
+        and claim_form
+        and (" " in claim_form or "-" in claim_form)
+    ):
+        return claim_form
+    return probe or ask
+
+
+def _prefetch_enrich_score_embeds(
+    results: List[Dict[str, Any]], ask: Optional[str]
+) -> None:
+    """Embed the Motif windows enrich will score, before the per-hit loop."""
+    texts: list[str] = []
+    if ask:
+        texts.append(ask)
+    for result in results:
+        seed = str(result.get("text") or "")
+        if not seed or result.get("similarity") is None:
+            continue
+        contain = _enrich_contain_query(result, ask)
+        table = result.get("table") or ""
+        category = str(result.get("category") or "")
+        if result.get("lexical_hit") or result.get("exact_match"):
+            q = (contain or ask or "").strip()
+            raw = clean_display_text(seed)
+            if not q or not raw or lexical_match_score(q, raw) < 0.5:
+                continue
+            footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(
+                category
+            )
+            window = score_window_for_ask(raw, q, table=table, category=category)
+            if not window:
+                window = raw
+            focus = window if footnoteish else motif_cosine_focus(window, q)
+            if focus:
+                texts.append(focus)
+            continue
+        q = (ask or "").strip()
+        lock = (contain or ask or "").strip()
+        raw = clean_display_text(seed)
+        if not q or not lock or not raw:
+            continue
+        if lexical_match_score(lock, raw) < 0.5:
+            continue
+        footnoteish = table == "poem_annotation_nodes" or looks_like_footnote_hit(
+            category
+        )
+        prose_table = table in {
+            "chapter_prose_nodes",
+            "short_general_nodes",
+            "general_nodes",
+        } or not table
+        if not (footnoteish or prose_table):
+            continue
+        window = score_window_for_ask(raw, lock, table=table, category=category)
+        if not window or lexical_match_score(lock, window) < 0.5:
+            continue
+        focus = window if footnoteish else motif_cosine_focus(window, q)
+        if focus:
+            texts.append(focus)
+        if footnoteish:
+            continue
+        residue = raw
+        if focus and focus in raw:
+            residue = " ".join(raw.replace(focus, " ", 1).split())
+        elif window in raw:
+            residue = " ".join(raw.replace(window, " ", 1).split())
+        else:
+            residue = ""
+        if len(residue) >= 40:
+            texts.append(residue)
+    cleaned = [clean_display_text(t) for t in texts if clean_display_text(t)]
+    if cleaned:
+        embed_texts(cleaned)
+
+
 def enrich_results_with_sentence_context(
     db: Session,
     results: List[Dict[str, Any]],
@@ -2348,6 +3674,11 @@ def enrich_results_with_sentence_context(
             ask_embedding = embed_text(ask)
         except Exception:
             ask_embedding = None
+    # Score the same Motif windows the loop will cosine, in one embed pass.
+    try:
+        _prefetch_enrich_score_embeds(results, ask)
+    except Exception:
+        pass
     for result in results:
         item = dict(result)
         seed = item.get("text") or ""
@@ -2820,6 +4151,33 @@ _ISM_FINISHED_TAILS = (
 )
 
 
+_INFLECTION_VARIANT_CACHE: dict[str, tuple[str, ...]] = {}
+_INFLECTION_VARIANT_CACHE_MAX = 8000
+_TOKEN_RX_CACHE: dict[str, re.Pattern[str]] = {}
+_HYPHEN_HEAD_RX_CACHE: dict[str, re.Pattern[str]] = {}
+_TOKEN_RX_CACHE_MAX = 8000
+
+
+def _token_rx(form: str) -> re.Pattern[str]:
+    rx = _TOKEN_RX_CACHE.get(form)
+    if rx is None:
+        if len(_TOKEN_RX_CACHE) >= _TOKEN_RX_CACHE_MAX:
+            _TOKEN_RX_CACHE.clear()
+        rx = re.compile(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])")
+        _TOKEN_RX_CACHE[form] = rx
+    return rx
+
+
+def _hyphen_head_rx(form: str) -> re.Pattern[str]:
+    rx = _HYPHEN_HEAD_RX_CACHE.get(form)
+    if rx is None:
+        if len(_HYPHEN_HEAD_RX_CACHE) >= _TOKEN_RX_CACHE_MAX:
+            _HYPHEN_HEAD_RX_CACHE.clear()
+        rx = re.compile(rf"(?<![a-z0-9]){re.escape(form)}(?=-)")
+        _HYPHEN_HEAD_RX_CACHE[form] = rx
+    return rx
+
+
 def _english_inflection_variants(token: str) -> List[str]:
     """Surface forms for Motif lexical lock (plural ±s, light POS bridges).
 
@@ -2832,8 +4190,15 @@ def _english_inflection_variants(token: str) -> List[str]:
     and a small US/UK spelling map (offense↔offence).
     """
     t = (token or "").lower().strip()
+    cached = _INFLECTION_VARIANT_CACHE.get(t)
+    if cached is not None:
+        return list(cached)
     if len(t) < 3 or not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", t):
-        return [t] if t else []
+        out = [t] if t else []
+        if len(_INFLECTION_VARIANT_CACHE) >= _INFLECTION_VARIANT_CACHE_MAX:
+            _INFLECTION_VARIANT_CACHE.clear()
+        _INFLECTION_VARIANT_CACHE[t] = tuple(out)
+        return list(out)
     out: List[str] = []
     seen: set[str] = set()
 
@@ -3183,6 +4548,9 @@ def _english_inflection_variants(token: str) -> List[str]:
         )
     ):
         add_derived_forms(base, add)
+    if len(_INFLECTION_VARIANT_CACHE) >= _INFLECTION_VARIANT_CACHE_MAX:
+        _INFLECTION_VARIANT_CACHE.clear()
+    _INFLECTION_VARIANT_CACHE[t] = tuple(out)
     return out
 
 
@@ -3526,29 +4894,21 @@ def _span_lexical_hit(
     for form in forms:
         compact = form.replace("-", "")
         spaced = form.replace("-", " ")
-        token_hit = bool(
-            re.search(rf"(?<![a-z0-9]){re.escape(form)}(?![a-z0-9])", hay)
-        )
-        hyphen_head = bool(
-            re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay)
-        )
+        # Whole-token regex cannot hit unless the letters are already present.
+        form_l = form.lower()
+        token_hit = form_l in hay and bool(_token_rx(form).search(hay))
+        hyphen_head = form_l in hay and bool(_hyphen_head_rx(form).search(hay))
         if hyphen_head and not kin_ok and not token_hit:
             kin, other = _kin_compound_forms(form, hay)
             hyphen_head = other or not kin
         if token_hit or hyphen_head:
             return 1.0
         if "-" in span or "-" in form:
-            spaced_hit = bool(
-                re.search(
-                    rf"(?<![a-z0-9]){re.escape(spaced)}(?![a-z0-9])", hay
-                )
-            )
+            spaced_hit = spaced.lower() in hay and bool(_token_rx(spaced).search(hay))
             compact_hit = bool(
                 len(compact) >= 6
-                and re.search(
-                    rf"(?<![a-z0-9]){re.escape(compact)}(?![a-z0-9])",
-                    hay_compact,
-                )
+                and compact.lower() in hay_compact
+                and _token_rx(compact).search(hay_compact)
             )
             if spaced_hit or compact_hit:
                 best = max(best, 1.0 if form == span else 0.92)
@@ -3559,17 +4919,29 @@ def _span_lexical_hit(
         hit_compounds = 0
         compounds = [f"{parts[i]}-{parts[i + 1]}" for i in range(len(parts) - 1)]
         for comp in compounds:
+            spaced_comp = comp.replace("-", " ")
             if (
-                re.search(rf"(?<![a-z0-9]){re.escape(comp)}(?![a-z0-9])", hay_folded)
-                or re.search(
-                    rf"(?<![a-z0-9]){re.escape(comp.replace('-', ' '))}(?![a-z0-9])",
-                    hay,
-                )
+                (comp in hay_folded and _token_rx(comp).search(hay_folded))
+                or (spaced_comp in hay and _token_rx(spaced_comp).search(hay))
             ):
                 hit_compounds += 1
         if compounds:
             best = max(best, 0.45 * (hit_compounds / len(compounds)))
     return float(min(1.0, best))
+
+
+def _hyphen_head_on_hay(span: str, hay: str) -> bool:
+    """Hyphen-head check against already cleaned, lowercased text."""
+    if not span or not hay:
+        return False
+    forms = _english_inflection_variants(span) if "-" not in span else [span.lower()]
+    for form in forms:
+        if form in hay and _hyphen_head_rx(form).search(hay):
+            kin, other = _kin_compound_forms(form, hay)
+            if kin and not other:
+                continue
+            return True
+    return False
 
 
 def query_span_is_hyphen_head(span: str, text: str) -> bool:
@@ -3578,16 +4950,7 @@ def query_span_is_hyphen_head(span: str, text: str) -> bool:
     ``paper`` in ``paper-credit``. A lone ``paper`` with no hyphen is not.
     """
     hay = clean_display_text(text).lower()
-    if not span or not hay:
-        return False
-    forms = _english_inflection_variants(span) if "-" not in span else [span.lower()]
-    for form in forms:
-        if re.search(rf"(?<![a-z0-9]){re.escape(form)}(?=-)", hay):
-            kin, other = _kin_compound_forms(form, hay)
-            if kin and not other:
-                continue
-            return True
-    return False
+    return _hyphen_head_on_hay(span, hay)
 
 
 def _adjacent_phrase_hit(query: str, hay: str) -> bool:
@@ -3646,7 +5009,61 @@ def phrase_named_by_hyphen_compound(query: str, text: str) -> bool:
     return query_span_is_hyphen_head(pole, text)
 
 
+_LEXICAL_SCORE_CACHE: dict[tuple[str, str], float] = {}
+_LEXICAL_SCORE_CACHE_MAX = 40000
+
+
+def _lexical_lock_possible(query: str, text: str) -> bool:
+    """False only when no Motif form is even a substring, so lock cannot reach 0.5.
+
+    Fetch still runs the full scorer whenever a form might be present. A miss
+    here cannot drop a row the scorer would keep.
+    """
+    spans = lexical_anchor_spans(query)
+    if not spans:
+        return False
+    hay = clean_display_text(text).lower()
+    if not hay:
+        return False
+    hay_compact = re.sub(r"[^a-z0-9]", "", hay)
+    forms: list[str] = []
+    for span in spans:
+        forms.append(span)
+        if "-" not in span:
+            forms.extend(_english_inflection_variants(span))
+            hyp = closed_to_hyphen_form(span)
+            if hyp:
+                forms.append(hyp)
+        else:
+            forms.extend(p for p in span.split("-") if p)
+    for form in forms:
+        raw = (form or "").lower().strip()
+        if len(raw) < 3:
+            continue
+        if raw in hay:
+            return True
+        spaced = raw.replace("-", " ")
+        if spaced != raw and spaced in hay:
+            return True
+        compact = re.sub(r"[^a-z0-9]", "", raw)
+        if len(compact) >= 6 and compact in hay_compact:
+            return True
+    return False
+
+
 def lexical_match_score(query: str, text: str) -> float:
+    key = (query or "", text or "")
+    cached = _LEXICAL_SCORE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    score = _lexical_match_score_uncached(query, text)
+    if len(_LEXICAL_SCORE_CACHE) >= _LEXICAL_SCORE_CACHE_MAX:
+        _LEXICAL_SCORE_CACHE.clear()
+    _LEXICAL_SCORE_CACHE[key] = score
+    return score
+
+
+def _lexical_match_score_uncached(query: str, text: str) -> float:
     """
     Lexical Motif *lock* score (whole-token; never bare substring).
 
@@ -3681,8 +5098,8 @@ def lexical_match_score(query: str, text: str) -> float:
             return float(per[0])
         # Same two-word Motif rules as a spaced Ask: adjacent halves, or a
         # hyphen compound headed by the first half.
-        if _adjacent_parts_hit(motif_parts, hay) or query_span_is_hyphen_head(
-            motif_parts[0], text
+        if _adjacent_parts_hit(motif_parts, hay) or _hyphen_head_on_hay(
+            motif_parts[0], hay
         ):
             return 1.0
         part_hits = [
@@ -4097,16 +5514,38 @@ def fetch_lexical_hits(
             LIMIT :lim
         """
         params["lim"] = lim
+        rows = None
+        # In-memory Motif lexical only for real SQLAlchemy sessions. Fake /
+        # stub db objects (unit tests) must take the SQL path so a failed
+        # table still rollbacks and the next table can run.
         try:
-            rows = db.execute(text(sql), params).fetchall()
-        except Exception:
+            from sqlalchemy.orm import Session as _SaSession
+        except Exception:  # pragma: no cover
+            _SaSession = ()  # type: ignore[misc, assignment]
+        if (
+            not sources
+            and not works
+            and not categories
+            and isinstance(db, _SaSession)
+        ):
+            cached_rows = _lexical_cached_table_rows(
+                db, table_name, text_field, query, patterns, spans, lim
+            )
+            if cached_rows is not None:
+                rows = cached_rows
+        if rows is None:
             try:
-                db.rollback()
+                rows = db.execute(text(sql), params).fetchall()
             except Exception:
-                pass
-            continue
+                # Preserve session hygiene: a meter/abort on one table must
+                # not leave InFailedSqlTransaction for the next table.
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                continue
         for row in rows:
-            row_map = row._mapping
+            row_map = row._mapping if hasattr(row, "_mapping") else row
             if is_excluded_sense_category(row_map.get("category") or ""):
                 continue
             text_content = clean_display_text(row_map["text"] or "")
@@ -4119,6 +5558,7 @@ def fetch_lexical_hits(
             if is_prose_fragment_or_heading(row_map["text"], table_name):
                 if (
                     table_name not in _PROSE_TABLES
+                    or not _lexical_lock_possible(query, text_content)
                     or lexical_match_score(query, text_content) < 0.5
                 ):
                     continue
@@ -4142,7 +5582,10 @@ def fetch_lexical_hits(
             # ILIKE %cat% also hits catch — require a real lexical score.
             # Multi-word Motifs: only the full AND Motif (every stem) injects /
             # crowns 1.00 — tribe-alone must not latch \"tribal horde\".
-            if lexical_match_score(query, text_content) < 0.5:
+            if (
+                not _lexical_lock_possible(query, text_content)
+                or lexical_match_score(query, text_content) < 0.5
+            ):
                 continue
             # Motif sentence, not chapter swamp. DNB alias / Motif inject both
             # consume this path — shipping the blob made Utopia→Thomas More
@@ -4369,6 +5812,213 @@ def extract_text_from_row(row_dict: Dict) -> str:
     return ""
 
 
+def _sense_similarities(query_embedding, motif_vecs, row_embeddings):
+    if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
+        similarities = max_motif_cosine(motif_vecs, row_embeddings)
+    else:
+        similarities = None
+    if similarities is None:
+        import ml
+
+        similarities = ml.cosine_similarity(
+            query_embedding.unsqueeze(0), row_embeddings
+        )
+    return similarities
+
+
+def _sense_similarities_full(query_embedding, motif_vecs, matrix) -> List[float]:
+    """``_sense_similarities`` over a whole cached table, motif path chunked.
+
+    Per-row cosines do not depend on which other rows share the call, so this
+    equals the 2048-row SQL batches exactly; chunking only bounds the
+    k × rows × dim motif broadcast.
+    """
+    if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
+        out: List[float] = []
+        for start in range(0, matrix.shape[0], _MOTIF_COSINE_CHUNK):
+            part = max_motif_cosine(
+                motif_vecs, matrix[start:start + _MOTIF_COSINE_CHUNK]
+            )
+            if part is None:
+                break
+            out.extend(part.tolist())
+        else:
+            return out
+    return _sense_similarities(query_embedding, None, matrix).tolist()
+
+
+def _sql_sense_pages(
+    db: Session,
+    table: str,
+    text_col: str,
+    is_jsonb: bool,
+    where_clause: str,
+    params: dict,
+    *,
+    opposite_scan: bool,
+    max_syllables: Optional[int],
+    query_embedding,
+    motif_vecs,
+):
+    """Yield ``(sim_list, kept_rows)`` per 2048-row SQL page."""
+    import torch
+
+    has_syllables = table in TABLES_WITH_SYLLABLES
+    syllable_select = ", syllable_count" if has_syllables else ""
+    offset = 0
+    # Stream rows in batches so we never hold ~34k Python float arrays at once.
+    while True:
+        batch_params = {**params, "lim": _VECTOR_BATCH, "off": offset}
+        query_sql = f"""
+            SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
+            FROM {table}
+            WHERE {where_clause}
+            ORDER BY id
+            LIMIT :lim OFFSET :off
+        """
+        rows = db.execute(text(query_sql), batch_params).fetchall()
+        if not rows:
+            break
+
+        embeddings = []
+        kept_rows = []
+        for row in rows:
+            row_map = row._mapping
+            category = row_map['category'] or ""
+            if is_excluded_sense_category(category):
+                continue
+
+            emb = row_map['embedding']
+            if not emb:
+                continue
+
+            raw_text = row_map['txt']
+            # Opposite/orthogonal: cosine first, then clean only the
+            # shortlist. Regex-cleaning every corpus row made desk
+            # ``POST /search`` hang until Next rewrote it as 500.
+            if opposite_scan:
+                embeddings.append(emb)
+                kept_rows.append((row_map, raw_text, category))
+                continue
+
+            extracted = extract_text_from_row(
+                {'text': raw_text} if is_jsonb else {'line': raw_text}
+            )
+            text_content = clean_display_text(extracted)
+            if not is_searchable_sense_text(
+                text_content, table=table, category=category
+            ):
+                continue
+            if is_prose_fragment_or_heading(extracted, table):
+                continue
+
+            syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)
+            if max_syllables and syllable_count and syllable_count > max_syllables:
+                continue
+
+            embeddings.append(emb)
+            kept_rows.append((row_map, text_content, syllable_count, category))
+
+        if embeddings:
+            row_embeddings = torch.tensor(embeddings, dtype=torch.float32)
+            similarities = _sense_similarities(query_embedding, motif_vecs, row_embeddings)
+            sim_list = similarities.tolist()
+            del row_embeddings, similarities, embeddings
+            yield sim_list, kept_rows
+
+        offset += len(rows)
+        if len(rows) < _VECTOR_BATCH:
+            break
+
+
+def _cached_sense_positions(
+    db: Session, table: str, text_col: str, where_clause: str, params: dict
+):
+    """``(cache, positions)`` for rows matching ``where_clause``, in id order.
+
+    Filters stay in SQL (ids only) so scope/category/syllable semantics are
+    Postgres's own. Ids missing from the cache mean new rows: reload once.
+    """
+    cache = _sense_table_cache(db, table, text_col)
+    if cache is None:
+        return None
+    # Unscoped Sense scans already hold every embedded row in id order.
+    # Skip the per-table id round-trip; scoped filters still ask Postgres.
+    if (
+        not params
+        and (where_clause or "").strip() == "embedding IS NOT NULL"
+        and cache.ids
+    ):
+        return cache, list(range(len(cache.ids)))
+    db_started = time.perf_counter()
+    ids = db.execute(
+        text(f"SELECT id FROM {table} WHERE {where_clause} ORDER BY id"), params
+    ).scalars().all()
+    print(
+        f"[timing] db=sense_ids table={table} rows={len(ids)} "
+        f"ms={int((time.perf_counter() - db_started) * 1000)}",
+        flush=True,
+    )
+    for attempt in range(2):
+        positions = [cache.pos.get(row_id) for row_id in ids]
+        if all(p is not None for p in positions):
+            return cache, positions
+        if attempt == 0:
+            cache = _sense_table_cache(db, table, text_col, reload=True)
+            if cache is None:
+                return None
+    return None
+
+
+def _cached_sense_pages(
+    cache: _SenseTableCache,
+    positions: List[int],
+    table: str,
+    is_jsonb: bool,
+    *,
+    opposite_scan: bool,
+    max_syllables: Optional[int],
+    query_embedding,
+    motif_vecs,
+):
+    """``_sql_sense_pages`` over the cache, keeping its 2048-row page cuts.
+
+    The opposite pool sorts and early-breaks per page, so page boundaries
+    are part of the result.
+    """
+    sims: Optional[List[float]] = None
+    for start in range(0, len(positions), _VECTOR_BATCH):
+        kept_vec: List[int] = []
+        kept_rows = []
+        for i in positions[start:start + _VECTOR_BATCH]:
+            category = cache.category[i]
+            if is_excluded_sense_category(category):
+                continue
+            vec_row = cache.emb_row[i]
+            if vec_row < 0:
+                continue
+            row_map = {
+                'id': cache.ids[i],
+                'source': cache.source[i],
+                'syllable_count': cache.syllables[i],
+            }
+            if opposite_scan:
+                kept_rows.append((row_map, cache.txt[i], category))
+            else:
+                info = _sense_similar_info(cache, i, table, is_jsonb)
+                if not info:
+                    continue
+                text_content, syllable_count = info
+                if max_syllables and syllable_count and syllable_count > max_syllables:
+                    continue
+                kept_rows.append((row_map, text_content, syllable_count, category))
+            kept_vec.append(vec_row)
+        if kept_rows:
+            if sims is None:
+                sims = _sense_similarities_full(query_embedding, motif_vecs, cache.matrix)
+            yield [sims[j] for j in kept_vec], kept_rows
+
+
 def search_literature(
     db: Session,
     query: str,
@@ -4429,10 +6079,18 @@ def search_literature(
     """
     import literary_works
 
+    similar_timing = (relation or "similar").lower() == "similar"
+    search_started = time.perf_counter()
     query_embedding = embed_text(query)
     # Multi-word Motif: also embed each content token so tribe lines are not
     # underscored by a weak \"tribal horde\" phrase vector alone.
     motif_vecs = motif_query_embeddings(query, query_embedding=query_embedding)
+    if similar_timing:
+        print(
+            f"[timing] similar helper=embed_query q={query!r} "
+            f"ms={int((time.perf_counter() - search_started) * 1000)}",
+            flush=True,
+        )
     # Contrary heap: scan a wider pool, then diversify down to ``retain``.
     # Cutting to ``retain`` by score alone lets chapter prose evict verse
     # before a poem source gets a seat.
@@ -4681,8 +6339,7 @@ def search_literature(
             params["max_syl"] = max_syllables
         
         where_clause = " AND ".join(filters)
-        syllable_select = ", syllable_count" if has_syllables else ""
-        offset = 0
+        table_started = time.perf_counter()
         _ping(
             table,
             0,
@@ -4692,193 +6349,238 @@ def search_literature(
             ),
         )
 
-        # Stream rows in batches so we never hold ~34k Python float arrays at once.
-        while True:
-            batch_params = {**params, "lim": _VECTOR_BATCH, "off": offset}
-            query_sql = f"""
-                SELECT id, source, category, {text_col} AS txt, embedding{syllable_select}
-                FROM {table}
-                WHERE {where_clause}
-                ORDER BY id
-                LIMIT :lim OFFSET :off
-            """
-            rows = db.execute(text(query_sql), batch_params).fetchall()
-            if not rows:
-                break
+        # include_vectors needs the stored doubles, which the cache drops.
+        cached = (
+            None
+            if include_vectors
+            else _cached_sense_positions(db, table, text_col, where_clause, params)
+        )
+        fast_similar = (
+            cached is not None
+            and not opposite_scan
+            and not include_vectors
+        )
+        if fast_similar:
+            pages = []
+        elif cached is not None:
+            pages = _cached_sense_pages(
+                cached[0],
+                cached[1],
+                table,
+                is_jsonb,
+                opposite_scan=opposite_scan,
+                max_syllables=max_syllables,
+                query_embedding=query_embedding,
+                motif_vecs=motif_vecs,
+            )
+        else:
+            pages = _sql_sense_pages(
+                db,
+                table,
+                text_col,
+                is_jsonb,
+                where_clause,
+                params,
+                opposite_scan=opposite_scan,
+                max_syllables=max_syllables,
+                query_embedding=query_embedding,
+                motif_vecs=motif_vecs,
+            )
 
-            embeddings = []
-            kept_rows = []
-            for row in rows:
-                row_map = row._mapping
-                category = row_map['category'] or ""
+        if fast_similar:
+            cache, positions = cached
+            floor = (
+                MIN_SENSE_SIMILARITY
+                if min_similarity is None
+                else float(min_similarity)
+            )
+            sims = _sense_similarities_full(
+                query_embedding, motif_vecs, cache.matrix
+            )
+            pending: List[tuple[float, int, str, Any, str]] = []
+            for i in positions:
+                category = cache.category[i]
                 if is_excluded_sense_category(category):
                     continue
-
-                emb = row_map['embedding']
-                if not emb:
+                vec_row = cache.emb_row[i]
+                if vec_row < 0:
                     continue
-
-                raw_text = row_map['txt']
-                # Opposite/orthogonal: cosine first, then clean only the
-                # shortlist. Regex-cleaning every corpus row made desk
-                # ``POST /search`` hang until Next rewrote it as 500.
-                if opposite_scan:
-                    embeddings.append(emb)
-                    kept_rows.append((row_map, raw_text, category))
+                info = _sense_similar_info(cache, i, table, is_jsonb)
+                if not info:
                     continue
-
-                extracted = extract_text_from_row(
-                    {'text': raw_text} if is_jsonb else {'line': raw_text}
-                )
-                text_content = clean_display_text(extracted)
-                if not is_searchable_sense_text(
-                    text_content, table=table, category=category
+                text_content, syllable_count = info
+                if (
+                    max_syllables
+                    and syllable_count
+                    and syllable_count > max_syllables
                 ):
                     continue
-                if is_prose_fragment_or_heading(extracted, table):
+                if (
+                    exclude_table
+                    and exclude_id is not None
+                    and table == exclude_table
+                    and int(cache.ids[i]) == int(exclude_id)
+                ):
                     continue
-
-                syllable_count = row_map['syllable_count'] if has_syllables else cheap_syllable_count(text_content)
-                if max_syllables and syllable_count and syllable_count > max_syllables:
+                similarity = float(sims[vec_row])
+                if similarity < floor:
                     continue
+                pending.append(
+                    (similarity, i, text_content, syllable_count, category)
+                )
+            # The later reserve only ranks a bounded window. Keep that window,
+            # plus any Motif row already injected, so pin can still restore it.
+            rank_window = max((int(candidate_cap or 0) * 2) * 4, int(candidate_cap or 0) * 2, 1)
+            if candidate_cap and len(pending) > max(rank_window * 4, 256):
+                import heapq
 
-                embeddings.append(emb)
-                kept_rows.append((row_map, text_content, syllable_count, category))
-
-            if embeddings:
-                import torch
-                row_embeddings = torch.tensor(embeddings, dtype=torch.float32)
-                if motif_vecs is not None and getattr(motif_vecs, "shape", (0,))[0] > 1:
-                    similarities = max_motif_cosine(motif_vecs, row_embeddings)
-                else:
-                    similarities = None
-                if similarities is None:
-                    import ml
-
-                    similarities = ml.cosine_similarity(
-                        query_embedding.unsqueeze(0), row_embeddings
+                keep_idx = {
+                    item[1]
+                    for item in heapq.nlargest(
+                        rank_window, pending, key=lambda item: item[0]
                     )
-                sim_list = similarities.tolist()
-                del row_embeddings, similarities, embeddings
+                }
+                lexical_ids = {
+                    int(r.get("id"))
+                    for r in results
+                    if (r.get("lexical_hit") or r.get("exact_match"))
+                    and r.get("table") == table
+                    and r.get("id") is not None
+                }
+                pending = [
+                    item
+                    for item in pending
+                    if item[1] in keep_idx or int(cache.ids[item[1]]) in lexical_ids
+                ]
+            for similarity, i, text_content, syllable_count, category in pending:
+                results.append(
+                    {
+                        "table": table,
+                        "id": cache.ids[i],
+                        "source": cache.source[i],
+                        "category": category,
+                        "text": text_content,
+                        "full_text": text_content,
+                        "similarity": similarity,
+                        "syllable_count": syllable_count,
+                    }
+                )
 
-                if opposite_scan:
-                    # Rank this batch's raw cosines, then clean only the
-                    # seats that could enter the bounded opposite pool.
-                    floor = (
-                        MIN_SENSE_SIMILARITY
-                        if min_similarity is None
-                        else float(min_similarity)
-                    )
-                    batch_cands: List[tuple[float, int]] = []
-                    for i, similarity in enumerate(sim_list):
-                        sim = float(similarity)
-                        if rel_scan == "opposite" and sim > MAX_SENSE_SIMILARITY_OPPOSITE:
-                            continue
-                        # Orthogonal: near-zero band; skip strong similar.
-                        if rel_scan == "orthogonal" and sim >= floor:
-                            continue
-                        row_map = kept_rows[i][0]
-                        if (
-                            exclude_table
-                            and exclude_id is not None
-                            and table == exclude_table
-                            and int(row_map["id"]) == int(exclude_id)
-                        ):
-                            continue
-                        batch_cands.append((_opposite_rank_key(sim, rel_scan), i))
-                    batch_cands.sort(key=lambda x: x[0])
-                    for key, i in batch_cands:
-                        if len(results) >= opposite_pool_limit:
-                            worst = max(
-                                _opposite_rank_key(
-                                    float(r.get("similarity") or 0), rel_scan
-                                )
-                                for r in results
+        for sim_list, kept_rows in pages:
+            if opposite_scan:
+                # Rank this batch's raw cosines, then clean only the
+                # seats that could enter the bounded opposite pool.
+                floor = (
+                    MIN_SENSE_SIMILARITY
+                    if min_similarity is None
+                    else float(min_similarity)
+                )
+                batch_cands: List[tuple[float, int]] = []
+                for i, similarity in enumerate(sim_list):
+                    sim = float(similarity)
+                    if rel_scan == "opposite" and sim > MAX_SENSE_SIMILARITY_OPPOSITE:
+                        continue
+                    # Orthogonal: near-zero band; skip strong similar.
+                    if rel_scan == "orthogonal" and sim >= floor:
+                        continue
+                    row_map = kept_rows[i][0]
+                    if (
+                        exclude_table
+                        and exclude_id is not None
+                        and table == exclude_table
+                        and int(row_map["id"]) == int(exclude_id)
+                    ):
+                        continue
+                    batch_cands.append((_opposite_rank_key(sim, rel_scan), i))
+                batch_cands.sort(key=lambda x: x[0])
+                for key, i in batch_cands:
+                    if len(results) >= opposite_pool_limit:
+                        worst = max(
+                            _opposite_rank_key(
+                                float(r.get("similarity") or 0), rel_scan
                             )
-                            if key >= worst:
-                                break
-                        row_map, raw_text, category = kept_rows[i]
-                        similarity = float(sim_list[i])
-                        extracted = extract_text_from_row(
-                            {'text': raw_text} if is_jsonb else {'line': raw_text}
+                            for r in results
                         )
-                        if is_prose_fragment_or_heading(extracted, table):
-                            continue
-                        text_content = clean_display_text(extracted)
-                        if not is_searchable_sense_text(
-                            text_content, table=table, category=category
-                        ):
-                            continue
-                        syllable_count = (
-                            row_map['syllable_count']
-                            if has_syllables
-                            else cheap_syllable_count(text_content)
-                        )
-                        if (
-                            max_syllables
-                            and syllable_count
-                            and syllable_count > max_syllables
-                        ):
-                            continue
-                        result = {
-                            'table': table,
-                            'id': row_map['id'],
-                            'source': row_map['source'],
-                            'category': category,
-                            'text': text_content,
-                            'full_text': text_content,
-                            'similarity': similarity,
-                            'syllable_count': syllable_count,
-                        }
-                        if include_vectors:
-                            result['embedding'] = row_map['embedding']
-                        _push_opposite_pool(
-                            results,
-                            result,
-                            relation=rel_scan,
-                            limit=opposite_pool_limit,
-                        )
-                else:
-                    for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
-                        if (
-                            exclude_table
-                            and exclude_id is not None
-                            and table == exclude_table
-                            and int(row_map["id"]) == int(exclude_id)
-                        ):
-                            continue
-                        similarity = float(sim_list[i])
-                        # Motif lexical lock is applied after ranking (inject +
-                        # claim stamp). Never run lexical_match_score on every
-                        # corpus row here — that regex-scans ~100k lines and
-                        # cooks the machine while the desk pinwheels empty.
-                        # Do NOT unswamp here — per-row re-embed of long prose
-                        # makes Ask search take forever. Enrich re-scores the
-                        # shortlisted Motif window after ranking.
-                        floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
-                        # print("FLOOR!? ", floor)
-                        if similarity < floor:
-                            # print("ARE WE RETURNING EARLY?")
-                            continue
+                        if key >= worst:
+                            break
+                    row_map, raw_text, category = kept_rows[i]
+                    similarity = float(sim_list[i])
+                    extracted = extract_text_from_row(
+                        {'text': raw_text} if is_jsonb else {'line': raw_text}
+                    )
+                    if is_prose_fragment_or_heading(extracted, table):
+                        continue
+                    text_content = clean_display_text(extracted)
+                    if not is_searchable_sense_text(
+                        text_content, table=table, category=category
+                    ):
+                        continue
+                    syllable_count = (
+                        row_map['syllable_count']
+                        if has_syllables
+                        else cheap_syllable_count(text_content)
+                    )
+                    if (
+                        max_syllables
+                        and syllable_count
+                        and syllable_count > max_syllables
+                    ):
+                        continue
+                    result = {
+                        'table': table,
+                        'id': row_map['id'],
+                        'source': row_map['source'],
+                        'category': category,
+                        'text': text_content,
+                        'full_text': text_content,
+                        'similarity': similarity,
+                        'syllable_count': syllable_count,
+                    }
+                    if include_vectors:
+                        result['embedding'] = row_map['embedding']
+                    _push_opposite_pool(
+                        results,
+                        result,
+                        relation=rel_scan,
+                        limit=opposite_pool_limit,
+                    )
+            else:
+                for i, (row_map, text_content, syllable_count, category) in enumerate(kept_rows):
+                    if (
+                        exclude_table
+                        and exclude_id is not None
+                        and table == exclude_table
+                        and int(row_map["id"]) == int(exclude_id)
+                    ):
+                        continue
+                    similarity = float(sim_list[i])
+                    # Motif lexical lock is applied after ranking (inject +
+                    # claim stamp). Never run lexical_match_score on every
+                    # corpus row here — that regex-scans ~100k lines and
+                    # cooks the machine while the desk pinwheels empty.
+                    # Do NOT unswamp here — per-row re-embed of long prose
+                    # makes Ask search take forever. Enrich re-scores the
+                    # shortlisted Motif window after ranking.
+                    floor = MIN_SENSE_SIMILARITY if min_similarity is None else float(min_similarity)
+                    # print("FLOOR!? ", floor)
+                    if similarity < floor:
+                        # print("ARE WE RETURNING EARLY?")
+                        continue
 
-                        result = {
-                            'table': table,
-                            'id': row_map['id'],
-                            'source': row_map['source'],
-                            'category': category,
-                            # Seed line/chunk; enrich expands through next period for display.
-                            'text': text_content,
-                            'full_text': text_content,
-                            'similarity': similarity,
-                            'syllable_count': syllable_count,
-                        }
-                        if include_vectors:
-                            result['embedding'] = row_map['embedding']
-                        results.append(result)
-
-            offset += len(rows)
-            if len(rows) < _VECTOR_BATCH:
-                break
+                    result = {
+                        'table': table,
+                        'id': row_map['id'],
+                        'source': row_map['source'],
+                        'category': category,
+                        # Seed line/chunk; enrich expands through next period for display.
+                        'text': text_content,
+                        'full_text': text_content,
+                        'similarity': similarity,
+                        'syllable_count': syllable_count,
+                    }
+                    if include_vectors:
+                        result['embedding'] = row_map['embedding']
+                    results.append(result)
 
         # Trim early so results don't grow to the full corpus.
         # Score-only cuts bury verse under notes/prose and let one source
@@ -4887,12 +6589,36 @@ def search_literature(
         # Collapse Motif-sentence + swamp duplicates first so prose Motif
         # exacts rank on the Motif sentence — not a diluted chapter blob.
         # Opposite already kept a bounded pool during the scan.
+        trim_started = time.perf_counter()
+        before_trim = len(results)
         results = collapse_duplicate_row_hits(results)
         if (not opposite_scan) and len(results) > candidate_cap * 3:
-            pool = results
+            full_pool = results
+            pool = full_pool
+            # reserve_verse_hits only ranks this window; a larger floor pool
+            # cannot change the seated rows, and Motif pins still see every hit.
+            rank_window = max((int(candidate_cap) * 2) * 4, int(candidate_cap) * 2)
+            if len(pool) > max(rank_window * 4, 256):
+                pool = rank_by_relation(pool, relation, rank_window)
             trimmed = reserve_verse_hits(pool, relation, candidate_cap * 2)
-            results = pin_lexical_motif_hits(pool, trimmed)
+            results = pin_lexical_motif_hits(full_pool, trimmed)
+        if similar_timing:
+            print(
+                f"[timing] similar db_scan table={table} kept={len(results)} "
+                f"before_trim={before_trim} "
+                f"trim_ms={int((time.perf_counter() - trim_started) * 1000)} "
+                f"ms={int((time.perf_counter() - table_started) * 1000)}",
+                flush=True,
+            )
         # print("oy vey 1 : ", [i for i in results])
+
+    if similar_timing:
+        print(
+            f"[timing] similar helper=corpus_scan q={query!r} "
+            f"ms={int((time.perf_counter() - search_started) * 1000)}",
+            flush=True,
+        )
+    rank_started = time.perf_counter()
     
     if on_progress:
         _ping(
@@ -5076,6 +6802,17 @@ def search_literature(
 
     final = finalize_results(enriched, include_vectors=include_vectors)
     _search_debug(f"[##search_literature] final: {len(final)}")
+    if similar_timing:
+        print(
+            f"[timing] similar helper=rank_cluster q={query!r} "
+            f"ms={int((time.perf_counter() - rank_started) * 1000)} hits={len(final)}",
+            flush=True,
+        )
+        print(
+            f"[timing] similar helper=search_literature q={query!r} "
+            f"ms={int((time.perf_counter() - search_started) * 1000)} hits={len(final)}",
+            flush=True,
+        )
     return final
 
 
