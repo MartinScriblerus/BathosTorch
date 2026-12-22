@@ -28,7 +28,8 @@ export default function SourcesArea(props: SourcesAreaProps) {
                 const lumpOn = availableSources?.get(c.id) ?? false;
                 const nested = nestedWorksInCollection(c);
                 if (lumpOn) {
-                    lumps += 1;
+                    if (c.scopeWork) works += 1;
+                    else lumps += 1;
                     for (const w of nested) {
                         if (selectedWorks.get(w.id) === false) excluded += 1;
                     }

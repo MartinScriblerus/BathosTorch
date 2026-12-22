@@ -12,10 +12,75 @@ import HeldAskCharts from "../lab/HeldAskCharts";
 import PathsAsideCharts from "../lab/PathsAsideCharts";
 import HopTrail from "./HopTrail";
 import { lumpTitleForHit, workTitle } from "../literaryWorks";
+import { splitCola } from "../splitCola";
 import { fetchData } from "../utils/utils";
 import { CircularProgress } from "@mui/material";
 
 export type { SoundDeskActivity };
+
+const SOUND_HOP_ANNOTATION_KEY = "scribler_sound_hop_annotations_v1";
+
+type SoundHopAnnotation = {
+    table: string | null;
+    id: string | number | null;
+    seed_window: string;
+    candidate: string;
+    ask_sense: string | null;
+    sound_label: string | null;
+    seed_sense: "echoes_seed" | "contrasts_seed" | "different_theme" | null;
+    saved_at: string;
+};
+
+function migrateSoundHopAnnotation(row: Record<string, unknown>): SoundHopAnnotation {
+    const seed = row.seed_sense;
+    const seedSense =
+        seed === "echoes_seed" || seed === "contrasts_seed" || seed === "different_theme"
+            ? seed
+            : null;
+    return {
+        table: row.table == null ? null : String(row.table),
+        id: (row.id as string | number | null) ?? null,
+        seed_window: String(row.seed_window || ""),
+        candidate: String(row.candidate || ""),
+        ask_sense: row.ask_sense == null || row.ask_sense === "" ? null : String(row.ask_sense),
+        sound_label:
+            row.sound_label == null || row.sound_label === "" ? null : String(row.sound_label),
+        seed_sense: Object.prototype.hasOwnProperty.call(row, "seed_sense") ? seedSense : null,
+        saved_at: String(row.saved_at || ""),
+    };
+}
+
+function persistSoundHopAnnotation(
+    entry: Omit<SoundHopAnnotation, "saved_at">,
+) {
+    if (typeof window === "undefined") return;
+    try {
+        const raw = window.localStorage.getItem(SOUND_HOP_ANNOTATION_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        const rows = Array.isArray(parsed)
+            ? parsed.map((row) =>
+                  migrateSoundHopAnnotation(
+                      row && typeof row === "object" ? (row as Record<string, unknown>) : {},
+                  ),
+              )
+            : [];
+        const next = [
+            { ...entry, saved_at: new Date().toISOString() },
+            ...rows.filter(
+                (row) =>
+                    !(
+                        String(row.table) === String(entry.table) &&
+                        String(row.id) === String(entry.id) &&
+                        row.candidate === entry.candidate &&
+                        row.seed_window === entry.seed_window
+                    ),
+            ),
+        ];
+        window.localStorage.setItem(SOUND_HOP_ANNOTATION_KEY, JSON.stringify(next));
+    } catch {
+        /* hop annotation is local-only */
+    }
+}
 
 /** Desk page size when Matches glut and the Ask was not scoped tighter. */
 const DESK_MATCH_BATCH = 20;
@@ -203,6 +268,26 @@ function verseHopLines(hit: SearchHit | SearchHitVariant): string[] {
     return fallback ? [fallback] : [];
 }
 
+function cardIsVerse(hit: SearchHit | SearchHitVariant): boolean {
+    const unit =
+        "display_unit" in hit && hit.display_unit && typeof hit.display_unit === "object"
+            ? (hit.display_unit as { display_kind?: string })
+            : null;
+    return (
+        unit?.display_kind === "verse" ||
+        hit.table === "poem_nodes" ||
+        hit.table === "play_nodes"
+    );
+}
+
+/** Drag units: verse lines, or split_cola clauses on a prose card. */
+function hopUnits(hit: SearchHit | SearchHitVariant): string[] {
+    if (cardIsVerse(hit)) return verseHopLines(hit);
+    const clauses = splitCola(hitDisplayText(hit));
+    if (clauses.length) return clauses;
+    return verseHopLines(hit);
+}
+
 /** Skip ALL-CAPS titles / one-word crumbs when picking a Sound hop seed. */
 function hopLineLooksLikeVerse(line: string): boolean {
     const letters = line.replace(/[^A-Za-z]/g, "");
@@ -354,12 +439,11 @@ function highlightVerseLine(
 }
 
 function verseCardCanPick(hit: SearchHit): boolean {
-    const unit = hit.display_unit;
-    return (
-        unit?.display_kind === "verse" ||
-        hit.table === "poem_nodes" ||
-        hit.table === "play_nodes"
-    );
+    return cardIsVerse(hit);
+}
+
+function cardCanPickRange(hit: SearchHit): boolean {
+    return hopUnits(hit).length > 0;
 }
 
 /** Sky mark only on the scored span — not the whole expanded card. */
@@ -653,7 +737,6 @@ function HitCard({
     onBridgeSense,
     onSoundActivity,
     compact: _compact = false,
-    preferOrthogonalEcho = false,
 }: {
     hit: SearchHit;
     query?: string;
@@ -670,7 +753,6 @@ function HitCard({
     ) => void;
     onSoundActivity?: (activity: SoundDeskActivity | null) => void;
     compact?: boolean;
-    preferOrthogonalEcho?: boolean;
 }) {
     void _onDismiss;
     void _compact;
@@ -700,15 +782,16 @@ function HitCard({
         }[]
     >([]);
     const [bridgingRel, setBridgingRel] = useState<string | null>(null);
-    const [echoAxes, setEchoAxes] = useState({
-        similar: !preferOrthogonalEcho,
-        opposite: true,
-        orthogonal: true,
-    });
+    const [targetGenre, setTargetGenre] = useState<"verse" | "prose">("verse");
+    const [usedSeedLines, setUsedSeedLines] = useState<string[]>([]);
+    const [seedSenseByHit, setSeedSenseByHit] = useState<
+        Record<string, "echoes_seed" | "contrasts_seed" | "different_theme" | null>
+    >({});
     const echo = hit.role === "echo";
-    const hopLines = verseHopLines(hit);
+    const seedIsVerse = verseCardCanPick(hit);
+    const hopLines = hopUnits(hit);
     const seedLine = hopLines[defaultHopLineIndex(hopLines, query)] || "";
-    const canPickVerse = verseCardCanPick(hit) && hopLines.length > 0;
+    const canPickRange = cardCanPickRange(hit);
     const cardRef = useRef<HTMLDivElement | null>(null);
     const verseRef = useRef<HTMLDivElement | null>(null);
     const dragRef = useRef({
@@ -751,14 +834,8 @@ function HitCard({
     const strongEcho =
         soundOpen && (echo || topSoundSim >= 0.46);
 
-    /** One ranked list — axis filters cards; no second citation strip. */
-    const visibleSoundHits = useMemo(() => {
-        const allOn = echoAxes.similar && echoAxes.opposite && echoAxes.orthogonal;
-        if (allOn || !echoHops.length) return soundHits;
-        return soundHits.filter((r) =>
-            hopMatchesAxes(hopForLine(r, echoHops)?.verdict, echoAxes),
-        );
-    }, [soundHits, echoHops, echoAxes]);
+    /** One ranked list. Sense notes annotate; they do not filter neighbors. */
+    const visibleSoundHits = soundHits;
 
     const soundBoxUbiquity = useMemo(() => {
         const counts = new Map<string, number>();
@@ -771,10 +848,7 @@ function HitCard({
     }, [visibleSoundHits]);
 
     const runEchoLens = async (rows: SearchHit[]) => {
-        const axes: string[] = [];
-        if (echoAxes.similar) axes.push("similar");
-        if (echoAxes.opposite) axes.push("opposite");
-        if (echoAxes.orthogonal) axes.push("orthogonal", "irony");
+        const axes = ["similar", "opposite", "orthogonal", "irony"];
         const lens = await fetchData("scriblerus/echo-lens", POST, {
             seed_text: activeSeedLine,
             ask: query || "",
@@ -802,7 +876,7 @@ function HitCard({
     };
 
     useEffect(() => {
-        if (!canPickVerse) return;
+        if (!canPickRange) return;
         const onPointerUp = () => {
             if (!dragRef.current.isDragging) return;
             dragRef.current.isDragging = false;
@@ -842,7 +916,7 @@ function HitCard({
             window.removeEventListener("keydown", onKey);
             window.removeEventListener("pointerdown", onPointerDown);
         };
-    }, [canPickVerse]);
+    }, [canPickRange]);
 
     const rangeKey = selectedRange ? `${selectedRange[0]}:${selectedRange[1]}` : "";
     const prevRangeKey = useRef(rangeKey);
@@ -852,30 +926,48 @@ function HitCard({
         setSoundHits([]);
         setSoundOpen(false);
         setSoundError("");
+        setUsedSeedLines([]);
+        setSeedSenseByHit({});
     }, [rangeKey]);
 
-    const exploreSound = async () => {
+    const proseFallbackClauses = (): string[] => {
+        if (seedLine) return [seedLine];
+        return hopLines[0] ? [hopLines[0]] : [];
+    };
+
+    const runSoundSearch = async (genre: "verse" | "prose") => {
         if (loadingSound || !activeSeedLine) return;
-        if (soundHits.length) {
-            setSoundOpen((open) => !open);
-            return;
-        }
         setLoadingSound(true);
         setSoundOpen(true);
         setSoundError("");
         setEchoHops([]);
+        setSeedSenseByHit({});
         onSoundActivity?.({
             phase: "start",
             message: "Find Sound Match · listening from this line…",
             glances: [],
         });
         try {
+            const proseSeeds = pickedSeedLines.length
+                ? pickedSeedLines
+                : proseFallbackClauses();
+            const verseQuery = pickedSeedLines.length
+                ? pickedSeedLines.join("\n")
+                : hopQueryWindow(hopLines, seedLine) || seedLine;
             const res = await fetchData("scriblerus/search-by-sound", POST, {
-                query: pickedSeedLines.length
-                    ? pickedSeedLines.join("\n")
-                    : hopQueryWindow(hopLines, seedLine) || seedLine,
+                query: seedIsVerse
+                    ? verseQuery
+                    : proseSeeds.join(" "),
                 seed_line: activeSeedLine,
-                ...(pickedSeedLines.length ? { seed_lines: pickedSeedLines } : {}),
+                ...(seedIsVerse
+                    ? pickedSeedLines.length
+                        ? { seed_lines: pickedSeedLines }
+                        : {}
+                    : { seed_lines: proseSeeds }),
+                seed_is_verse: seedIsVerse,
+                target_genre: genre,
+                tape_floor: 0.25,
+                stress_tol: 0.25,
                 limit: 8,
                 relation: "similar",
                 from_line: true,
@@ -885,6 +977,9 @@ function HitCard({
                 ...(soundScope?.sources?.length ? { sources: soundScope.sources } : {}),
                 ...(soundScope?.works?.length ? { works: soundScope.works } : {}),
             });
+            setUsedSeedLines(
+                Array.isArray(res?.used_seed_lines) ? res.used_seed_lines : [],
+            );
             const rows = rankSoundHits((res?.results || []) as SearchHit[]);
             setSoundHits(rows);
             setSoundOpen(true);
@@ -967,6 +1062,24 @@ function HitCard({
         }
     };
 
+    const exploreSound = async () => {
+        if (loadingSound || !activeSeedLine) return;
+        if (soundHits.length) {
+            setSoundOpen((open) => !open);
+            return;
+        }
+        await runSoundSearch(targetGenre);
+    };
+
+    const chooseTargetGenre = async (genre: "verse" | "prose") => {
+        if (loadingSound || genre === targetGenre) return;
+        setTargetGenre(genre);
+        if (!soundOpen && !soundHits.length) return;
+        setSoundHits([]);
+        setSoundError("");
+        await runSoundSearch(genre);
+    };
+
     const contrary = contraryNote(hit);
 
     const highlightHit: ReactNode = highlightHitText(hit);
@@ -982,12 +1095,13 @@ function HitCard({
                     {context ? (
                         <p className="hit-verse hit-verse--variant mb-2 opacity-90">{context}</p>
                     ) : null}
-                    {canPickVerse ? (
+                    {canPickRange ? (
                         <div
                             ref={verseRef}
                             className={[
                                 "hit-verse",
                                 "hit-verse--range",
+                                seedIsVerse ? "" : "hit-prose-cola",
                                 isDragging ? "is-dragging select-none" : "",
                             ]
                                 .filter(Boolean)
@@ -1031,6 +1145,7 @@ function HitCard({
                                         }}
                                     >
                                         {highlightVerseLine(line, hit)}
+                                        {!seedIsVerse && i < hopLines.length - 1 ? " " : null}
                                     </span>
                                 );
                             })}
@@ -1086,11 +1201,30 @@ function HitCard({
                                         ? "Hide sound"
                                         : `Find Sound Match · ${soundHits.length}`)
                                     : pickedSeedLines.length
-                                        ? `Find Sound Match · ${pickedSeedLines.length} line${
-                                              pickedSeedLines.length === 1 ? "" : "s"
+                                        ? `Find Sound Match · ${pickedSeedLines.length} ${
+                                              seedIsVerse
+                                                  ? `line${pickedSeedLines.length === 1 ? "" : "s"}`
+                                                  : `clause${pickedSeedLines.length === 1 ? "" : "s"}`
                                           }`
                                         : "Find Sound Match"}
                         </button>
+                    ) : null}
+                    {activeSeedLine ? (
+                        <div className="hit-sound-genre-toggle" role="group" aria-label="Sound target genre">
+                            {(["verse", "prose"] as const).map((genre) => (
+                                <button
+                                    key={genre}
+                                    type="button"
+                                    className={targetGenre === genre ? "is-on" : ""}
+                                    disabled={loadingSound}
+                                    onClick={() => {
+                                        void chooseTargetGenre(genre);
+                                    }}
+                                >
+                                    {genre === "verse" ? "Verse" : "Prose"}
+                                </button>
+                            ))}
+                        </div>
                     ) : null}
                 </div>
                 {/* {onDismiss ? (
@@ -1115,17 +1249,28 @@ function HitCard({
             {soundError ? (
                 <p className="text-xs text-red-400 mt-2">{soundError}</p>
             ) : null}
-            {(soundOpen && soundHits.length > 0)
+            {soundOpen
                 ? (
                     <div className="hit-sound-panel">
-                        <p className="hit-sound-panel-title">
-                            {loadingSound && !soundHits.length
-                                ? "Sound listening…"
-                                : `${soundBlendNote.startsWith("Sound ridge")
-                                    ? "Sound · ridge"
-                                    : "Sound · Pass A frame → Pass B in-line"
-                                }${soundHits.length ? ` · ${soundHits.length}` : ""}`}
-                        </p>
+                        <div className="hit-sound-panel-head">
+                            <p className="hit-sound-panel-title">
+                                {loadingSound && !soundHits.length
+                                    ? "Analyzing Sound…"
+                                    : `${targetGenre === "prose"
+                                        ? "Sound · prose texture"
+                                        : !seedIsVerse
+                                            ? "Sound · verse texture"
+                                            : soundBlendNote.startsWith("Sound ridge")
+                                                ? "Sound · ridge"
+                                                : "Sound · Pass A frame → Pass B in-line"
+                                    }${soundHits.length ? ` · ${soundHits.length}` : ""}`}
+                            </p>
+                        </div>
+                        {usedSeedLines.length ? (
+                            <p className="hit-sound-seed-window">
+                                Scored window: {usedSeedLines.join(seedIsVerse ? " / " : " ")}
+                            </p>
+                        ) : null}
                         {passNote ? (
                             <details className="hit-sound-passes" open>
                                 <summary>How ranking works</summary>
@@ -1159,57 +1304,6 @@ function HitCard({
                         ) : null}
                         {soundHits.length > 0 ? (
                             <>
-                                <div className="hit-sound-axes">
-                                    {(
-                                        [
-                                            ["similar", "Same idea"],
-                                            ["opposite", "Opposite idea"],
-                                            ["orthogonal", "Neither"],
-                                        ] as const
-                                    ).map(([key, label]) => (
-                                        <label key={key} className="hit-sound-axis">
-                                            <input
-                                                type="checkbox"
-                                                checked={echoAxes[key]}
-                                                onChange={async (e) => {
-                                                    const checked = e.target.checked;
-                                                    const next = { ...echoAxes, [key]: checked };
-                                                    // Keep at least one axis — empty filter is noise, not a square.
-                                                    if (!next.similar && !next.opposite && !next.orthogonal) {
-                                                        return;
-                                                    }
-                                                    setEchoAxes(next);
-                                                    if (!soundHits.length) return;
-                                                    try {
-                                                        const axes: string[] = [];
-                                                        if (next.similar) axes.push("similar");
-                                                        if (next.opposite) axes.push("opposite");
-                                                        if (next.orthogonal) axes.push("orthogonal", "irony");
-                                                        const lens = await fetchData("scriblerus/echo-lens", POST, {
-                                                            seed_text: activeSeedLine,
-                                                            ask: query || "",
-                                                            axes,
-                                                            neighbors: soundHits.map((r) => ({
-                                                                text: r.match_text || r.text,
-                                                                match_text: r.match_text,
-                                                                full_text: r.full_text,
-                                                                similarity: r.similarity,
-                                                                work_title: r.work_title,
-                                                                source: r.source,
-                                                                table: r.table,
-                                                                id: r.id,
-                                                            })),
-                                                        });
-                                                        setEchoHops(Array.isArray(lens?.hops) ? lens.hops : []);
-                                                    } catch {
-                                                        /* keep prior hops */
-                                                    }
-                                                }}
-                                            />
-                                            {label}
-                                        </label>
-                                    ))}
-                                </div>
                                 {showFrameOrder && visibleSoundHits.some((r) => r.pass_a != null) ? (
                                     <ol className="hit-sound-frame-order">
                                         {[...visibleSoundHits]
@@ -1218,45 +1312,30 @@ function HitCard({
                                                     (Number(b.pass_a) || 0) - (Number(a.pass_a) || 0),
                                             )
                                             .map((r, i) => (
-                                                <>
-                                                    <>{console.log("WHAT IS INLINE >>> ??? ", r.inline, "WHAT IS R??? >>> ", r)}</>
-                                                    <li key={`frame-${r.table}-${r.id}`}>
-                                                        <span className="hit-sound-rank">A{i + 1}</span>
-                                                        <span className="hit-sound-score-parts">
-                                                            frame {(Number(r.pass_a) || 0).toFixed(2)}
-                                                            {typeof r.inline === "number"
-                                                                ? ` · inline ${r.inline.toFixed(2)}`
-                                                                : ""}
-                                                        </span>
-                                                        <span className="hit-sound-frame-line">
-                                                            {(r.match_text || r.text || "")
-                                                                .split("\n")[0]
-                                                                .trim()}
-                                                        </span>
-                                                    </li>
-                                                </>
+                                                <li key={`frame-${r.table}-${r.id}`}>
+                                                    <span className="hit-sound-rank">A{i + 1}</span>
+                                                    <span className="hit-sound-score-parts">
+                                                        frame {(Number(r.pass_a) || 0).toFixed(2)}
+                                                        {typeof r.inline === "number"
+                                                            ? ` · inline ${r.inline.toFixed(2)}`
+                                                            : ""}
+                                                    </span>
+                                                    <span className="hit-sound-frame-line">
+                                                        {(r.match_text || r.text || "")
+                                                            .split("\n")[0]
+                                                            .trim()}
+                                                    </span>
+                                                </li>
                                             ))}
                                     </ol>
-                                ) : null}
-                                {visibleSoundHits.length === 0 ? (
-                                    <p className="hit-sound-panel-empty">
-                                        Nothing on these filters — try another checkbox.
-                                    </p>
                                 ) : null}
                                 {visibleSoundHits.map((echoHit, i) => {
                                     const rank = echoHit.rank ?? i + 1;
                                     const score =
                                         Number(echoHit.sound_score ?? echoHit.similarity) || 0;
                                     const parts = soundScoreParts(echoHit);
-                                    const boxes = distinctiveSoundBoxes(
-                                        echoHit.sound_boxes,
-                                        soundBoxUbiquity,
-                                        visibleSoundHits.length,
-                                    );
-                                    console.log("MATCH META IS... ", hitMeta(echoHit));
-                                    console.log("WHAT ARE BOXES? ", boxes);
                                     return (
-                                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}`} className="hit-sound-match">
+                                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}-${rank}`} className="hit-sound-match">
                                             <div className="hit-sound-match-rankrow">
                                                 <span
                                                     className={
@@ -1308,13 +1387,6 @@ function HitCard({
                                                 {highlightHitText(echoHit)}
                                             </p>
                                             <p className="hit-sound-match-meta">{hitMeta(echoHit)}</p>
-                                            {/* {boxes.length > 0 ? (
-                                                <ul className="hit-sound-boxes" aria-label="Sound tape">
-                                                    {boxes.map((box) => (
-                                                        <li key={box}>{box}</li>
-                                                    ))}
-                                                </ul>
-                                            ) : null} */}
                                             {onBridgeSense ? (
                                                 <div className="hit-sound-bridge-row">
                                                     {(
@@ -1348,6 +1420,62 @@ function HitCard({
                                                     ))}
                                                 </div>
                                             ) : null}
+                                            <div
+                                                className="hit-sound-seed-sense"
+                                                role="group"
+                                                aria-label="Sense · against the seed window"
+                                            >
+                                                <p className="hit-sound-seed-sense-label">
+                                                    Sense · against the seed window
+                                                </p>
+                                                <div className="hit-sound-bridge-row">
+                                                    {(
+                                                        [
+                                                            ["echoes_seed", "Echoes seed"],
+                                                            ["contrasts_seed", "Contrasts seed"],
+                                                            ["different_theme", "Different theme"],
+                                                        ] as const
+                                                    ).map(([key, label]) => {
+                                                        const hitKey = `${echoHit.table ?? "t"}-${echoHit.id}-${rank}`;
+                                                        const selected = seedSenseByHit[hitKey] === key;
+                                                        return (
+                                                            <button
+                                                                key={key}
+                                                                type="button"
+                                                                className={
+                                                                    selected
+                                                                        ? "hit-sound-bridge-btn is-on"
+                                                                        : "hit-sound-bridge-btn"
+                                                                }
+                                                                onClick={() => {
+                                                                    const next =
+                                                                        seedSenseByHit[hitKey] === key
+                                                                            ? null
+                                                                            : key;
+                                                                    setSeedSenseByHit((prev) => ({
+                                                                        ...prev,
+                                                                        [hitKey]: next,
+                                                                    }));
+                                                                    persistSoundHopAnnotation({
+                                                                        table: echoHit.table ?? null,
+                                                                        id: echoHit.id ?? null,
+                                                                        seed_window: usedSeedLines.join(" "),
+                                                                        candidate:
+                                                                            echoHit.match_text ||
+                                                                            echoHit.text ||
+                                                                            "",
+                                                                        ask_sense: null,
+                                                                        sound_label: null,
+                                                                        seed_sense: next,
+                                                                    });
+                                                                }}
+                                                            >
+                                                                {label}
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
                                         </div>
                                     );
                                 })}
@@ -2050,7 +2178,6 @@ export function ResearchLiveDesk({
                 onBridgeSense={onBridgeSense}
                 onSoundActivity={onSoundActivity}
                 compact={compact}
-                preferOrthogonalEcho={relation === "orthogonal" || relation === "opposite"}
             />
         );
     };
@@ -2672,7 +2799,6 @@ export default function SimilarsArea(props: SimilarsProps) {
                             onToggleVariants={() => toggleVariants(key)}
                             soundScope={soundScope}
                             onTuneAsk={onTuneAsk}
-                            preferOrthogonalEcho={preferOrtho}
                         />
                     );
                 })}

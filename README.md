@@ -263,7 +263,7 @@ PYTHONPATH=backend:. python3 -c "from research_graph import build_langgraph; pri
 #### Card Actions & Tuning Knobs
 * **UI output:** `citations` are approved lines; `echo` marks lines that stand apart as strong Sound seeds.
 * **Provide context (`POST /scriblerus/context`):** Language signs lines and expands surrounding couplet pairs while span Sense relevance holds. Both language and validator checks must sign the note (uses neither Ollama nor NLTK POS).
-* **Explore sound (`POST /scriblerus/search-by-sound`, `from_line=true`):** Uses CMU rhyme, stress, and onsets (`poetic=True`), not Sense cosine. The UI intentionally omits a Sound percentage score. This hop stays on the 2,500 shortlist. Cold **Sound Search** scores every eligible verse line.
+* **Explore sound (`POST /scriblerus/search-by-sound`, `from_line=true`):** Uses CMU rhyme, stress, and onsets (`poetic=True`), not Sense cosine. Verse → Verse stays on the Ridge couplet path. The **Prose** toggle scores 2-clause cola windows, then shows the full sentence that holds the hit. Sliding cola windows that share a clause collapse to the higher-scoring card. Cold **Sound Search** scores every eligible verse line.
 * **Configuration defaults (`research_graph.py`):** Restart the API after editing—`_COMPILED_GRAPH` is cached in memory.
   * `TARGET_HITS=12`, `MAX_LOOPS=3`
   * `claim_sim()` / Similar consideration floor: `~0.40`
@@ -782,8 +782,8 @@ The **Create Data** view in the UI contains four tabs (full methodology lives in
 
 ### Two-tier Sound search
 
-* **Cold Sound Search** scores every eligible verse line. The reader who starts from the search bar has opted to be thorough. Prose stays out until a Sound-sentence channel exists.
-* **Explore sound** and other Sense-card follow-ups stay on the **2,500** shortlist so a second hop remains fast.
+* **Cold Sound Search** scores every eligible verse line. The reader who starts from the search bar has opted to be thorough. Cold search stays verse.
+* **Find Sound Match** on a Sense card can hop Verse or Prose. A prose hit is scored on a cola window and displayed as the full containing sentence.
 * Record: [`TOOL_METHODS.md`](TOOL_METHODS.md) § Two-tier Sound search.
 
 ### Shared-File Bootstrap (Authorized Contributors)

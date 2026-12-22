@@ -206,6 +206,12 @@ LITERARY_WORKS: dict[str, LiteraryWork] = {
         "source": "volume_one",
         "category_prefixes": ["pastorals_"],
     },
+    "discourse_on_pastorals": {
+        "id": "discourse_on_pastorals",
+        "title": "A Discourse on Pastoral Poetry",
+        "source": "volume_one",
+        "categories": ["discourse_on_pastorals"],
+    },
     "windsor_forest": {
         "id": "windsor_forest",
         "title": "Windsor Forest",

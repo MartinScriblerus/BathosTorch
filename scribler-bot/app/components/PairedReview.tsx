@@ -11,6 +11,7 @@ const STORAGE_KEY = "scribler_paired_review_v1";
 
 type SoundLock = "yes" | "no" | "unsure";
 type SenseOfAsk = "similar" | "contrary" | "neither" | "other_motif";
+type SeedSense = "echoes_seed" | "contrasts_seed" | "different_theme";
 type FormKind = "verse" | "prose";
 type SearchPath = "unknown" | "similar" | "contrary" | "cold" | "hot";
 type CellId =
@@ -30,7 +31,10 @@ type PairedMark = {
     candidate_text: string;
     candidate_form: FormKind;
     sound_lock: SoundLock;
+    sound_label: SoundLock;
     sense_of_ask: SenseOfAsk;
+    ask_sense: SenseOfAsk;
+    seed_sense: SeedSense | null;
     other_motif: string;
     sense_false_friend: boolean;
     search_tier: SearchPath;
@@ -40,7 +44,10 @@ type PairedMark = {
     saved_at: string;
 };
 
-type Draft = Omit<PairedMark, "id" | "cell" | "gloss" | "saved_at" | "sense_of_ask"> & {
+type Draft = Omit<
+    PairedMark,
+    "id" | "cell" | "gloss" | "saved_at" | "sense_of_ask" | "ask_sense" | "sound_label"
+> & {
     sense_of_ask: SenseOfAsk | null;
 };
 
@@ -56,6 +63,25 @@ const SENSE_OPTS: { key: SenseOfAsk; label: string }[] = [
     { key: "neither", label: "Not the Ask" },
     { key: "other_motif", label: "Another Motif" },
 ];
+
+const SEED_SENSE_OPTS: { key: SeedSense; label: string }[] = [
+    { key: "echoes_seed", label: "Echoes seed" },
+    { key: "contrasts_seed", label: "Contrasts seed" },
+    { key: "different_theme", label: "Different theme" },
+];
+
+const SOUND_LOCKS = new Set<SoundLock>(["yes", "no", "unsure"]);
+const ASK_SENSES = new Set<SenseOfAsk>([
+    "similar",
+    "contrary",
+    "neither",
+    "other_motif",
+]);
+const SEED_SENSES = new Set<SeedSense>([
+    "echoes_seed",
+    "contrasts_seed",
+    "different_theme",
+]);
 
 const SEARCH_PATHS: { key: SearchPath; label: string }[] = [
     { key: "unknown", label: "Typed by hand" },
@@ -139,6 +165,53 @@ const MATRIX: { sound: "yes" | "no"; senseHolds: boolean; cell: CellId }[] = [
 
 function senseHolds(sense: SenseOfAsk): boolean {
     return sense === "similar" || sense === "contrary";
+}
+
+function soundLocks(sound: unknown): boolean {
+    const key = String(sound || "");
+    return key === "yes" || key === "locks";
+}
+
+function askSenseAside(sense: unknown): boolean {
+    const key = String(sense || "");
+    return (
+        key === "neither" ||
+        key === "not_the_ask" ||
+        key === "other_motif" ||
+        key === "another_motif"
+    );
+}
+
+/** Card badge: Ask Sense first, then seed Sense, else Sound Only. */
+export function pairedMarkBadge(row: {
+    sound_label?: unknown;
+    sound_lock?: unknown;
+    sense_of_ask?: unknown;
+    ask_sense?: unknown;
+    seed_sense?: unknown;
+    cell?: unknown;
+}): string {
+    const sound = row.sound_label ?? row.sound_lock;
+    const ask = row.sense_of_ask ?? row.ask_sense;
+    const seed = normalizeSeedSense(row.seed_sense);
+    if (soundLocks(sound)) {
+        if (senseHolds((normalizeAskSense(ask) || ask) as SenseOfAsk)) {
+            return "Sound + Ask Sense";
+        }
+        if (askSenseAside(ask) && seed === "echoes_seed") {
+            return "Sound · Echoes Seed";
+        }
+        if (askSenseAside(ask) && seed === "contrasts_seed") {
+            return "Sound · Contrasts Seed";
+        }
+        return "Sound Only";
+    }
+    const cell = pairedCell(
+        normalizeSoundLock(sound),
+        (normalizeAskSense(ask) || "neither") as SenseOfAsk,
+    );
+    if (cell === "pending") return "Pending";
+    return CELL_LABEL[cell] || String(row.cell || cell);
 }
 
 function looksLikeMotif(text: string): boolean {
@@ -237,11 +310,51 @@ function emptyDraft(
         candidate_form: "verse",
         sound_lock: "unsure",
         sense_of_ask: null,
+        seed_sense: null,
         other_motif: "",
         sense_false_friend: false,
         search_tier: keep?.search_tier || "unknown",
         notes: "",
     };
+}
+
+function normalizeSoundLock(value: unknown): SoundLock {
+    const key = String(value || "");
+    if (key === "locks") return "yes";
+    if (key === "does_not_lock" || key === "no_lock") return "no";
+    return SOUND_LOCKS.has(key as SoundLock) ? (key as SoundLock) : "unsure";
+}
+
+function normalizeAskSense(value: unknown): SenseOfAsk | null {
+    const key = String(value || "");
+    if (key === "not_the_ask") return "neither";
+    if (key === "another_motif") return "other_motif";
+    return ASK_SENSES.has(key as SenseOfAsk) ? (key as SenseOfAsk) : null;
+}
+
+function normalizeSeedSense(value: unknown): SeedSense | null {
+    const key = String(value || "");
+    return SEED_SENSES.has(key as SeedSense) ? (key as SeedSense) : null;
+}
+
+/** Non-destructive: missing seed_sense becomes null. Never rewrites ask_sense. */
+export function migratePairedAnnotation(row: Record<string, unknown>): Record<string, unknown> {
+    const next = { ...row };
+    if (!Object.prototype.hasOwnProperty.call(next, "seed_sense") || next.seed_sense === undefined) {
+        next.seed_sense = null;
+    } else {
+        next.seed_sense = normalizeSeedSense(next.seed_sense);
+    }
+    return next;
+}
+
+export function migratePairedAnnotations(rows: unknown): Record<string, unknown>[] {
+    if (!Array.isArray(rows)) return [];
+    return rows.map((row) =>
+        migratePairedAnnotation(
+            row && typeof row === "object" ? (row as Record<string, unknown>) : {},
+        ),
+    );
 }
 
 function loadMarks(): PairedMark[] {
@@ -250,12 +363,24 @@ function loadMarks(): PairedMark[] {
         const raw = window.localStorage.getItem(STORAGE_KEY);
         const parsed = raw ? JSON.parse(raw) : [];
         if (!Array.isArray(parsed)) return [];
-        return parsed.map((row) => ({
-            ...row,
-            search_tier: normalizeSearchPath(row?.search_tier),
-            seed_form: normalizeForm(row?.seed_form),
-            candidate_form: normalizeForm(row?.candidate_form),
-        }));
+        const migrated = migratePairedAnnotations(parsed);
+        return migrated.map((row) => {
+            const sense =
+                normalizeAskSense(row.sense_of_ask) ||
+                normalizeAskSense(row.ask_sense);
+            const sound = normalizeSoundLock(row.sound_lock ?? row.sound_label);
+            return {
+                ...(row as unknown as PairedMark),
+                search_tier: normalizeSearchPath(row?.search_tier),
+                seed_form: normalizeForm(row?.seed_form),
+                candidate_form: normalizeForm(row?.candidate_form),
+                sound_lock: sound,
+                sound_label: sound,
+                sense_of_ask: (sense || (row.sense_of_ask as SenseOfAsk)),
+                ask_sense: normalizeAskSense(row.ask_sense) || sense || (row.sense_of_ask as SenseOfAsk),
+                seed_sense: normalizeSeedSense(row.seed_sense),
+            };
+        });
     } catch {
         return [];
     }
@@ -396,20 +521,7 @@ export default function PairedReview() {
     const [status, setStatus] = useState("");
 
     useEffect(() => {
-        const loaded = loadMarks();
-        setMarks(loaded);
-        try {
-            const raw = window.localStorage.getItem(STORAGE_KEY);
-            const parsed = raw ? JSON.parse(raw) : [];
-            const stale = Array.isArray(parsed) && parsed.some(
-                (row) => String(row?.search_tier || "") !== normalizeSearchPath(row?.search_tier),
-            );
-            if (stale) {
-                window.localStorage.setItem(STORAGE_KEY, JSON.stringify(loaded));
-            }
-        } catch {
-            /* keep the in-memory remap even if storage rewrite fails */
-        }
+        setMarks(loadMarks());
     }, []);
 
     const cell =
@@ -449,6 +561,10 @@ export default function PairedReview() {
         const row: PairedMark = {
             ...draft,
             sense_of_ask: sense,
+            ask_sense: sense,
+            sound_lock: draft.sound_lock,
+            sound_label: draft.sound_lock,
+            seed_sense: draft.seed_sense,
             ask: draft.ask.trim(),
             seed_line: draft.seed_line.trim(),
             candidate_text: draft.candidate_text.trim(),
@@ -469,6 +585,35 @@ export default function PairedReview() {
             }),
         );
         setStatus("Saved. Ask, seed window, and search path stay for the next mark.");
+    };
+
+    const retagMark = (
+        id: string,
+        patch: Partial<Pick<PairedMark, "sense_of_ask" | "seed_sense" | "other_motif">>,
+    ) => {
+        persist(
+            marks.map((row) => {
+                if (row.id !== id) return row;
+                const sense = patch.sense_of_ask ?? row.sense_of_ask;
+                const seedSense =
+                    patch.seed_sense === undefined ? row.seed_sense : patch.seed_sense;
+                const otherMotif =
+                    patch.other_motif === undefined ? row.other_motif : patch.other_motif;
+                const sound = normalizeSoundLock(row.sound_label ?? row.sound_lock);
+                const cell = pairedCell(sound, sense);
+                return {
+                    ...row,
+                    sense_of_ask: sense,
+                    ask_sense: sense,
+                    seed_sense: seedSense,
+                    other_motif: otherMotif,
+                    sound_lock: sound,
+                    sound_label: sound,
+                    cell: cell === "pending" ? row.cell : cell,
+                    gloss: pairedGloss(sound, sense, otherMotif),
+                };
+            }),
+        );
     };
 
     const download = () => {
@@ -599,7 +744,11 @@ export default function PairedReview() {
                         <textarea
                             value={draft.candidate_text}
                             onChange={(e) =>
-                                setDraft({ ...draft, candidate_text: e.target.value })
+                                setDraft({
+                                    ...draft,
+                                    candidate_text: e.target.value,
+                                    seed_sense: null,
+                                })
                             }
                             rows={4}
                             placeholder="The couplet, triplet, or sentence under review"
@@ -656,6 +805,32 @@ export default function PairedReview() {
                                 }
                                 onClick={() =>
                                     setDraft({ ...draft, sense_of_ask: opt.key })
+                                }
+                            >
+                                {opt.label}
+                            </button>
+                        ))}
+                    </div>
+                </fieldset>
+
+                <fieldset>
+                    <legend>Sense · against the seed window</legend>
+                    <div className="prosody-review-actions paired-review-seed-sense">
+                        {SEED_SENSE_OPTS.map((opt) => (
+                            <button
+                                key={opt.key}
+                                type="button"
+                                className={
+                                    draft.seed_sense === opt.key
+                                        ? "create-data-tab is-active"
+                                        : "create-data-tab"
+                                }
+                                onClick={() =>
+                                    setDraft({
+                                        ...draft,
+                                        seed_sense:
+                                            draft.seed_sense === opt.key ? null : opt.key,
+                                    })
                                 }
                             >
                                 {opt.label}
@@ -753,7 +928,7 @@ export default function PairedReview() {
                     {marks.map((row) => (
                         <li key={row.id} className="prosody-review-card">
                             <p className="prosody-review-kicker">
-                                {CELL_LABEL[row.cell as CellId] || row.cell} ·{" "}
+                                {pairedMarkBadge(row)} ·{" "}
                                 {FORM_PAIR_LABEL[
                                     formPair(
                                         normalizeForm(row.seed_form),
@@ -767,6 +942,67 @@ export default function PairedReview() {
                                 <p className="prosody-review-subtle paired-review-window">
                                     Seed window: {row.seed_line}
                                 </p>
+                            ) : null}
+                            <fieldset className="paired-review-card-pills">
+                                <legend>Sense of the Ask</legend>
+                                <div className="prosody-review-actions">
+                                    {SENSE_OPTS.map((opt) => (
+                                        <button
+                                            key={opt.key}
+                                            type="button"
+                                            className={
+                                                row.sense_of_ask === opt.key
+                                                    ? "create-data-tab is-active"
+                                                    : "create-data-tab"
+                                            }
+                                            onClick={() =>
+                                                retagMark(row.id, { sense_of_ask: opt.key })
+                                            }
+                                        >
+                                            {opt.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </fieldset>
+                            <fieldset className="paired-review-card-pills">
+                                <legend>Sense · against the seed window</legend>
+                                <div className="prosody-review-actions paired-review-seed-sense">
+                                    {SEED_SENSE_OPTS.map((opt) => (
+                                        <button
+                                            key={opt.key}
+                                            type="button"
+                                            className={
+                                                row.seed_sense === opt.key
+                                                    ? "create-data-tab is-active"
+                                                    : "create-data-tab"
+                                            }
+                                            onClick={() =>
+                                                retagMark(row.id, {
+                                                    seed_sense:
+                                                        row.seed_sense === opt.key
+                                                            ? null
+                                                            : opt.key,
+                                                })
+                                            }
+                                        >
+                                            {opt.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </fieldset>
+                            {row.sense_of_ask === "other_motif" ? (
+                                <label className="paired-review-card-motif">
+                                    Other Motif
+                                    <input
+                                        value={row.other_motif}
+                                        onChange={(e) =>
+                                            retagMark(row.id, {
+                                                other_motif: e.target.value,
+                                            })
+                                        }
+                                        placeholder="Name the Sense this line actually opens"
+                                    />
+                                </label>
                             ) : null}
                         </li>
                     ))}

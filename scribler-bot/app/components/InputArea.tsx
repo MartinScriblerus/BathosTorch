@@ -557,9 +557,25 @@ export default function InputArea(props: InputAreaProps) {
                                 type="button"
                                 className="research-sound-btn shrink-0"
                                 disabled={!soundAskText || showSpinner}
+                                aria-label={
+                                    soundMode && showSpinner
+                                        ? "Scoring…"
+                                        : "Cold Sound Search"
+                                }
                                 onClick={() => void runSound()}
                             >
-                                {soundMode && showSpinner ? "Scoring…" : "Cold Sound Search"}
+                                {soundMode && showSpinner ? (
+                                    "Scoring…"
+                                ) : (
+                                    <>
+                                        <span className="sound-label-full">
+                                            Cold Sound Search
+                                        </span>
+                                        <span className="sound-label-short">
+                                            Sound Search
+                                        </span>
+                                    </>
+                                )}
                             </button>
                         </div>
                     </div>
@@ -584,7 +600,7 @@ export default function InputArea(props: InputAreaProps) {
                             {soundError}
                         </p>
                     ) : null}
-                    {soundMode ? (
+                    {/* {soundMode ? (
                         <p className="research-sound-tier" role="status">
                             {showSpinner
                                 ? isColdSoundTier(soundMeta?.search_tier)
@@ -607,7 +623,7 @@ export default function InputArea(props: InputAreaProps) {
                         //     Cold Sound Search scores every eligible verse line and can take about a minute. Find Sound Match starts from a line already on the desk.
                         // </p>
                         <></>
-                    )}
+                    )} */}
 
                     {soundMode ||
                     showSpinner ||

@@ -536,6 +536,12 @@ export type SoundQuery = {
     seed_line?: string;
     /** Explicit dragged verse window. Non-empty skips the silent hop seed. */
     seed_lines?: string[];
+    /** False when the hop starts from a prose card. */
+    seed_is_verse?: boolean;
+    /** Sound neighbor genre. Verse is the default from both verse and prose seeds. */
+    target_genre?: "verse" | "prose";
+    tape_floor?: number;
+    stress_tol?: number;
     /** Cold Sound Search scores every eligible line. A hot hop sets from_line. */
     thorough?: boolean;
     exclude_table?: string;

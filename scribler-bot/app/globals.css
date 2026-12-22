@@ -31,6 +31,16 @@ body {
   font-variant-numeric: oldstyle-nums;
 }
 
+::selection {
+  background: rgba(30, 176, 185, 0.34);
+  color: #ffffff;
+}
+
+::-moz-selection {
+  background: rgba(30, 176, 185, 0.34);
+  color: #ffffff;
+}
+
 button {
   cursor: pointer;
 }
@@ -1510,6 +1520,45 @@ button:disabled {
   padding: 0.4rem 0.5rem;
 }
 
+.paired-review-seed-sense .create-data-tab {
+  font-size: 0.68rem;
+  padding: 0.22rem 0.48rem;
+}
+
+.paired-review-card-pills {
+  margin: 0.45rem 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.paired-review-card-pills legend {
+  margin: 0 0 0.25rem;
+  padding: 0;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  letter-spacing: 0.03em;
+  color: rgba(232, 236, 244, 0.62);
+}
+
+.paired-review-card-motif {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-top: 0.45rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.75rem;
+  color: rgba(232, 236, 244, 0.78);
+}
+
+.paired-review-card-motif input {
+  font: inherit;
+  color: #e8ecf4;
+  background: #10182a;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 2px;
+  padding: 0.4rem 0.5rem;
+}
+
 .paired-review-form textarea,
 .paired-review-window {
   white-space: pre-line;
@@ -2378,8 +2427,62 @@ button:disabled {
 }
 
 .hit-verse-line.is-selected-range {
-  background: rgba(244, 244, 245, 0.08);
-  border-color: rgba(212, 212, 216, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(226, 232, 240, 0.50);
+  color: #14b8a6;
+}
+
+.hit-verse-line.is-selected-range .bg-sky-500\/25 {
+  color: #0ea5e9;
+}
+
+.hit-verse--range.hit-prose-cola .hit-verse-line {
+  display: inline;
+  margin: 0;
+  padding: 0.02rem 0.12rem;
+}
+
+.hit-sound-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.hit-sound-genre-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid rgba(125, 211, 252, 0.35);
+  border-radius: 999px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.hit-sound-genre-toggle button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: rgba(186, 230, 253, 0.78);
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.18rem 0.55rem;
+  cursor: pointer;
+}
+
+.hit-sound-genre-toggle button.is-on {
+  background: rgba(56, 189, 248, 0.22);
+  color: rgba(224, 242, 254, 0.95);
+}
+
+.hit-sound-seed-window {
+  margin: 0;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.74rem;
+  line-height: 1.35;
+  color: rgba(186, 230, 253, 0.72);
 }
 
 /* Path hop is primary; Sense/Sound scores stay secondary meta. */
@@ -2837,6 +2940,28 @@ button:disabled {
 .hit-sound-bridge-btn:disabled {
   opacity: 0.55;
   cursor: wait;
+}
+
+.hit-sound-bridge-btn.is-on {
+  background: rgba(19, 78, 74, 0.55);
+  border-color: rgba(45, 212, 191, 0.85);
+}
+
+.hit-sound-seed-sense {
+  margin-top: 0.4rem;
+}
+
+.hit-sound-seed-sense-label {
+  margin: 0;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  letter-spacing: 0.02em;
+  color: rgba(226, 232, 240, 0.62);
+}
+
+.hit-sound-seed-sense .hit-sound-bridge-btn {
+  font-size: 0.68rem;
+  padding: 0.22rem 0.46rem;
 }
 
 /* Card chrome: Sound is the interface action; dismiss is a quiet aside. */
@@ -3827,6 +3952,8 @@ button:disabled {
   flex-direction: column;
   min-height: 0;
   overflow: visible;
+  container-type: inline-size;
+  container-name: ask;
 }
 
 .research-desk-rail {
@@ -3855,6 +3982,8 @@ button:disabled {
   align-items: stretch;
   gap: 0.5rem 0.65rem;
   margin-bottom: 0.5rem;
+  min-width: 0;
+  max-width: 100%;
   /* margin-top: 0.5rem; */
 }
 
@@ -3871,6 +4000,7 @@ button:disabled {
   top: 0.5rem;
   align-self: start;
   min-width: 0;
+  max-width: 100%;
   flex: 0 0 auto;
 }
 
@@ -3885,8 +4015,16 @@ button:disabled {
   flex-wrap: nowrap;
   align-items: stretch;
   gap: 0.5rem 0.65rem;
-  flex: 0 0 auto;
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
   margin-bottom: 0;
+}
+
+.research-desk-actions .research-sound-btn,
+.research-desk-actions .research-ask-btn {
+  flex: 0 0 auto;
+  max-width: 100%;
 }
 
 .ask-tune {
@@ -3980,13 +4118,38 @@ button:disabled {
 .research-desk-relation {
   display: flex;
   align-items: stretch;
+  flex: 1 1 11rem;
+  min-width: 0;
 }
 
 .research-desk-ask-row .research-ui-select,
 .research-desk-ask-row .research-ask-btn,
 .research-desk-ask-row .research-sound-btn {
-  height: 100%;
+  height: auto;
   min-height: 3.25rem;
+}
+
+.research-desk-ask-row .research-ui-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.research-sound-btn {
+  white-space: nowrap;
+}
+
+.sound-label-short {
+  display: none;
+}
+
+@container ask (max-width: 37.5rem) {
+  .sound-label-full {
+    display: none;
+  }
+
+  .sound-label-short {
+    display: inline;
+  }
 }
 
 .research-desk-works {
@@ -4406,6 +4569,7 @@ button:disabled {
 .sources-panel-body {
   margin-top: 0.35rem;
   max-height: min(55vh, 28rem);
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 0.45rem 0.55rem 1.15rem;
   border: 1px solid rgba(148, 163, 184, 0.22);
@@ -4721,6 +4885,16 @@ button:disabled {
   text-align: center;
   opacity: 0.75;
   font-variant-numeric: tabular-nums;
+}
+
+.sources-row,
+.sources-row label {
+  min-width: 0;
+}
+
+.sources-row label span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* —— Lab research figures (visx) —— */

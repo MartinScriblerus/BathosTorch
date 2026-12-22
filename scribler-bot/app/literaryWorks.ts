@@ -35,6 +35,13 @@ export type SourceCollection = {
     author: ClubAuthorId;
     /** Optional individual works within this collection (poems, editions, etc.) */
     works?: LiteraryWorkDef[];
+    /** Check this row as a literary work id, not a whole source lump. */
+    scopeWork?: string;
+    /**
+     * When the lump is fully checked, search these work ids instead of the
+     * source. Used when a former nested work now has its own top-level row.
+     */
+    scopeWorks?: string[];
 };
 
 export type LiteraryWorkDef = {
@@ -53,20 +60,33 @@ const ILIAD_TITLE = "Iliad translation";
 /** Default lump groupings — this is the norm in the checkbox UI. */
 export const SOURCE_COLLECTIONS: SourceCollection[] = [
     {
-        id: "elwin_popeworks",
+        id: "early_shorter_poems",
         title: "Early Poems",
         author: "pope",
+        scopeWork: "early_shorter_poems",
+    },
+    { id: "rape_of_the_lock", title: "The Rape of the Lock", author: "pope" },
+    {
+        id: "eloisa",
+        title: "Eloisa to Abelard",
+        author: "pope",
+        scopeWork: "eloisa",
+    },
+    {
+        id: "essay_on_criticism_collection",
+        title: "An Essay on Criticism",
+        author: "pope",
         works: [
-            { id: "rape_of_the_lock", title: "The Rape of the Lock" },
-            { id: "eloisa", title: "Eloisa to Abelard" },
             { id: "essay_on_criticism", title: "An Essay on Criticism" },
             {
                 id: "warburton_essay_on_criticism",
                 title: "Warburton's Notes on An Essay on Criticism",
                 author: "warburton",
             },
-            { id: "universal_prayer_elwin", title: "Universal Prayer" },
-            { id: "early_shorter_poems", title: "Early Shorter Poems" },
+        ],
+        scopeWorks: [
+            "essay_on_criticism",
+            "warburton_essay_on_criticism",
         ],
     },
     {
@@ -76,9 +96,21 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
         works: [
             { id: "pastorals", title: "Pastorals" },
             { id: "windsor_forest", title: "Windsor Forest" },
-            { id: "temple_of_fame", title: "The Temple of Fame" },
             { id: "messiah", title: "Messiah" },
         ],
+        // Temple of Fame is its own row. Keep the Pastorals discourse with this lump.
+        scopeWorks: [
+            "pastorals",
+            "windsor_forest",
+            "messiah",
+            "discourse_on_pastorals",
+        ],
+    },
+    {
+        id: "temple_of_fame",
+        title: "The Temple of Fame",
+        author: "pope",
+        scopeWork: "temple_of_fame",
     },
     {
         id: "essay_on_man_1751",
@@ -180,6 +212,50 @@ export const SOURCE_COLLECTIONS: SourceCollection[] = [
 
 export const DEFAULT_COLLECTION_IDS = SOURCE_COLLECTIONS.map((c) => c.id);
 
+/**
+ * Sense-pad Club dropdown keeps the prior source vocabulary.
+ * Works-to-search regrouping must not rename gold `source` ids.
+ */
+const CLUB_SOURCE_COLLECTIONS: SourceCollection[] = [
+    {
+        id: "elwin_popeworks",
+        title: "Early Poems",
+        author: "pope",
+        works: [
+            { id: "rape_of_the_lock", title: "The Rape of the Lock" },
+            { id: "eloisa", title: "Eloisa to Abelard" },
+            { id: "essay_on_criticism", title: "An Essay on Criticism" },
+            {
+                id: "warburton_essay_on_criticism",
+                title: "Warburton's Notes on An Essay on Criticism",
+                author: "warburton",
+            },
+            { id: "universal_prayer_elwin", title: "Universal Prayer" },
+            { id: "early_shorter_poems", title: "Early Shorter Poems" },
+        ],
+    },
+    {
+        id: "volume_one",
+        title: "Pastorals & Georgics",
+        author: "pope",
+        works: [
+            { id: "pastorals", title: "Pastorals" },
+            { id: "windsor_forest", title: "Windsor Forest" },
+            { id: "temple_of_fame", title: "The Temple of Fame" },
+            { id: "messiah", title: "Messiah" },
+        ],
+    },
+    ...SOURCE_COLLECTIONS.filter(
+        (c) =>
+            c.id !== "early_shorter_poems" &&
+            c.id !== "rape_of_the_lock" &&
+            c.id !== "eloisa" &&
+            c.id !== "essay_on_criticism_collection" &&
+            c.id !== "volume_one" &&
+            c.id !== "temple_of_fame"
+    ),
+];
+
 function workAuthor(
     collection: SourceCollection,
     work?: LiteraryWorkDef
@@ -222,7 +298,7 @@ export function clubWorkGroups(): { label: string; options: ClubPick[] }[] {
         list.push(pick);
     };
 
-    for (const c of SOURCE_COLLECTIONS) {
+    for (const c of CLUB_SOURCE_COLLECTIONS) {
         if (c.id === ILIAD_SOURCE) {
             add(c.author, { id: c.id, title: ILIAD_TITLE });
             continue;

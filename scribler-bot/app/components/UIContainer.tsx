@@ -5,6 +5,7 @@ import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, SoundSearchMeta, Ask
 import { getBans, hitlWindowId, logHitlEvent } from "../utils/hitlContrary";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
 import {
+    buildSearchScope,
     fetchData,
     streamAsk,
     AskProgressEvent,
@@ -578,12 +579,7 @@ export default function UIContainer() {
             // Prefer couplet (or short unit) so MiniLM sees the whole Sound hit.
             const zAsk = (lines.slice(0, 2).join("\n") || raw).trim();
             if (!zAsk) return;
-            const scopeSources = Array.from(availableSources || [])
-                .filter(([, on]) => on)
-                .map(([name]) => name);
-            const scopeWorks = Array.from(selectedWorks || [])
-                .filter(([, on]) => on)
-                .map(([name]) => name);
+            const scope = buildSearchScope(availableSources, selectedWorks);
             try {
                 setShowSpinner(true);
                 const res = await fetchData("scriblerus/search", POST, {
@@ -599,8 +595,8 @@ export default function UIContainer() {
                     ...(neighbor.id != null
                         ? { exclude_id: Number(neighbor.id) }
                         : {}),
-                    ...(scopeSources.length ? { sources: scopeSources } : {}),
-                    ...(scopeWorks.length ? { works: scopeWorks } : {}),
+                    ...(scope.sources.length ? { sources: scope.sources } : {}),
+                    ...(scope.works.length ? { works: scope.works } : {}),
                 });
                 const rows = (res?.results || []) as SearchHit[];
                 const ask = snapshotAskFrame();

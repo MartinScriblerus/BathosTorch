@@ -8,7 +8,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
-from typing import Optional
+from typing import Literal, Optional
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 import models, schemas
@@ -372,6 +372,11 @@ class SoundSearchRequest(BaseModel):
     # Explicit verse window from a card drag. When non-empty, hop scoring uses
     # these exact lines instead of the silent seed / 5-line couplet clip.
     seed_lines: list[str] | None = None
+    # Verse→verse stays the default Ridge path. Cross-genre hops set these.
+    seed_is_verse: bool = True
+    target_genre: Literal["verse", "prose"] = "verse"
+    tape_floor: float = 0.25
+    stress_tol: float = 0.25
     # Cold Sound Search defaults to thorough (score every eligible line).
     # Sense-card follow-ups send thorough=false to keep the 2,500 shortlist.
     # Explore-from-line ignores this and stays on the hop shortlist.

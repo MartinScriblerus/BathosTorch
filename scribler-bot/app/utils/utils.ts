@@ -32,6 +32,19 @@ export const buildSearchScope = (
         const nested = nestedWorksInCollection(collection);
 
         if (lumpChecked) {
+            if (collection.scopeWork) {
+                workIds.push(collection.scopeWork);
+                continue;
+            }
+            if (collection.scopeWorks?.length) {
+                const included = nested.filter((w) => works?.get(w.id) !== false);
+                if (included.length === nested.length) {
+                    workIds.push(...collection.scopeWorks);
+                } else {
+                    for (const w of included) workIds.push(w.id);
+                }
+                continue;
+            }
             if (!nested.length) {
                 sources.push(collection.id);
                 continue;

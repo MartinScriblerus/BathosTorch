@@ -2,7 +2,7 @@
 
 Running capture of how ScriblerBot actually works. Not Research UI copy. Not a wishlist.
 
-Last updated: 2026-12-21 — Figures Sound@k popup removed (Prosody Evaluation stays). Prior same day: live-desk throughput + Figures header blurbs. Prior: 2026-12-19 — Live Contrary invent appends corpus anchor lines; frozen eval stays bare-term. Prior: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
+Last updated: 2026-12-22 — Prose Sound hop shows the full sentence that holds a cola hit; sliding cola windows no longer reprint as separate cards. Prior: 2026-12-21 — Figures Sound@k popup removed (Prosody Evaluation stays). Prior same day: live-desk throughput + Figures header blurbs. Prior: 2026-12-19 — Live Contrary invent appends corpus anchor lines; frozen eval stays bare-term. Prior: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
 
 When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
 
@@ -108,7 +108,7 @@ Explore-from-line: Pass A → phonetic floor → Pass B blend (~75% frame / ~25%
 
 
 
-**Held — poetry ↔ prose Sound:** Explore-from-line stays verse-only for now. A future prose *lane* (not a fused list) might reuse portable mid-line cues — assonance / consonance / punctuation-as-join — with scale maps (line↔sentence, couplet/stanza↔paragraph) instead of iambic frame admission. No implementation until that lane cannot break verse Pass A/B or Save-mix. Checklist + strategy: [`SOUND_TODO.md`](SOUND_TODO.md). **Paper / legitimacy terminology + baselines:** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md) (keep **Sound@k**; map Ask→query, pad→gold judgments, hop→path label).
+**Poetry ↔ prose Sound hop:** Verse → Verse stays on the Ridge couplet path. A Prose target, or a prose seed, uses a separate texture lane: cola windows, end-rhyme masked, stress/tape gates. The card shows the full sentence that holds the scored cola span. Checklist leftovers: [`SOUND_TODO.md`](SOUND_TODO.md). **Paper / legitimacy terminology + baselines:** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md) (keep **Sound@k**; map Ask→query, pad→gold judgments, hop→path label).
 
 ### Design validation (claims → this implementation)
 
@@ -289,9 +289,9 @@ Cold **Sound Search** and a Sense-card hop are different jobs.
 |---|---|---|---|
 | **Thorough** | Cold click on Sound Search | Every eligible line. No 2,500 cap. | Verse by default. Prose stays out until a Sound-sentence channel exists. |
 | **Shortlist** | Sound search started from a Sense card, not Explore | 2,500 cheap-gate rows | Same form rules as typed search |
-| **Hop** | **Explore sound** on a held line (`from_line=true`) | 2,500 shortlist, Pass A then Pass B | Poem + play only |
+| **Hop** | **Find Sound Match** on a held line (`from_line=true`) | Verse→Verse: 2,500 shortlist, Pass A then Pass B. Prose target: cola-window texture scan | Verse card stays poem + play. **Prose** toggle searches notes / chapter prose |
 
-The reader who opens Sound Search from the start has opted to be thorough. A second hop from a Sense card stays fast. Poetry-with-prose Sound matching is not an easy win on the verse scorer: short prose flooded weak floors, and `SOUND_TODO.md` keeps verse↔prose on a later sentence channel.
+The reader who opens Sound Search from the start has opted to be thorough. A second hop from a Sense card stays fast. Cold Sound Search remains verse. Cross-genre hops score a 2-clause cola window, then the desk prints the whole sentence around that window so a hit is readable as prose.
 
 Live payload fields: `search_tier` (`thorough` \| `shortlist` \| `hop`), `examined_count`, `score_cap` (`null` when thorough, else `2500`).
 

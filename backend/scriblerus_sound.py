@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import json
 import re
+import copy
 from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -311,6 +312,465 @@ def offer_sound_candidate(
 def verse_window_lines(text: str) -> list[str]:
     """Split a verse hop seed or candidate into scored lines."""
     return [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+
+
+_COLA_STRONG = re.compile(r"(?<=[;:.!?])\s+|(?<=—)\s*|(?<=--)\s+")
+_COLA_PIVOT = re.compile(
+    r"(?<=,)(?=\s+(?:and|but|or|nor|yet|for|while|whereas)\b)",
+    re.IGNORECASE,
+)
+# Leading list / chapter headers on prose cola. Cross-genre only.
+_COLA_LIST_PREFIX = re.compile(
+    r"^(?:"
+    r"\d+(?:st|nd|rd|th|dly)\.?"
+    r"|(?:firstly|secondly|thirdly|fourthly|fifthly|first|second|third|fourth|fifth)\s*[,.]"
+    r"|chap(?:ter)?\.?"
+    r")\s+",
+    re.IGNORECASE,
+)
+
+
+def _cola_word_count(text: str) -> int:
+    return len(re.findall(r"[A-Za-z']+", text or ""))
+
+
+def strip_cola_list_prefix(text: str) -> str:
+    """Drop a leading ordinal / list / Chap. marker from a prose clause."""
+    raw = str(text or "").strip()
+    prev = None
+    while raw and raw != prev:
+        prev = raw
+        nxt = _COLA_LIST_PREFIX.sub("", raw, count=1).strip()
+        if not nxt:
+            return raw
+        raw = nxt
+    return raw
+
+
+def split_cola(text: str) -> list[str]:
+    """Clause-segment prose for Sound drag windows.
+
+    Strong rhetorical punctuation stays on the preceding clause. Long
+    segments split at commas before coordinating pivots. Fragments under
+    four words merge into the neighboring clause.
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return []
+    parts = [p.strip() for p in _COLA_STRONG.split(raw) if p and p.strip()]
+    expanded: list[str] = []
+    for part in parts:
+        if _cola_word_count(part) > 14:
+            bits = [b.strip() for b in _COLA_PIVOT.split(part) if b and b.strip()]
+            expanded.extend(bits or [part])
+        else:
+            expanded.append(part)
+    merged: list[str] = []
+    carry = ""
+    for part in expanded:
+        piece = f"{carry} {part}".strip() if carry else part
+        if _cola_word_count(piece) < 4:
+            carry = piece
+            continue
+        merged.append(piece)
+        carry = ""
+    if carry:
+        if merged:
+            merged[-1] = f"{merged[-1]} {carry}".strip()
+        else:
+            merged.append(carry)
+    # Strip list headers so 2-clause windows do not open on 1st. / First, / Chap.
+    cleaned = [strip_cola_list_prefix(part) or part for part in merged]
+    return [part for part in cleaned if part]
+
+
+_BOUNDARY_FEATURE_KEYS = frozenset({"end_rhyme"})
+_PROSE_COLA_CACHE: dict[tuple[str, int], list[str]] = {}
+
+
+def verse_verse_fast_path(req) -> bool:
+    """True when the hop must stay on the unmodified Ridge verse scorer."""
+    seed_is_verse = getattr(req, "seed_is_verse", True)
+    if seed_is_verse is None:
+        seed_is_verse = True
+    target = str(getattr(req, "target_genre", "verse") or "verse").strip().lower()
+    return bool(seed_is_verse) and target == "verse"
+
+
+def window_stress_count(lines: Sequence[str]) -> int:
+    total = 0
+    for line in lines:
+        pattern = prosody_analyzer.get_stress_pattern(str(line or ""))
+        total += sum(1 for beat in pattern if int(beat) > 0)
+    return total
+
+
+def stress_parity_ok(query_count: int, cand_count: int, tol: float = 0.25) -> bool:
+    if query_count <= 0:
+        return True
+    return abs(int(cand_count) - int(query_count)) / float(query_count) <= float(tol) + 1e-9
+
+
+def window_tape_cosine(query_lines: Sequence[str], cand_lines: Sequence[str]) -> float:
+    """Cadence/tape cosine between two scored windows."""
+    q = " ".join(str(ln).strip() for ln in query_lines if str(ln).strip())
+    c = " ".join(str(ln).strip() for ln in cand_lines if str(ln).strip())
+    if not q or not c:
+        return 0.0
+    qv = prosody_analyzer.create_prosody_vector(q, include_phoneme_sequence=True)
+    cv = prosody_analyzer.create_prosody_vector(c, include_phoneme_sequence=True)
+    qn = float(np.linalg.norm(qv)) + 1e-9
+    cn = float(np.linalg.norm(cv)) + 1e-9
+    return float(np.dot(qv, cv) / (qn * cn))
+
+
+def mask_boundary_ranker(ranker: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """Zero end-rhyme weights and L1-renormalize remaining texture channels."""
+    if not ranker or not isinstance(ranker, Mapping):
+        return None
+    masked = copy.deepcopy(dict(ranker))
+    weights = {
+        str(k): float(v or 0.0) for k, v in dict(masked.get("weights") or {}).items()
+    }
+    if not weights:
+        return masked
+    orig_l1 = sum(abs(v) for v in weights.values()) or 1.0
+    for key in list(weights):
+        if key in _BOUNDARY_FEATURE_KEYS:
+            weights[key] = 0.0
+    remain_l1 = sum(abs(v) for k, v in weights.items() if k not in _BOUNDARY_FEATURE_KEYS) or 1.0
+    scale = orig_l1 / remain_l1
+    for key in list(weights):
+        if key in _BOUNDARY_FEATURE_KEYS:
+            weights[key] = 0.0
+        else:
+            weights[key] = float(weights[key]) * scale
+    masked["weights"] = weights
+    return masked
+
+
+def mask_boundary_sound_weights(
+    sound_weights: Optional[Mapping[str, Any]],
+) -> Optional[dict[str, float]]:
+    if not sound_weights:
+        return None
+    weights = {str(k): float(v or 0.0) for k, v in dict(sound_weights).items()}
+    orig_l1 = sum(abs(v) for v in weights.values()) or 1.0
+    weights["rhyme"] = 0.0
+    remain_l1 = sum(abs(v) for k, v in weights.items() if k != "rhyme") or 1.0
+    scale = orig_l1 / remain_l1
+    for key in list(weights):
+        if key != "rhyme":
+            weights[key] = float(weights[key]) * scale
+    weights["rhyme"] = 0.0
+    return weights
+
+
+def prose_cola_windows(table: str, row_id: int, text: str) -> list[list[str]]:
+    """Cached sliding 2-clause windows for one prose passage."""
+    key = (str(table), int(row_id))
+    clauses = _PROSE_COLA_CACHE.get(key)
+    if clauses is None:
+        clauses = split_cola(text)
+        _PROSE_COLA_CACHE[key] = clauses
+    if not clauses:
+        body = str(text or "").strip()
+        return [[body]] if body else []
+    if len(clauses) == 1:
+        return [list(clauses)]
+    return [clauses[i : i + 2] for i in range(len(clauses) - 1)]
+
+
+_TEXTURE_WEIGHTS = {
+    "consonance": 0.40,
+    "phone_bag": 0.25,
+    "onset": 0.20,
+    "rare_coverage": 0.15,
+}
+_CADENCE_WEIGHT = 0.15
+_TEXTURE_STOPWORDS = frozenset(
+    {
+        "to",
+        "in",
+        "do",
+        "so",
+        "at",
+        "all",
+        "that",
+        "are",
+        "this",
+        "as",
+        "of",
+        "the",
+        "and",
+        "a",
+        "i",
+        "you",
+        "it",
+        "is",
+    }
+)
+_ANTITHESIS_PIVOTS = frozenset({"but", "yet", "not", "whereas", "while"})
+_VOWEL_PHONE = re.compile(r"^([A-Z]+)([012])$")
+
+
+def _texture_phone_rows(text: str) -> list[tuple[str, float, str]]:
+    """Base phones with cross-genre M_texture weights.
+
+    Stopwords and non-primary syllables weigh 0.25. Primary-stress phones
+    (CMU stress == 1) on content words weigh 1.0.
+    """
+    rows: list[tuple[str, float, str]] = []
+    for word in prosody_analyzer._sound_words(text):
+        raw = prosody_analyzer.phones_for_word_safe(word)
+        if not raw:
+            continue
+        tokens = [tok for tok in str(raw).split() if tok]
+        if not tokens:
+            continue
+        stop = word in _TEXTURE_STOPWORDS
+        syllable_stress: list[int] = []
+        pending_cons = 0
+        assigned: list[int] = []
+        for tok in tokens:
+            match = _VOWEL_PHONE.match(tok)
+            if match:
+                stress = int(match.group(2))
+                assigned.extend([stress] * pending_cons)
+                assigned.append(stress)
+                pending_cons = 0
+                syllable_stress.append(stress)
+            else:
+                pending_cons += 1
+        if pending_cons:
+            tail = syllable_stress[-1] if syllable_stress else 0
+            assigned.extend([tail] * pending_cons)
+        if len(assigned) != len(tokens):
+            assigned = [0] * len(tokens)
+        onset_taken = False
+        for tok, stress in zip(tokens, assigned):
+            base = re.sub(r"[0-2]", "", tok)
+            if not base:
+                continue
+            if stop:
+                weight = 0.25
+            elif stress == 1:
+                weight = 1.0
+            else:
+                weight = 0.25
+            kind = "vowel" if _VOWEL_PHONE.match(tok) else "cons"
+            rows.append((base, weight, kind))
+            if not onset_taken and kind == "cons":
+                rows.append((base, weight, "onset"))
+                onset_taken = True
+            elif not onset_taken and kind == "vowel":
+                rows.append((base, weight, "onset"))
+                onset_taken = True
+    return rows
+
+
+def _l1_weighted_bag(
+    rows: Sequence[tuple[str, float, str]], kind: Optional[str] = None
+) -> dict[str, float]:
+    bag: dict[str, float] = {}
+    for phone, weight, row_kind in rows:
+        if kind and row_kind != kind:
+            continue
+        if kind is None and row_kind == "onset":
+            continue
+        bag[phone] = bag.get(phone, 0.0) + float(weight)
+    total = sum(bag.values())
+    if total <= 0:
+        return {}
+    return {phone: value / total for phone, value in bag.items()}
+
+
+def _float_bag_cosine(a: Mapping[str, float], b: Mapping[str, float]) -> float:
+    if not a or not b:
+        return 0.0
+    keys = set(a) | set(b)
+    dot = sum(float(a.get(k, 0.0)) * float(b.get(k, 0.0)) for k in keys)
+    na = sum(float(v) ** 2 for v in a.values()) ** 0.5
+    nb = sum(float(v) ** 2 for v in b.values()) ** 0.5
+    if na < 1e-12 or nb < 1e-12:
+        return 0.0
+    return float(dot / (na * nb))
+
+
+def texture_channel_scores(query_text: str, cand_text: str) -> dict[str, float]:
+    """M_texture channels after stopword / primary-stress weighting."""
+    q_rows = _texture_phone_rows(query_text)
+    c_rows = _texture_phone_rows(cand_text)
+    q_bag = _l1_weighted_bag(q_rows)
+    c_bag = _l1_weighted_bag(c_rows)
+    q_cons = _l1_weighted_bag(q_rows, "cons")
+    c_cons = _l1_weighted_bag(c_rows, "cons")
+    q_onset = _l1_weighted_bag(q_rows, "onset")
+    c_onset = _l1_weighted_bag(c_rows, "onset")
+    common = getattr(prosody_analyzer, "_COMMON_PHONES", set())
+    rare_q = [
+        (phone, weight)
+        for phone, weight, kind in q_rows
+        if kind != "onset" and phone not in common
+    ]
+    c_set = {phone for phone, _weight, kind in c_rows if kind != "onset"}
+    if rare_q:
+        denom = sum(weight for _phone, weight in rare_q) or 1.0
+        coverage = sum(weight for phone, weight in rare_q if phone in c_set) / denom
+    else:
+        coverage = _float_bag_cosine(q_bag, c_bag)
+    return {
+        "consonance": _float_bag_cosine(q_cons, c_cons),
+        "phone_bag": _float_bag_cosine(q_bag, c_bag),
+        "onset": _float_bag_cosine(q_onset, c_onset),
+        "rare_coverage": float(coverage),
+    }
+
+
+def seed_has_caesura_or_antithesis(units: Sequence[str]) -> bool:
+    text = " ".join(str(unit).strip() for unit in units if str(unit).strip())
+    if not text:
+        return False
+    body = text.rstrip(" .,;:!?—-")
+    if re.search(r"[,;:—]|--|:", body):
+        return True
+    words = {w.lower() for w in re.findall(r"[A-Za-z']+", text)}
+    return bool(words & _ANTITHESIS_PIVOTS)
+
+
+def cola_cadence_reward(cand_units: Sequence[str]) -> float:
+    """Reward a balanced 2-clause prose window joined by ; : or a pivot."""
+    units = [str(unit).strip() for unit in cand_units if str(unit).strip()]
+    if len(units) != 2:
+        return 0.0
+    left, right = units
+    len_1 = _cola_word_count(left)
+    len_2 = _cola_word_count(right)
+    if len_1 <= 0 or len_2 <= 0:
+        return 0.0
+    balance = min(len_1, len_2) / float(max(len_1, len_2))
+    if balance < 0.5:
+        return 0.0
+    left_tail = left.rstrip()
+    joined = left_tail.endswith(";") or left_tail.endswith(":")
+    right_words = [w.lower() for w in re.findall(r"[A-Za-z']+", right)]
+    left_words = [w.lower() for w in re.findall(r"[A-Za-z']+", left)]
+    pivot = bool(right_words and right_words[0] in _ANTITHESIS_PIVOTS) or bool(
+        left_words and left_words[-1] in _ANTITHESIS_PIVOTS
+    )
+    if not (joined or pivot):
+        return 0.0
+    return float(balance)
+
+
+def cross_genre_window_score(
+    query_lines: Sequence[str],
+    cand_lines: Sequence[str],
+    *,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+    prose_candidate: bool = False,
+) -> tuple[float, str]:
+    """Texture score after end-rhyme is masked.
+
+    Live ridge weight sits mostly on end-rhyme, so the masked remainder is a
+    weak desk signal. Blend that remainder with the internal texture channels
+    named for cross-genre matching: stressed onsets, vowel+coda clusters, and
+    shared phones. Stopword / unstressed phones are downweighted before the
+    texture bags are L1-renormalized. A 2-clause prose cadence term is mixed
+    in only on this cross-genre scorer.
+    """
+    if not query_lines or not cand_lines:
+        return 0.0, ""
+    scores: list[float] = []
+    best_span = cand_lines[0]
+    best_seen = -1.0
+    for q_line in query_lines:
+        analysis = prosody_analyzer.analyze_prosody(
+            q_line, include_phoneme_sequence=True
+        )
+        query_side = sound_line_side(q_line)
+        line_best = 0.0
+        line_span = cand_lines[0]
+        for c_line in cand_lines:
+            cand_side = sound_line_side(c_line)
+            parts = prosody_analyzer.phonetic_similarity(
+                analysis,
+                c_line,
+                candidate_stress_notation=cand_side.get("stress_notation"),
+                candidate_syllables=cand_side.get("syllable_count"),
+                candidate_meter=cand_side.get("meter"),
+                poetic=True,
+                sound_ranker=sound_ranker,
+                scansion_prior=scansion_prior,
+                query_feet=query_side.get("feet"),
+                candidate_feet=cand_side.get("feet"),
+                query_line=query_side,
+                candidate_line=cand_side,
+                return_parts=True,
+            )
+            if not isinstance(parts, Mapping):
+                continue
+            ridge = (
+                float(prosody_analyzer._score_sound_ranker(parts, sound_ranker))
+                if sound_ranker
+                else 0.0
+            )
+            texture = texture_channel_scores(q_line, c_line)
+            acoustic = sum(
+                float(texture.get(k) or 0.0) * w for k, w in _TEXTURE_WEIGHTS.items()
+            )
+            blended = 0.25 * ridge + 0.75 * acoustic
+            if blended > line_best:
+                line_best = float(blended)
+                line_span = c_line
+        scores.append(line_best)
+        if line_best > best_seen:
+            best_seen = line_best
+            best_span = line_span
+    base = sum(scores) / len(scores) if scores else 0.0
+    if (
+        prose_candidate
+        and seed_has_caesura_or_antithesis(query_lines)
+        and len([ln for ln in cand_lines if str(ln).strip()]) == 2
+    ):
+        cadence = cola_cadence_reward(cand_lines)
+        base = (base + _CADENCE_WEIGHT * cadence) / (1.0 + _CADENCE_WEIGHT)
+    return float(base), best_span
+
+
+def resolve_cross_genre_seed_window(req) -> list[str]:
+    """Query window for Verse↔Prose hops. Explicit drag wins."""
+    explicit = explicit_seed_lines(req)
+    if explicit:
+        return explicit
+    query = str(getattr(req, "query", "") or "")
+    seed = str(getattr(req, "seed_line", None) or "").strip()
+    seed_is_verse = getattr(req, "seed_is_verse", True)
+    if seed_is_verse is None:
+        seed_is_verse = True
+    if bool(seed_is_verse):
+        lines = verse_window_lines(query)
+        focus = seed or (lines[0] if lines else query.strip())
+        if 2 <= len(lines) <= 4:
+            return [ln for ln in lines if ln]
+        if len(lines) > 4:
+            clipped = couplet_window_around(lines, focus)
+            if clipped:
+                return clipped
+        return lines or ([focus] if focus else [])
+    clauses = split_cola(query) or split_cola(seed)
+    if seed:
+        for i, clause in enumerate(clauses):
+            folded_c = " ".join(clause.split()).lower()
+            folded_s = " ".join(seed.split()).lower()
+            if folded_s and (folded_s in folded_c or folded_c in folded_s):
+                return [clause]
+        return [seed]
+    if clauses:
+        return [clauses[0]]
+    body = query.strip() or seed
+    return [body] if body else []
 
 
 def _line_rhyme_part(line: str) -> Optional[str]:
@@ -653,6 +1113,187 @@ def dedupe_sound_hop_line_overlap(
     return kept
 
 
+def _cross_genre_hit_units(
+    row: Mapping[str, Any], *, prose: bool
+) -> list[str]:
+    stored = row.get("window_units")
+    if isinstance(stored, (list, tuple)):
+        units = [str(unit).strip() for unit in stored if str(unit).strip()]
+        if units:
+            return units
+    raw = str(
+        row.get("window_text") or row.get("full_text") or row.get("text") or ""
+    ).strip()
+    if not raw:
+        return []
+    if prose:
+        return split_cola(raw) or [raw]
+    return verse_window_lines(raw) or [raw]
+
+
+def _norm_window_unit_keys(units: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for unit in units:
+        key = scriblerus_search.normalize_for_dedupe(unit)
+        # Short crumbs must not collapse unrelated windows.
+        if len(key) < 16 or key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out
+
+
+def sound_hits_window_overlap(
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    *,
+    prose: bool,
+) -> bool:
+    """True when two cross-genre hits share a scored line or cola clause."""
+    ka = set(_norm_window_unit_keys(_cross_genre_hit_units(a, prose=prose)))
+    kb = set(_norm_window_unit_keys(_cross_genre_hit_units(b, prose=prose)))
+    if ka and kb and (ka & kb):
+        return True
+    if not prose and sound_hits_line_overlap(a, b):
+        return True
+    return scriblerus_search.results_overlap(dict(a), dict(b))
+
+
+def dedupe_cross_genre_window_overlap(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    prose: bool,
+) -> list[dict[str, Any]]:
+    """Keep higher-scoring cross-genre hits; drop sliding/overlapping windows."""
+    ranked = sorted(
+        (dict(r) for r in results),
+        key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    for row in ranked:
+        if any(
+            sound_hits_window_overlap(row, prev, prose=prose) for prev in kept
+        ):
+            continue
+        kept.append(row)
+    return kept
+
+
+def _collapse_ws(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _locate_window_span(passage: str, window: str) -> tuple[int, int] | None:
+    full = _collapse_ws(passage)
+    needle = _collapse_ws(window)
+    if not full or not needle:
+        return None
+    idx = full.find(needle)
+    if idx >= 0:
+        return idx, idx + len(needle)
+    head = needle[:48].strip()
+    if len(head) >= 16:
+        idx = full.find(head)
+        if idx >= 0:
+            return idx, min(len(full), idx + len(needle))
+    return None
+
+
+def prose_sentence_covering_window(passage: str, window: str) -> str:
+    """Full sentence span that contains a scored prose cola window."""
+    full = _collapse_ws(scriblerus_search.clean_display_text(passage) or passage)
+    needle = _collapse_ws(window)
+    if not full:
+        return needle
+    if not needle:
+        return full
+    span = _locate_window_span(full, needle)
+    parts = scriblerus_search.split_sentences(full)
+    if span and parts:
+        start, end = span
+        covered: list[str] = []
+        cursor = 0
+        for part in parts:
+            piece = part.strip()
+            if not piece:
+                continue
+            pos = full.find(piece, cursor)
+            if pos < 0:
+                pos = full.find(piece)
+            if pos < 0:
+                continue
+            piece_end = pos + len(piece)
+            cursor = piece_end
+            if piece_end > start and pos < end:
+                covered.append(piece)
+        if covered:
+            return " ".join(covered).strip()
+    focused = scriblerus_search.focus_prose_unit(
+        full, soft_max=720, hard_max=1100, contain_query=needle
+    )
+    return focused or full
+
+
+def _lookup_prose_passage(db, table: str, row_id: Any) -> str:
+    field = scriblerus_search.TABLE_TEXT_FIELDS.get(str(table or ""))
+    if not field or row_id is None:
+        return ""
+    if str(table) not in {
+        "short_general_nodes",
+        "chapter_prose_nodes",
+        "general_nodes",
+        "poem_annotation_nodes",
+    }:
+        return ""
+    row = db.execute(
+        sql_text(f"SELECT {field} AS text FROM {table} WHERE id = :id"),
+        {"id": int(row_id)},
+    ).fetchone()
+    if not row:
+        return ""
+    return scriblerus_search.clean_display_text(str(row._mapping.get("text") or ""))
+
+
+def expand_prose_sound_hits_to_sentences(
+    db,
+    results: Sequence[Mapping[str, Any]],
+    *,
+    take: int,
+) -> list[dict[str, Any]]:
+    """Show the sentence that holds the cola hit; keep the window as match_text."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in results:
+        row = dict(raw)
+        window = str(
+            row.get("window_text") or row.get("match_text") or row.get("text") or ""
+        ).strip()
+        passage = _lookup_prose_passage(db, str(row.get("table") or ""), row.get("id"))
+        sentence = prose_sentence_covering_window(passage or window, window)
+        key = scriblerus_search.normalize_for_dedupe(sentence)
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        row["window_text"] = window
+        row["match_text"] = window
+        row["text"] = sentence
+        row["full_text"] = sentence
+        row["display_unit"] = {
+            "display_kind": "prose",
+            "rhyme_unit": None,
+            "rhyme_scheme": None,
+            "has_sentence": bool(sentence),
+            "line_count": 1,
+        }
+        out.append(row)
+        if len(out) >= take:
+            break
+    return out
+
+
 def _lookup_verse_row(db, seed: str, *, source: Optional[str] = None):
     text = str(seed or "").strip()
     if not text:
@@ -895,6 +1536,9 @@ def sound_shortlist(heap: list, rhyme_heap: Optional[list] = None) -> list[dict[
 
 def run_sound_search(db, req) -> dict[str, Any]:
     """Phonetic search over the Scriblerus tables. `req` is attribute-shaped (Pydantic or SimpleNamespace)."""
+    if not verse_verse_fast_path(req):
+        return run_cross_genre_sound_search(db, req)
+
     import literary_works
     import prosody_analyzer
     from sqlalchemy import text as sql_text
@@ -1661,4 +2305,315 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 )
             )
         ),
+        "target_genre": "verse",
+    }
+
+
+def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
+    """Gated Verse↔Prose Sound hop. Verse→Verse never enters this scorer."""
+    import literary_works
+    from sqlalchemy import text as sql_text
+
+    target_genre = str(getattr(req, "target_genre", "verse") or "verse").strip().lower()
+    if target_genre not in {"verse", "prose"}:
+        target_genre = "verse"
+    tape_floor = float(getattr(req, "tape_floor", 0.25) or 0.25)
+    stress_tol = float(getattr(req, "stress_tol", 0.25) or 0.25)
+    query_units = resolve_cross_genre_seed_window(req)
+    hop_window = "\n".join(query_units)
+    query_analysis = prosody_analyzer.analyze_prosody(
+        hop_window or str(getattr(req, "query", "") or ""),
+        include_phoneme_sequence=True,
+    )
+    unit_analyses = [
+        prosody_analyzer.analyze_prosody(unit, include_phoneme_sequence=True)
+        for unit in (query_units or [hop_window])
+    ]
+    query_stress = window_stress_count(query_units)
+    exclude_key = None
+    if getattr(req, "exclude_id", None) is not None:
+        exclude_key = (getattr(req, "exclude_table", None), int(req.exclude_id))
+
+    sound_weights, weights_round_id = _resolve_sound_weights(req)
+    sound_ranker = _resolve_sound_ranker(req)
+    masked_ranker = mask_boundary_ranker(sound_ranker)
+    scansion_prior = _resolve_scansion_prior(req)
+
+    shortlist_heap: list = []
+    shortlist_seq = [0]
+    BATCH = 512
+    limit = int(getattr(req, "limit", 8) or 8)
+
+    def _stage(cand: dict[str, Any]) -> None:
+        offer_sound_candidate(
+            shortlist_heap,
+            cand,
+            unit_analyses,
+            MAX_SCORE,
+            shortlist_seq,
+            None,
+        )
+
+    if target_genre == "verse":
+        tables = [("poem_nodes", "line"), ("play_nodes", "line")]
+    else:
+        tables = [
+            ("short_general_nodes", "text"),
+            ("chapter_prose_nodes", "text"),
+        ]
+
+    for table_name, text_field in tables:
+        filters = [f"{text_field} IS NOT NULL"]
+        params: dict[str, Any] = {}
+        scope_clause, scope_params = literary_works.build_scope_filter(
+            getattr(req, "sources", None), getattr(req, "works", None)
+        )
+        if scope_clause:
+            filters.append(scope_clause)
+            params.update(scope_params)
+        elif getattr(req, "categories", None):
+            filters.append("category = ANY(:categories)")
+            params["categories"] = req.categories
+        where_clause = " AND ".join(filters)
+        offset = 0
+        while True:
+            batch_params = {**params, "lim": BATCH, "off": offset}
+            query_sql = f"""
+                SELECT id, source, category, {text_field} AS text,
+                       meter, syllable_count, stress_notation
+                FROM {table_name}
+                WHERE {where_clause}
+                ORDER BY id
+                LIMIT :lim OFFSET :off
+            """
+            rows = db.execute(sql_text(query_sql), batch_params).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                row_map = row._mapping
+                category = row_map["category"] or ""
+                if scriblerus_search.is_excluded_sound_category(category):
+                    continue
+                display_text = str(row_map["text"] or "")
+                text_content = scriblerus_search.clean_display_text(display_text)
+                key = (table_name, row_map["id"])
+                if key == exclude_key:
+                    continue
+                if target_genre == "verse":
+                    if not scriblerus_search.is_verse_sound_candidate(
+                        table_name, text_content, category
+                    ):
+                        continue
+                    if _sound_near_self(
+                        hop_window, text_content, query_analysis=query_analysis
+                    ):
+                        continue
+                    _stage(
+                        {
+                            "table": table_name,
+                            "id": row_map["id"],
+                            "source": row_map["source"],
+                            "category": row_map["category"],
+                            "text": text_content,
+                            "display_text": display_text,
+                            "meter": row_map["meter"],
+                            "syllable_count": row_map["syllable_count"],
+                            "stress_notation": row_map["stress_notation"],
+                            "window_units": None,
+                        }
+                    )
+                else:
+                    if not text_content or len(text_content.split()) < 4:
+                        continue
+                    windows = prose_cola_windows(
+                        table_name, int(row_map["id"]), text_content
+                    )
+                    for w_i, units in enumerate(windows):
+                        joined = " ".join(units).strip()
+                        if len(joined.split()) < 4:
+                            continue
+                        if _sound_near_self(
+                            hop_window, joined, query_analysis=query_analysis
+                        ):
+                            continue
+                        _stage(
+                            {
+                                "table": table_name,
+                                "id": row_map["id"],
+                                "source": row_map["source"],
+                                "category": row_map["category"],
+                                "text": joined,
+                                "display_text": joined,
+                                "meter": row_map["meter"],
+                                "syllable_count": row_map["syllable_count"],
+                                "stress_notation": row_map["stress_notation"],
+                                "window_units": list(units),
+                                "window_text": joined,
+                                "window_index": w_i,
+                            }
+                        )
+            offset += len(rows)
+            if len(rows) < BATCH:
+                break
+
+    to_score: list[dict[str, Any]] = []
+    seen_windows: set[tuple[Any, ...]] = set()
+    for item in sorted(shortlist_heap, key=lambda item: item[:-1]):
+        row = item[-1]
+        key = (
+            row.get("table"),
+            row.get("id"),
+            row.get("window_index"),
+            row.get("window_text") or row.get("text"),
+        )
+        if key in seen_windows:
+            continue
+        seen_windows.add(key)
+        to_score.append(row)
+    if target_genre == "verse":
+        attach_couplet_windows(db, to_score)
+
+    scored: list[dict[str, Any]] = []
+    examined_count = 0
+    for cand in to_score:
+        if target_genre == "verse":
+            cand_units = verse_window_lines(
+                str(cand.get("window_text") or cand.get("text") or "")
+            ) or [str(cand.get("text") or "").strip()]
+        else:
+            cand_units = list(cand.get("window_units") or []) or [
+                str(cand.get("text") or "").strip()
+            ]
+        cand_units = [u for u in cand_units if u]
+        if not cand_units:
+            continue
+        cand_text = "\n".join(cand_units) if target_genre == "verse" else " ".join(cand_units)
+        if hop_window_near_self(hop_window, cand_text):
+            continue
+        if not stress_parity_ok(
+            query_stress, window_stress_count(cand_units), stress_tol
+        ):
+            continue
+        tape = window_tape_cosine(query_units, cand_units)
+        if tape < tape_floor:
+            continue
+        examined_count += 1
+        phonetic, match_span = cross_genre_window_score(
+            query_units,
+            cand_units,
+            sound_ranker=masked_ranker,
+            scansion_prior=scansion_prior,
+            prose_candidate=(target_genre == "prose"),
+        )
+        if phonetic < 0.38:
+            continue
+        scored.append(
+            {
+                "table": cand.get("table"),
+                "id": cand.get("id"),
+                "source": cand.get("source"),
+                "category": cand.get("category"),
+                "text": cand.get("display_text") or cand_text,
+                "match_text": match_span or cand_text,
+                "full_text": cand_text,
+                "window_text": cand_text,
+                "window_units": list(cand_units),
+                "window_index": cand.get("window_index"),
+                "similarity": float(phonetic),
+                "phonetic": round(float(phonetic), 4),
+                "meter": cand.get("meter"),
+                "syllable_count": cand.get("syllable_count"),
+                "stress_notation": cand.get("stress_notation"),
+                "tape_cosine": round(float(tape), 4),
+                "channel": "sound",
+                "role": "sound",
+            }
+        )
+
+    scored.sort(key=lambda row: float(row.get("similarity") or 0), reverse=True)
+    # Sliding 2-clause / couplet windows reprint the shared unit as a second hit.
+    scored = dedupe_cross_genre_window_overlap(
+        scored, prose=(target_genre == "prose")
+    )
+    diversified: list[dict[str, Any]] = []
+    per_source: dict[str, int] = {}
+    seed_source = getattr(req, "exclude_source", None) or None
+    for row in scored:
+        src = str(row.get("source") or "")
+        if seed_source and src == seed_source:
+            continue
+        n = per_source.get(src, 0)
+        if n >= 2:
+            continue
+        per_source[src] = n + 1
+        diversified.append(row)
+        if len(diversified) >= (limit * 3 if target_genre == "prose" else limit):
+            break
+    diversify_cap = limit * 3 if target_genre == "prose" else limit
+    if len(diversified) < min(4, diversify_cap):
+        for row in scored:
+            if row in diversified:
+                continue
+            src = str(row.get("source") or "")
+            n = per_source.get(src, 0)
+            if n >= 2:
+                continue
+            per_source[src] = n + 1
+            diversified.append(row)
+            if len(diversified) >= diversify_cap:
+                break
+
+    take = min(limit, 8)
+    if target_genre == "prose":
+        # Score the cola window; show the sentence that holds it.
+        final_results = expand_prose_sound_hits_to_sentences(
+            db, diversified, take=take
+        )
+    else:
+        final_results = scriblerus_search.enrich_results_with_sentence_context(
+            db, diversified[:take], query=hop_window
+        )
+        for row in final_results:
+            if row.get("window_text"):
+                row["full_text"] = row.get("window_text")
+                row["text"] = row.get("window_text")
+    for i, row in enumerate(final_results, start=1):
+        row["rank"] = i
+        row["sound_score"] = round(float(row.get("similarity") or 0), 4)
+
+    return {
+        "query": hop_window,
+        "seed_line": (
+            (query_units[0] if query_units else "")
+            or str(getattr(req, "seed_line", None) or "").strip()
+        ),
+        "hop_window": query_units,
+        "used_seed_lines": list(query_units),
+        "target_genre": target_genre,
+        "seed_is_verse": bool(getattr(req, "seed_is_verse", True)),
+        "query_prosody": {
+            "meter": query_analysis["meter"],
+            "syllables": query_analysis["syllable_count"],
+            "stress": query_analysis["stress_notation"],
+        },
+        "results": final_results,
+        "count": len(final_results),
+        "total_candidates": len(scored),
+        "examined_count": examined_count,
+        "search_tier": "hop",
+        "score_cap": MAX_SCORE,
+        "ranked_by": "cross_genre_texture",
+        "candidate_gate": (
+            f"stress ±{stress_tol:.0%}; tape cosine ≥ {tape_floor:.2f}; "
+            "end-rhyme masked"
+        ),
+        "sound_ranker_fit": (
+            str(sound_ranker.get("fit") or "") or None if sound_ranker else None
+        ),
+        "sound_weights_round_id": weights_round_id,
+        "sound_weights_source": (
+            "active_round" if sound_ranker is not None or weights_round_id else "defaults"
+        ),
+        "tape_floor": tape_floor,
+        "stress_tol": stress_tol,
     }
