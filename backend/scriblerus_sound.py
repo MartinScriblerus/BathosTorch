@@ -10,6 +10,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+import numpy as np
+
 import literary_works
 import prosody_analyzer
 import scriblerus_search
@@ -153,7 +155,7 @@ def sound_search_tier(req) -> str:
     hop: Explore-from-line, or a Sense-card follow-up that asks for the
     2,500 shortlist. thorough: cold Sound Search scores every eligible line.
     """
-    if bool(getattr(req, "from_line", False)):
+    if bool(getattr(req, "from_line", False)) or explicit_seed_lines(req):
         return "hop"
     if getattr(req, "thorough", None) is False:
         return "shortlist"
@@ -452,14 +454,136 @@ def window_mean_poetic(
     return sum(scores) / len(scores) if scores else 0.0
 
 
+def _hop_seed_line(seed: str, lines: Sequence[str]) -> str:
+    """Prefer a searchable verse seed; skip ALL-CAPS titles / crumbs."""
+    cand = str(seed or "").strip()
+    if cand and scriblerus_search.is_searchable_sound_text(cand):
+        return cand
+    for line in lines:
+        text = str(line or "").strip()
+        if text and scriblerus_search.is_searchable_sound_text(text):
+            return text
+    return cand or (str(lines[0]).strip() if lines else "")
+
+
+def explicit_seed_lines(req) -> list[str]:
+    """Dragged card window, if the client sent one."""
+    raw = getattr(req, "seed_lines", None)
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        items = verse_window_lines(raw) or [raw.strip()]
+    else:
+        items = list(raw)
+    out: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+# create_prosody_vector: syl, allit, stress16, meter5, vowel10, rhyme2, phones…
+_PROSODY_RHYME_SLICE = slice(33, 35)
+
+
+def pool_window_feature_vector(lines: Sequence[str]) -> np.ndarray:
+    """Mean line prosody vector, with span end-rhyme / couplet endings kept."""
+    cleaned = [str(ln).strip() for ln in lines if str(ln).strip()]
+    if not cleaned:
+        probe = prosody_analyzer.create_prosody_vector("", include_phoneme_sequence=True)
+        return np.zeros_like(probe, dtype=np.float32)
+    vecs = np.stack(
+        [
+            prosody_analyzer.create_prosody_vector(ln, include_phoneme_sequence=True)
+            for ln in cleaned
+        ]
+    ).astype(np.float32)
+    pooled = np.mean(vecs, axis=0)
+    rhyme = _PROSODY_RHYME_SLICE
+    if rhyme.stop <= pooled.shape[0]:
+        # Keep the span's own endings instead of letting phone padding dilute them.
+        pooled[rhyme] = np.mean(vecs[:, rhyme], axis=0)
+        if len(cleaned) >= 2:
+            pooled[rhyme] = 0.5 * (vecs[0, rhyme] + vecs[-1, rhyme])
+    return pooled.astype(np.float32)
+
+
+def pooled_window_matrix_scores(
+    query_lines: Sequence[str],
+    candidates: Sequence[Mapping[str, Any]],
+) -> dict[tuple[Any, Any], float]:
+    """One cosine pass: pooled query window vs each pooled candidate window."""
+    if not query_lines or not candidates:
+        return {}
+    query_vec = pool_window_feature_vector(query_lines)
+    q_norm = float(np.linalg.norm(query_vec)) + 1e-9
+    query_unit = query_vec / q_norm
+    rows: list[np.ndarray] = []
+    keys: list[tuple[Any, Any]] = []
+    for cand in candidates:
+        window = verse_window_lines(
+            str(cand.get("window_text") or cand.get("text") or "")
+        ) or [str(cand.get("text") or "").strip()]
+        rows.append(pool_window_feature_vector(window))
+        keys.append((cand.get("table"), cand.get("id")))
+    stacked = np.stack(rows)
+    norms = np.linalg.norm(stacked, axis=1, keepdims=True) + 1e-9
+    sims = (stacked / norms) @ query_unit
+    return {key: float(sim) for key, sim in zip(keys, sims)}
+
+
+def span_window_around(lines: Sequence[str], focus: str, span: int) -> list[str]:
+    """Contiguous candidate window of length ``span`` around the focus line."""
+    cleaned = [str(ln).strip() for ln in lines if str(ln).strip()]
+    k = max(1, int(span or 1))
+    if not cleaned:
+        seed = str(focus or "").strip()
+        return [seed] if seed else []
+    focus_norm = " ".join(str(focus or "").split()).lower()
+    idx = 0
+    for i, line in enumerate(cleaned):
+        folded = " ".join(line.split()).lower()
+        if folded == focus_norm or (focus_norm and focus_norm in folded):
+            idx = i
+            break
+    if k <= 1:
+        return [cleaned[idx]]
+    if len(cleaned) <= k:
+        return cleaned
+    start = idx
+    if start + k > len(cleaned):
+        start = max(0, len(cleaned) - k)
+    return cleaned[start : start + k]
+
+
 def resolve_hop_window(db, req) -> list[str]:
-    """Couplet window for a verse hop. A single displayed line grows to its pair."""
+    """Couplet window for a verse hop. A single displayed line grows to its pair.
+
+    Displayed Sense cells of 2–4 lines stay the hop unit (couplet / triplet).
+    Longer multi-couplet cards clip around ``seed_line`` so a 5-line passage
+    does not dilute couplet scoring into an empty desk.
+
+    An explicit ``seed_lines`` window skips that silent seed and clip.
+    """
+    explicit = explicit_seed_lines(req)
+    if explicit:
+        return explicit
     lines = verse_window_lines(getattr(req, "query", "") or "")
-    seed = str(getattr(req, "seed_line", None) or "").strip()
+    seed = _hop_seed_line(
+        str(getattr(req, "seed_line", None) or "").strip(),
+        lines,
+    )
     if not seed:
         seed = lines[0] if lines else str(getattr(req, "query", "") or "").strip()
-    if len(lines) >= 2:
+    if 2 <= len(lines) <= 4:
         return [ln for ln in lines if ln]
+    if len(lines) > 4:
+        clipped = couplet_window_around(lines, seed)
+        if len(clipped) >= 2:
+            return clipped
+        if clipped:
+            seed = clipped[0]
     table = getattr(req, "exclude_table", None)
     row_id = getattr(req, "exclude_id", None)
     source = getattr(req, "exclude_source", None)
@@ -475,6 +599,58 @@ def resolve_hop_window(db, req) -> list[str]:
         if expanded:
             return expanded
     return [seed] if seed else lines
+
+
+def _sound_hit_norm_lines(row: Mapping[str, Any]) -> list[str]:
+    raw = str(
+        row.get("full_text") or row.get("text") or row.get("match_text") or ""
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in verse_window_lines(raw) or [raw.strip()]:
+        key = scriblerus_search.normalize_for_dedupe(line)
+        # Short crumbs ("O,", "and") must not collapse unrelated couplets.
+        if len(key) < 16 or key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out
+
+
+def sound_hits_line_overlap(
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    *,
+    frac: float = 0.5,
+) -> bool:
+    """True when two hop hits share a verse line or >``frac`` of their lines."""
+    la = _sound_hit_norm_lines(a)
+    lb = _sound_hit_norm_lines(b)
+    if not la or not lb:
+        return False
+    sa, sb = set(la), set(lb)
+    shared = sa & sb
+    if shared:
+        return True
+    denom = min(len(sa), len(sb))
+    return denom > 0 and (len(shared) / denom) > frac
+
+
+def dedupe_sound_hop_line_overlap(
+    results: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep higher-scoring hop hits; drop later adjacent/overlapping windows."""
+    ranked = sorted(
+        (dict(r) for r in results),
+        key=lambda x: float(x.get("similarity") or x.get("phonetic") or 0),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    for row in ranked:
+        if any(sound_hits_line_overlap(row, prev) for prev in kept):
+            continue
+        kept.append(row)
+    return kept
 
 
 def _lookup_verse_row(db, seed: str, *, source: Optional[str] = None):
@@ -629,6 +805,71 @@ def attach_couplet_windows(db, rows: Sequence[dict[str, Any]]) -> None:
             row["window_text"] = "\n".join(window) if window else seed_line
 
 
+def attach_span_windows(db, rows: Sequence[dict[str, Any]], span: int) -> None:
+    """Give each shortlisted verse candidate a window of matching hop span k."""
+    k = max(1, int(span or 1))
+    by_table: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        table = str(row.get("table") or "")
+        if table in {"poem_nodes", "play_nodes"} and row.get("id") is not None:
+            by_table.setdefault(table, []).append(row)
+        else:
+            row["window_text"] = str(row.get("text") or "")
+    radius = max(0, k - 1)
+    for table, group in by_table.items():
+        field = scriblerus_search.TABLE_TEXT_FIELDS.get(table)
+        ids = sorted({int(r["id"]) for r in group})
+        if not field or not ids:
+            continue
+        neighbor_ids = sorted(
+            {i + delta for i in ids for delta in range(-radius, radius + 1)}
+        )
+        sql = f"""
+            SELECT id, source, category, {field} AS text
+            FROM {table}
+            WHERE id = ANY(:ids)
+        """
+        try:
+            fetched = db.execute(sql_text(sql), {"ids": neighbor_ids}).fetchall()
+        except Exception:
+            fetched = []
+        by_id = {}
+        for item in fetched:
+            mapping = item._mapping
+            by_id[int(mapping["id"])] = mapping
+        for row in group:
+            rid = int(row["id"])
+            seed_map = by_id.get(rid)
+            seed_line = scriblerus_search.clean_display_text(
+                str((seed_map or {}).get("text") or row.get("text") or "")
+            ).strip()
+            source = str((seed_map or row).get("source") or "")
+            category = str((seed_map or row).get("category") or "")
+            left: list[str] = []
+            right: list[str] = []
+            for delta in range(1, radius + 1):
+                for nid, bucket in ((rid - delta, left), (rid + delta, right)):
+                    neighbor = by_id.get(nid)
+                    if not neighbor:
+                        continue
+                    if str(neighbor.get("source") or "") != source:
+                        continue
+                    if str(neighbor.get("category") or "") != category:
+                        continue
+                    line = scriblerus_search.clean_display_text(
+                        str(neighbor.get("text") or "")
+                    ).strip()
+                    if not line:
+                        continue
+                    if nid < rid:
+                        bucket.insert(0, line)
+                    else:
+                        bucket.append(line)
+            neighborhood = [*left, *([seed_line] if seed_line else []), *right]
+            window = span_window_around(neighborhood or [seed_line], seed_line, k)
+            row["window_text"] = "\n".join(window) if window else seed_line
+
+
 def sound_shortlist(heap: list, rhyme_heap: Optional[list] = None) -> list[dict[str, Any]]:
     """End-rhymes first, then phone rows not already kept."""
     # Rhymes first, so a full phone accept-cap cannot skip the ending matches.
@@ -658,16 +899,24 @@ def run_sound_search(db, req) -> dict[str, Any]:
     import prosody_analyzer
     from sqlalchemy import text as sql_text
 
-    from_line = bool(getattr(req, "from_line", False))
+    explicit_seeds = explicit_seed_lines(req)
+    from_line = bool(getattr(req, "from_line", False)) or bool(explicit_seeds)
     search_tier = sound_search_tier(req)
     thorough = search_tier == "thorough"
     hop_window_lines = resolve_hop_window(db, req) if from_line else []
     hop_window = "\n".join(hop_window_lines) if hop_window_lines else str(req.query or "")
     hop_uses_couplet = from_line and len(hop_window_lines) >= 2
+    hop_uses_explicit_span = bool(explicit_seeds)
+    # Near-self / unit analysis must hear the hop cell, not a 5-line Sense card.
+    hop_query = hop_window if from_line and hop_window else str(req.query or "")
     query_units = (
         hop_window_lines
         if hop_uses_couplet
-        else (scriblerus_search.sound_query_units(req.query) or [req.query])
+        else (
+            hop_window_lines
+            if from_line and hop_window_lines
+            else (scriblerus_search.sound_query_units(req.query) or [req.query])
+        )
     )
     unit_analyses = [
         prosody_analyzer.analyze_prosody(unit, include_phoneme_sequence=True)
@@ -714,6 +963,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
     BATCH = 512
     scored_count = 0
     examined_count = 0
+    pooled_scores: dict[tuple[Any, Any], float] = {}
 
     def _score_candidate(text_content, row_map, table_name):
         stress = row_map.get('stress_notation') if hasattr(row_map, 'get') else row_map['stress_notation']
@@ -740,6 +990,20 @@ def run_sound_search(db, req) -> dict[str, Any]:
             )
             # window_mean_phonetic already hears rhyme, phones, and meter on
             # every line of the cell. Do not add a second end-rhyme vote.
+            if hop_uses_explicit_span:
+                pooled = pooled_scores.get(
+                    (
+                        table_name,
+                        row_map.get("id") if hasattr(row_map, "get") else None,
+                    )
+                )
+                if pooled is not None:
+                    # Keep the calibrated ridge score; let the pooled span vote lightly.
+                    phonetic = min(
+                        1.0,
+                        float(phonetic)
+                        * (0.92 + 0.08 * max(0.0, min(1.0, float(pooled)))),
+                    )
         else:
             query_text = str(
                 (hop_window_lines[0] if hop_window_lines else req.query) or text_content
@@ -774,6 +1038,19 @@ def run_sound_search(db, req) -> dict[str, Any]:
             # Averaging in the other line ("priest" against a "pest" neighbor)
             # drags a real hit under the floor.
             phonetic = max(phonetics) if phonetics else 0.0
+            if hop_uses_explicit_span:
+                pooled = pooled_scores.get(
+                    (
+                        table_name,
+                        row_map.get("id") if hasattr(row_map, "get") else None,
+                    )
+                )
+                if pooled is not None:
+                    phonetic = min(
+                        1.0,
+                        float(phonetic)
+                        * (0.92 + 0.08 * max(0.0, min(1.0, float(pooled)))),
+                    )
         lexical = scriblerus_search.lexical_match_score(req.query, text_content)
         name_echo = prosody_analyzer.name_echo_score(req.query, text_content)
         poetic = 0.0
@@ -791,7 +1068,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
 
                     poetic = float(
                         poetic_similarity(
-                            req.query,
+                            hop_query,
                             text_content,
                             scansion_prior=scansion_prior,
                             meter=str(meter or "iambic"),
@@ -835,7 +1112,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
         key = (table_name, row.get("id") if isinstance(row, dict) else row["id"])
         if key in seen_keys or key == exclude_key:
             return
-        if _sound_near_self(req.query, text_content, query_analysis=query_analysis):
+        if _sound_near_self(hop_query, text_content, query_analysis=query_analysis):
             return
         if score_cap is not None and scored_count >= score_cap:
             return
@@ -978,7 +1255,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 key = (table_name, row_map['id'])
                 if key in seen_keys or key == exclude_key:
                     continue
-                if _sound_near_self(req.query, text_content, query_analysis=query_analysis):
+                if _sound_near_self(hop_query, text_content, query_analysis=query_analysis):
                     continue
                 _stage_candidate(
                     {
@@ -1063,7 +1340,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 if key in seen_keys or key == exclude_key:
                     continue
                 if _sound_near_self(
-                    req.query, combined, query_analysis=query_analysis
+                    hop_query, combined, query_analysis=query_analysis
                 ):
                     continue
                 analysis = prosody_analyzer.analyze_prosody(
@@ -1084,7 +1361,18 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 )
 
     to_score = thorough_rows if thorough else sound_shortlist(shortlist_heap, rhyme_heap)
-    if hop_uses_couplet:
+    pooled_scores: dict[tuple[Any, Any], float] = {}
+    if hop_uses_explicit_span:
+        attach_span_windows(db, to_score, len(hop_window_lines) or 1)
+        to_score = [
+            cand
+            for cand in to_score
+            if not hop_window_near_self(
+                hop_window, str(cand.get("window_text") or cand.get("text") or "")
+            )
+        ]
+        pooled_scores = pooled_window_matrix_scores(hop_window_lines, to_score)
+    elif hop_uses_couplet:
         attach_couplet_windows(db, to_score)
         to_score = [
             cand
@@ -1120,7 +1408,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
             )
             and (r.get("table"), r.get("id")) != exclude_key
             and not _sound_near_self(
-                req.query, r.get("text") or "", query_analysis=query_analysis
+                hop_query, r.get("text") or "", query_analysis=query_analysis
             )
         ]
         # Ridge already hears consonance and the other live channels.
@@ -1130,7 +1418,7 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 from training.sound_passes import apply_inline_pass_b
 
                 scored_results = apply_inline_pass_b(
-                    scored_results, hop_window if hop_uses_couplet else str(req.query or "")
+                    scored_results, hop_window if hop_uses_couplet else hop_query
                 )
             except Exception:
                 pass
@@ -1277,11 +1565,14 @@ def run_sound_search(db, req) -> dict[str, Any]:
     # same rhyme round — pull a wider pool, enrich, then collapse identical display units.
     pool_n = min(len(clustered), take * 3 if from_line else take)
     final_results = scriblerus_search.enrich_results_with_sentence_context(
-        db, clustered[:pool_n], query=req.query
+        db, clustered[:pool_n], query=hop_query if from_line else req.query
     )
     if from_line:
         final_results = scriblerus_search.dedupe_results(final_results)
-        if hop_uses_couplet:
+        # Enrich expands each line to a rhyme round, so adjacent corpus ids
+        # reprint the same couplet line as two top hits. Collapse those.
+        final_results = dedupe_sound_hop_line_overlap(final_results)
+        if hop_uses_couplet or hop_uses_explicit_span:
             final_results = [
                 r
                 for r in final_results
@@ -1300,12 +1591,18 @@ def run_sound_search(db, req) -> dict[str, Any]:
         r["sound_score"] = round(float(r.get("similarity") or 0), 4)
     
     return {
-        "query": hop_window if hop_uses_couplet else req.query,
+        "query": hop_window if from_line and hop_window else req.query,
         "seed_line": (
-            str(getattr(req, "seed_line", None) or "").strip()
+            (explicit_seeds[0] if explicit_seeds else "")
+            or str(getattr(req, "seed_line", None) or "").strip()
             or (hop_window_lines[0] if hop_window_lines else str(req.query or ""))
         ),
         "hop_window": hop_window_lines if from_line else None,
+        "used_seed_lines": (
+            list(hop_window_lines)
+            if from_line and hop_window_lines
+            else (verse_window_lines(str(req.query or "")) or [str(req.query or "")])
+        ),
         "query_prosody": {
             "meter": query_analysis['meter'],
             "syllables": query_analysis['syllable_count'],

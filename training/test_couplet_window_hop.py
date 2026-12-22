@@ -47,6 +47,92 @@ def test_single_shared_ending_is_weaker_than_couplet_alignment():
     assert locked_score >= 0.5
 
 
+WINDSOR_CARD = [
+    "TO SIR WILLIAM TRUMBULL.",
+    "First in these fields I try the sylvan strains,",
+    "Nor blush to sport on Windsor's blissful plains:",
+    "Fair Thames, flow gently from thy sacred spring,",
+    "While on thy banks Sicilian muses sing;",
+]
+
+
+def test_five_line_card_clips_hop_window_around_seed():
+    """A 5-line Sense cell must not become the hop query."""
+    from types import SimpleNamespace
+
+    req = SimpleNamespace(
+        query="\n".join(WINDSOR_CARD),
+        seed_line="Nor blush to sport on Windsor's blissful plains:",
+        exclude_table=None,
+        exclude_id=None,
+        exclude_source=None,
+    )
+    window = scriblerus_sound.resolve_hop_window(None, req)
+    assert 1 <= len(window) <= 3
+    assert "Nor blush to sport on Windsor's blissful plains:" in window
+    assert "TO SIR WILLIAM TRUMBULL." not in window
+    assert len(window) < len(WINDSOR_CARD)
+
+
+def test_title_seed_falls_back_to_first_verse_line():
+    from types import SimpleNamespace
+
+    req = SimpleNamespace(
+        query="\n".join(WINDSOR_CARD),
+        seed_line="TO SIR WILLIAM TRUMBULL.",
+        exclude_table=None,
+        exclude_id=None,
+        exclude_source=None,
+    )
+    window = scriblerus_sound.resolve_hop_window(None, req)
+    assert "TO SIR WILLIAM TRUMBULL." not in window
+    assert window[0] == "First in these fields I try the sylvan strains,"
+
+
+def test_couplet_card_stays_the_displayed_cell():
+    from types import SimpleNamespace
+
+    cell = WINDSOR_CARD[1:3]
+    req = SimpleNamespace(
+        query="\n".join(cell),
+        seed_line=cell[0],
+        exclude_table=None,
+        exclude_id=None,
+        exclude_source=None,
+    )
+    assert scriblerus_sound.resolve_hop_window(None, req) == cell
+
+
+def test_sound_hop_drops_adjacent_overlapping_windows():
+    high = {
+        "similarity": 0.65,
+        "full_text": (
+            "'Tis but what virtue flies from and disdains:\n"
+            "And grant the bad what happiness they wou'd,"
+        ),
+    }
+    low = {
+        "similarity": 0.64,
+        "full_text": (
+            "Count all th' advantage prosp'rous vice attains,\n"
+            "'Tis but what virtue flies from and disdains:"
+        ),
+    }
+    other = {
+        "similarity": 0.63,
+        "full_text": (
+            "The silver swans her hapless fate bemoan,\n"
+            "In notes more sad than when they sing their own;"
+        ),
+    }
+    kept = scriblerus_sound.dedupe_sound_hop_line_overlap([low, other, high])
+    texts = [row["full_text"] for row in kept]
+    assert high["full_text"] in texts
+    assert other["full_text"] in texts
+    assert low["full_text"] not in texts
+    assert kept[0]["full_text"] == high["full_text"]
+
+
 def test_hop_window_drops_a_reprinted_seed_line():
     seed = "\n".join(BURLINGTON)
     reprint = (
@@ -59,6 +145,65 @@ def test_hop_window_drops_a_reprinted_seed_line():
     )
     assert scriblerus_sound.hop_window_near_self(seed, reprint)
     assert not scriblerus_sound.hop_window_near_self(seed, other)
+
+
+def test_explicit_seed_lines_keep_the_dragged_window():
+    from types import SimpleNamespace
+
+    picked = WINDSOR_CARD[2:5]
+    req = SimpleNamespace(
+        query="\n".join(WINDSOR_CARD),
+        seed_line=picked[0],
+        seed_lines=picked,
+        exclude_table=None,
+        exclude_id=None,
+        exclude_source=None,
+    )
+    assert scriblerus_sound.resolve_hop_window(None, req) == picked
+
+
+def test_empty_seed_lines_keeps_silent_five_line_clip():
+    from types import SimpleNamespace
+
+    req = SimpleNamespace(
+        query="\n".join(WINDSOR_CARD),
+        seed_line="Nor blush to sport on Windsor's blissful plains:",
+        seed_lines=[],
+        exclude_table=None,
+        exclude_id=None,
+        exclude_source=None,
+    )
+    window = scriblerus_sound.resolve_hop_window(None, req)
+    assert 1 <= len(window) <= 3
+    assert "Nor blush to sport on Windsor's blissful plains:" in window
+    assert len(window) < len(WINDSOR_CARD)
+
+
+def test_span_window_around_matches_requested_k():
+    lines = [
+        "First in these fields I try the sylvan strains,",
+        "Nor blush to sport on Windsor's blissful plains:",
+        "Fair Thames, flow gently from thy sacred spring,",
+        "While on thy banks Sicilian muses sing;",
+    ]
+    window = scriblerus_sound.span_window_around(
+        lines, "Nor blush to sport on Windsor's blissful plains:", 3
+    )
+    assert window == lines[1:4]
+
+
+def test_pooled_window_matrix_scores_identical_span_near_one():
+    lines = BURLINGTON[:2]
+    cand = {
+        "table": "poem_nodes",
+        "id": 1,
+        "text": "\n".join(lines),
+        "window_text": "\n".join(lines),
+    }
+    scores = scriblerus_sound.pooled_window_matrix_scores(lines, [cand])
+    assert scores[("poem_nodes", 1)] > 0.99
+    pooled = scriblerus_sound.pool_window_feature_vector(lines)
+    assert pooled.shape[0] >= 35
 
 
 def test_window_mean_phonetic_hears_both_lines():

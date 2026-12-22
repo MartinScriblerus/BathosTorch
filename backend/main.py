@@ -369,6 +369,9 @@ class SoundSearchRequest(BaseModel):
     from_line: bool = False
     # Focus line inside a couplet hop. Query may carry the displayed verse cell.
     seed_line: str | None = None
+    # Explicit verse window from a card drag. When non-empty, hop scoring uses
+    # these exact lines instead of the silent seed / 5-line couplet clip.
+    seed_lines: list[str] | None = None
     # Cold Sound Search defaults to thorough (score every eligible line).
     # Sense-card follow-ups send thorough=false to keep the 2,500 shortlist.
     # Explore-from-line ignores this and stays on the hop shortlist.

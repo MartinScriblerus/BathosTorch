@@ -2525,6 +2525,61 @@ def _contrary_pole_wn_antonym_hubs(pole: str) -> set[str]:
     return {h for h in hubs if h}
 
 
+def _contrary_pole_is_lexical_reverse(ask: str, pole: str) -> bool:
+    """True when the pole is a morph / Motif / WordNet reverse of the Ask.
+
+    Self-vet invent skips verify, so a true reverse such as upwards↔downwards
+    would otherwise stay via=characteristic. One-word verse then fails claim
+    while chapter prose and footnotes auto-admit.
+    """
+    ask0 = _interest_label(ask).strip()
+    pl = " ".join(str(pole or "").split()).strip()
+    if not ask0 or not pl:
+        return False
+    if _is_morphological_contrary(ask0, pl):
+        return True
+    if " " in ask0 or " " in pl:
+        return False
+    ask_l = ask0.lower()
+    pole_l = pl.lower()
+    for key in (ask_l, ask_l.rstrip("s")):
+        mapped = _MOTIF_ANTONYMS.get(key)
+        if mapped and pole_l in {str(a).strip().lower() for a in mapped}:
+            return True
+    try:
+        ask_hubs = {
+            str(h).strip().lower()
+            for h in _contrary_pole_wn_antonym_hubs(ask_l)
+            if str(h).strip()
+        }
+        if pole_l in ask_hubs or pole_l.rstrip("s") in ask_hubs:
+            return True
+        pole_hubs = {
+            str(h).strip().lower()
+            for h in _contrary_pole_wn_antonym_hubs(pole_l)
+            if str(h).strip()
+        }
+        if ask_l in pole_hubs or ask_l.rstrip("s") in pole_hubs:
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _promote_contrary_lexical_reverse(ask: str, rec: dict[str, Any]) -> None:
+    """Stamp a lexical Ask reverse as a one-word Motif hold."""
+    if not isinstance(rec, dict):
+        return
+    if str(rec.get("via") or "").lower() == "user" or rec.get("user_kept"):
+        return
+    pole = str(rec.get("concept") or "").strip()
+    if not pole or not _contrary_pole_is_lexical_reverse(ask, pole):
+        return
+    rec["via"] = "direct"
+    rec["one_word_ok"] = True
+    rec["reverses_target"] = True
+
+
 def _contrary_pole_is_distant_multi_hop(ask: str, pole: str) -> bool:
     """True when pole is a multi-hop / foreign-hub Motif — keep as distant only.
 
@@ -6857,11 +6912,13 @@ def _contrary_concept_record(ask: str, concept: str) -> dict[str, Any]:
     key = _interest_label(ask).strip().lower()
     rec = (_contrary_concept_meta.get(key) or {}).get((concept or "").lower())
     if rec:
-        return dict(rec)
+        out = dict(rec)
+        _promote_contrary_lexical_reverse(ask, out)
+        return out
     curated = {p.lower() for p in _motif_antonym_queries(ask)}
     print(BRIGHT_RED, "CURATED: ", curated, RESET)
     is_curated = concept.lower() in curated
-    return {
+    out = {
         "concept": concept,
         "sense": "",
         "relation": "curated" if is_curated else "unspecified",
@@ -6872,6 +6929,8 @@ def _contrary_concept_record(ask: str, concept: str) -> dict[str, Any]:
         "via": "direct" if is_curated else "characteristic",
         "one_word_ok": bool(is_curated),
     }
+    _promote_contrary_lexical_reverse(ask, out)
+    return out
 
 
 def _contrary_ask_period_kin(ask: str) -> list[str]:
@@ -8361,6 +8420,7 @@ def _python_vet_self_vetted_poles(
         if not name:
             continue
         if not rec.get("invent_self_vet"):
+            _promote_contrary_lexical_reverse(ask0, rec)
             kept.append(rec)
             continue
         why = ""
@@ -8400,6 +8460,7 @@ def _python_vet_self_vetted_poles(
         if rationale:
             rec["contrast_sentence"] = rationale
             rec["rationale"] = rec.get("rationale") or rationale
+        _promote_contrary_lexical_reverse(ask0, rec)
         kept.append(rec)
     return kept
 
@@ -10373,6 +10434,7 @@ def _verify_contrary_concepts(ask: str, poles: list[str]) -> list[str]:
                 continue
             rec["verified"] = True
             rec["contrast_check_ok"] = True
+            _promote_contrary_lexical_reverse(key, rec)
             kept_self.append(p)
         print(
             TEAL,
@@ -24501,14 +24563,19 @@ def _tag_contrary_concept(
         hit["widen_probe"] = concept
         hit["probe_similarity"] = probe_sim
         hit["contrary_relation"] = str(record.get("relation") or "unspecified")
+        lexical_reverse = _contrary_pole_is_lexical_reverse(ask, concept)
         hit["contrary_pole_kind"] = (
-            "direct" if record.get("via") in {"direct", "user"} else "characteristic"
+            "direct"
+            if record.get("via") in {"direct", "user"} or lexical_reverse
+            else "characteristic"
         )
         if record.get("user_kept"):
             hit["contrary_user_kept"] = True
         # Characteristic / side-trait poles need two evidence words. Forcing
         # True let invent's "stagnant" (blood) claim as the contrary of active.
-        hit["contrary_one_word_ok"] = bool(record.get("one_word_ok"))
+        # A WordNet / morph reverse of the Ask is a one-word hold even when
+        # self-vet invent left the record characteristic.
+        hit["contrary_one_word_ok"] = bool(record.get("one_word_ok")) or lexical_reverse
         hit["contrary_pole_pos"] = str(record.get("pos") or "")
         hit["contrary_sense"] = str(record.get("sense") or "")
         hit["contrary_rationale"] = str(record.get("rationale") or "")
@@ -25167,6 +25234,135 @@ def _retrieve_ask_surface_contrary_hits(
     return out
 
 
+# Contrary Motif lexical used to take 8 rows/table, ORDER BY id, then 16
+# total. Rare poles such as ``downwards`` have ~10 verse hits; the Dunciad
+# line ``And reason downward…`` (high id) fell off while its footnote,
+# scanned later, still filled a remaining seat.
+_CONTRARY_LEX_PER_TABLE = 80
+_CONTRARY_LEX_FETCH = 160
+
+
+def _shortlist_contrary_lexical_hits(
+    hits: list[dict[str, Any]],
+    cap: int,
+) -> list[dict[str, Any]]:
+    """Keep a rare Motif intact; otherwise reserve verse seats by source."""
+    rows = [h for h in hits if isinstance(h, dict)]
+    if cap <= 0 or not rows:
+        return []
+    if len(rows) <= cap:
+        return rows
+    return scriblerus_search.reserve_verse_hits(rows, "similar", cap)
+
+
+def _attach_contrary_footnote_verse(
+    db,
+    hits: list[dict[str, Any]],
+    probe: str,
+) -> list[dict[str, Any]]:
+    """If a footnote names the pole, also keep the poem line it annotates."""
+    if db is None or not hits or not (probe or "").strip():
+        return hits
+    note_ids = [
+        int(h["id"])
+        for h in hits
+        if str(h.get("table") or "") == "poem_annotation_nodes"
+        and h.get("id") is not None
+    ]
+    if not note_ids:
+        return hits
+    seen = {
+        (str(h.get("table") or ""), int(h["id"]))
+        for h in hits
+        if h.get("id") is not None
+    }
+    try:
+        from sqlalchemy import bindparam, text
+
+        stmt = text(
+            """
+            SELECT p.id, p.source, p.category, p.line
+            FROM poem_annotation_nodes a
+            JOIN poem_nodes p
+              ON p.source = a.source
+             AND p.line_number = a.line_number
+             AND (
+                    a.book_number IS NULL
+                    OR p.book_number IS NULL
+                    OR p.book_number = a.book_number
+                 )
+             AND split_part(coalesce(p.category, ''), '.', 1)
+                 = split_part(coalesce(a.category, ''), '.', 1)
+            WHERE a.id IN :ids
+              AND a.line_number IS NOT NULL
+            """
+        ).bindparams(bindparam("ids", expanding=True))
+        rows = db.execute(stmt, {"ids": note_ids}).fetchall()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return hits
+    out = list(hits)
+    for row in rows or []:
+        mapping = row._mapping if hasattr(row, "_mapping") else row
+        poem_id = mapping.get("id") if hasattr(mapping, "get") else mapping[0]
+        source = mapping.get("source") if hasattr(mapping, "get") else mapping[1]
+        category = mapping.get("category") if hasattr(mapping, "get") else mapping[2]
+        line = mapping.get("line") if hasattr(mapping, "get") else mapping[3]
+        if poem_id is None:
+            continue
+        key = ("poem_nodes", int(poem_id))
+        if key in seen:
+            continue
+        body = scriblerus_search.clean_display_text(str(line or ""))
+        if not body:
+            continue
+        if not (
+            _line_names_concept(probe, body)
+            or scriblerus_search.lexical_match_score(probe, body) >= 0.5
+        ):
+            continue
+        if not scriblerus_search.is_searchable_sense_text(
+            body, table="poem_nodes", category=category
+        ):
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "table": "poem_nodes",
+                "id": int(poem_id),
+                "source": source,
+                "category": category,
+                "text": body,
+            }
+        )
+    return out
+
+
+def _fetch_contrary_motif_lexical(
+    db,
+    state: ResearchState | None,
+    probe: str,
+) -> list[dict[str, Any]]:
+    """Wide Motif lexical window, then keep verse that the old id cap dropped."""
+    st = state or {}
+    raw = list(
+        scriblerus_search.fetch_lexical_hits(
+            db,
+            probe,
+            sources=st.get("sources") or None,
+            works=st.get("works") or None,
+            limit_per_table=_CONTRARY_LEX_PER_TABLE,
+            max_total=_CONTRARY_LEX_FETCH,
+        )
+        or []
+    )
+    raw = _attach_contrary_footnote_verse(db, raw, probe)
+    return _shortlist_contrary_lexical_hits(raw, _CONTRARY_HEAP)
+
+
 def _retrieve_contrary_concept_hits(
     db,
     state: ResearchState,
@@ -25277,23 +25473,14 @@ def _retrieve_contrary_concept_hits(
                 # Common poles (particular) burned ~400s/probe via
                 # search_literature Motif inject and stalled Apple Silicon.
                 # Dense Sense remains the fallback when lexical returns nothing.
-                lim = min(int(raw_limit) if raw_limit else 16, 16)
+                # Fetch past the old 8-id/table window so a later verse line
+                # is not dropped while its footnote still seats.
                 try:
                     scriblerus_search.embed_texts([probe])
                 except Exception:
                     pass
                 try:
-                    raw_lex = list(
-                        scriblerus_search.fetch_lexical_hits(
-                            db,
-                            probe,
-                            sources=state.get("sources") or None,
-                            works=state.get("works") or None,
-                            limit_per_table=max(4, lim // 2),
-                            max_total=lim,
-                        )
-                        or []
-                    )
+                    raw_lex = _fetch_contrary_motif_lexical(db, state, probe)
                 except Exception as exc:
                     print(
                         BRIGHT_RED,
@@ -25315,7 +25502,7 @@ def _retrieve_contrary_concept_hits(
                     row["lexical_hit"] = True
                     row["exact_match"] = True
                     stamped.append(row)
-                    if len(stamped) >= lim:
+                    if len(stamped) >= _CONTRARY_HEAP:
                         break
                 probe_hits[probe_key] = stamped
                 _latency_mark(
@@ -25353,6 +25540,15 @@ def _retrieve_contrary_concept_hits(
                 ):
                     continue
                 if _is_known_hit(item, known_keys, known_texts):
+                    continue
+                # Inflection probes (downwards / downward) reprint the same
+                # rows. Re-staging them triples the heap and lets score trim
+                # drop a later verse line that the first probe already found.
+                hit_key = _hit_key(item)
+                if any(
+                    str(c).lower() == concept.lower() and _hit_key(prev) == hit_key
+                    for _s, prev, c, _r in staged
+                ):
                     continue
                 # Keep Motif retrieve surface (stable for stability) for
                 # probe_surface / heap Motif ranking — do not lose it to the
@@ -25437,6 +25633,12 @@ def _retrieve_contrary_concept_hits(
             ):
                 continue
             if _is_known_hit(item, known_keys, known_texts):
+                continue
+            hit_key = _hit_key(item)
+            if any(
+                str(c).lower() == concept.lower() and _hit_key(prev) == hit_key
+                for _s, prev, c, _r in staged
+            ):
                 continue
             probe_sim = float(item.get("similarity") or 0)
             # Stamp Motif identity BEFORE claim_worthy / evaluate — otherwise

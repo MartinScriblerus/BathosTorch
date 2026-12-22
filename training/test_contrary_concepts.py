@@ -1622,11 +1622,12 @@ def test_contrary_motif_probe_uses_cheap_lexical(monkeypatch):
         }
         for i in range(40)
     ]
-    seen: dict = {"queries": [], "max_total": None}
+    seen: dict = {"queries": [], "max_total": None, "limit_per_table": None}
 
     def fake_lex(db, query, **kwargs):
         seen["queries"].append(query)
         seen["max_total"] = kwargs.get("max_total")
+        seen["limit_per_table"] = kwargs.get("limit_per_table")
         return [dict(r) for r in rows]
 
     def boom_search(*_a, **_k):
@@ -1650,12 +1651,170 @@ def test_contrary_motif_probe_uses_cheap_lexical(monkeypatch):
     # Cheap Motif must probe the archive stem, not only invent lemma / plural.
     assert "improve" in seen["queries"]
     assert seen["queries"][0] == "improve"
-    assert seen["max_total"] == 16
-    # Cap Motif lexical shortlist; dedupe/surface filtering may retain less.
-    assert 0 < len(out) <= 16
+    # Wider than the old 8-id/table · 16-total window, still a cheap SQL cap.
+    assert seen["limit_per_table"] == rg._CONTRARY_LEX_PER_TABLE
+    assert seen["max_total"] == rg._CONTRARY_LEX_FETCH
+    # Heap-sized Motif lexical shortlist; dedupe/surface filtering may retain less.
+    assert 0 < len(out) <= rg._CONTRARY_HEAP
     ids = [h["id"] for h in out]
-    assert ids == sorted(set(ids))
-    assert all(0 <= i < 16 for i in ids)
+    assert len(ids) == len(set(ids))
+    assert all(0 <= i < 40 for i in ids)
+
+
+def test_contrary_lexical_shortlist_keeps_late_verse_and_its_footnote():
+    """A rare Motif must not drop Dunciad IV.472 while keeping its footnote."""
+    verse = [
+        {
+            "table": "poem_nodes",
+            "id": 13547,
+            "source": "pope_iliad",
+            "text": "The wondering crowds the downward level trod;",
+        },
+        {
+            "table": "poem_nodes",
+            "id": 52069,
+            "source": "dunciad",
+            "text": "And reason downward, till we doubt of God:",
+        },
+    ]
+    note = {
+        "table": "poem_annotation_nodes",
+        "id": 280,
+        "source": "dunciad",
+        "text": (
+            "And reason downward, till we doubt of God: ] "
+            "they reasoned downwards to a visible world"
+        ),
+    }
+    kept = rg._shortlist_contrary_lexical_hits(verse + [note], rg._CONTRARY_HEAP)
+    keys = {(h["table"], h["id"]) for h in kept}
+    assert ("poem_nodes", 52069) in keys
+    assert ("poem_annotation_nodes", 280) in keys
+
+
+def test_contrary_motif_probe_keeps_late_dunciad_verse(monkeypatch):
+    """Contrary downwards probe must seat the poem line, not only the note."""
+    rows = [
+        {
+            "table": "poem_nodes",
+            "id": 13547,
+            "source": "pope_iliad",
+            "text": "The wondering crowds the downward level trod;",
+        },
+        {
+            "table": "poem_nodes",
+            "id": 52069,
+            "source": "dunciad",
+            "text": "And reason downward, till we doubt of God:",
+        },
+        {
+            "table": "poem_annotation_nodes",
+            "id": 280,
+            "source": "dunciad",
+            "text": (
+                "And reason downward, till we doubt of God: ] "
+                "reasoned downwards to a visible world"
+            ),
+        },
+    ]
+
+    def fake_lex(db, query, **kwargs):
+        return [dict(r) for r in rows]
+
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", fake_lex)
+    monkeypatch.setattr(
+        rg.scriblerus_search,
+        "search_literature",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("Motif inject must not run")
+        ),
+    )
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *a, **k: None)
+    out = rg._retrieve_contrary_concept_hits(
+        object(),
+        {"_contrary_concepts": [{"concept": "downwards", "cues": [], "relation": "antonym"}]},
+        ["downwards"],
+        ask="upwards",
+        raw_limit=32,
+        known_keys=set(),
+        known_texts=set(),
+        existing=[],
+    )
+    keys = {(h.get("table"), h.get("id")) for h in out}
+    assert ("poem_nodes", 52069) in keys
+    assert ("poem_annotation_nodes", 280) in keys
+
+
+def test_contrary_inflection_probes_do_not_crowd_late_verse(monkeypatch):
+    """downwards/downward must not restage the same lines and evict IV.472."""
+    rows = []
+    for i, score in enumerate(
+        [0.54, 0.54, 0.45, 0.67, 0.48, 0.42, 0.41, 0.40, 0.38, 0.41]
+    ):
+        rows.append(
+            {
+                "table": "poem_nodes",
+                "id": 1000 + i,
+                "source": "pope_iliad" if i < 4 else "dunciad",
+                "text": f"The downward path of glory {i} descends;",
+                "similarity": score,
+            }
+        )
+    rows[9] = {
+        "table": "poem_nodes",
+        "id": 52069,
+        "source": "dunciad",
+        "text": "And reason downward, till we doubt of God:",
+        "similarity": 0.408,
+    }
+    rows.append(
+        {
+            "table": "poem_annotation_nodes",
+            "id": 280,
+            "source": "dunciad",
+            "text": (
+                "And reason downward, till we doubt of God: ] "
+                "reasoned downwards to a visible world"
+            ),
+            "similarity": 0.55,
+        }
+    )
+    for i in range(12):
+        rows.append(
+            {
+                "table": "chapter_prose_nodes",
+                "id": 2000 + i,
+                "source": "gulliver",
+                "text": f"The island descends strongly downwards in passage {i}.",
+                "similarity": 0.50,
+            }
+        )
+
+    def fake_lex(db, query, **kwargs):
+        return [dict(r) for r in rows]
+
+    monkeypatch.setattr(rg.scriblerus_search, "fetch_lexical_hits", fake_lex)
+    monkeypatch.setattr(
+        rg.scriblerus_search,
+        "search_literature",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("Motif inject must not run")
+        ),
+    )
+    monkeypatch.setattr(rg, "_emit_custom_progress", lambda *a, **k: None)
+    out = rg._retrieve_contrary_concept_hits(
+        object(),
+        {"_contrary_concepts": [{"concept": "downwards", "cues": [], "relation": "antonym"}]},
+        ["downwards"],
+        ask="upwards",
+        raw_limit=32,
+        known_keys=set(),
+        known_texts=set(),
+        existing=[],
+    )
+    keys = {(h.get("table"), h.get("id")) for h in out}
+    assert ("poem_nodes", 52069) in keys
+    assert ("poem_annotation_nodes", 280) in keys
 
 
 def test_shared_heap_keeps_a_poem_when_prose_ties_it():
@@ -3073,6 +3232,93 @@ def test_tag_contrary_respects_one_word_ok_from_record():
     )
     assert hit["contrary_one_word_ok"] is False
     assert hit["contrary_pole_kind"] == "characteristic"
+
+
+def test_self_vet_lexical_reverse_stamps_direct_one_word():
+    """Self-vet skips verify; upwards↔downwards must still be a one-word hold."""
+    recs = rg._python_vet_self_vetted_poles(
+        "upwards",
+        [
+            {
+                "concept": "downwards",
+                "via": "characteristic",
+                "one_word_ok": False,
+                "invent_self_vet": True,
+                "is_double_negative": False,
+                "polarity_rationale": "direct opposite of upwards",
+            }
+        ],
+    )
+    assert len(recs) == 1
+    assert recs[0]["via"] == "direct"
+    assert recs[0]["one_word_ok"] is True
+
+
+def test_self_vet_side_trait_stays_characteristic():
+    recs = rg._python_vet_self_vetted_poles(
+        "upwards",
+        [
+            {
+                "concept": "stagnant",
+                "via": "characteristic",
+                "one_word_ok": False,
+                "invent_self_vet": True,
+                "is_double_negative": False,
+                "polarity_rationale": "upward is the opposite of stagnant",
+            }
+        ],
+    )
+    assert len(recs) == 1
+    assert recs[0]["via"] == "characteristic"
+    assert recs[0].get("one_word_ok") is False
+
+
+def test_tag_contrary_promotes_lexical_reverse_left_characteristic():
+    hit: dict = {}
+    rg._tag_contrary_concept(
+        hit,
+        "downwards",
+        record={
+            "concept": "downwards",
+            "via": "characteristic",
+            "one_word_ok": False,
+            "relation": "contrary",
+            "cues": [],
+        },
+        probe_sim=0.9,
+        ask="upwards",
+    )
+    assert hit["contrary_pole_kind"] == "direct"
+    assert hit["contrary_one_word_ok"] is True
+
+
+def test_characteristic_downward_verse_claims_once_tagged_for_upwards():
+    """A single Motif reverse on a poem line is a Contrary hold for upwards."""
+    hit = _pole(
+        "And reason downward, till we doubt of God:",
+        "downwards",
+        [],
+        target="upwards",
+        ask_sim=0.32,
+        probe_sim=0.9,
+    )
+    rg._tag_contrary_concept(
+        hit,
+        "downwards",
+        record={
+            "concept": "downwards",
+            "via": "characteristic",
+            "one_word_ok": False,
+            "relation": "contrary",
+            "cues": [],
+        },
+        probe_sim=0.9,
+        ask="upwards",
+    )
+    hit["contrary_read"] = True
+    hit["_contrary_sense_ok"] = True
+    assert rg._evaluate_contrary_hit(hit)["tier"] == "strong"
+    assert rg._hit_contrary_claim_worthy(hit)
 
 
 def test_active_morph_and_antonym_poles_survive_neighbor_filter():
@@ -8828,7 +9074,7 @@ def test_filter_soft_sense_penalizes_ask_lemma_and_drops_ce_rejected():
     assert len(kept) == 1
     assert kept[0] is overlap
     assert overlap.get("contrary_ask_lemma_demoted") is True
-    assert overlap.get("contrary_gate_penalty") >= 0.25
+    assert overlap["contrary_gate_penalty"] >= 0.25
     assert overlap.get("aside_reason") == "ask_lemma_overlap"
     assert rg._contrary_aside_reason(rejected) == "ce_unavailable"
     # A foil-bearing Motif line does not push the penalized line off the desk.

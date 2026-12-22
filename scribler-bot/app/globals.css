@@ -2353,37 +2353,33 @@ button:disabled {
   opacity: 0.92;
 }
 
-.hit-verse--pick {
-  display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
+.hit-verse--range {
+  user-select: text;
+  -webkit-user-select: text;
   cursor: default;
+}
+
+.hit-verse--range.is-dragging,
+.hit-verse--range.is-dragging .hit-verse-line {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .hit-verse-line {
   display: block;
-  width: 100%;
-  margin: 0;
-  padding: 0.08rem 0.35rem;
+  margin: 0 -0.18rem;
+  padding: 0.04rem 0.18rem;
   border: 1px solid transparent;
   border-radius: 3px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  line-height: inherit;
-  text-align: left;
-  white-space: pre-line;
-  cursor: pointer;
 }
 
-.hit-verse-line.is-on {
-  border-color: rgba(30, 176, 185, 0.7);
-  background: rgba(30, 176, 185, 0.06);
+.hit-verse-line.is-hovered {
+  background: rgba(244, 244, 245, 0.045);
 }
 
-.hit-verse-line:disabled {
-  opacity: 0.55;
-  cursor: default;
+.hit-verse-line.is-selected-range {
+  background: rgba(244, 244, 245, 0.08);
+  border-color: rgba(212, 212, 216, 0.22);
 }
 
 /* Path hop is primary; Sense/Sound scores stay secondary meta. */

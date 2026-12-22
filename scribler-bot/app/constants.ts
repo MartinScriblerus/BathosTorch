@@ -534,6 +534,8 @@ export type SoundQuery = {
     from_line?: boolean;
     /** Focus line inside the couplet window of a hot hop. */
     seed_line?: string;
+    /** Explicit dragged verse window. Non-empty skips the silent hop seed. */
+    seed_lines?: string[];
     /** Cold Sound Search scores every eligible line. A hot hop sets from_line. */
     thorough?: boolean;
     exclude_table?: string;

@@ -203,15 +203,39 @@ function verseHopLines(hit: SearchHit | SearchHitVariant): string[] {
     return fallback ? [fallback] : [];
 }
 
-/** Prefer the unique displayed line that carries the Ask; otherwise line 1. */
+/** Skip ALL-CAPS titles / one-word crumbs when picking a Sound hop seed. */
+function hopLineLooksLikeVerse(line: string): boolean {
+    const letters = line.replace(/[^A-Za-z]/g, "");
+    if (letters.length >= 8 && letters === letters.toUpperCase()) return false;
+    const words = line.match(/[a-zA-Z']+/g) || [];
+    return words.length >= 2;
+}
+
+/** Prefer the unique displayed line that carries the Ask; otherwise first verse line. */
 function defaultHopLineIndex(lines: string[], query?: string): number {
     const ask = (query || "").trim().toLowerCase();
-    if (!ask || lines.length < 2) return 0;
-    const hits: number[] = [];
-    for (let i = 0; i < lines.length; i++) {
-        if (lines[i].toLowerCase().includes(ask)) hits.push(i);
+    if (ask && lines.length >= 2) {
+        const hits: number[] = [];
+        for (let i = 0; i < lines.length; i++) {
+            if (lines[i].toLowerCase().includes(ask)) hits.push(i);
+        }
+        if (hits.length === 1) return hits[0];
     }
-    return hits.length === 1 ? hits[0] : 0;
+    const verse = lines.findIndex((line) => hopLineLooksLikeVerse(line));
+    return verse >= 0 ? verse : 0;
+}
+
+/** Couplet-scale hop query: 2–4 line cells stay whole; longer cards clip around seed. */
+function hopQueryWindow(lines: string[], seed: string): string {
+    if (!lines.length) return seed;
+    if (lines.length <= 4) return lines.join("\n");
+    const idx = Math.max(
+        0,
+        lines.findIndex((line) => line === seed),
+    );
+    if (idx + 1 < lines.length) return lines.slice(idx, idx + 2).join("\n");
+    if (idx > 0) return lines.slice(idx - 1, idx + 1).join("\n");
+    return seed || lines[0];
 }
 
 /** True when every Match is an exact-token ceiling (lexical blend → 1.0). */
@@ -295,6 +319,47 @@ function locateMatch(display: string, match: string): { start: number; end: numb
     }
 
     return null;
+}
+
+function highlightVerseLine(
+    line: string,
+    hit: SearchHit | SearchHitVariant,
+): ReactNode {
+    const display = hitDisplayText(hit);
+    const match = (hit.match_text || "").trim();
+    if (!match) return line;
+    if (match === display) {
+        return <span className="bg-sky-500/25 text-sky-100">{line}</span>;
+    }
+    const loc = locateMatch(line, match);
+    if (loc) {
+        return (
+            <>
+                <span>{line.slice(0, loc.start)}</span>
+                <span className="bg-sky-500/25 text-sky-100">
+                    {line.slice(loc.start, loc.end)}
+                </span>
+                <span>{line.slice(loc.end)}</span>
+            </>
+        );
+    }
+    const matchLines = match
+        .split("\n")
+        .map((part) => part.trim())
+        .filter(Boolean);
+    if (matchLines.some((part) => part === line || line.includes(part) || part.includes(line))) {
+        return <span className="bg-sky-500/25 text-sky-100">{line}</span>;
+    }
+    return line;
+}
+
+function verseCardCanPick(hit: SearchHit): boolean {
+    const unit = hit.display_unit;
+    return (
+        unit?.display_kind === "verse" ||
+        hit.table === "poem_nodes" ||
+        hit.table === "play_nodes"
+    );
 }
 
 /** Sky mark only on the scored span — not the whole expanded card. */
@@ -642,42 +707,46 @@ function HitCard({
     });
     const echo = hit.role === "echo";
     const hopLines = verseHopLines(hit);
-    const [hopLineIndex, setHopLineIndex] = useState(() =>
-        defaultHopLineIndex(hopLines, query),
+    const seedLine = hopLines[defaultHopLineIndex(hopLines, query)] || "";
+    const canPickVerse = verseCardCanPick(hit) && hopLines.length > 0;
+    const cardRef = useRef<HTMLDivElement | null>(null);
+    const verseRef = useRef<HTMLDivElement | null>(null);
+    const dragRef = useRef({
+        isDragging: false,
+        anchorIdx: 0,
+        focusIdx: 0,
+    });
+    const selectedRangeRef = useRef<[number, number] | null>(null);
+    const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+    const [anchorIdx, setAnchorIdx] = useState<number | null>(null);
+    const [focusIdx, setFocusIdx] = useState<number | null>(null);
+    const [isDragging, setIsDragging] = useState(false);
+    const [selectedRange, setSelectedRange] = useState<[number, number] | null>(
+        null,
     );
-    const safeHopIndex = Math.max(
-        0,
-        Math.min(hopLineIndex, Math.max(0, hopLines.length - 1)),
-    );
-    const seedLine = hopLines[safeHopIndex] || "";
-
-    const selectHopLine = (index: number) => {
-        if (index === safeHopIndex || loadingSound) return;
-        setHopLineIndex(index);
-        setSoundHits([]);
-        setSoundOpen(false);
-        setSoundError("");
-        setEchoHops([]);
-        setPassNote("");
-        setSoundBlendNote("");
-        setShowFrameOrder(false);
-        onSoundEchoes?.(hit, []);
-    };
+    selectedRangeRef.current = selectedRange;
+    const draftRange: [number, number] | null =
+        isDragging && anchorIdx != null && focusIdx != null
+            ? [Math.min(anchorIdx, focusIdx), Math.max(anchorIdx, focusIdx)]
+            : selectedRange;
+    const pickedSeedLines =
+        selectedRange != null
+            ? hopLines.slice(selectedRange[0], selectedRange[1] + 1)
+            : [];
+    const activeSeedLine = pickedSeedLines[0] || seedLine;
 
     /** Blended Sound similarity (prosody) — not Sense MiniLM cosine. */
     const topSoundSim = useMemo(() => {
         const pool = soundHits.length
             ? soundHits
-            : safeHopIndex === defaultHopLineIndex(hopLines, query)
-              ? ((hit.sound_echoes as SearchHit[] | undefined) || [])
-              : [];
+            : ((hit.sound_echoes as SearchHit[] | undefined) || []);
         let best = 0;
         for (const r of pool) {
             const s = Number(r.similarity) || 0;
             if (s > best) best = s;
         }
         return best;
-    }, [soundHits, hit.sound_echoes, safeHopIndex, hopLines, query]);
+    }, [soundHits, hit.sound_echoes]);
     // Highlight only after the reader opened Explore sound — no canned Irony gloss.
     const strongEcho =
         soundOpen && (echo || topSoundSim >= 0.46);
@@ -707,7 +776,7 @@ function HitCard({
         if (echoAxes.opposite) axes.push("opposite");
         if (echoAxes.orthogonal) axes.push("orthogonal", "irony");
         const lens = await fetchData("scriblerus/echo-lens", POST, {
-            seed_text: seedLine,
+            seed_text: activeSeedLine,
             ask: query || "",
             axes,
             neighbors: rows.map((r) => ({
@@ -724,8 +793,69 @@ function HitCard({
         setEchoHops(Array.isArray(lens?.hops) ? lens.hops : []);
     };
 
+    const clearSoundRange = () => {
+        dragRef.current.isDragging = false;
+        setIsDragging(false);
+        setAnchorIdx(null);
+        setFocusIdx(null);
+        setSelectedRange(null);
+    };
+
+    useEffect(() => {
+        if (!canPickVerse) return;
+        const onPointerUp = () => {
+            if (!dragRef.current.isDragging) return;
+            dragRef.current.isDragging = false;
+            setIsDragging(false);
+            const start = Math.min(dragRef.current.anchorIdx, dragRef.current.focusIdx);
+            const end = Math.max(dragRef.current.anchorIdx, dragRef.current.focusIdx);
+            const prev = selectedRangeRef.current;
+            if (
+                prev &&
+                prev[0] === prev[1] &&
+                start === end &&
+                start === prev[0]
+            ) {
+                setSelectedRange(null);
+                setAnchorIdx(null);
+                setFocusIdx(null);
+                return;
+            }
+            setSelectedRange([start, end]);
+        };
+        const onKey = (event: KeyboardEvent) => {
+            if (event.key === "Escape") clearSoundRange();
+        };
+        const onPointerDown = (event: PointerEvent) => {
+            const target = event.target as Node | null;
+            if (!target) return;
+            if (cardRef.current?.contains(target)) return;
+            if (selectedRangeRef.current || dragRef.current.isDragging) {
+                clearSoundRange();
+            }
+        };
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("keydown", onKey);
+        window.addEventListener("pointerdown", onPointerDown);
+        return () => {
+            window.removeEventListener("pointerup", onPointerUp);
+            window.removeEventListener("keydown", onKey);
+            window.removeEventListener("pointerdown", onPointerDown);
+        };
+    }, [canPickVerse]);
+
+    const rangeKey = selectedRange ? `${selectedRange[0]}:${selectedRange[1]}` : "";
+    const prevRangeKey = useRef(rangeKey);
+    useEffect(() => {
+        if (prevRangeKey.current === rangeKey) return;
+        prevRangeKey.current = rangeKey;
+        setSoundHits([]);
+        setSoundOpen(false);
+        setSoundError("");
+    }, [rangeKey]);
+
     const exploreSound = async () => {
-        if (loadingSound || !seedLine) return;
+        if (loadingSound || !activeSeedLine) return;
         if (soundHits.length) {
             setSoundOpen((open) => !open);
             return;
@@ -741,8 +871,11 @@ function HitCard({
         });
         try {
             const res = await fetchData("scriblerus/search-by-sound", POST, {
-                query: hopLines.join("\n") || seedLine,
-                seed_line: seedLine,
+                query: pickedSeedLines.length
+                    ? pickedSeedLines.join("\n")
+                    : hopQueryWindow(hopLines, seedLine) || seedLine,
+                seed_line: activeSeedLine,
+                ...(pickedSeedLines.length ? { seed_lines: pickedSeedLines } : {}),
                 limit: 8,
                 relation: "similar",
                 from_line: true,
@@ -840,35 +973,67 @@ function HitCard({
     
 
     return (
-        <div className={`hit-card rounded border px-3 py-2 ${echo || strongEcho ? "border-sky-500/70" : "border-zinc-700/50"}`}>
+        <div
+            ref={cardRef}
+            className={`hit-card rounded border px-3 py-2 ${echo || strongEcho ? "border-sky-500/70" : "border-zinc-700/50"}`}
+        >
             <div className="hit-card-top">
                 <div className="hit-card-body min-w-0 flex-1">
                     {context ? (
                         <p className="hit-verse hit-verse--variant mb-2 opacity-90">{context}</p>
                     ) : null}
-                    {hopLines.length > 1 ? (
+                    {canPickVerse ? (
                         <div
-                            className="hit-verse hit-verse--pick select-text"
-                            role="listbox"
-                            aria-label="Line for sound match"
+                            ref={verseRef}
+                            className={[
+                                "hit-verse",
+                                "hit-verse--range",
+                                isDragging ? "is-dragging select-none" : "",
+                            ]
+                                .filter(Boolean)
+                                .join(" ")}
+                            onPointerLeave={() => {
+                                if (!dragRef.current.isDragging) setHoveredIdx(null);
+                            }}
                         >
-                            {hopLines.map((line, i) => (
-                                <button
-                                    key={`${i}-${line.slice(0, 24)}`}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={i === safeHopIndex}
-                                    className={
-                                        i === safeHopIndex
-                                            ? "hit-verse-line is-on"
-                                            : "hit-verse-line"
-                                    }
-                                    disabled={loadingSound}
-                                    onClick={() => selectHopLine(i)}
-                                >
-                                    {line}
-                                </button>
-                            ))}
+                            {hopLines.map((line, i) => {
+                                const inDraft =
+                                    draftRange != null &&
+                                    i >= draftRange[0] &&
+                                    i <= draftRange[1];
+                                return (
+                                    <span
+                                        key={`${i}:${line}`}
+                                        className={[
+                                            "hit-verse-line",
+                                            hoveredIdx === i ? "is-hovered" : "",
+                                            inDraft ? "is-selected-range" : "",
+                                        ]
+                                            .filter(Boolean)
+                                            .join(" ")}
+                                        onPointerDown={(event) => {
+                                            if (event.button !== 0) return;
+                                            event.preventDefault();
+                                            dragRef.current = {
+                                                isDragging: true,
+                                                anchorIdx: i,
+                                                focusIdx: i,
+                                            };
+                                            setAnchorIdx(i);
+                                            setFocusIdx(i);
+                                            setIsDragging(true);
+                                        }}
+                                        onPointerEnter={() => {
+                                            setHoveredIdx(i);
+                                            if (!dragRef.current.isDragging) return;
+                                            dragRef.current.focusIdx = i;
+                                            setFocusIdx(i);
+                                        }}
+                                    >
+                                        {highlightVerseLine(line, hit)}
+                                    </span>
+                                );
+                            })}
                         </div>
                     ) : (
                         <p className="hit-verse select-text">
@@ -891,13 +1056,17 @@ function HitCard({
             </div>
             <div className="hit-card-actions">
                 <div className="hit-card-actions-main">
-                    {seedLine ? (
+                    {activeSeedLine ? (
                         <button
                             type="button"
                             onClick={exploreSound}
                             disabled={loadingSound}
                             aria-busy={loadingSound}
-                            title={`Find Sound Match from: ${seedLine}`}
+                            title={
+                                pickedSeedLines.length
+                                    ? `Find Sound Match from: ${pickedSeedLines.join(" / ")}`
+                                    : `Find Sound Match from: ${seedLine}`
+                            }
                             className={[
                                 "hit-sound-btn",
                                 loadingSound ? "is-loading" : "",
@@ -913,8 +1082,14 @@ function HitCard({
                             {loadingSound
                                 ? "Finding Sound Match…"
                                 : soundHits.length
-                                    ? (soundOpen ? "Hide sound" : `Find Sound Match · ${soundHits.length}`)
-                                    : "Find Sound Match"}
+                                    ? (soundOpen
+                                        ? "Hide sound"
+                                        : `Find Sound Match · ${soundHits.length}`)
+                                    : pickedSeedLines.length
+                                        ? `Find Sound Match · ${pickedSeedLines.length} line${
+                                              pickedSeedLines.length === 1 ? "" : "s"
+                                          }`
+                                        : "Find Sound Match"}
                         </button>
                     ) : null}
                 </div>
@@ -1011,7 +1186,7 @@ function HitCard({
                                                         if (next.opposite) axes.push("opposite");
                                                         if (next.orthogonal) axes.push("orthogonal", "irony");
                                                         const lens = await fetchData("scriblerus/echo-lens", POST, {
-                                                            seed_text: seedLine,
+                                                            seed_text: activeSeedLine,
                                                             ask: query || "",
                                                             axes,
                                                             neighbors: soundHits.map((r) => ({
