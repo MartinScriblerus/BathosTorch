@@ -437,7 +437,7 @@ def test_fill_proposes_only_the_missing_slots_and_never_a_dropped_foil(_live, mo
 
 
 def test_invent_spin_aborts_when_ollama_only_recycles_rejects(monkeypatch):
-    """Do not burn five Ollama rounds when invent ignores the reject bag."""
+    """One spin only, even when invent ignores the reject bag."""
     calls = {"n": 0}
     rg._last_contrary_tried[:] = ["overgrowth", "negligence", "harmony"]
 
@@ -452,7 +452,8 @@ def test_invent_spin_aborts_when_ollama_only_recycles_rejects(monkeypatch):
     st: dict = {"relation": "opposite", "phase": "search"}
     out = rg._discover_generic_contrary_poles("pruning", state=st)
     assert out == []
-    assert calls["n"] == 2
+    assert rg._CONTRARY_INVENT_SPIN_MAX == 1
+    assert calls["n"] == 1
 
 
 def test_roster_scrub_preserves_user_kept_foils(_live, monkeypatch):

@@ -8746,6 +8746,25 @@ def _contrary_queries_for_pole(ask: str, pole: str, record: dict[str, Any]) -> l
                 break
         return terms
     prefix = _is_prefix_negation(ask, pole_l)
+    # Prefer Motif-safe -ment stems (improve←improvement) before the invent
+    # lemma and automatic plurals. Do NOT hoist ence/ance silent-e peels
+    # (cohere / permane) — those stay demoted below adjective + Club past.
+    stem_prefs: list[str] = []
+    pl = pole_l.lower()
+    if not record.get("archive_probe") and (
+        pl.endswith("ment") or pl.endswith("ments")
+    ):
+        for v in _pole_lexical_variants(pole_l):
+            vl = " ".join(str(v or "").split()).strip()
+            if not vl or vl.lower() == pl:
+                continue
+            # improve ⊂ improvement; skip unrelated shorter variants.
+            if len(vl) < len(pole_l) and pl.startswith(vl.lower()):
+                stem_prefs.append(vl)
+    if stem_prefs:
+        stem_prefs.sort(key=lambda s: (len(s), s.lower()))
+        for s in stem_prefs[:1]:
+            _add(s, allow_ask_embed=prefix)
     _add(pole_l, allow_ask_embed=prefix)
     # Orthographic twins (single↔doubled consonant) — Motif-inject only when
     # the twin actually prints. Unattested junk (particular→pparticular /
@@ -19713,6 +19732,66 @@ def _contrary_admit_thin_claim(hit: dict[str, Any]) -> bool:
         return False
     if hit.get("_contrary_sense_ok") is False:
         return False
+    # Bare antithesis_probe without Motif desk stamp is probe/embedding
+    # noise (scary→courage, bubble→land), not a Motif-named near-miss.
+    # Ignore evaluate-minted ``contrary_concept`` — only desk stamps count.
+    # Deep Ask ≤ ceiling still claims on the embedding-only path above.
+    concepts = [
+        str(c).strip()
+        for c in (hit.get("contrary_concepts") or [])
+        if str(c).strip()
+    ]
+    if (
+        str(hit.get("contrary_via") or "") == "antithesis_probe"
+        and not concepts
+        and not hit.get("contrary_read")
+        and not hit.get("contrary_one_word_ok")
+        and not hit.get("contrary_user_kept")
+    ):
+        return False
+    # Association / empty-evidence semantic is Motif-near junk (oak under
+    # permanence, moth under butterfly, bulls under bullion) — not a hold.
+    # Thin admit is for Motif-named compound near-misses only.
+    verdict = None
+    tier = str(hit.get("contrary_tier") or "")
+    evidence = [
+        str(e).strip()
+        for e in (hit.get("contrary_evidence") or [])
+        if str(e).strip()
+    ]
+    if not tier or (tier in {"association", "semantic"} and not evidence):
+        verdict = _evaluate_contrary_hit(hit)
+        tier = str(verdict.get("tier") or tier)
+        evidence = [
+            str(e).strip()
+            for e in (verdict.get("evidence") or evidence)
+            if str(e).strip()
+        ]
+    if tier == "association" or (tier == "semantic" and not evidence):
+        return False
+    # High-Ask empty-evidence semantic-only (dense/moderate): Sense near-miss
+    # (Burlington via inefficiency) — not a Motif-named compound near-miss.
+    semantic_only = bool(
+        hit.get("contrary_semantic_only")
+        or hit.get("lexical_surface") is False
+    )
+    if (
+        semantic_only
+        and tier in {"dense", "moderate", "semantic"}
+        and not evidence
+        and float(hit.get("similarity") or 0) > float(contrary_ceiling())
+    ):
+        return False
+    # Characteristic without one_word_ok: refuse incidental one-word
+    # side-traits (stagnant blood) that never cleared the compound bar.
+    if (
+        str(hit.get("contrary_pole_kind") or "").lower() == "characteristic"
+        and not hit.get("contrary_one_word_ok")
+        and _keep_needs_two_evidence(hit)
+        and len({e.lower() for e in evidence}) < 2
+        and not _contrary_characteristic_motif_named(hit, verdict)
+    ):
+        return False
     if not _contrary_thin_rank_ok(hit):
         return False
     _contrary_add_gate_penalty(hit, 0.20)
@@ -20791,7 +20870,9 @@ def _evaluate_contrary_hit(hit: dict[str, Any]) -> dict[str, Any]:
             if rank > best[0] or (rank == best[0] and len(evidence) > len(best[3])):
                 best = (rank, tier, concept, evidence[:4], probe_surface)
     tier, concept, evidence, probe_surf = best[1], best[2], best[3], best[4]
-    if hit.get("contrary_read") and tier == "association":
+    # contrary_read must not promote empty association (stem-collision bulls,
+    # distinguish under conformity) into claimable semantic.
+    if hit.get("contrary_read") and tier == "association" and evidence:
         tier = "semantic"
     if tier in {"association", "semantic"} and ask_sim <= contrary_ceiling():
         # Ollama "kept" a line with none of the opposing word. Cosine still

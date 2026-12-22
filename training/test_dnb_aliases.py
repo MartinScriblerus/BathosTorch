@@ -184,7 +184,7 @@ def test_latin_uni_is_not_un_negation():
     assert "signifyd" not in rg._filter_sterile_neighbors(
         "unify", ["signifyd", "ratifyd", "unite", "horror"]
     )
-    # Motif-less unify: floor neighbors (unheard / united) are not Matches.
+    # Match floor is the 0.40 Consider floor, with or without a Motif seat.
     junk = [
         {
             "table": "poem_nodes",
@@ -199,17 +199,19 @@ def test_latin_uni_is_not_un_negation():
                 (0.44, "And fought united, and united died."),
                 (0.40, "And universal darkness buries all."),
                 (0.56, "A real Motif-less high cosine line."),
+                (0.39, "A line just under the floor."),
             ]
         )
     ]
     kept = rg._similar_pass_for_matches(junk, "unify")
-    assert [h["id"] for h in kept] == [3]
-    # One Motif exact must not unlock the un-* flood.
+    assert rg.unsupported_approve_sim() == rg.claim_sim() == 0.40
+    assert {h["id"] for h in kept} == {0, 1, 2, 3}
+    # A Motif exact does not move the floor either way.
     junk[0]["exact_match"] = True
     junk[0]["match_text"] = "They seek to unify the scattered clubs."
     junk[0]["text"] = junk[0]["match_text"]
     kept2 = rg._similar_pass_for_matches(junk, "unify")
-    assert {h["id"] for h in kept2} == {0, 3}
+    assert {h["id"] for h in kept2} == {0, 1, 2, 3}
 
 
 def test_thomas_more_does_not_lock_on_thomas_alone():

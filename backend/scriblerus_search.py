@@ -5515,7 +5515,19 @@ def fetch_lexical_hits(
         """
         params["lim"] = lim
         rows = None
-        if not sources and not works and not categories:
+        # In-memory Motif lexical only for real SQLAlchemy sessions. Fake /
+        # stub db objects (unit tests) must take the SQL path so a failed
+        # table still rollbacks and the next table can run.
+        try:
+            from sqlalchemy.orm import Session as _SaSession
+        except Exception:  # pragma: no cover
+            _SaSession = ()  # type: ignore[misc, assignment]
+        if (
+            not sources
+            and not works
+            and not categories
+            and isinstance(db, _SaSession)
+        ):
             cached_rows = _lexical_cached_table_rows(
                 db, table_name, text_field, query, patterns, spans, lim
             )
@@ -5525,6 +5537,8 @@ def fetch_lexical_hits(
             try:
                 rows = db.execute(text(sql), params).fetchall()
             except Exception:
+                # Preserve session hygiene: a meter/abort on one table must
+                # not leave InFailedSqlTransaction for the next table.
                 try:
                     db.rollback()
                 except Exception:

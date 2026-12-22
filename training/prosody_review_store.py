@@ -30,6 +30,7 @@ SPLIT_WORKS: dict[str, tuple[str, ...]] = {
     "train": ("pope_rol", "pope_eoc", "gay_shep_prol", "swift_shower"),
     "test_in_domain": ("gay_shep_monday",),
     "test_ood_addison": ("addison_campaign",),
+    "test_ood_arbuthnot": ("epistle_arbuthnot",),
 }
 EXPECTED_RECORDS = {
     "pope_rol": 314,
@@ -38,6 +39,7 @@ EXPECTED_RECORDS = {
     "swift_shower": 136,
     "gay_shep_monday": 265,
     "addison_campaign": 917,
+    "epistle_arbuthnot": 935,
 }
 SPLIT_OF_WORK = {
     work: split for split, works in SPLIT_WORKS.items() for work in works
@@ -245,7 +247,7 @@ def build_manifest(records: Sequence[Mapping[str, Any]], source: str) -> dict[st
             continue
         by_work[work].append(rec)
     if unknown:
-        raise ValueError(f"records outside the six poems: {unknown[:8]}")
+        raise ValueError(f"records outside the frozen poems: {unknown[:8]}")
 
     splits: dict[str, Any] = {}
     for split, works in SPLIT_WORKS.items():

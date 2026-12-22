@@ -1468,7 +1468,7 @@ def test_desunt_lacuna_is_not_a_sense_line():
 
 def test_probe_fanout_keeps_ask_proximity_on_desk():
     # Probe surfaces the line; desk Sense % stays Ask-cosine (not probe 1.00).
-    # Modern neighbor probes need unsupported Ask-cosine (≥0.55) to prepare.
+    # Modern neighbor probes need the Match floor (0.40) on Ask cosine.
     hit = {
         "text": "Dulness o'er all possessed her ancient right",
         "similarity": 0.56,  # ask-anchored, clears unsupported bar
@@ -1490,7 +1490,7 @@ def test_probe_fanout_keeps_ask_proximity_on_desk():
     assert _hit_claim_worthy(prepared[0])
     # Below unsupported: probe-strong but Ask-thin rows stay out of prepare.
     thin = dict(hit)
-    thin["similarity"] = 0.42
+    thin["similarity"] = 0.39
     assert _prepare_probe_claim_hits([thin], "Dulness", ask="anachronism") == []
 
 
@@ -1707,8 +1707,8 @@ def test_prune_keeps_claim_bar_cosine_when_motif_on_desk():
     assert ids == {99, 11147, 2326}
 
 
-def test_similar_pass_does_not_unlock_floor_neighbors_via_motif_seat():
-    """Motif exact must not promote Motif-less Ask-floor neighbors (enters/begun)."""
+def test_similar_pass_keeps_floor_neighbors_beside_motif_seat():
+    """A Motif-less line at the floor is a Match; one below it is not."""
     from research_graph import (
         _similar_pass_for_matches,
         claim_sim,
@@ -1734,9 +1734,10 @@ def test_similar_pass_does_not_unlock_floor_neighbors_via_motif_seat():
         "legible": True,
         "valid": True,
     }
-    assert max(claim_sim(), 0.42) < unsupported_approve_sim()
-    kept = _similar_pass_for_matches([motif, junk], "initiation")
-    assert {h["id"] for h in kept} == {1}
+    below = dict(junk, id=3, similarity=claim_sim() - 0.01)
+    assert unsupported_approve_sim() == claim_sim()
+    kept = _similar_pass_for_matches([motif, junk, below], "initiation")
+    assert {h["id"] for h in kept} == {1, 2}
 
 
 def test_next_query_stops_after_period_forks_lexically_tried(monkeypatch):
@@ -2166,8 +2167,8 @@ def test_mid_cosine_neighbor_is_not_a_match():
     assert [h["id"] for h in state["approved_hits"]] == [9]
 
 
-def test_hold_floor_pool_stays_in_not_followed():
-    """0.40 clears. Lines under the claim bar stay in Not followed."""
+def test_hold_floor_pool_splits_at_the_match_floor():
+    """0.40 clears as a Match. Lines under it stay in Not followed."""
     from research_graph import _reassess
 
     pool = [
@@ -2203,18 +2204,14 @@ def test_hold_floor_pool_stays_in_not_followed():
     out = _reassess(state)
     held = [h for h in (out.get("approved_hits") or []) if h.get("approved")]
     held_sims = {round(float(h["similarity"]), 2) for h in held}
-    # Claim bar (0.40) is consideration only — Matches need unsupported ≥0.55.
-    assert held_sims == set()
+    assert held_sims == {0.41, 0.40}
     asides = out.get("_unfollowed") or []
     aside_sims = {round(float(h["similarity"]), 2) for h in asides}
-    assert {0.41, 0.40, 0.39} <= aside_sims
+    assert 0.39 in aside_sims
+    assert not aside_sims & {0.41, 0.40}
     reasons = {
-        round(float(h["similarity"]), 2): h.get("aside_reason")
-        for h in asides
-        if round(float(h["similarity"]), 2) in {0.41, 0.40, 0.39}
+        round(float(h["similarity"]), 2): h.get("aside_reason") for h in asides
     }
-    assert reasons[0.41] == "below_match"
-    assert reasons[0.40] == "below_match"
     assert reasons[0.39] == "below_floor"
 
 
