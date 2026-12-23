@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import math
 import re
 import copy
 from collections import Counter
@@ -417,6 +418,21 @@ def stress_parity_ok(query_count: int, cand_count: int, tol: float = 0.25) -> bo
     return abs(int(cand_count) - int(query_count)) / float(query_count) <= float(tol) + 1e-9
 
 
+_STRESS_RATIO_SIGMA = 0.45
+
+
+def stress_length_ratio_weight(seed_stresses: int, target_stresses: int) -> float:
+    """Smooth Gaussian decay on cross-genre stress-count mismatch.
+
+    ±25% windows stay near 0.86–1.00. Longer or shorter clauses taper
+    instead of dropping to 0. Verse → Verse never calls this.
+    """
+    if int(seed_stresses) <= 0:
+        return 1.0
+    ratio = float(target_stresses) / float(max(int(seed_stresses), 1))
+    return float(math.exp(-0.5 * ((ratio - 1.0) / _STRESS_RATIO_SIGMA) ** 2))
+
+
 def window_tape_cosine(query_lines: Sequence[str], cand_lines: Sequence[str]) -> float:
     """Cadence/tape cosine between two scored windows."""
     q = " ".join(str(ln).strip() for ln in query_lines if str(ln).strip())
@@ -660,7 +676,7 @@ _TEXTURE_WEIGHTS = {
     "onset": 0.20,
     "rare_coverage": 0.15,
 }
-_CADENCE_WEIGHT = 0.15
+_CADENCE_WEIGHT = 0.0
 _TEXTURE_STOPWORDS = frozenset(
     {
         "to",
@@ -850,8 +866,8 @@ def cross_genre_window_score(
     weak desk signal. Blend that remainder with the internal texture channels
     named for cross-genre matching: stressed onsets, vowel+coda clusters, and
     shared phones. Stopword / unstressed phones are downweighted before the
-    texture bags are L1-renormalized. A 2-clause prose cadence term is mixed
-    in only on this cross-genre scorer.
+    texture bags are L1-renormalized. Stress-count mismatch is a Gaussian
+    length-ratio decay on this cross-genre scorer only.
     """
     if not query_lines or not cand_lines:
         return 0.0, ""
@@ -903,12 +919,17 @@ def cross_genre_window_score(
             best_span = line_span
     base = sum(scores) / len(scores) if scores else 0.0
     if (
-        prose_candidate
+        _CADENCE_WEIGHT > 0.0
+        and prose_candidate
         and seed_has_caesura_or_antithesis(query_lines)
         and len([ln for ln in cand_lines if str(ln).strip()]) == 2
     ):
         cadence = cola_cadence_reward(cand_lines)
         base = (base + _CADENCE_WEIGHT * cadence) / (1.0 + _CADENCE_WEIGHT)
+    base *= stress_length_ratio_weight(
+        window_stress_count(query_lines),
+        window_stress_count(cand_lines),
+    )
     return float(base), best_span
 
 
@@ -2512,7 +2533,6 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
         prosody_analyzer.analyze_prosody(unit, include_phoneme_sequence=True)
         for unit in (query_units or [hop_window])
     ]
-    query_stress = window_stress_count(query_units)
     exclude_key = None
     if getattr(req, "exclude_id", None) is not None:
         exclude_key = (getattr(req, "exclude_table", None), int(req.exclude_id))
@@ -2684,20 +2704,6 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
         cand_text = "\n".join(cand_units) if target_genre == "verse" else " ".join(cand_units)
         if hop_window_near_self(hop_window, cand_text):
             continue
-        if not stress_parity_ok(
-            query_stress, window_stress_count(cand_units), stress_tol
-        ):
-            # A wrap-joined prose period can outgrow the stored crumb.
-            # Keep the passage if the original row still matches seed stress.
-            row_text = str(cand.get("row_text") or "").strip()
-            if not (
-                target_genre == "prose"
-                and row_text
-                and stress_parity_ok(
-                    query_stress, window_stress_count([row_text]), stress_tol
-                )
-            ):
-                continue
         tape = window_tape_cosine(query_units, cand_units)
         if tape < tape_floor:
             continue
@@ -2808,8 +2814,8 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
         "score_cap": MAX_SCORE,
         "ranked_by": "cross_genre_texture",
         "candidate_gate": (
-            f"stress ±{stress_tol:.0%}; tape cosine ≥ {tape_floor:.2f}; "
-            "end-rhyme masked"
+            f"stress Gaussian σ={_STRESS_RATIO_SIGMA:.2f}; "
+            f"tape cosine ≥ {tape_floor:.2f}; end-rhyme masked"
         ),
         "sound_ranker_fit": (
             str(sound_ranker.get("fit") or "") or None if sound_ranker else None

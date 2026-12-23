@@ -90,7 +90,9 @@ def test_cola_cadence_rewards_balanced_semicolon_windows():
     rewarded, _ = scriblerus_sound.cross_genre_window_score(
         seed, balanced, prose_candidate=True
     )
-    assert rewarded != plain
+    # Cadence reward still scores the window; the live mix weight is 0.
+    assert scriblerus_sound._CADENCE_WEIGHT == 0.0
+    assert rewarded == plain
 
 
 def test_split_cola_merges_short_vocatives():

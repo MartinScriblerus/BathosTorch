@@ -497,6 +497,30 @@ venv/bin/python -m training.replay_contrary_output \
 * **Slice specialization:** Row 3 leads on **satiric** and **monosemous** queries, whereas **Claude Opus 4.5** leads on **anachronism** queries (`0.3125` MRR / `0.2500` Hit@1).
 * **Parameter accounting:** Parameter counts reflect disclosed local checkpoint weights only; no claim is made regarding undisclosed commercial API parameter counts.
 
+### Cross-Genre Sound &amp; Sense Audit (35-Pair Diagnostic Benchmark)
+
+`training/eval_paired_review.py` scores a private 35-pair Paired Review diagnostic set. Each pair carries a root Ask, a seed window, and a candidate, labeled for Sound Lock and for Sense of the Ask. The gold file and the LLM caches stay outside this repository. Ollama and OpenRouter rows reuse those caches.
+
+| System | Sound ROC-AUC | Sound PR-AUC | Sound F1 | Pairwise Sense F1 | Mean Latency | Latency Ratio | Cost / 1k Pairs |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scriblerus_sound.py` | 0.5921 | 0.5934 | **0.5625** | — | 22.7 ms | 1.00× | $0.00 |
+| `qwen2.5:3b` Local SLM | 0.4013 | 0.5248 | 0.0833 | 0.2727 | 783 ms | 34.5× | $0.00 |
+| `openai/gpt-4o` | **0.6217** | **0.6294** | 0.5000 | 0.6875 | 1,152 ms | 50.8× | $0.59 |
+| `anthropic/claude-opus-4.5` | 0.5230 | 0.5549 | 0.4848 | **0.8824** | 1,137 ms | 50.1× | $1.41 |
+
+`scriblerus_sound.py` does not emit a Sense Match, so its Pairwise Sense F1 is blank.
+
+**Slice highlights:**
+* **Poem → Poem:** Sound ROC-AUC **0.7857** on the unchanged Verse → Verse path.
+* **Poem → Prose:** Sound ROC-AUC **0.5600** after the hard ±25% stress cutoff was replaced with smooth Gaussian length-ratio decay.
+* **Cold/Hot Sound hops:** Sound ROC-AUC **0.9583**.
+* **Semantic inflation check:** **−0.2132**. Pairs marked Sense without Sound score below Neither, so the phonetic channel shows no semantic leakage.
+
+**Retriever vs. post-retrieval verifier:**
+* Claude Opus 4.5 is a strong **post-retrieval verifier**. Given a pair that has already been selected, it reads Sense well (**0.8824** Pairwise Sense F1). That is an O(1) judgment on one candidate. It is a poor acoustic judge (**0.4848** Sound F1) and remains about **50×** slower, at **$1.41 / 1k pairs**, than the local deterministic retrieval channels (**22.7 ms**, **$0.00**).
+* The local Sound and Sense channels are **retrievers**. They rank the archive cheaply. A frontier model is better reserved for checking a short list after retrieval.
+* On the **n=22** cross-genre pairs, leave-one-ask-out Ridge (α=100) looks strong in-sample (**0.7436** ROC-AUC) and collapses when an Ask is held out (**0.0769**). The zero-shot deterministic cross-genre features (**0.4615**) generalize better on this sample. A learned cross-genre ranker should wait for a larger cross-genre corpus.
+
 ### Figures & Frozen-Pool Evaluation
 
 * [Pareto frontier](docs/figures/contrary_pareto_frontier.svg)
