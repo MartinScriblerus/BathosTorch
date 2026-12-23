@@ -341,7 +341,7 @@ export type InputAreaProps = {
         neighbor: SearchHit,
         relation: "similar" | "opposite" | "orthogonal",
         seed?: SearchHit
-    ) => void;
+    ) => void | Promise<void>;
     hopStack?: HopFrame[];
     hopIndex?: number;
     onHopSelect?: (index: number) => void;

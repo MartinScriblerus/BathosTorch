@@ -17,6 +17,7 @@ import literary_works
 import prosody_analyzer
 import scriblerus_search
 from sqlalchemy import text as sql_text
+import wrapped_prose
 
 
 # Duplicate cuts for Sound retrieval. exclude_id is applied by the caller.
@@ -386,6 +387,11 @@ def split_cola(text: str) -> list[str]:
 
 _BOUNDARY_FEATURE_KEYS = frozenset({"end_rhyme"})
 _PROSE_COLA_CACHE: dict[tuple[str, int], list[str]] = {}
+_PROSE_WRAP_CACHE: dict[tuple[str, int], str] = {}
+_PROSE_COLA_MIN_WORDS = 12
+_PROSE_COLA_MAX_WORDS = 42
+_COLA_COMMA = re.compile(r"(?<=,)\s+")
+_WRAP_NEIGHBOR_SPAN = 12
 
 
 def verse_verse_fast_path(req) -> bool:
@@ -466,19 +472,186 @@ def mask_boundary_sound_weights(
     return weights
 
 
+def _cola_window_word_count(units: Sequence[str]) -> int:
+    return sum(_cola_word_count(unit) for unit in units)
+
+
+def _merge_short_cola_bits(bits: Sequence[str]) -> list[str]:
+    merged: list[str] = []
+    carry = ""
+    for part in bits:
+        piece = f"{carry} {part}".strip() if carry else str(part).strip()
+        if not piece:
+            continue
+        if _cola_word_count(piece) < 4:
+            carry = piece
+            continue
+        merged.append(piece)
+        carry = ""
+    if carry:
+        if merged:
+            merged[-1] = f"{merged[-1]} {carry}".strip()
+        else:
+            merged.append(carry)
+    return merged
+
+
+def split_cola_secondary_commas(clause: str) -> list[str]:
+    """Split an overlong clause at commas. Keep the clause if it cannot shrink."""
+    raw = str(clause or "").strip()
+    if not raw or _cola_word_count(raw) <= _PROSE_COLA_MAX_WORDS:
+        return [raw] if raw else []
+    bits = [bit.strip() for bit in _COLA_COMMA.split(raw) if bit and bit.strip()]
+    if len(bits) <= 1:
+        return [raw]
+    merged = _merge_short_cola_bits(bits)
+    return merged or [raw]
+
+
+def bound_prose_cola_clauses(clauses: Sequence[str]) -> list[str]:
+    """Apply secondary comma splits only to clauses over the max window."""
+    out: list[str] = []
+    for clause in clauses:
+        out.extend(split_cola_secondary_commas(clause))
+    return [part for part in out if part]
+
+
+def bound_prose_cola_windows(clauses: Sequence[str]) -> list[list[str]]:
+    """Sliding prose windows kept between 12 and 42 words when the passage allows.
+
+    Short 2-clause windows grow by the next clause. Overlong pairs fall back to
+    single-clause windows. No clause is dropped.
+    """
+    units = [str(clause).strip() for clause in clauses if str(clause).strip()]
+    if not units:
+        return []
+    if len(units) == 1:
+        return [list(units)]
+    windows: list[list[str]] = []
+    covered: set[int] = set()
+    last = len(units) - 1
+    for i in range(last):
+        window = [units[i], units[i + 1]]
+        words = _cola_window_word_count(window)
+        if words > _PROSE_COLA_MAX_WORDS:
+            windows.append([units[i]])
+            covered.add(i)
+            continue
+        if words < _PROSE_COLA_MIN_WORDS and i + 2 <= last:
+            grown = window + [units[i + 2]]
+            if _cola_window_word_count(grown) <= _PROSE_COLA_MAX_WORDS:
+                window = grown
+        windows.append(window)
+        covered.update(range(i, i + len(window)))
+    if last not in covered:
+        windows.append([units[last]])
+    return windows
+
+
 def prose_cola_windows(table: str, row_id: int, text: str) -> list[list[str]]:
     """Cached sliding 2-clause windows for one prose passage."""
     key = (str(table), int(row_id))
     clauses = _PROSE_COLA_CACHE.get(key)
     if clauses is None:
-        clauses = split_cola(text)
+        clauses = bound_prose_cola_clauses(split_cola(text))
         _PROSE_COLA_CACHE[key] = clauses
     if not clauses:
         body = str(text or "").strip()
         return [[body]] if body else []
-    if len(clauses) == 1:
-        return [list(clauses)]
-    return [clauses[i : i + 2] for i in range(len(clauses) - 1)]
+    return bound_prose_cola_windows(clauses)
+
+
+def prose_row_needs_wrap_join(text: str) -> bool:
+    """True when a stored prose row is a wrapped dedication / chapter crumb."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if raw[:1].islower():
+        return True
+    return not scriblerus_search.ends_with_sentence_punct(raw)
+
+
+def join_wrapped_prose_neighborhood(
+    lines: Sequence[str], focus_index: int
+) -> str:
+    """Join wrapped neighbors around one crumb into its rhetorical period."""
+    cleaned = [str(line or "").strip() for line in lines]
+    if not cleaned:
+        return ""
+    focus = max(0, min(int(focus_index), len(cleaned) - 1))
+    buf: list[str] = []
+    start = 0
+    spans: list[tuple[int, int, str]] = []
+    for i, line in enumerate(cleaned):
+        if not line:
+            continue
+        if not buf:
+            start = i
+        buf.append(line)
+        # Same flush rule as join_wrapped_lines: a closed sentence ends the wrap.
+        if wrapped_prose._SENTENCE_END.search(line) and not wrapped_prose._ABBREV_END.search(line):
+            spans.append((start, i, " ".join(buf)))
+            buf = []
+    if buf:
+        spans.append((start, len(cleaned) - 1, " ".join(buf)))
+    for lo, hi, sentence in spans:
+        if lo <= focus <= hi:
+            return sentence
+    return cleaned[focus]
+
+
+def join_wrapped_prose_row(
+    db,
+    table: str,
+    row_id: int,
+    source: str,
+    category: Optional[str],
+    text: str,
+) -> str:
+    """Rejoin hard-wrapped prose rows so cola windows see a full period."""
+    body = str(text or "").strip()
+    if not body or not prose_row_needs_wrap_join(body):
+        return body
+    key = (str(table), int(row_id))
+    cached = _PROSE_WRAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    field = scriblerus_search.TABLE_TEXT_FIELDS.get(str(table or ""))
+    if not field or db is None:
+        return body
+    sql = f"""
+        SELECT id, source, category, {field} AS text
+        FROM {table}
+        WHERE id BETWEEN :lo AND :hi
+        ORDER BY id
+    """
+    try:
+        rows = db.execute(
+            sql_text(sql),
+            {
+                "lo": int(row_id) - _WRAP_NEIGHBOR_SPAN,
+                "hi": int(row_id) + _WRAP_NEIGHBOR_SPAN,
+            },
+        ).fetchall()
+    except Exception:
+        return body
+    neighborhood: list[str] = []
+    focus_index = 0
+    for row in rows:
+        mapping = row._mapping
+        if str(mapping.get("source") or "") != str(source or ""):
+            continue
+        if str(mapping.get("category") or "") != str(category or ""):
+            continue
+        neighbor = scriblerus_search.clean_display_text(str(mapping.get("text") or ""))
+        if not neighbor:
+            continue
+        if int(mapping.get("id")) == int(row_id):
+            focus_index = len(neighborhood)
+        neighborhood.append(neighbor)
+    joined = join_wrapped_prose_neighborhood(neighborhood, focus_index) or body
+    _PROSE_WRAP_CACHE[key] = joined
+    return joined
 
 
 _TEXTURE_WEIGHTS = {
@@ -1248,12 +1421,23 @@ def _lookup_prose_passage(db, table: str, row_id: Any) -> str:
     }:
         return ""
     row = db.execute(
-        sql_text(f"SELECT {field} AS text FROM {table} WHERE id = :id"),
+        sql_text(
+            f"SELECT id, source, category, {field} AS text FROM {table} WHERE id = :id"
+        ),
         {"id": int(row_id)},
     ).fetchone()
     if not row:
         return ""
-    return scriblerus_search.clean_display_text(str(row._mapping.get("text") or ""))
+    mapping = row._mapping
+    body = scriblerus_search.clean_display_text(str(mapping.get("text") or ""))
+    return join_wrapped_prose_row(
+        db,
+        str(table),
+        int(mapping.get("id") or row_id),
+        str(mapping.get("source") or ""),
+        mapping.get("category"),
+        body,
+    )
 
 
 def expand_prose_sound_hits_to_sentences(
@@ -2005,7 +2189,6 @@ def run_sound_search(db, req) -> dict[str, Any]:
                 )
 
     to_score = thorough_rows if thorough else sound_shortlist(shortlist_heap, rhyme_heap)
-    pooled_scores: dict[tuple[Any, Any], float] = {}
     if hop_uses_explicit_span:
         attach_span_windows(db, to_score, len(hop_window_lines) or 1)
         to_score = [
@@ -2423,10 +2606,20 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
                         }
                     )
                 else:
-                    if not text_content or len(text_content.split()) < 4:
+                    if not text_content:
+                        continue
+                    passage = join_wrapped_prose_row(
+                        db,
+                        table_name,
+                        int(row_map["id"]),
+                        str(row_map["source"] or ""),
+                        row_map["category"],
+                        text_content,
+                    )
+                    if not passage or len(passage.split()) < 4:
                         continue
                     windows = prose_cola_windows(
-                        table_name, int(row_map["id"]), text_content
+                        table_name, int(row_map["id"]), passage
                     )
                     for w_i, units in enumerate(windows):
                         joined = " ".join(units).strip()
@@ -2450,6 +2643,7 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
                                 "window_units": list(units),
                                 "window_text": joined,
                                 "window_index": w_i,
+                                "row_text": text_content,
                             }
                         )
             offset += len(rows)
@@ -2493,7 +2687,17 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
         if not stress_parity_ok(
             query_stress, window_stress_count(cand_units), stress_tol
         ):
-            continue
+            # A wrap-joined prose period can outgrow the stored crumb.
+            # Keep the passage if the original row still matches seed stress.
+            row_text = str(cand.get("row_text") or "").strip()
+            if not (
+                target_genre == "prose"
+                and row_text
+                and stress_parity_ok(
+                    query_stress, window_stress_count([row_text]), stress_tol
+                )
+            ):
+                continue
         tape = window_tape_cosine(query_units, cand_units)
         if tape < tape_floor:
             continue

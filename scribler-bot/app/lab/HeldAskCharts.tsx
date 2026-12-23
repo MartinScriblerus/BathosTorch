@@ -173,9 +173,10 @@ function FloorStrip({
     const floorY = yOf(floor);
     return (
         <svg
-            width={width}
+            width="100%"
             height={height}
             viewBox={`0 0 ${width} ${height}`}
+            preserveAspectRatio="xMinYMid meet"
             role="img"
             aria-label={
                 higherIsBetter
@@ -555,22 +556,24 @@ export default function HeldAskCharts({
                 <div
                     className={
                         sentenceBins
-                            ? "ask-desk-charts-grid ask-desk-charts-grid--triple"
+                            ? "ask-desk-charts-grid ask-desk-charts-grid--quad"
                             : "ask-desk-charts-grid"
                     }
                 >
-                    <ChartFrame height={112}>
-                        {({ width, height }) => (
-                            <FollowedSplit
-                                width={width}
-                                height={height}
-                                held={hits.length}
-                                aside={unfollowed.length}
-                            />
-                        )}
-                    </ChartFrame>
                     <div className="ask-desk-hist">
-                        <ChartFrame height={112}>
+                        <ChartFrame height={128}>
+                            {({ width, height }) => (
+                                <FollowedSplit
+                                    width={width}
+                                    height={height}
+                                    held={hits.length}
+                                    aside={unfollowed.length}
+                                />
+                            )}
+                        </ChartFrame>
+                    </div>
+                    <div className="ask-desk-hist">
+                        <ChartFrame height={128}>
                             {({ width, height }) => (
                                 <SenseHist
                                     width={width}
@@ -585,7 +588,7 @@ export default function HeldAskCharts({
                     </div>
                     {sentenceBins ? (
                         <div className="ask-desk-hist">
-                            <ChartFrame height={112}>
+                            <ChartFrame height={128}>
                                 {({ width, height }) => (
                                     <SenseHist
                                         width={width}
@@ -599,8 +602,8 @@ export default function HeldAskCharts({
                             <p className="ask-desk-hist-caption">{sentenceCaption}</p>
                         </div>
                     ) : null}
+                    {floorStrip}
                 </div>
-                {floorStrip}
             </div>
         );
     }

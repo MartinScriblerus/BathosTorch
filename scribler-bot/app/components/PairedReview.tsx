@@ -6,6 +6,8 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { recalledSoundHopSeedSense } from "./soundHopSeedSense";
+import { recalledSoundHopContext } from "./soundHopContext";
 
 const STORAGE_KEY = "scribler_paired_review_v1";
 
@@ -245,7 +247,14 @@ function normalizeSearchPath(raw: unknown): SearchPath {
     if (value === "similar") return "similar";
     if (value === "contrary") return "contrary";
     if (value === "cold" || value === "thorough") return "cold";
-    if (value === "hot" || value === "shortlist" || value === "hop") return "hot";
+    if (
+        value === "hot" ||
+        value === "hot_sound" ||
+        value === "shortlist" ||
+        value === "hop"
+    ) {
+        return "hot";
+    }
     return "unknown";
 }
 
@@ -522,6 +531,22 @@ export default function PairedReview() {
 
     useEffect(() => {
         setMarks(loadMarks());
+        const hop = recalledSoundHopContext();
+        if (!hop?.ask || !hop.seed_line) return;
+        setDraft((prev) => {
+            if (prev.ask.trim() || prev.seed_line.trim() || prev.candidate_text.trim()) {
+                return prev;
+            }
+            return {
+                ...prev,
+                ask: hop.ask,
+                seed_line: hop.seed_line,
+                seed_form: hop.seed_form,
+                candidate_text: hop.candidate_text,
+                candidate_form: hop.candidate_form,
+                search_tier: "hot",
+            };
+        });
     }, []);
 
     const cell =
@@ -564,7 +589,9 @@ export default function PairedReview() {
             ask_sense: sense,
             sound_lock: draft.sound_lock,
             sound_label: draft.sound_lock,
-            seed_sense: draft.seed_sense,
+            seed_sense:
+                draft.seed_sense ??
+                recalledSoundHopSeedSense(draft.seed_line, draft.candidate_text),
             ask: draft.ask.trim(),
             seed_line: draft.seed_line.trim(),
             candidate_text: draft.candidate_text.trim(),
@@ -614,6 +641,11 @@ export default function PairedReview() {
                 };
             }),
         );
+    };
+
+    const deleteMark = (id: string) => {
+        persist(marks.filter((row) => row.id !== id));
+        setStatus("Deleted mark.");
     };
 
     const download = () => {
@@ -927,15 +959,24 @@ export default function PairedReview() {
                 <ol className="prosody-review-list">
                     {marks.map((row) => (
                         <li key={row.id} className="prosody-review-card">
-                            <p className="prosody-review-kicker">
-                                {pairedMarkBadge(row)} ·{" "}
-                                {FORM_PAIR_LABEL[
-                                    formPair(
-                                        normalizeForm(row.seed_form),
-                                        normalizeForm(row.candidate_form),
-                                    )
-                                ]} · {searchPathLabel(row.search_tier)}
-                            </p>
+                            <div className="paired-review-card-head">
+                                <p className="prosody-review-kicker">
+                                    {pairedMarkBadge(row)} ·{" "}
+                                    {FORM_PAIR_LABEL[
+                                        formPair(
+                                            normalizeForm(row.seed_form),
+                                            normalizeForm(row.candidate_form),
+                                        )
+                                    ]} · {searchPathLabel(row.search_tier)}
+                                </p>
+                                <button
+                                    type="button"
+                                    className="paired-review-card-delete"
+                                    onClick={() => deleteMark(row.id)}
+                                >
+                                    Delete
+                                </button>
+                            </div>
                             <p className="prosody-review-line paired-review-window">{row.candidate_text}</p>
                             <p className="prosody-review-subtle">Ask: {row.ask}</p>
                             {row.seed_line ? (

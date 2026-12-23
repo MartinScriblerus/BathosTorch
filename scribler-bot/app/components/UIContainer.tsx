@@ -571,17 +571,23 @@ export default function UIContainer() {
             relation: "similar" | "opposite" | "orthogonal",
             seed?: SearchHit
         ) => {
-            const raw = (neighbor.match_text || neighbor.text || "").trim();
+            const raw = (
+                neighbor.match_text ||
+                neighbor.text ||
+                neighbor.full_text ||
+                ""
+            ).trim();
             const lines = raw
                 .split("\n")
                 .map((ln) => ln.trim())
                 .filter(Boolean);
             // Prefer couplet (or short unit) so MiniLM sees the whole Sound hit.
             const zAsk = (lines.slice(0, 2).join("\n") || raw).trim();
-            if (!zAsk) return;
+            if (!zAsk) {
+                throw new Error("Sense hop needs text from this Sound line.");
+            }
             const scope = buildSearchScope(availableSources, selectedWorks);
             try {
-                setShowSpinner(true);
                 const res = await fetchData("scriblerus/search", POST, {
                     query: zAsk,
                     relation,
@@ -637,8 +643,7 @@ export default function UIContainer() {
                 });
             } catch (e) {
                 console.error("bridge Sense failed", e);
-            } finally {
-                setShowSpinner(false);
+                throw e;
             }
         },
         [availableSources, selectedWorks, snapshotAskFrame]

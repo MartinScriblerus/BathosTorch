@@ -1579,6 +1579,32 @@ button:disabled {
   margin-top: 1.2rem;
 }
 
+.paired-review-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.paired-review-card-head .prosody-review-kicker {
+  margin: 0;
+}
+
+.paired-review-card-delete {
+  flex: 0 0 auto;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: rgba(232, 236, 244, 0.55);
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.paired-review-card-delete:hover {
+  color: rgba(232, 236, 244, 0.9);
+}
+
 
 /* Quality gates */
 .sense-pad-quality {
@@ -2485,6 +2511,43 @@ button:disabled {
   color: rgba(186, 230, 253, 0.72);
 }
 
+.hit-sound-hop-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.6rem;
+}
+
+.hit-sound-hop-crumb-label {
+  margin: 0;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+  color: rgba(186, 230, 253, 0.78);
+}
+
+.hit-sound-hop-crumb-actions {
+  display: inline-flex;
+  gap: 0.35rem;
+}
+
+.hit-sound-hop-crumb-btn {
+  appearance: none;
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  background: transparent;
+  color: rgba(186, 230, 253, 0.82);
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  padding: 0.14rem 0.42rem;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.hit-sound-panel--nested {
+  margin-left: 0.35rem;
+}
+
 /* Path hop is primary; Sense/Sound scores stay secondary meta. */
 .hit-hop-row {
   display: flex;
@@ -2945,23 +3008,6 @@ button:disabled {
 .hit-sound-bridge-btn.is-on {
   background: rgba(19, 78, 74, 0.55);
   border-color: rgba(45, 212, 191, 0.85);
-}
-
-.hit-sound-seed-sense {
-  margin-top: 0.4rem;
-}
-
-.hit-sound-seed-sense-label {
-  margin: 0;
-  font-family: var(--font-inter), system-ui, sans-serif;
-  font-size: 0.68rem;
-  letter-spacing: 0.02em;
-  color: rgba(226, 232, 240, 0.62);
-}
-
-.hit-sound-seed-sense .hit-sound-bridge-btn {
-  font-size: 0.68rem;
-  padding: 0.22rem 0.46rem;
 }
 
 /* Card chrome: Sound is the interface action; dismiss is a quiet aside. */
@@ -5817,17 +5863,23 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+  container-type: inline-size;
+  container-name: ask-charts;
 }
 
 .ask-desk-charts-grid {
   display: grid;
-  gap: 0.45rem;
-  grid-template-columns: 1fr 1fr;
-  align-items: start;
+  gap: 0.55rem 0.7rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
 }
 
-.ask-desk-charts-grid--triple {
-  grid-template-columns: 1fr 1fr 1fr;
+.ask-desk-charts-grid > * {
+  min-width: 0;
+}
+
+.ask-desk-charts-grid .lab-chart {
+  min-height: 0;
 }
 
 .ask-desk-hist {
@@ -5840,9 +5892,17 @@ button:disabled {
 .ask-desk-floor {
   display: flex;
   flex-direction: column;
+  justify-content: flex-start;
   gap: 0.25rem;
-  width: fit-content;
-  max-width: 14rem;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+
+.ask-desk-floor svg {
+  display: block;
+  width: 100%;
+  height: auto;
 }
 
 .ask-desk-hist-caption {
@@ -5851,24 +5911,18 @@ button:disabled {
   font-size: 0.65rem;
   line-height: 1.35;
   color: rgba(232, 236, 244, 0.55);
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .ask-desk-paths {
   margin-top: 0.15rem;
 }
 
-@media (max-width: 900px) {
-  .ask-desk-charts-grid--triple {
-    grid-template-columns: 1fr 1fr;
-  }
-}
-
-@media (max-width: 640px) {
+@container ask-charts (max-width: 32rem) {
   .ask-desk-charts-grid,
-  .ask-desk-charts-grid--triple {
-    grid-template-columns: 1fr;
+  .ask-desk-charts-grid--quad {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

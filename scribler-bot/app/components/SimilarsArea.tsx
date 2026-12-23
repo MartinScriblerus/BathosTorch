@@ -15,72 +15,12 @@ import { lumpTitleForHit, workTitle } from "../literaryWorks";
 import { splitCola } from "../splitCola";
 import { fetchData } from "../utils/utils";
 import { CircularProgress } from "@mui/material";
+import {
+    rememberSoundHopCandidate,
+    rememberSoundHopContext,
+} from "./soundHopContext";
 
 export type { SoundDeskActivity };
-
-const SOUND_HOP_ANNOTATION_KEY = "scribler_sound_hop_annotations_v1";
-
-type SoundHopAnnotation = {
-    table: string | null;
-    id: string | number | null;
-    seed_window: string;
-    candidate: string;
-    ask_sense: string | null;
-    sound_label: string | null;
-    seed_sense: "echoes_seed" | "contrasts_seed" | "different_theme" | null;
-    saved_at: string;
-};
-
-function migrateSoundHopAnnotation(row: Record<string, unknown>): SoundHopAnnotation {
-    const seed = row.seed_sense;
-    const seedSense =
-        seed === "echoes_seed" || seed === "contrasts_seed" || seed === "different_theme"
-            ? seed
-            : null;
-    return {
-        table: row.table == null ? null : String(row.table),
-        id: (row.id as string | number | null) ?? null,
-        seed_window: String(row.seed_window || ""),
-        candidate: String(row.candidate || ""),
-        ask_sense: row.ask_sense == null || row.ask_sense === "" ? null : String(row.ask_sense),
-        sound_label:
-            row.sound_label == null || row.sound_label === "" ? null : String(row.sound_label),
-        seed_sense: Object.prototype.hasOwnProperty.call(row, "seed_sense") ? seedSense : null,
-        saved_at: String(row.saved_at || ""),
-    };
-}
-
-function persistSoundHopAnnotation(
-    entry: Omit<SoundHopAnnotation, "saved_at">,
-) {
-    if (typeof window === "undefined") return;
-    try {
-        const raw = window.localStorage.getItem(SOUND_HOP_ANNOTATION_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        const rows = Array.isArray(parsed)
-            ? parsed.map((row) =>
-                  migrateSoundHopAnnotation(
-                      row && typeof row === "object" ? (row as Record<string, unknown>) : {},
-                  ),
-              )
-            : [];
-        const next = [
-            { ...entry, saved_at: new Date().toISOString() },
-            ...rows.filter(
-                (row) =>
-                    !(
-                        String(row.table) === String(entry.table) &&
-                        String(row.id) === String(entry.id) &&
-                        row.candidate === entry.candidate &&
-                        row.seed_window === entry.seed_window
-                    ),
-            ),
-        ];
-        window.localStorage.setItem(SOUND_HOP_ANNOTATION_KEY, JSON.stringify(next));
-    } catch {
-        /* hop annotation is local-only */
-    }
-}
 
 /** Desk page size when Matches glut and the Ask was not scoped tighter. */
 const DESK_MATCH_BATCH = 20;
@@ -737,6 +677,7 @@ function HitCard({
     onBridgeSense,
     onSoundActivity,
     compact: _compact = false,
+    rootAsk,
 }: {
     hit: SearchHit;
     query?: string;
@@ -750,9 +691,10 @@ function HitCard({
         neighbor: SearchHit,
         relation: "similar" | "opposite" | "orthogonal",
         seed?: SearchHit
-    ) => void;
+    ) => void | Promise<void>;
     onSoundActivity?: (activity: SoundDeskActivity | null) => void;
     compact?: boolean;
+    rootAsk?: string;
 }) {
     void _onDismiss;
     void _compact;
@@ -781,12 +723,8 @@ function HitCard({
             work_title?: string;
         }[]
     >([]);
-    const [bridgingRel, setBridgingRel] = useState<string | null>(null);
     const [targetGenre, setTargetGenre] = useState<"verse" | "prose">("verse");
     const [usedSeedLines, setUsedSeedLines] = useState<string[]>([]);
-    const [seedSenseByHit, setSeedSenseByHit] = useState<
-        Record<string, "echoes_seed" | "contrasts_seed" | "different_theme" | null>
-    >({});
     const echo = hit.role === "echo";
     const seedIsVerse = verseCardCanPick(hit);
     const hopLines = hopUnits(hit);
@@ -851,7 +789,7 @@ function HitCard({
         const axes = ["similar", "opposite", "orthogonal", "irony"];
         const lens = await fetchData("scriblerus/echo-lens", POST, {
             seed_text: activeSeedLine,
-            ask: query || "",
+            ask: rootAsk || query || "",
             axes,
             neighbors: rows.map((r) => ({
                 text: r.match_text || r.text,
@@ -927,7 +865,6 @@ function HitCard({
         setSoundOpen(false);
         setSoundError("");
         setUsedSeedLines([]);
-        setSeedSenseByHit({});
     }, [rangeKey]);
 
     const proseFallbackClauses = (): string[] => {
@@ -941,7 +878,6 @@ function HitCard({
         setSoundOpen(true);
         setSoundError("");
         setEchoHops([]);
-        setSeedSenseByHit({});
         onSoundActivity?.({
             phase: "start",
             message: "Find Sound Match · listening from this line…",
@@ -977,9 +913,24 @@ function HitCard({
                 ...(soundScope?.sources?.length ? { sources: soundScope.sources } : {}),
                 ...(soundScope?.works?.length ? { works: soundScope.works } : {}),
             });
-            setUsedSeedLines(
-                Array.isArray(res?.used_seed_lines) ? res.used_seed_lines : [],
-            );
+            const usedLines = Array.isArray(res?.used_seed_lines)
+                ? res.used_seed_lines
+                : [];
+            setUsedSeedLines(usedLines);
+            rememberSoundHopContext({
+                ask: (rootAsk || query || "").trim(),
+                seed_line: (usedLines.length
+                    ? usedLines
+                    : seedIsVerse
+                      ? pickedSeedLines.length
+                          ? pickedSeedLines
+                          : [hopQueryWindow(hopLines, seedLine) || seedLine]
+                      : proseSeeds
+                ).join(seedIsVerse ? "\n" : " "),
+                seed_form: seedIsVerse ? "verse" : "prose",
+                candidate_text: "",
+                hop: 1,
+            });
             const rows = rankSoundHits((res?.results || []) as SearchHit[]);
             setSoundHits(rows);
             setSoundOpen(true);
@@ -1331,152 +1282,25 @@ function HitCard({
                                 ) : null}
                                 {visibleSoundHits.map((echoHit, i) => {
                                     const rank = echoHit.rank ?? i + 1;
-                                    const score =
-                                        Number(echoHit.sound_score ?? echoHit.similarity) || 0;
-                                    const parts = soundScoreParts(echoHit);
                                     return (
-                                        <div key={`sound-${echoHit.table ?? "t"}-${echoHit.id}-${rank}`} className="hit-sound-match">
-                                            <div className="hit-sound-match-rankrow">
-                                                <span
-                                                    className={
-                                                        rank === 1
-                                                            ? "hit-sound-rank is-top"
-                                                            : "hit-sound-rank"
-                                                    }
-                                                    title="Strict Sound rank (prosody score descending)"
-                                                >
-                                                    #{rank}
-                                                </span>
-                                                <span
-                                                    className="hit-sound-score"
-                                                    title={
-                                                        parts
-                                                            ? `Sound score · ${parts}`
-                                                            : "Blended Sound / prosody score"
-                                                    }
-                                                >
-                                                    {score.toFixed(2)}
-                                                </span>
-                                                {parts ? (
-                                                    <span className="hit-sound-score-parts">{parts}</span>
-                                                ) : null}
-                                            </div>
-                                            <p
-                                                className="hit-verse hit-verse--echo"
-                                                title={
-                                                    onTuneAsk
-                                                        ? "Click to use this line as Ask"
-                                                        : undefined
-                                                }
-                                                onClick={
-                                                    onTuneAsk
-                                                        ? () =>
-                                                            onTuneAsk(
-                                                                (
-                                                                    echoHit.match_text ||
-                                                                    echoHit.text ||
-                                                                    ""
-                                                                )
-                                                                    .split("\n")[0]
-                                                                    .trim(),
-                                                            )
-                                                        : undefined
-                                                }
-                                                style={onTuneAsk ? { cursor: "pointer" } : undefined}
-                                            >
-                                                {highlightHitText(echoHit)}
-                                            </p>
-                                            <p className="hit-sound-match-meta">{hitMeta(echoHit)}</p>
-                                            {onBridgeSense ? (
-                                                <div className="hit-sound-bridge-row">
-                                                    {(
-                                                        [
-                                                            ["similar", "Sense · same"],
-                                                            ["opposite", "Sense · contrary"],
-                                                            ["orthogonal", "Sense · neither"],
-                                                        ] as const
-                                                    ).map(([rel, label]) => (
-                                                        <button
-                                                            key={rel}
-                                                            type="button"
-                                                            disabled={bridgingRel != null}
-                                                            className="hit-sound-bridge-btn"
-                                                            title="New Ask from this Sound line’s meaning (same / contrary / neither). Parent Motif stays on the hop trail — not wiped."
-                                                            onClick={async () => {
-                                                                setBridgingRel(rel);
-                                                                try {
-                                                                    await onBridgeSense(echoHit, rel, {
-                                                                        ...hit,
-                                                                        match_text: seedLine,
-                                                                        text: seedLine,
-                                                                    });
-                                                                } finally {
-                                                                    setBridgingRel(null);
-                                                                }
-                                                            }}
-                                                        >
-                                                            {bridgingRel === rel ? "Sense…" : label}
-                                                        </button>
-                                                    ))}
-                                                </div>
-                                            ) : null}
-                                            <div
-                                                className="hit-sound-seed-sense"
-                                                role="group"
-                                                aria-label="Sense · against the seed window"
-                                            >
-                                                <p className="hit-sound-seed-sense-label">
-                                                    Sense · against the seed window
-                                                </p>
-                                                <div className="hit-sound-bridge-row">
-                                                    {(
-                                                        [
-                                                            ["echoes_seed", "Echoes seed"],
-                                                            ["contrasts_seed", "Contrasts seed"],
-                                                            ["different_theme", "Different theme"],
-                                                        ] as const
-                                                    ).map(([key, label]) => {
-                                                        const hitKey = `${echoHit.table ?? "t"}-${echoHit.id}-${rank}`;
-                                                        const selected = seedSenseByHit[hitKey] === key;
-                                                        return (
-                                                            <button
-                                                                key={key}
-                                                                type="button"
-                                                                className={
-                                                                    selected
-                                                                        ? "hit-sound-bridge-btn is-on"
-                                                                        : "hit-sound-bridge-btn"
-                                                                }
-                                                                onClick={() => {
-                                                                    const next =
-                                                                        seedSenseByHit[hitKey] === key
-                                                                            ? null
-                                                                            : key;
-                                                                    setSeedSenseByHit((prev) => ({
-                                                                        ...prev,
-                                                                        [hitKey]: next,
-                                                                    }));
-                                                                    persistSoundHopAnnotation({
-                                                                        table: echoHit.table ?? null,
-                                                                        id: echoHit.id ?? null,
-                                                                        seed_window: usedSeedLines.join(" "),
-                                                                        candidate:
-                                                                            echoHit.match_text ||
-                                                                            echoHit.text ||
-                                                                            "",
-                                                                        ask_sense: null,
-                                                                        sound_label: null,
-                                                                        seed_sense: next,
-                                                                    });
-                                                                }}
-                                                            >
-                                                                {label}
-                                                            </button>
-                                                        );
-                                                    })}
-                                                </div>
-                                            </div>
-                                        </div>
+                                        <SoundEchoCard
+                                            key={`sound-${echoHit.table ?? "t"}-${echoHit.id}-${rank}`}
+                                            echoHit={echoHit}
+                                            rank={rank}
+                                            parentHit={hit}
+                                            parentSeedLine={
+                                                usedSeedLines.length
+                                                    ? usedSeedLines.join(seedIsVerse ? "\n" : " ")
+                                                    : seedLine
+                                            }
+                                            hopNumber={1}
+                                            rootAsk={rootAsk || query || ""}
+                                            soundScope={soundScope}
+                                            onTuneAsk={onTuneAsk}
+                                            onBridgeSense={onBridgeSense}
+                                            onSoundActivity={onSoundActivity}
+                                            onSoundEchoes={onSoundEchoes}
+                                        />
                                     );
                                 })}
                             </>
@@ -1512,6 +1336,572 @@ function HitCard({
                     )}
                 </div>
             )}
+        </div>
+    );
+}
+
+function workTitleForHit(hit: SearchHit): string {
+    return (
+        (hit.work_title || "").trim() ||
+        workTitle(hit.source, hit.category) ||
+        lumpTitleForHit({
+            source: hit.source,
+            category: hit.category,
+            work_title: hit.work_title,
+        }) ||
+        "Untitled"
+    );
+}
+
+function SoundEchoCard({
+    echoHit,
+    rank,
+    parentHit,
+    parentSeedLine,
+    hopNumber,
+    rootAsk,
+    soundScope,
+    onTuneAsk,
+    onBridgeSense,
+    onSoundActivity,
+    onSoundEchoes,
+}: {
+    echoHit: SearchHit;
+    rank: number;
+    parentHit: SearchHit;
+    parentSeedLine: string;
+    hopNumber: number;
+    rootAsk: string;
+    soundScope?: SimilarsProps["soundScope"];
+    onTuneAsk?: (text: string) => void;
+    onBridgeSense?: (
+        neighbor: SearchHit,
+        relation: "similar" | "opposite" | "orthogonal",
+        seed?: SearchHit
+    ) => void | Promise<void>;
+    onSoundActivity?: (activity: SoundDeskActivity | null) => void;
+    onSoundEchoes?: (hit: SearchHit, echoes: SearchHit[]) => void;
+}) {
+    const score = Number(echoHit.sound_score ?? echoHit.similarity) || 0;
+    const parts = soundScoreParts(echoHit);
+    const seedIsVerse = verseCardCanPick(echoHit);
+    const hopLines = hopUnits(echoHit);
+    const seedLine =
+        hopLines[defaultHopLineIndex(hopLines, echoHit.match_text || echoHit.text)] ||
+        "";
+    const canPickRange = cardCanPickRange(echoHit);
+    const cardRef = useRef<HTMLDivElement | null>(null);
+    const dragRef = useRef({
+        isDragging: false,
+        anchorIdx: 0,
+        focusIdx: 0,
+    });
+    const selectedRangeRef = useRef<[number, number] | null>(null);
+    const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+    const [anchorIdx, setAnchorIdx] = useState<number | null>(null);
+    const [focusIdx, setFocusIdx] = useState<number | null>(null);
+    const [isDragging, setIsDragging] = useState(false);
+    const [selectedRange, setSelectedRange] = useState<[number, number] | null>(
+        null,
+    );
+    selectedRangeRef.current = selectedRange;
+    const draftRange: [number, number] | null =
+        isDragging && anchorIdx != null && focusIdx != null
+            ? [Math.min(anchorIdx, focusIdx), Math.max(anchorIdx, focusIdx)]
+            : selectedRange;
+    const pickedSeedLines =
+        selectedRange != null
+            ? hopLines.slice(selectedRange[0], selectedRange[1] + 1)
+            : [];
+    const activeSeedLine = pickedSeedLines[0] || seedLine;
+    const [soundHits, setSoundHits] = useState<SearchHit[]>([]);
+    const [soundOpen, setSoundOpen] = useState(false);
+    const [loadingSound, setLoadingSound] = useState(false);
+    const [soundError, setSoundError] = useState("");
+    const [usedSeedLines, setUsedSeedLines] = useState<string[]>([]);
+    const [targetGenre, setTargetGenre] = useState<"verse" | "prose">("verse");
+    const [bridgingKey, setBridgingKey] = useState<string | null>(null);
+    const [bridgeError, setBridgeError] = useState("");
+    const nextHop = hopNumber + 1;
+
+    const clearSoundRange = () => {
+        dragRef.current.isDragging = false;
+        setIsDragging(false);
+        setAnchorIdx(null);
+        setFocusIdx(null);
+        setSelectedRange(null);
+    };
+
+    useEffect(() => {
+        if (!canPickRange) return;
+        const onPointerUp = () => {
+            if (!dragRef.current.isDragging) return;
+            dragRef.current.isDragging = false;
+            setIsDragging(false);
+            const start = Math.min(dragRef.current.anchorIdx, dragRef.current.focusIdx);
+            const end = Math.max(dragRef.current.anchorIdx, dragRef.current.focusIdx);
+            const prev = selectedRangeRef.current;
+            if (prev && prev[0] === prev[1] && start === end && start === prev[0]) {
+                setSelectedRange(null);
+                setAnchorIdx(null);
+                setFocusIdx(null);
+                return;
+            }
+            setSelectedRange([start, end]);
+        };
+        const onKey = (event: KeyboardEvent) => {
+            if (event.key === "Escape") clearSoundRange();
+        };
+        const onPointerDown = (event: PointerEvent) => {
+            const target = event.target as Node | null;
+            if (!target) return;
+            if (cardRef.current?.contains(target)) return;
+            if (selectedRangeRef.current || dragRef.current.isDragging) {
+                clearSoundRange();
+            }
+        };
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("keydown", onKey);
+        window.addEventListener("pointerdown", onPointerDown);
+        return () => {
+            window.removeEventListener("pointerup", onPointerUp);
+            window.removeEventListener("keydown", onKey);
+            window.removeEventListener("pointerdown", onPointerDown);
+        };
+    }, [canPickRange]);
+
+    const rangeKey = selectedRange ? `${selectedRange[0]}:${selectedRange[1]}` : "";
+    const prevRangeKey = useRef(rangeKey);
+    useEffect(() => {
+        if (prevRangeKey.current === rangeKey) return;
+        prevRangeKey.current = rangeKey;
+        setSoundHits([]);
+        setSoundOpen(false);
+        setSoundError("");
+        setUsedSeedLines([]);
+    }, [rangeKey]);
+
+    const proseFallbackClauses = (): string[] => {
+        if (seedLine) return [seedLine];
+        return hopLines[0] ? [hopLines[0]] : [];
+    };
+
+    const rememberCandidate = () => {
+        rememberSoundHopCandidate(
+            hitDisplayText(echoHit) || echoHit.match_text || echoHit.text || "",
+            seedIsVerse ? "verse" : "prose",
+        );
+    };
+
+    const runSoundSearch = async (genre: "verse" | "prose") => {
+        if (loadingSound || !activeSeedLine) return;
+        setLoadingSound(true);
+        setSoundOpen(true);
+        setSoundError("");
+        onSoundActivity?.({
+            phase: "start",
+            message: `Find Sound Match · hop ${nextHop} from this line…`,
+            glances: [],
+        });
+        try {
+            const proseSeeds = pickedSeedLines.length
+                ? pickedSeedLines
+                : proseFallbackClauses();
+            const verseQuery = pickedSeedLines.length
+                ? pickedSeedLines.join("\n")
+                : hopQueryWindow(hopLines, seedLine) || seedLine;
+            const res = await fetchData("scriblerus/search-by-sound", POST, {
+                query: seedIsVerse ? verseQuery : proseSeeds.join(" "),
+                seed_line: activeSeedLine,
+                ...(seedIsVerse
+                    ? pickedSeedLines.length
+                        ? { seed_lines: pickedSeedLines }
+                        : {}
+                    : { seed_lines: proseSeeds }),
+                seed_is_verse: seedIsVerse,
+                target_genre: genre,
+                tape_floor: 0.25,
+                stress_tol: 0.25,
+                limit: 8,
+                relation: "similar",
+                from_line: true,
+                exclude_table: echoHit.table,
+                exclude_id: echoHit.id,
+                exclude_source: echoHit.source,
+                ...(soundScope?.sources?.length ? { sources: soundScope.sources } : {}),
+                ...(soundScope?.works?.length ? { works: soundScope.works } : {}),
+            });
+            const usedLines = Array.isArray(res?.used_seed_lines)
+                ? res.used_seed_lines
+                : [];
+            setUsedSeedLines(usedLines);
+            rememberSoundHopContext({
+                ask: rootAsk.trim(),
+                seed_line: (usedLines.length
+                    ? usedLines
+                    : seedIsVerse
+                      ? pickedSeedLines.length
+                          ? pickedSeedLines
+                          : [verseQuery]
+                      : proseSeeds
+                ).join(seedIsVerse ? "\n" : " "),
+                seed_form: seedIsVerse ? "verse" : "prose",
+                candidate_text: "",
+                hop: nextHop,
+            });
+            const rows = rankSoundHits((res?.results || []) as SearchHit[]);
+            setSoundHits(rows);
+            setSoundOpen(true);
+            if (rows.length) {
+                onSoundEchoes?.(echoHit, rows);
+                onSoundActivity?.({
+                    phase: "done",
+                    message: `Find Sound Match · hop ${nextHop} · ${rows.length} ranked neighbor${rows.length === 1 ? "" : "s"}`,
+                    glances: rows.slice(0, 12).map((r) => ({
+                        text: (r.match_text || r.text || "").split("\n")[0].trim(),
+                        similarity: r.sound_score ?? r.similarity,
+                        work: r.work_title || r.source,
+                        table: r.table,
+                        id: r.id,
+                        reason: "sound",
+                        followed: false,
+                    })),
+                });
+            } else {
+                setSoundError("No distinct Sound neighbors for this line.");
+                onSoundActivity?.({
+                    phase: "done",
+                    message: "Find Sound Match · no neighbors",
+                    glances: [],
+                });
+            }
+        } catch {
+            setSoundError("Sound search failed.");
+            onSoundActivity?.({
+                phase: "error",
+                message: "Sound · failed",
+                glances: [],
+            });
+        } finally {
+            setLoadingSound(false);
+            window.setTimeout(() => onSoundActivity?.(null), 3200);
+        }
+    };
+
+    const exploreSound = async () => {
+        if (loadingSound || !activeSeedLine) return;
+        if (soundHits.length) {
+            setSoundOpen((open) => !open);
+            return;
+        }
+        await runSoundSearch(targetGenre);
+    };
+
+    const chooseTargetGenre = async (genre: "verse" | "prose") => {
+        if (loadingSound || genre === targetGenre) return;
+        setTargetGenre(genre);
+        if (!soundOpen && !soundHits.length) return;
+        setSoundHits([]);
+        setSoundError("");
+        await runSoundSearch(genre);
+    };
+
+    const closeNestedHop = () => {
+        setSoundOpen(false);
+    };
+
+    return (
+        <div
+            ref={cardRef}
+            className="hit-sound-match"
+            onClick={(event) => {
+                const target = event.target as HTMLElement | null;
+                if (target?.closest(".hit-sound-panel")) return;
+                rememberCandidate();
+            }}
+        >
+            <div className="hit-sound-match-rankrow">
+                <span
+                    className={rank === 1 ? "hit-sound-rank is-top" : "hit-sound-rank"}
+                    title="Strict Sound rank (prosody score descending)"
+                >
+                    #{rank}
+                </span>
+                <span
+                    className="hit-sound-score"
+                    title={
+                        parts ? `Sound score · ${parts}` : "Blended Sound / prosody score"
+                    }
+                >
+                    {score.toFixed(2)}
+                </span>
+                {parts ? <span className="hit-sound-score-parts">{parts}</span> : null}
+            </div>
+            {canPickRange ? (
+                <div
+                    className={[
+                        "hit-verse",
+                        "hit-verse--range",
+                        "hit-verse--echo",
+                        seedIsVerse ? "" : "hit-prose-cola",
+                        isDragging ? "is-dragging select-none" : "",
+                    ]
+                        .filter(Boolean)
+                        .join(" ")}
+                    onPointerLeave={() => {
+                        if (!dragRef.current.isDragging) setHoveredIdx(null);
+                    }}
+                >
+                    {hopLines.map((line, i) => {
+                        const inDraft =
+                            draftRange != null &&
+                            i >= draftRange[0] &&
+                            i <= draftRange[1];
+                        return (
+                            <span
+                                key={`${i}:${line}`}
+                                className={[
+                                    "hit-verse-line",
+                                    hoveredIdx === i ? "is-hovered" : "",
+                                    inDraft ? "is-selected-range" : "",
+                                ]
+                                    .filter(Boolean)
+                                    .join(" ")}
+                                onPointerDown={(event) => {
+                                    if (event.button !== 0) return;
+                                    event.preventDefault();
+                                    dragRef.current = {
+                                        isDragging: true,
+                                        anchorIdx: i,
+                                        focusIdx: i,
+                                    };
+                                    setAnchorIdx(i);
+                                    setFocusIdx(i);
+                                    setIsDragging(true);
+                                }}
+                                onPointerEnter={() => {
+                                    setHoveredIdx(i);
+                                    if (!dragRef.current.isDragging) return;
+                                    dragRef.current.focusIdx = i;
+                                    setFocusIdx(i);
+                                }}
+                            >
+                                {highlightVerseLine(line, echoHit)}
+                                {!seedIsVerse && i < hopLines.length - 1 ? " " : null}
+                            </span>
+                        );
+                    })}
+                </div>
+            ) : (
+                <p
+                    className="hit-verse hit-verse--echo"
+                    title={onTuneAsk ? "Click to use this line as Ask" : undefined}
+                    onClick={
+                        onTuneAsk
+                            ? () =>
+                                  onTuneAsk(
+                                      (echoHit.match_text || echoHit.text || "")
+                                          .split("\n")[0]
+                                          .trim(),
+                                  )
+                            : undefined
+                    }
+                    style={onTuneAsk ? { cursor: "pointer" } : undefined}
+                >
+                    {highlightHitText(echoHit)}
+                </p>
+            )}
+            <p className="hit-sound-match-meta">{hitMeta(echoHit)}</p>
+            <div className="hit-card-actions">
+                <div className="hit-card-actions-main">
+                    {activeSeedLine ? (
+                        <button
+                            type="button"
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                void exploreSound();
+                            }}
+                            disabled={loadingSound}
+                            aria-busy={loadingSound}
+                            title={
+                                pickedSeedLines.length
+                                    ? `Find Sound Match from: ${pickedSeedLines.join(" / ")}`
+                                    : `Find Sound Match from: ${seedLine}`
+                            }
+                            className={[
+                                "hit-sound-btn",
+                                loadingSound ? "is-loading" : "",
+                                soundOpen && soundHits.length ? "is-open" : "",
+                            ]
+                                .filter(Boolean)
+                                .join(" ")}
+                        >
+                            {loadingSound ? (
+                                <CircularProgress size={12} sx={{ color: "#e0f2fe" }} />
+                            ) : null}
+                            {loadingSound
+                                ? "Finding Sound Match…"
+                                : soundHits.length
+                                  ? soundOpen
+                                      ? "Hide sound"
+                                      : `Find Sound Match · ${soundHits.length}`
+                                  : pickedSeedLines.length
+                                    ? `Find Sound Match · ${pickedSeedLines.length} ${
+                                          seedIsVerse
+                                              ? `line${pickedSeedLines.length === 1 ? "" : "s"}`
+                                              : `clause${pickedSeedLines.length === 1 ? "" : "s"}`
+                                      }`
+                                    : "Find Sound Match"}
+                        </button>
+                    ) : null}
+                    {activeSeedLine ? (
+                        <div
+                            className="hit-sound-genre-toggle"
+                            role="group"
+                            aria-label="Sound target genre"
+                        >
+                            {(["verse", "prose"] as const).map((genre) => (
+                                <button
+                                    key={genre}
+                                    type="button"
+                                    className={targetGenre === genre ? "is-on" : ""}
+                                    disabled={loadingSound}
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        void chooseTargetGenre(genre);
+                                    }}
+                                >
+                                    {genre === "verse" ? "Verse" : "Prose"}
+                                </button>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+            {onBridgeSense ? (
+                <div className="hit-sound-bridge-row">
+                    {(
+                        [
+                            ["similar", "Sense · same"],
+                            ["opposite", "Sense · contrary"],
+                            ["orthogonal", "Sense · neither"],
+                        ] as const
+                    ).map(([rel, label]) => {
+                        const pendingKey = `${echoHit.table ?? "t"}-${echoHit.id}-${rank}:${rel}`;
+                        return (
+                            <button
+                                key={rel}
+                                type="button"
+                                disabled={bridgingKey != null}
+                                className="hit-sound-bridge-btn"
+                                title="New Ask from this Sound line’s meaning (same / contrary / neither). Parent Motif stays on the hop trail — not wiped."
+                                onClick={async (event) => {
+                                    event.stopPropagation();
+                                    rememberCandidate();
+                                    setBridgingKey(pendingKey);
+                                    setBridgeError("");
+                                    try {
+                                        await onBridgeSense(echoHit, rel, {
+                                            ...parentHit,
+                                            match_text: parentSeedLine,
+                                            text: parentSeedLine,
+                                        });
+                                    } catch {
+                                        setBridgeError("Sense hop failed. Try again.");
+                                    } finally {
+                                        setBridgingKey(null);
+                                    }
+                                }}
+                            >
+                                {bridgingKey === pendingKey ? "Sense…" : label}
+                            </button>
+                        );
+                    })}
+                </div>
+            ) : null}
+            {bridgeError ? (
+                <p className="text-xs text-red-400 mt-1">{bridgeError}</p>
+            ) : null}
+            {soundError ? (
+                <p className="text-xs text-red-400 mt-2">{soundError}</p>
+            ) : null}
+            {soundOpen ? (
+                <div
+                    className="hit-sound-panel hit-sound-panel--nested"
+                    onClick={(event) => event.stopPropagation()}
+                >
+                    {nextHop >= 2 ? (
+                        <div className="hit-sound-hop-crumb">
+                            <p className="hit-sound-hop-crumb-label">
+                                Hop {nextHop} · Seed: {workTitleForHit(echoHit)}
+                            </p>
+                            <div className="hit-sound-hop-crumb-actions">
+                                <button
+                                    type="button"
+                                    className="hit-sound-hop-crumb-btn"
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        closeNestedHop();
+                                    }}
+                                >
+                                    Back to Hop {hopNumber}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="hit-sound-hop-crumb-btn"
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        closeNestedHop();
+                                    }}
+                                >
+                                    Close
+                                </button>
+                            </div>
+                        </div>
+                    ) : null}
+                    <div className="hit-sound-panel-head">
+                        <p className="hit-sound-panel-title">
+                            {loadingSound && !soundHits.length
+                                ? "Analyzing Sound…"
+                                : `${
+                                      targetGenre === "prose"
+                                          ? "Sound · prose texture"
+                                          : !seedIsVerse
+                                            ? "Sound · verse texture"
+                                            : "Sound · ridge"
+                                  }${soundHits.length ? ` · ${soundHits.length}` : ""}`}
+                        </p>
+                    </div>
+                    {usedSeedLines.length ? (
+                        <p className="hit-sound-seed-window">
+                            Scored window: {usedSeedLines.join(seedIsVerse ? " / " : " ")}
+                        </p>
+                    ) : null}
+                    {soundHits.map((nestedHit, i) => {
+                        const nestedRank = nestedHit.rank ?? i + 1;
+                        return (
+                            <SoundEchoCard
+                                key={`sound-${nestedHit.table ?? "t"}-${nestedHit.id}-${nestedRank}`}
+                                echoHit={nestedHit}
+                                rank={nestedRank}
+                                parentHit={echoHit}
+                                parentSeedLine={
+                                    usedSeedLines.length
+                                        ? usedSeedLines.join(seedIsVerse ? "\n" : " ")
+                                        : activeSeedLine
+                                }
+                                hopNumber={nextHop}
+                                rootAsk={rootAsk}
+                                soundScope={soundScope}
+                                onTuneAsk={onTuneAsk}
+                                onBridgeSense={onBridgeSense}
+                                onSoundActivity={onSoundActivity}
+                                onSoundEchoes={onSoundEchoes}
+                            />
+                        );
+                    })}
+                </div>
+            ) : null}
         </div>
     );
 }
@@ -2069,7 +2459,7 @@ export function ResearchLiveDesk({
         neighbor: SearchHit,
         relation: "similar" | "opposite" | "orthogonal",
         seed?: SearchHit
-    ) => void;
+    ) => void | Promise<void>;
     onSoundActivity?: (activity: SoundDeskActivity | null) => void;
     hopStack?: import("../constants").HopFrame[];
     hopIndex?: number;
@@ -2097,6 +2487,7 @@ export function ResearchLiveDesk({
         askResult?.research_interest ||
         query ||
         "";
+    const rootAsk = hopStack?.[0]?.askText || askLabel;
     const probeRaw = (progress?.sense_query || "").trim();
     const probeLive =
         live &&
@@ -2178,6 +2569,7 @@ export function ResearchLiveDesk({
                 onBridgeSense={onBridgeSense}
                 onSoundActivity={onSoundActivity}
                 compact={compact}
+                rootAsk={rootAsk}
             />
         );
     };
@@ -2799,6 +3191,7 @@ export default function SimilarsArea(props: SimilarsProps) {
                             onToggleVariants={() => toggleVariants(key)}
                             soundScope={soundScope}
                             onTuneAsk={onTuneAsk}
+                            rootAsk={askResult?.research_interest || query}
                         />
                     );
                 })}

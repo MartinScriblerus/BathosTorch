@@ -107,7 +107,11 @@ export default function InputArea(props: InputAreaProps) {
     })();
     /** Live: true asides when present; else mid-search scoring pool (not drops). */
     const asideGlances = (
-        liveSearching ? searchProgress?.glances || [] : askResult?.unfollowed || []
+        liveSearching
+            ? searchProgress?.glances || []
+            : hopIndex != null && hopIndex > 0
+              ? []
+              : askResult?.unfollowed || []
     ).filter((g) => {
         const text = (g?.text || "").trim();
         if (!text) return false;
@@ -346,8 +350,25 @@ export default function InputArea(props: InputAreaProps) {
                     onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
                 />
         ) : null;
+    const hopFrame =
+        hopIndex != null && hopStack && hopIndex > 0 ? hopStack[hopIndex] : null;
+    const hopOpen = Boolean(hopFrame);
+    const deskAsk =
+        hopOpen && askResult
+            ? {
+                  ...askResult,
+                  research_interest:
+                      hopFrame?.seedLine ||
+                      hopFrame?.askText ||
+                      askResult.research_interest,
+                  relation: hopFrame?.relation || askResult.relation,
+                  unfollowed: hopFrame?.unfollowed || [],
+              }
+            : askResult;
     const deskResults = hideBanned(
-        liveResults.length ? liveResults : ((askResult?.citations as SearchHit[] | undefined) || [])
+        hopOpen || liveResults.length
+            ? liveResults
+            : ((askResult?.citations as SearchHit[] | undefined) || [])
     );
 
     return (
@@ -642,15 +663,20 @@ export default function InputArea(props: InputAreaProps) {
                             query={
                                 soundMode
                                     ? soundQuery || currentAskText
-                                    : searchProgress?.sense_query ||
-                                      askResult?.research_interest ||
-                                      currentAskText ||
-                                      ""
+                                    : hopOpen
+                                      ? hopFrame?.seedLine ||
+                                        hopFrame?.askText ||
+                                        currentAskText ||
+                                        ""
+                                      : searchProgress?.sense_query ||
+                                        deskAsk?.research_interest ||
+                                        currentAskText ||
+                                        ""
                             }
                             soundMode={soundMode}
                             soundScope={scope}
                             onTuneAsk={handleAskText}
-                            askResult={askResult}
+                            askResult={deskAsk}
                             onOpenFigures={onOpenFigures}
                             onDismissHit={onDismissHit}
                             onSoundEchoes={onSoundEchoes}
