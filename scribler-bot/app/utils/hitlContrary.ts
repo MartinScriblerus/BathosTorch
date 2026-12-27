@@ -34,6 +34,7 @@ export type HitlAction =
 export type HitlEvent = {
     action: HitlAction;
     ask: string;
+    event_id?: string;
     ref_event_id?: string;
     thread_id?: string;
     proposal_id?: string;
@@ -143,6 +144,12 @@ export function clearBans(ask: string): void {
     writeStore(store);
 }
 
+function hitlEventId(): string {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** Fire-and-forget. Resolves to the logged event id, or null on any failure. */
 export async function logHitlEvent(ev: HitlEvent): Promise<string | null> {
     try {
@@ -150,6 +157,7 @@ export async function logHitlEvent(ev: HitlEvent): Promise<string | null> {
             relation: "opposite",
             window_id: hitlWindowId(),
             ...ev,
+            event_id: ev.event_id || hitlEventId(),
         });
         return typeof res?.event_id === "string" ? res.event_id : null;
     } catch {
@@ -178,11 +186,97 @@ export function annotateHitlEvent(
  * backend reads it between steps, so a Drop stops work that has not happened
  * yet. Full snapshot each time (an undo is just a smaller one). Fire-and-forget.
  */
-export function pushSteer(ask: string, banned: string[], locked: string[]): void {
+export function pushSteer(
+    ask: string,
+    banned: string[],
+    locked: string[],
+    userAction = false,
+): void {
+    const previous = userAction ? pauseContraryRun() : 0;
     void fetchData("scriblerus/steer/contrary", POST, {
         window_id: hitlWindowId(),
         ask,
         banned,
         locked,
+        ...(previous ? { run_id: previous, cancel: true } : {}),
     }).catch(() => undefined);
+}
+
+/** Shared generation for Contrary searches, expansions, and reader decisions. */
+let contraryRunId = 0;
+let contraryPaused = false;
+const contraryListeners = new Set<(runId: number) => void>();
+const contraryControllers = new Set<AbortController>();
+
+export function currentContraryRunId(): number {
+    return contraryRunId;
+}
+
+export function isContraryPaused(): boolean {
+    return contraryPaused;
+}
+
+export function beginContraryRun(): number {
+    for (const c of contraryControllers) c.abort();
+    contraryControllers.clear();
+    contraryRunId = Math.max(contraryRunId + 1, Date.now());
+    contraryPaused = false;
+    return contraryRunId;
+}
+
+export function trackContraryController(controller: AbortController): () => void {
+    contraryControllers.add(controller);
+    return () => {
+        contraryControllers.delete(controller);
+    };
+}
+
+export function onContraryPause(listener: (runId: number) => void): () => void {
+    contraryListeners.add(listener);
+    return () => {
+        contraryListeners.delete(listener);
+    };
+}
+
+/** Reader Keep / Drop: invalidate and abort the current generation. */
+export function pauseContraryRun(): number {
+    const previous = contraryRunId;
+    contraryPaused = true;
+    contraryRunId = Math.max(contraryRunId + 1, Date.now());
+    for (const c of contraryControllers) c.abort();
+    contraryControllers.clear();
+    for (const listener of contraryListeners) listener(contraryRunId);
+    return previous;
+}
+
+export function contraryFoilKey(value: unknown): string {
+    return String(value ?? "")
+        .trim()
+        .replace(/[_\-/]+/g, " ")
+        .replace(/\s+/g, " ")
+        .toLowerCase();
+}
+
+/** Keep passages unless every foil that seated them has been dropped. */
+export function pruneDroppedContraryHits<T>(hits: T[], banned: Iterable<string>): T[] {
+    const keys = new Set(Array.from(banned, contraryFoilKey).filter(Boolean));
+    if (!keys.size) return hits;
+    return hits.filter((hit) => {
+        const h = hit as unknown as {
+            contrary_concepts?: unknown[];
+            contrary_concept?: unknown;
+            probe_query?: unknown;
+            widen_probe?: unknown;
+        };
+        const poles = [
+            ...(Array.isArray(h?.contrary_concepts) ? h.contrary_concepts : []),
+            h?.contrary_concept,
+        ]
+            .map(contraryFoilKey)
+            .filter(Boolean);
+        const names = poles.length
+            ? poles
+            : [h?.probe_query, h?.widen_probe].map(contraryFoilKey).filter(Boolean);
+        return !(names.length && names.every((n) => keys.has(n)));
+    });
 }

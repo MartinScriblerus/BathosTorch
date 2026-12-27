@@ -2,7 +2,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { Post, User, GENERATE_STORY, POST, GET, SoundQuery, SoundSearchMeta, AskQuery, AskResult, SCRB_SRCS, SearchProgress, SearchHit, HopFrame, ContraryFanPath, isColdSoundTier } from "../constants";
-import { getBans, hitlWindowId, logHitlEvent } from "../utils/hitlContrary";
+import {
+    beginContraryRun,
+    currentContraryRunId,
+    getBans,
+    hitlWindowId,
+    logHitlEvent,
+    onContraryPause,
+    pruneDroppedContraryHits,
+    trackContraryController,
+} from "../utils/hitlContrary";
 import { DEFAULT_COLLECTION_IDS } from "../literaryWorks";
 import {
     buildSearchScope,
@@ -108,6 +117,53 @@ export default function UIContainer() {
     const askAbortRef = useRef<AbortController | null>(null);
     /** Bumps on every main-bar Search so stale SSE from an aborted Ask cannot revive the old desk. */
     const askGenRef = useRef(0);
+    const contraryDeskRef = useRef({
+        searchHits,
+        searchProgress,
+        askResult,
+    });
+    contraryDeskRef.current = { searchHits, searchProgress, askResult };
+
+    useEffect(() => {
+        return onContraryPause(() => {
+            const desk = contraryDeskRef.current;
+            const progress = desk.searchProgress;
+            const ask =
+                progress?.research_interest ||
+                desk.askResult?.research_interest ||
+                desk.searchHits.query ||
+                "";
+            const banned = getBans(ask);
+            const live = desk.searchHits.results || [];
+            const saved = (desk.askResult?.citations as SearchHit[] | undefined) || [];
+            const liveLeft = pruneDroppedContraryHits(live, banned);
+            const savedLeft = pruneDroppedContraryHits(saved, banned);
+            const preserved = liveLeft.length ? live : savedLeft.length ? saved : live;
+
+            askGenRef.current += 1;
+            askAbortRef.current?.abort();
+            askAbortRef.current = null;
+            setShowSpinner(false);
+            setSearchPreview("");
+            setAskStallHint(null);
+            askProgressAtRef.current = 0;
+            setSearchHits({ query: desk.searchHits.query || ask, results: preserved });
+            setAskResult((prev) => ({
+                ...(prev || { answer: "" }),
+                citations: preserved,
+                relation: "opposite",
+                research_interest: prev?.research_interest || ask,
+                sense_query: prev?.sense_query || progress?.sense_query || ask,
+                phase: "brief",
+                contrary_fan: progress?.contrary_fan ?? prev?.contrary_fan ?? null,
+                anchor_lines: progress?.anchor_lines ?? prev?.anchor_lines ?? null,
+                anchor_index: progress?.anchor_index ?? prev?.anchor_index ?? 0,
+                unfollowed: prev?.unfollowed || progress?.glances || [],
+                decision_trail: progress?.decision_trail ?? prev?.decision_trail ?? [],
+            }));
+            setSearchProgress(null);
+        });
+    }, []);
 
     const handleSoundText = useCallback((text: string) => {
         setCurrentSoundText(text);
@@ -263,7 +319,17 @@ export default function UIContainer() {
                         : `t:${String(h?.match_text || h?.text || "").slice(0, 80)}`;
                 let merged: SearchHit[];
                 if (liveContraryDrop) {
-                    merged = ranked;
+                    const ask =
+                        ev.research_interest || ev.sense_query || prev.query || "";
+                    const banned = getBans(ask);
+                    const byKey = new Map<string, SearchHit>();
+                    for (const h of pruneDroppedContraryHits(prevResults, banned)) {
+                        byKey.set(keyOf(h), h);
+                    }
+                    for (const h of pruneDroppedContraryHits(ranked, banned)) {
+                        byKey.set(keyOf(h), h);
+                    }
+                    merged = [...byKey.values()].sort(compareSimilarHits);
                 } else {
                     // Later passes add lines. A shorter snapshot must not wipe
                     // matches the desk already kept (Similar / ordinary partials).
@@ -279,6 +345,20 @@ export default function UIContainer() {
                                 sentenceEvidence(h) >= sentenceEvidence(old))
                         ) {
                             byKey.set(k, { ...old, ...h });
+                        }
+                        if (old && prevResults.length && (old.contrary_concepts || h.contrary_concepts)) {
+                            const chosen = byKey.get(k) || h;
+                            const anchors = Array.from(
+                                new Set(
+                                    [
+                                        ...(old.contrary_concepts || []),
+                                        old.contrary_concept,
+                                        ...(h.contrary_concepts || []),
+                                        h.contrary_concept,
+                                    ].filter((c): c is string => Boolean(c))
+                                )
+                            );
+                            byKey.set(k, { ...chosen, contrary_concepts: anchors });
                         }
                     }
                     // Backend already clusters overlaps — do not O(n²) re-cluster
@@ -501,6 +581,11 @@ export default function UIContainer() {
             text: e.text,
             full_text: e.full_text,
             match_text: e.match_text,
+            window_text: e.window_text,
+            colon_span: e.colon_span,
+            colon_units: e.colon_units,
+            colon_index: e.colon_index,
+            colon_score: e.colon_score,
             similarity: Number(e.sound_score ?? e.similarity) || 0,
             sound_score: Number(e.sound_score ?? e.similarity) || 0,
             rank: e.rank ?? i + 1,
@@ -587,6 +672,9 @@ export default function UIContainer() {
                 throw new Error("Sense hop needs text from this Sound line.");
             }
             const scope = buildSearchScope(availableSources, selectedWorks);
+            const bridgeRunId = currentContraryRunId();
+            const bridgeController = new AbortController();
+            const untrackBridge = trackContraryController(bridgeController);
             try {
                 const res = await fetchData("scriblerus/search", POST, {
                     query: zAsk,
@@ -603,7 +691,11 @@ export default function UIContainer() {
                         : {}),
                     ...(scope.sources.length ? { sources: scope.sources } : {}),
                     ...(scope.works.length ? { works: scope.works } : {}),
-                });
+                }, bridgeController.signal);
+                if (
+                    bridgeController.signal.aborted ||
+                    currentContraryRunId() !== bridgeRunId
+                ) return;
                 const rows = (res?.results || []) as SearchHit[];
                 const ask = snapshotAskFrame();
                 const soundEchoes =
@@ -642,8 +734,11 @@ export default function UIContainer() {
                     results: rows,
                 });
             } catch (e) {
+                if (bridgeController.signal.aborted) return;
                 console.error("bridge Sense failed", e);
                 throw e;
+            } finally {
+                untrackBridge();
             }
         },
         [availableSources, selectedWorks, snapshotAskFrame]
@@ -733,6 +828,7 @@ export default function UIContainer() {
         const ac = new AbortController();
         askAbortRef.current = ac;
         const gen = ++askGenRef.current;
+        const runId = beginContraryRun();
         const continueThread = Boolean(data.continue_thread && askThreadId);
         // Fresh main-bar Search: wipe prior Ask / Matches / trail.
         // Sound branching keeps that state; this path does not.
@@ -782,16 +878,30 @@ export default function UIContainer() {
                               contrary_ignore: data.contrary_ignore || [],
                               contrary_banned: getBans(data.question),
                               hitl_window: hitlWindowId(),
+                              run_id: runId,
                               contrary_caps: data.contrary_caps || {},
                               contrary_poles: data.contrary_poles || [],
                               ...(data.contrary_fill ? { contrary_fill: true } : {}),
                           }
                         : {}),
                 },
-                (ev) => applyAskProgress(ev, gen),
+                (ev) => {
+                    if (
+                        data.relation === "opposite" &&
+                        (currentContraryRunId() !== runId ||
+                            (ev.run_id != null && ev.run_id !== runId))
+                    ) return;
+                    applyAskProgress(ev, gen);
+                },
                 ac.signal
             );
-            if (ac.signal.aborted || askGenRef.current !== gen) return;
+            if (
+                ac.signal.aborted ||
+                askGenRef.current !== gen ||
+                (data.relation === "opposite" &&
+                    (currentContraryRunId() !== runId ||
+                        (result?.run_id != null && result.run_id !== runId)))
+            ) return;
             setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
             if (data.relation === "opposite") {
                 // Passive record of what this Contrary run seated and held.

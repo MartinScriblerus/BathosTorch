@@ -86,7 +86,7 @@ def _stub_chat(monkeypatch, *replies: str):
         system = a[0] if a else None
         # Contrast explain check is a second verify pass — auto-pass unless a
         # dedicated check reply was scripted after the verify JSON.
-        if system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT:
+        if system in (rg._CONTRARY_EXPLAIN_CHECK_PROMPT, rg._CONTRARY_EVAL_EXPLAIN_CHECK_PROMPT):
             calls["n"] += 1
             user_raw = a[1] if len(a) > 1 else "{}"
             try:
@@ -995,6 +995,9 @@ def test_contrast_explain_engages_ask_gloss():
 @pytest.mark.parametrize("spin_max", [1, 3])
 def test_invent_timeout_retries_only_within_spin_budget(monkeypatch, spin_max):
     """Product budget is one spin; a larger budget allows one timeout retry."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     assert rg._CONTRARY_INVENT_SPIN_MAX == 1
     monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
     monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *a, **k: [])
@@ -1028,6 +1031,9 @@ def test_invent_timeout_retries_only_within_spin_budget(monkeypatch, spin_max):
 )
 def test_invent_vet_empty_batch_respects_spin_budget(monkeypatch, spin_max, expected):
     """One spin in product; a larger budget keeps proposing until vet keeps."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     assert rg._CONTRARY_INVENT_SPIN_MAX == 1
     monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
     calls = {"n": 0}
@@ -2609,8 +2615,12 @@ def test_direct_antonym_written_in_the_line_is_a_hold():
     assert not rg._hit_contrary_claim_worthy(side)
 
 
-def test_one_pole_keeps_its_exact_lines():
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_one_pole_keeps_its_exact_lines(monkeypatch, anchor_invent):
     """One contrary word is not cut to three cards."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
     lines = [
         _pole(
             f"Sentence {i} names improvement as the other value.",
@@ -2628,8 +2638,9 @@ def test_one_pole_keeps_its_exact_lines():
         hit["contrary_pole_kind"] = "direct"
         hit["contrary_one_word_ok"] = True
     picked = rg._pick_antithesis_holds(lines, 8)
-    # A lone foil keeps every line up to the limit.
-    assert sorted(h["id"] for h in picked) == list(range(8))
+    # Live search keeps every line; evaluation retains the Dec 20 cap of 7.
+    expected = 8 if anchor_invent == "1" else 7
+    assert sorted(h["id"] for h in picked) == list(range(expected))
 
 
 def test_one_content_word_above_ceiling_is_not_a_hold():
@@ -2766,6 +2777,9 @@ def test_same_kind_scale_and_phrase_fragment_are_not_contraries():
 def test_exhausted_poles_are_a_state_field():
     """LangGraph drops undeclared keys before the empty-desk note is written."""
     assert "_contrary_exhausted" in rg.ResearchState.__annotations__
+    assert "_contrary_lifecycle_ready" in rg.ResearchState.__annotations__
+    assert "_contrary_unheld_reprobes" in rg.ResearchState.__annotations__
+    assert "_contrary_empty_recover_done" in rg.ResearchState.__annotations__
 
 
 def test_live_ban_skips_periodize_and_motif_surfaces():
@@ -2843,7 +2857,8 @@ def test_apply_live_bans_purges_matches_and_opens_invent_refill(monkeypatch):
         # History must not dump into exhausted on seed.
         assert not (st.get("_contrary_exhausted") or [])
 
-        # Mid-Ask Drop of a seated foil → purge + invent refill.
+        # Mid-Ask Drop of a seated foil → purge. One remaining searchable
+        # foil is enough after HITL; do not invent-refill filler poles.
         steer["banned"] = ["literalist", "scribe", "blunderer"]
         purged = rg._apply_live_bans(st)
         assert "blunderer" in [p.lower() for p in purged]
@@ -2860,8 +2875,9 @@ def test_apply_live_bans_purges_matches_and_opens_invent_refill(monkeypatch):
             str(h.get("contrary_concept") or "").lower() != "blunderer"
             for h in approved
         )
-        assert st.get("_contrary_force_retry") is True
-        assert st.get("_contrary_retries_open") is True
+        assert st.get("_contrary_force_retry") is not True
+        assert st.get("_contrary_retries_open") is not True
+        assert st.get("_contrary_roster_pad_done") is True
         assert not rg._hit_contrary_claim_worthy(hit)
         assert "blunderer" not in rg._contrary_invented_concepts(st)
     finally:
@@ -2930,8 +2946,8 @@ def test_motif_probe_stops_search_invent_even_when_claim_fails(monkeypatch):
         )
         is False
     )
-    # With a budget, one Keep Motif-hit must NOT freeze invent — diversity
-    # floor still wants contrary_pole_min() distinct foils.
+    # Live Keep with ≥1 searchable foil stops invent filler even when the
+    # non-HITL Foils=N floor is still short.
     monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
     assert (
         rg._contrary_retries_open(
@@ -2941,7 +2957,7 @@ def test_motif_probe_stops_search_invent_even_when_claim_fails(monkeypatch):
             reinvents=0,
             search_phase=False,
         )
-        is True
+        is False
     )
     # Diversity floor met by Keeps → stop invent replacements.
     monkeypatch.setattr(
@@ -3020,6 +3036,9 @@ def test_embedding_only_line_does_not_count_as_an_evidenced_hold():
 @pytest.mark.parametrize("reinvent_max", [0, 2])
 def test_cosine_bar_keeps_are_preserved_through_reinvent(monkeypatch, reinvent_max):
     """A failed line-reading must not drop a passage that already cleared −0.14."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     assert rg._CONTRARY_REINVENT_MAX == 0
     monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", reinvent_max)
     geo = {
@@ -3234,8 +3253,11 @@ def test_tag_contrary_respects_one_word_ok_from_record():
     assert hit["contrary_pole_kind"] == "characteristic"
 
 
-def test_self_vet_lexical_reverse_stamps_direct_one_word():
+def test_self_vet_lexical_reverse_stamps_direct_one_word(monkeypatch):
     """Self-vet skips verify; upwards↔downwards must still be a one-word hold."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     recs = rg._python_vet_self_vetted_poles(
         "upwards",
         [
@@ -3918,6 +3940,9 @@ def test_close_note_does_not_call_ollama(monkeypatch):
 
 def test_pre_close_invent_asks_ollama_once_for_fresh_poles(monkeypatch):
     """Reassess reinvent: new poles reopen search; repeats do not."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     state = {
         "_contrary_invent": "ok",
         "_contrary_poles": [],
@@ -4009,6 +4034,9 @@ def test_repeated_pole_does_not_end_the_reinvent_budget(monkeypatch):
     Latency: ``_CONTRARY_REINVENT_MAX`` is 0 in product, so no round opens.
     Given a budget, a barren round under it stays open.
     """
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     state = {"_contrary_invent": "ok", "_contrary_poles": []}
     assert rg._CONTRARY_REINVENT_MAX == 0
     assert not rg._contrary_another_round(
@@ -4029,6 +4057,9 @@ def test_repeated_pole_does_not_end_the_reinvent_budget(monkeypatch):
 
 def test_desk_stays_open_while_another_antonym_round_is_possible(monkeypatch):
     """An empty coin desk must not close if Ollama can still be asked again."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     state = {"_contrary_invent": "ok", "_contrary_poles": []}
     # Product budget is zero, so no round is possible.
     assert rg._CONTRARY_REINVENT_MAX == 0
@@ -4123,6 +4154,9 @@ def test_one_foil_flood_does_not_satisfy_when_invent_named_several(monkeypatch):
     Invent named inactive / passive / rest. Three rest lines must not close
     the search, or stop reassess from reinventing when it has a budget.
     """
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     rests = [
         _pole(
             f"Quiet rest stills the active spirit in line {i}.",
@@ -5099,8 +5133,11 @@ def test_discredit_probe_surface_is_motif_evidence_for_disavowal():
     assert rg._hit_contrary_claim_worthy(hit)
 
 
-def test_drop_invent_rationale_pole_mixup_not_vs_ask():
+def test_drop_invent_rationale_pole_mixup_not_vs_ask(monkeypatch):
     """Invent must judge vs Ask — denial↔affirmation while Ask=attribution is junk."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     assert rg._invent_rationale_pole_mixup(
         "attribution",
         "denial",
@@ -5118,6 +5155,28 @@ def test_drop_invent_rationale_pole_mixup_not_vs_ask():
         "attribution",
         "misrepresentation",
         "misrepresentation is the opposite of correct attribution",
+    )
+    # Invent chained through a third word the Ask is not.
+    assert rg._invent_rationale_pole_mixup(
+        "fart",
+        "calm",
+        "calm is the opposite of agitation",
+    )
+    assert rg._invent_rationale_pole_mixup(
+        "fart",
+        "stillness",
+        "stillness is the opposite of motion",
+    )
+    # Same chain is on-axis when the Ask is the named agitation/order Motif.
+    assert not rg._invent_rationale_pole_mixup(
+        "anger",
+        "calm",
+        "calm is the opposite of agitation",
+    )
+    assert not rg._invent_rationale_pole_mixup(
+        "order",
+        "chaos",
+        "chaos is the contrary of order",
     )
     kept = rg._drop_related_invent_concepts(
         "attribution",
@@ -6598,8 +6657,12 @@ def test_entity_ask_does_not_phrase_promote_or_wipe_motif_foils():
     assert "pagan" in names or "heresy" in names
 
 
-def test_pick_antithesis_holds_shares_desk_only_across_foils_with_lines():
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_pick_antithesis_holds_shares_desk_only_across_foils_with_lines(monkeypatch, anchor_invent):
     """Empty invent seats are not reserved; a second foil takes its share."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
     hits = []
     for i in range(8):
         hits.append(
@@ -6615,7 +6678,7 @@ def test_pick_antithesis_holds_shares_desk_only_across_foils_with_lines():
             }
         )
     picked = rg._pick_antithesis_holds(hits, limit=6, invent_n=3)
-    assert len(picked) == 6
+    assert len(picked) == (6 if anchor_invent == "1" else 2)
     other = [
         dict(
             h,
@@ -6628,8 +6691,9 @@ def test_pick_antithesis_holds_shares_desk_only_across_foils_with_lines():
     ]
     mixed = rg._pick_antithesis_holds(hits + other, limit=6, invent_n=3)
     names = [h["contrary_concept"] for h in mixed]
-    assert names.count("rest") == 3
-    assert names.count("ease") == 3
+    expected = 3 if anchor_invent == "1" else 2
+    assert names.count("rest") == expected
+    assert names.count("ease") == expected
 
 
 def test_fair_desk_holds_shares_matches_across_two_foils():
@@ -6673,8 +6737,12 @@ def test_fair_desk_holds_shares_matches_across_two_foils():
     assert "inconstancy" in concepts and "instability" in concepts
 
 
-def test_shortlist_does_not_backfill_dominant_motif():
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_shortlist_does_not_backfill_dominant_motif(monkeypatch, anchor_invent):
     """Retrieve shortlist must not refill empty invent seats with foil A."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
     poles = []
     for i in range(10):
         poles.append(
@@ -6721,8 +6789,12 @@ def test_shortlist_does_not_backfill_dominant_motif():
     assert "instability" in concepts
     # Empty invent seat (unsteadiness) must stay empty — not more inconstancy.
     assert "unsteadiness" not in concepts
-    # Two foils with lines split the 12-line desk: six each at most.
-    assert sum(1 for h in picked if h.get("contrary_concept") == "inconstancy") == 6
+    inconstancy = sum(1 for h in picked if h.get("contrary_concept") == "inconstancy")
+    if anchor_invent == "1":
+        # Two foils with lines split the 12-line desk: six each at most.
+        assert inconstancy == 6
+    else:
+        assert inconstancy <= 2
     assert sum(1 for h in picked if h.get("contrary_concept") == "instability") == 2
 
 
@@ -7202,6 +7274,9 @@ def test_generic_invent_fills_pole_min_only_within_spin_budget(monkeypatch, spin
     With budget to spare, one vetted foil must not freeze invent below
     contrary_pole_min().
     """
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     assert rg._CONTRARY_INVENT_SPIN_MAX == 1
     monkeypatch.setattr(rg, "_CONTRARY_INVENT_SPIN_MAX", spin_max)
     floor = rg.contrary_pole_min()
@@ -7555,7 +7630,11 @@ def test_explain_check_does_not_skip_or_override_on_engage(monkeypatch):
 
     def fake_chat(system, user, **k):
         calls["n"] += 1
-        assert system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT
+        assert system == (
+            rg._CONTRARY_EXPLAIN_CHECK_PROMPT
+            if rg._contrary_anchor_invent_enabled()
+            else rg._CONTRARY_EVAL_EXPLAIN_CHECK_PROMPT
+        )
         return json.dumps(
             {
                 "verdicts": [
@@ -7712,7 +7791,7 @@ def test_verify_drops_same_direction_and_wrong_axis_via_explain(monkeypatch):
                     ]
                 }
             )
-        if system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT:
+        if system in (rg._CONTRARY_EXPLAIN_CHECK_PROMPT, rg._CONTRARY_EVAL_EXPLAIN_CHECK_PROMPT):
             return json.dumps(
                 {
                     "verdicts": [
@@ -7811,7 +7890,7 @@ def test_verify_does_not_soft_rescue_opposite_not_ask(monkeypatch):
                     ]
                 }
             )
-        if system == rg._CONTRARY_EXPLAIN_CHECK_PROMPT:
+        if system in (rg._CONTRARY_EXPLAIN_CHECK_PROMPT, rg._CONTRARY_EVAL_EXPLAIN_CHECK_PROMPT):
             return json.dumps(
                 {
                     "verdicts": [
@@ -10048,8 +10127,11 @@ def test_postprocess_drops_same_kind_condifference():
     assert "condifference" not in names
 
 
-def test_wrong_axis_stock_foil_drops_chaos_stillness_for_emotions():
+def test_wrong_axis_stock_foil_drops_chaos_stillness_for_emotions(monkeypatch):
     """Feeling Asks must not seat invent stock chaos / stillness."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     assert rg._contrary_wrong_axis_stock_foil("emotions", "chaos")
     assert rg._contrary_wrong_axis_stock_foil("emotions", "stillness")
     assert rg._contrary_wrong_axis_stock_foil("emotions", "rest")
@@ -10059,6 +10141,11 @@ def test_wrong_axis_stock_foil_drops_chaos_stillness_for_emotions():
     assert not rg._contrary_wrong_axis_stock_foil("emotions", "composure")
     assert not rg._contrary_wrong_axis_stock_foil("order", "chaos")
     assert not rg._contrary_wrong_axis_stock_foil("activity", "stillness")
+    assert rg._contrary_wrong_axis_stock_foil("fart", "calm")
+    assert rg._contrary_wrong_axis_stock_foil("fart", "stillness")
+    assert not rg._contrary_wrong_axis_stock_foil("anger", "calm")
+    assert not rg._contrary_wrong_axis_stock_foil("noise", "calm")
+    assert not rg._contrary_wrong_axis_stock_foil("emotions", "calm")
     kept = rg._filter_contrary_poles(
         "emotions",
         ["chaos", "stillness", "reason", "apathy", "indifference"],
@@ -12420,3 +12507,343 @@ def test_contrary_ablation_skip_weak_anti(monkeypatch):
     assert "neglect" in lows
     monkeypatch.delenv("SCRIBLER_CONTRARY_ABLATION", raising=False)
     assert not rg._contrary_ablation_skip("weak_anti")
+
+
+def test_hitl_foil_floor_skips_retry_without_changing_pole_min(monkeypatch):
+    """Live Keep/Drop with ≥1 foil satisfies the floor; offline still wants 3."""
+    assert rg._CONTRARY_POLE_MIN == 3
+    assert rg.contrary_pole_min() == 3
+    st = {
+        "relation": "opposite",
+        "research_interest": "africa",
+        "_contrary_concepts": [
+            {"concept": "polar regions"},
+            {"concept": "temperate zones"},
+        ],
+        "_contrary_banned": ["oceans", "deserts"],
+        "_contrary_invent": "ok",
+        "_contrary_poles": [],
+    }
+    monkeypatch.setattr(
+        rg,
+        "_live_steer",
+        lambda _s=None: {
+            "banned": ["oceans", "deserts"],
+            "locked": ["polar regions", "temperate zones"],
+        },
+    )
+    assert rg._contrary_hitl_foil_acted(st)
+    assert rg._contrary_hitl_foil_floor_met(
+        st, ["polar regions", "temperate zones"]
+    )
+    monkeypatch.setattr(rg, "_CONTRARY_REINVENT_MAX", 1)
+    assert not rg._contrary_retries_open(
+        st, [], ask="africa", reinvents=0, search_phase=False
+    )
+    # Non-HITL thin desk still owes the Foils=3 invent floor.
+    monkeypatch.setattr(
+        rg, "_live_steer", lambda _s=None: {"banned": [], "locked": []}
+    )
+    thin = {
+        "relation": "opposite",
+        "research_interest": "translator",
+        "_contrary_concepts": [{"concept": "mistranslator"}],
+        "_contrary_invent": "ok",
+        "_contrary_poles": [],
+    }
+    assert not rg._contrary_hitl_foil_acted(thin)
+    assert not rg._contrary_hitl_foil_floor_met(thin, ["mistranslator"])
+    assert rg._contrary_retries_open(
+        thin, [], ask="translator", reinvents=0, search_phase=False
+    )
+    # Leftover request-time Drops are not a live Keep/Drop on this Ask.
+    seeded = {
+        "relation": "opposite",
+        "research_interest": "africa",
+        "_contrary_banned": ["oceans", "deserts"],
+        "_contrary_live_ban_purged": ["deserts", "oceans"],
+        "_contrary_live_ban_seeded": True,
+        "_contrary_concepts": [],
+        "_contrary_invent": "ok",
+        "_contrary_poles": [],
+    }
+    assert not rg._contrary_hitl_foil_acted(seeded)
+    assert not rg._contrary_hitl_foil_floor_met(seeded, [])
+
+
+def test_banned_invent_recovers_motif_foils_without_reseating_drops(monkeypatch):
+    """A Drop must not empty the desk when unbanned invent still has Motif foils."""
+    calls = {"n": 0}
+
+    def fake_discover(ask, state=None):
+        calls["n"] += 1
+        if (state or {}).get("_contrary_invent_omit_reader_bans"):
+            return ["oceans", "polar regions", "temperate zones"]
+        return []
+
+    monkeypatch.setattr(rg, "_discover_contrary_poles", fake_discover)
+    monkeypatch.setattr(rg, "_motif_antonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        rg, "_morphological_antonym_contrary_poles", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        rg, "_contrary_entity_ensure_motif_roster", lambda _a, poles, state=None: list(poles)
+    )
+    st = {
+        "relation": "opposite",
+        "research_interest": "Africa",
+        "sense_query": "Africa",
+        "_contrary_banned": ["oceans"],
+        "_contrary_ignore": [],
+        "_contrary_exhausted": [],
+        "_contrary_poles": [],
+        "_contrary_concepts": [],
+        "_hitl_window": "",
+    }
+    kept = rg._contrary_pole_queries("Africa", state=st)
+    lows = {p.lower() for p in kept}
+    assert "oceans" not in lows
+    assert "polar regions" in lows
+    assert "temperate zones" in lows
+    assert calls["n"] >= 2
+    assert st.get("_contrary_ban_recover_done") is True
+
+
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_place_ask_invent_asks_for_other_places(monkeypatch, anchor_invent):
+    """Live invent for a place Ask stays on the place axis, without a foil list."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
+    china = rg._contrary_invent_user("China", {})
+    africa = rg._contrary_invent_user("Africa", {})
+    party = rg._contrary_invent_user("Party", {})
+    assert rg._contrary_ask_is_place_name("China")
+    assert rg._contrary_ask_is_place_name("Africa")
+    assert not rg._contrary_ask_is_place_name("Party")
+    if anchor_invent == "1":
+        assert "place name" in china.lower()
+        assert "place name" in africa.lower()
+    else:
+        assert "place name" not in china.lower()
+        assert "place name" not in africa.lower()
+        assert "Return 2–3 distinct 18th-century conceptual poles" not in china
+        assert "Return 2–3 distinct 18th-century conceptual poles" not in africa
+    assert "place name" not in party.lower()
+    assert "europe" not in china.lower()
+    assert "polar regions" not in africa.lower()
+
+
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_invent_prompt_does_not_rewrite_ask_with_reader_drops(monkeypatch, anchor_invent):
+    """A Drop is a Python filter; naming kicked foils must not recast the Ask."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
+    user = rg._contrary_invent_user(
+        "Africa",
+        {"_contrary_banned": ["oceans", "deserts"]},
+    )
+    if anchor_invent == "1":
+        assert "reader rejected" not in user.lower()
+        assert "oceans" not in user.lower()
+    else:
+        assert (
+            "The reader rejected these foils for this Ask. Do not return them "
+            "or near variants: oceans, deserts"
+        ) in user
+    assert "Target term: Africa" in user
+
+
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_capital_ask_drop_recovers_casefold_motif_foils(monkeypatch, anchor_invent):
+    """After Drop, a thin capitalized Ask may reuse the lowercase Motif roster."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
+
+    def fake_discover(ask, state=None):
+        if str(ask).strip() == "africa":
+            return ["oceans", "polar regions", "temperate zones"]
+        return ["oceans", "arbitrary prerogative"]
+
+    monkeypatch.setattr(rg, "_discover_contrary_poles", fake_discover)
+    monkeypatch.setattr(rg, "_motif_antonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        rg, "_morphological_antonym_contrary_poles", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        rg, "_contrary_entity_ensure_motif_roster", lambda _a, poles, state=None: list(poles)
+    )
+    st = {
+        "relation": "opposite",
+        "research_interest": "Africa",
+        "sense_query": "Africa",
+        "_contrary_banned": ["oceans"],
+        "_contrary_ignore": [],
+        "_contrary_exhausted": [],
+        "_contrary_poles": [],
+        "_contrary_concepts": [],
+        "_hitl_window": "",
+    }
+    kept = rg._contrary_pole_queries("Africa", state=st)
+    lows = {p.lower() for p in kept}
+    assert "oceans" not in lows
+    if anchor_invent == "1":
+        assert "polar regions" in lows
+        assert "temperate zones" in lows
+        assert st.get("_contrary_casefold_recover_done") is True
+    else:
+        assert "polar regions" not in lows
+        assert "temperate zones" not in lows
+        assert not st.get("_contrary_casefold_recover_done")
+
+
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_capital_ask_thin_desk_recovers_casefold_without_drops(monkeypatch, anchor_invent):
+    """A thin capitalized Ask may reuse the lowercase Motif roster with no Drop."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
+
+    def fake_discover(ask, state=None):
+        if str(ask).strip() == "china":
+            return ["arbitrary prerogative"]
+        return []
+
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setattr(rg, "_discover_contrary_poles", fake_discover)
+    monkeypatch.setattr(rg, "_motif_antonym_queries", lambda *_a, **_k: [])
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        rg, "_morphological_antonym_contrary_poles", lambda *_a, **_k: []
+    )
+    monkeypatch.setattr(
+        rg, "_contrary_entity_ensure_motif_roster", lambda _a, poles, state=None: list(poles)
+    )
+    st = {
+        "relation": "opposite",
+        "research_interest": "China",
+        "sense_query": "China",
+        "_contrary_banned": [],
+        "_contrary_ignore": [],
+        "_contrary_exhausted": [],
+        "_contrary_poles": [],
+        "_contrary_concepts": [],
+        "_hitl_window": "",
+    }
+    kept = rg._contrary_pole_queries("China", state=st)
+    if anchor_invent == "1":
+        assert [p.lower() for p in kept] == ["arbitrary prerogative"]
+        assert st.get("_contrary_casefold_recover_done") is True
+    else:
+        assert kept == []
+        assert not st.get("_contrary_casefold_recover_done")
+
+
+def test_live_invent_leads_with_corpus_anchors(monkeypatch):
+    """Archive lines decide the sense; stock political/place boilerplate stays out."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setattr(rg, "_FOIL_CACHE_ONLY", False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    state = {
+        "_contrary_anchor_lines": [
+            {"text": "And mistress of herself, though China fall."},
+            {"text": '"This China -Jordan, let the chief o\'ercome'},
+            {"text": "Or some frail china jar receive a flaw;"},
+        ]
+    }
+    user = rg._contrary_invent_user("China", state)
+    assert "Corpus anchor lines" in user
+    assert "china jar" in user
+    assert user.index("Corpus anchor lines") < user.index("Target term: China") + 80
+    assert "arbitrary prerogative" not in user
+    assert "place name" not in user.lower()
+
+
+def test_empty_contrary_desk_gets_one_live_recover(monkeypatch):
+    """No remaining holds: live Contrary may invent once more without raising reinvent max."""
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    assert rg._CONTRARY_REINVENT_MAX == 0
+    st = {
+        "relation": "opposite",
+        "research_interest": "China",
+        "_contrary_empty_recover_done": False,
+        "_contrary_banned": [],
+    }
+    assert rg._contrary_remaining_claim_hits([], st) == []
+    assert "_contrary_empty_recover_done" in rg.ResearchState.__annotations__
+
+
+def test_verify_skips_already_verified_or_kept_poles(monkeypatch):
+    """Do not re-ask Ollama for a pole already verified or Kept this Ask."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
+    calls = {"n": 0}
+
+    def boom(*_a, **_k):
+        calls["n"] += 1
+        raise AssertionError("verify Ollama must not rerun for kept/verified poles")
+
+    monkeypatch.setattr(rg, "_chat", boom)
+    monkeypatch.setattr(rg, "_ollama_preflight", lambda: "ok")
+    rg._contrary_concept_meta["africa"] = {
+        "polar regions": {
+            "concept": "polar regions",
+            "verified": True,
+            "_verify_memo": True,
+            "rationale": "cold opposite of africa",
+            "cues": ["ice"],
+        }
+    }
+    kept = rg._verify_contrary_concepts("africa", ["polar regions"])
+    assert [p.lower() for p in kept] == ["polar regions"]
+    assert calls["n"] == 0
+
+    tok = rg._contrary_run_state.set(
+        {
+            "relation": "opposite",
+            "_contrary_concepts": [
+                {"concept": "temperate zones", "user_kept": True}
+            ],
+        }
+    )
+    try:
+        rg._contrary_concept_meta["africa"]["temperate zones"] = {
+            "concept": "temperate zones",
+            "rationale": "mild opposite of africa",
+            "cues": ["mild"],
+        }
+        kept_keep = rg._verify_contrary_concepts("africa", ["temperate zones"])
+        assert [p.lower() for p in kept_keep] == ["temperate zones"]
+        assert calls["n"] == 0
+    finally:
+        rg._contrary_run_state.reset(tok)
+
+
+@pytest.mark.parametrize("anchor_invent", ["0", "1"])
+def test_contrary_invent_and_reinvent_budgets_by_mode(monkeypatch, anchor_invent):
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", anchor_invent)
+    calls = []
+
+    def fake_forks(ask, state=None, *, retry=False, period=False):
+        calls.append(retry)
+        rg._last_ollama_status = "ok"
+        return []
+
+    monkeypatch.setattr(rg, "_llm_contrary_pole_forks", fake_forks)
+    monkeypatch.setattr(rg, "_vet_invented_poles", lambda a, f: list(f))
+    monkeypatch.setattr(rg, "_wordnet_antonym_contrary_poles", lambda *a, **k: [])
+    monkeypatch.setattr(rg, "_reject_neighbor_only_poles", lambda *a, **k: False)
+    monkeypatch.setattr(rg, "_note_unsearched_neighbors", lambda *a, **k: None)
+    rg._discover_generic_contrary_poles("ambivalence", {})
+    expected = 2 if anchor_invent == "0" else 1
+    assert len(calls) == expected
+    assert rg._contrary_invent_spin_max() == expected
+    assert rg._contrary_reinvent_max() == (2 if anchor_invent == "0" else 0)

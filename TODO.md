@@ -1,3 +1,156 @@
+# TODO
+
+Open checklists for Sound, Sense/IR, and Sanity/Product. Methods and frozen scores live in [`TOOL_METHODS.md`](TOOL_METHODS.md). Setup lives in [`README.md`](README.md).
+
+`SENSE_IR_TODO.md` and `SENSE_IR_CHALLENGES.md` are not in the repo. Sense labeling, ablation, and hard-case notes that remain are in **Sense/IR** below.
+
+---
+
+## Sound
+
+# Sound / prosody — TODO & strategy (verse ↔ prose)
+
+**Status:** planning checklist only. Not live ranking code.  
+**Locks:** keep **dual independent retrievers** (sense embedding vs symbolic sound); compose with **path labels** (echo / opposite-chime / orthogonal / opens-other-motif), never one fused score — `TOOL_METHODS.md`, `Safe_SoundSense_Harness.md`.
+**Sense FT stays separate:** `TODO.md` does not retune prosody.  
+**Publishable baselines / agreement / fusion foil:** [Sanity/Product](TODO.md#sanityproduct).  
+**Metric name to keep:** **`Sound@k`** (holdout MRR / Recall@k / MAP for phonetic–prosodic retrieval).
+
+---
+
+## How to integrate Sound across prose and poetry (held design)
+
+Do **not** invent fake feet on prose or dump prose into phonetic neighbor retrieval under the verse scorer.
+
+| Channel | Unit | Role |
+|---|---|---|
+| **Sound-line** (live) | Poetic line + annotated prosody tape | Scansion, couplet phonetic retrieval, structural end-rhyme, calibrated weights / Pass A·B |
+| **Sound-sentence** (planned) | Sentence = period (enjambment OK) | Portable echoes: assonance, consonance, alliteration, stress clumps, soft near-rhyme — **including** terminal chime **without** couplet privilege |
+
+**Current priority / veto policy:**
+
+| Situation | Who leads |
+|---|---|
+| Verse scansion / couplet phonetic retrieval | **Line channel** (sentence may propose kin) |
+| Verse ↔ prose sound path | **Sentence channel only** — line channel **silent on prose** |
+| Prose ↔ prose | Sentence channel; **noise filter** vetoes note/glossary floods |
+| Glossary / `lemma: gloss` notes | Phrase / exact sense matcher — not a sound channel |
+
+**Practical bridge (when built):** scale maps, not one list — line↔sentence, couplet/stanza↔paragraph. Soft veto + form detector (`verse` \| `prose` \| `note`) before any RRF of ranks. Ablate line-only / sentence-only / both / veto on·off before claiming the design in a paper.
+
+**Today’s code posture:** phonetic neighbor retrieval from a line (`from_line=true`) scores **poem + play only** — short prose was flooding weak floors. Cold Sound Search scores every eligible verse line. Sense-card follow-ups and Explore hops stay on the 2,500 shortlist. Typed sound search may touch prose tables for named or long queries, but thorough verse search does not add prose: that remains a Sound-sentence job. The 2,500 full-score cap is a shortlist led by uncommon phones. A shared word or a rhyme can enter, but it does not skip the phonetic floor. A perfect rhyme, a shared coda (near rhyme), and a shared vowel with a real coda (assonance) all count, at the line end and inside the line against the rhyme word. A perfect rhyme ranks above the other two. A bare vowel with an empty coda does not match every word that uses that vowel. Length is not an automatic gate (an explicit syllable band still is). Sound@k still calls `phonetic_similarity` with Pass A deferred off.
+
+---
+
+## Speedrun TODO — current Sound design debt
+
+Ordered for payoff. Fix hygiene before new channels. **No ranking-code chase until sense gold grades freeze** (hygiene docs OK).
+
+### A. Retrieval hygiene (live `prosody_analyzer` / `scriblerus_sound`)
+
+1. **Phone bigrams are N=2, stress-stripped, rarity-weighted Jaccard** — a pair of common phones counts 0.35, a mixed pair 1.0, a pair of rare phones 1.6. Common digrams still contribute, so a real run of ordinary phones does not go to zero. Corpus IDF was not added (it would need a second index and would move whenever the archive grows).
+2. **No N→N−1 / skeleton backoff** — low bigram overlap only multiplies the score; then phonetic floor drops the hit. Document floors; add a measured backoff only if empty neighbor rates stay high after (1).
+3. **Content-phone concat skips function words then glues neighbors** — false cross-gap bigrams. Prefer within-word bigrams for scoring (offline interior-phone pattern already does) or insert an explicit boundary token.
+4. **Tokenization `\b\w+\b`** — breaks contractions; strips hyphen compounds. Align with a single clean-word policy before CMU.
+5. **Homographs always first pronunciation** — heteronyms silently wrong. Log multi-pronunciation rate; optional context later — not first.
+6. **OOV** — live path approximates via grapheme heuristic; prosody annotation UI OOV drops phones (false adjacency). Unify: approximate or mark gap; never silently splice neighbors.
+7. **Self / near-self** — line-seeded retrieval uses exclude id + text-overlap ≥ 0.75; typed sound search does not. Require exclude on line-seeded UI; consider overlap filter for identical lines.
+8. **Prose tables** — keep line-seeded retrieval verse-only until Sound-sentence; for typed sound, tag form in results and cap note/category floods (noise-filter precursor).
+9. **Stored `prosody_vector`** — written on ingest; live sound **re-analyzes** text (correct). Do not pretend blob cosine is **Sound@k**. Cap / document the 20-phone truncation if anything ever reads the blob for IR.
+10. **Word windows (6–24)** — only named non-verse queries. Audit unique-span cherry-picks; disable or tighten if prose self-slices dominate.
+
+### B. Annotation / gold / eval
+
+11. **Prosody gold is verse** (`sound_corpus.jsonl` — lines, links, tape). Keep calibrated weights and **Sound@k** on that unit; do not dilute with prose marks until sentence-channel gold exists.
+12. **Sense gold ↔ sound attach** — same normalized Club text + source; prosody marks attach later without redoing Sense judgments. Keep a first-class `form` distinction (`verse` \| `prose` \| `note`) when evaluating; see `TODO.md`.
+13. **Eval split** — hold **Sound@k** / MRR / MAP (`eval_sound.py`) separate from sense@k. Cross-check: sense@k on sound gold should stay low if channels are separate.
+14. **Pass A / Pass B** — frame vs in-line chime. Any prose lane must not break verse Pass A admission or calibrated weights.
+15. **Figures** — sound neighbors vs sense on high couplet pairs stay diagnostic; do not merge into one brightness figure.
+16. **Annotator agreement** on links / feet — see [Sanity/Product](TODO.md#sanityproduct) §1.
+
+### C. Build when A–B are honest
+
+17. **Sound-sentence feature recipe** — period-bounded spans; portable mid-line cues only; no meter-template admission on prose.
+18. **Form detector + soft veto** — log disagreements; prefer soft down-weight over hard kill so ablation can see sentence-only wins.
+19. **Noise filter** — “top-10 are 90% notes / prose” diagnosis.
+20. **Ablation matrix** — sense-only; +line; +sentence; +both; veto on/off; filter on/off — on hand-labeled **path labels**, not raw %.
+21. **Early-fusion foil** vs late path labels — [Sanity/Product](TODO.md#sanityproduct) §3.
+
+---
+
+## Strategy tracks
+
+### 1. Fine-tuning
+
+| Do | Don’t |
+|---|---|
+| **First:** sense gold FT on gte-small / optional CE after freeze + ablations (`TODO.md`) | Fuse sound features into the sense embedding |
+| **Sound “FT” = calibrate, not neural (near term):** ranking weights from annotation quizzes; rhyme prior; scansion prior | RiTa or a second neural phone encoder “because IR” |
+| **Later sound learnable (only if calibrated ceiling is clear):** small reranker over **hand features** with poem holdout | End-to-end phone LM that erases annotator stress authority |
+| **Preference data:** phonetic-retrieval keep/skip, link types, path labels once stable | Train on sense motifs as if they were sound gold |
+
+**Order:** annotation quality → **Sound@k** baseline → weight calibrate → (optional) feature reranker → only then any neural sound experiment.
+
+### 2. Prosody × meaning (path labels — not a satire detector)
+
+**Better than a binary “irony detector”:** keep **named path labels** so failure is visible.
+
+| Path label (UI chip) | Signal | Use |
+|---|---|---|
+| **Echo** | Sense near query **and** sound locks | Motif line/sentence that fits |
+| **Opposite chime** | Sound locks; sense in opposite band vs query | Cadence with contrary motif |
+| **Orthogonal** | Strong sound; sense neither near nor opposite | Chime without kinship — failed re-entry |
+| **Opens another Motif** | Sound neighbor pulls toward a motif that isn’t this query | Sense A → sound Z → sense B |
+| **Faint chime** | Sound kinship below trust floor | Thin phonetic neighbor |
+| **Satiric** (sense gold flag) | Voice / inverted wisdom — stacks with evidence type | Annotation + eval strata only — **not** a sound score |
+
+**Rules:**
+
+- Sound may **label** sense hits; it must **not** rewrite sense similarity.  
+- Satire ≠ “low sense + high sound” alone — need motif / satiric gold. Sound is a **witness**.  
+- Path-label × satiric strata: report **n** and CIs; descriptive only ([Sanity/Product](TODO.md#sanityproduct) §7).  
+
+### 3. Reading across prosody-mapped gold (verse annotation → prose match)
+
+**Goal:** verse prosody gold remains authority for **line** craft; prose matches only through the **sentence** bridge when the echo is portable.
+
+| Step | What |
+|---|---|
+| **Gold** | Verse: links, feet, contour, joins. Sense: query↔passage with optional `form`. Prose sound gold: rare, deliberate sentence-echo pairs (not Variorum notes). |
+| **Index** | Line index for phonetic neighbor retrieval; future sentence index for portable cues — DF/IDF so unique windows die and function-noise is cut. |
+| **Query** | Seed verse line → Pass A/B on verse. Optional “also prose” runs **Sound-sentence only** into prose tables; **separate lane**, never interleaved unsorted with couplet locks. |
+| **Align** | Scale map for UI: prose sentence beside verse line; do not paint iambs on prose chapters. |
+| **Eval** | (a) **Sound@k** verse holdout unchanged; (b) tagged verse→prose recall@k on hand pairs; (c) fool-line rate (weak prose flooding). |
+
+---
+
+## UI path layer (product — after numbers; design lock)
+
+- Chips on phonetic neighbors: **Echo / Opposite chime / Orthogonal / Opens another Motif / Faint chime**  
+- Short **breadcrumb trail** (query → seed line → followed neighbor) for backtrack — not a graph  
+- No path controls in the query box; no live “satire” chip from path labels  
+
+---
+
+## Phase order (Sound)
+
+1. **Now (docs / parallel):** Hygiene notes; keep line-seeded retrieval verse-only; finish sense grades.  
+2. **Then:** **Sound@k** + calibrated weights trustworthy; Pass A/B invariants tested; annotator agreement subset.  
+3. **Then:** Sound-sentence recipe + form detector + soft veto + noise filter; ablate; fusion foil.  
+4. **Later:** Optional feature reranker; verse→prose lane; RRF only when separate ranks exist.  
+5. **Not:** Fake feet on prose; notes as sound channels; fused sense∪sound embedder; MegaIndex.  
+
+---
+
+## One-line motto
+
+Verse owns scansion; **sentence-sound is the shared bridge**; path labels name echo and failure; calibrate before you train; prose joins only when the noise filter holds; **Sound@k** stays the named metric.
+
+
+---
+
+## Sense/IR
+
 # Sense IR — RAG pipeline, ablations, and a single research story
 
 > **Editor note (summary draft).** Working summary for a later fill/edit pass.
@@ -9,13 +162,13 @@
 **Terminology.** **Ablation** = run with one component removed (or nulled) and
 compare IR metrics. Informal “peel” is not used in project docs.
 For **papers / legitimacy** (query not “Ask”, gold judgments not “pad”, path
-label not “hop”; keep **Sound@k**): [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md).
+label not “hop”; keep **Sound@k**): [Sanity/Product](TODO.md#sanityproduct).
 
-**Companions.** [`SENSE_IR_TODO.md`](SENSE_IR_TODO.md) ·
-[`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) · [`README.md`](README.md) ·
+**Companions.** [Sense/IR](TODO.md#senseir) ·
+[Sense/IR](TODO.md#senseir) · [`README.md`](README.md) ·
 [`TOOL_METHODS.md`](TOOL_METHODS.md) (Pipe B detail) · inert registry
 `training/sense_ablation_markers.py` ·
-[`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md).
+[Sanity/Product](TODO.md#sanityproduct).
 
 ---
 
@@ -93,7 +246,7 @@ Do not treat A1-opposite numbers as A5 (conceptual poles) evidence.
 sense, CE shortlist, cue-not-query, repeats-Ask routing = **A5 subphases** —
 document and sample-diagnose; do **not** add each as a full-desk leave-one-out
 row. Leave-one-out A3–A6 stays unwired until Contraries gold/ranks freeze
-(§6 / `SENSE_IR_TODO.md`).
+(§6 / `TODO.md`).
 
 **Contrary CE sift (optional stage).** After invent fan-out is real, a small
 cross-encoder reranks a **per-pole shortlist** of already-retrieved candidates
@@ -295,7 +448,7 @@ Shadow CE is **not** an ablation skip — it is opt-in scoring
    aside helps; Match metrics hide survivors that never hold. Label for CE /
    fine-tune (`contrary_ce_shadow.jsonl` + planned
    `contrary_motif_sense.jsonl`) rather than a collocation hard-drop now —
-   see [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7 / README Contrary
+   see [Sense/IR](TODO.md#senseir) C7 / README Contrary
    pipeline.
 
    **Ablation harvest (logging only — no claim/rank change).** Full-desk
@@ -435,7 +588,7 @@ stabilize.
 
 **After** Contraries + ranks + Match kinds look stable: freeze pad → A0/A1 →
 sampled A2 → wire leave-one-out A3–A6 (empty invent / skip poles / skip windows)
-→ **then** fine-tune. That order is already in [`SENSE_IR_TODO.md`](SENSE_IR_TODO.md).
+→ **then** fine-tune. That order is already in [Sense/IR](TODO.md#senseir).
 
 While marking, watch for facets the matrix should absorb later (examples):
 repeats-Ask / cue-route desks; characteristic-vs-direct antonym; verse vs note
@@ -466,7 +619,7 @@ blind on the passages that reckoning seats.
 
 **Order:** labels → freeze → baselines → ablations → fine-tune → re-eval held-out
 Asks (stock vs FT under identical retrieve settings). Detail:
-[`SENSE_IR_TODO.md`](SENSE_IR_TODO.md) Fine-tuning.
+[Sense/IR](TODO.md#senseir) Fine-tuning.
 
 ---
 
@@ -508,3 +661,364 @@ narrative order. Prefer retrieval-mode when the stage needs no invent.
 - Do not wire leave-one-out flags until Contraries gold is frozen.  
 - Single research story = Motif IR via invent + period pull + conceptual poles
   + windowed claim — with subphases named, not multiplied into a second matrix.
+
+
+---
+
+## Sanity/Product
+
+# Sanity & legitimacy TODOs (publishable IR / system paper)
+
+**Docs only until annotation is finished — no ranking-code changes in this pass.**  
+**Keep `Sound@k` as the metric name** (phonetic / prosodic retrieval@k). Everything else below uses standard IR / evaluation terms.
+
+Companion plans: [Sense/IR](TODO.md#senseir), [Sound](TODO.md#sound), [Sense/IR](TODO.md#senseir). Product Methods may still say UI words; **papers and legitimacy checklists use this glossary.**
+
+---
+
+## Glossary (idiosyncratic → expected)
+
+| Product / internal | Use in papers & this file |
+|---|---|
+| Ask | **query** |
+| Sense pad / pad | **gold relevance judgments** (annotated query–passage set) |
+| Sound desk / Scansion desk | **prosody annotation interface** |
+| Shore gold / freeze pad | **freeze the test collection** (versioned snapshot) |
+| Match / Matches | **retrieved hit(s)** / ranked results |
+| Match kind (Exact / Near-word / Figurative) | **relevance evidence type** (exact term / near-synonym or period form / figurative) |
+| Motif | **information-need motif** (define once; Club topical unit) |
+| Contrary / opposite relation | **opposite** retrieval / antonym-oriented ranking |
+| foil / pole | **opposite-concept candidate** |
+| claim bar / unsupported bar | **admission threshold** / relevance cutoff |
+| Not Followed | **non-selected candidates** (retrieved, not admitted) |
+| widen | **query expansion** |
+| bear down | **focused re-query** from an admitted hit |
+| Explore sound | **phonetic neighbor retrieval** |
+| hop / Echo lens | **dual-channel path label** (after sense hit + sound neighbors) |
+| Echo / Opposite chime / Orthogonal / Opens another Motif / Faint chime | path-label chips → **echo** / **opposite-chime** / **orthogonal** / **opens-other-motif** / **faint-chime** |
+| two flashlights | **dual independent retrievers** (sense embedding vs symbolic sound) |
+| full desk | **full pipeline evaluation** (includes optional local LLM invent) |
+| pad-pool | **in-collection embedding eval** (gold passages only; no live dig) |
+| HITL Keep/Drop | **human-in-the-loop preference labels** |
+| Save-mix | **calibrated sound ranking weights** |
+| Dulness / critic | **noise / apparatus filter** (notes flooding top-k) |
+| **Sound@k** | **Sound@k** (keep) — holdout MRR / Recall@k / MAP for phonetic–prosodic retrieval |
+
+---
+
+## Why this file exists
+
+Internal “is this legitimate?” answers are incomplete without **external baselines**, **annotator reliability**, **fusion foils**, and **honest strata counts**. This checklist turns that critique into ordered work. No code until gold ranking / opposite labels stabilize.
+
+---
+
+## Priority checklist
+
+### 0. Finish annotation (blocking)
+
+- [ ] Complete **opposite** (and similar) graded relevance + ranks on gold judgments  
+- [ ] Tag **satiric** (voice / inverted-wisdom) where intended — stacks with evidence type  
+- [ ] **Freeze** a versioned test collection; lock train/val/test **by query** (no query leakage)  
+- [ ] Document **single-annotator** status as a limitation until §1 lands  
+
+### 1. Gold reliability (weakest link)
+
+- [ ] Second annotator on a **subset** (queries and/or passages)  
+- [ ] Report agreement: Cohen’s κ and/or Krippendorff’s α on relation, evidence type, satiric, coarse rank band  
+- [ ] Prosody gold: agreement on link / foot conflicts (category less established — say so)  
+- [ ] If still single-annotator at submit: explicit Limitations paragraph — metrics partly measure expert taste  
+
+### 2. External sense baselines (IR claim lives here)
+
+On the **frozen** collection, same metrics (Hit@k / MRR / MAP / nDCG when grades exist):
+
+- [ ] **BM25** (or strong lexical baseline)  
+- [ ] **Off-the-shelf dense retriever** (e.g. stock gte-small / MiniLM cosine, no Motif pipeline)  
+- [ ] **Full Motif / RAG pipeline** (current system)  
+- [ ] Optional: one **larger retrieve-only** embedder — not a generative “answer” baseline  
+- [ ] Opposite relation reported **separately** from similar  
+
+### 3. Fusion foil (dual-channel claim)
+
+“Separate channels preserve failed echo” needs a head-to-head, not design rhetoric:
+
+- [ ] **Early fusion:** one combined sense+sound score per candidate  
+- [ ] **Late path:** separate ranks + **path labels** (product behavior)  
+- [ ] Metrics: Motif / sense@k **and** rates of orthogonal / faint-chime (failed re-entry)  
+- [ ] Replace or supplement the invariant-only merge test that currently restates design without product outcome  
+
+### 4. Ablations (after freeze; sample full pipeline)
+
+- [ ] Fixed **query sample** (~20–40 hard opposite queries) for leave-one-out / gate switches  
+- [ ] One **full-collection** full-pipeline run (may take ~a day) for headline figures only  
+- [ ] Do **not** multiply every switch × all queries  
+- [ ] Nested opposite gates: tiny sample diagnostics  
+
+### 5. Fine-tune (only after §0–4 baselines exist)
+
+- [ ] Contrastive fine-tune gte-small on frozen pairs; checkpoint beside stock  
+- [ ] Re-eval held-out **queries** under identical settings (stock vs FT)  
+- [ ] Sound stays **calibrate weights** first — no sense∪sound fused embedder  
+
+### 6. Cross sense ↔ sound story
+
+- [ ] Factorial on sample: sense {stock \| FT} × sound {off \| calibrated phonetic retrieval}  
+- [ ] Report **path-label rates**: echo / opposite-chime / orthogonal / opens-other-motif  
+- [ ] Sense@k on Sound@k gold should stay low if channels are separate (sanity cross-check)  
+
+### 7. Satiric / path strata (descriptive)
+
+- [ ] Path labels are a **witness**, not a satire detector  
+- [ ] Per-stratum rates: report **n** and confidence intervals  
+- [ ] Present as descriptive; no autonomous “satire sniffer” product claim  
+
+### 8. Contamination
+
+- [ ] One Limitations sentence: canonical literature (and commentary) likely in pretraining  
+- [ ] Optional check on less-canonical apparatus / prose so gains aren’t only famous-verse memorization  
+
+### 9. Users & venue framing
+
+- [ ] **IR / system paper:** offline eval + interface — do not claim “interactive evaluation” without users  
+- [ ] **CHIIR / HCI:** small qualitative study (path trail + orthogonal chip) if that is the venue  
+- [ ] Pick one framing; don’t mix  
+
+### 10. Terminology hygiene (ongoing)
+
+- [ ] Abstract / intro / tables use this glossary  
+- [ ] Define Club-specific motif once; avoid unexplained pad / desk / Ask / hop in camera-ready text  
+- [ ] **Sound@k** may remain as the named sound metric  
+
+---
+
+## Suggested paper claim shape (scoped)
+
+1. **Motif IR:** pipeline beats BM25 + dense-only on frozen expert judgments (similar and opposite separately).  
+2. **Dual channel:** late path vs early fusion — fusion hurts visibility of orthogonal / failed re-entry (or report null).  
+3. **Small local stack:** open weights + human annotation; exploratory retrieval, not an answer machine.  
+4. **Limitations:** annotator count, contamination, satiric **n**, no user study unless performed.  
+
+---
+
+## Explicitly out of scope for legitimacy theater
+
+- Product chrome that says alignment / antifascist  
+- Generative API baselines that write essays instead of ranking corpus lines  
+- Treating Sound@k as sense gold or sense FT as prosody  
+
+---
+
+## Phase order (aligned with sense/sound plans)
+
+1. Finish grades + freeze (§0)  
+2. Agreement subset (§1)  
+3. External baselines + fusion foil (§2–3)  
+4. Sampled ablations + one full run for figures (§4)  
+5. Fine-tune + re-eval (§5)  
+6. Path-label × sound factorial; satiric descriptive tables (§6–7)  
+7. Contamination + venue framing; camera-ready glossary pass (§8–10)  
+8. UI path trail / chips — after numbers exist (product), still no politics in chrome  
+
+
+---
+
+# Sound / Sense remaining product needs
+
+**Status:** current product decision register for Sound, Sense, and their
+composition. This file is intentionally short.
+
+Use `TODO.md` for Sound implementation hygiene, `TODO.md` and
+`TODO.md` for Sense evaluation and retrieval work, and
+`Safe_SoundSense_Harness.md` as the mandatory regression boundary for any
+prosody training or scoring update.
+
+---
+
+## Non-negotiable protection boundary
+
+Every Sound/prosody update is subordinate to the existing Sense and Contrary
+evaluation contracts. The following are **prohibited** in a Sound/prosody
+change:
+
+- Do not change `backend/ml.py`, `SCRIBLER_EMBED_MODEL`, stored Postgres
+  embeddings, `embed_calibration.json`, or `embed_calibration.prev.json`.
+- Do not re-embed the archive as part of a Sound or prosody experiment.
+- Do not train, overwrite, or route through
+  `training/out/contrary_embedder`.
+- Do not change Contrary gold, `foil_cache.json`, HITL events, held-out Ask
+  files, Shadow CE logs, saved Contrary runs, or Contrary evaluation history.
+- Do not use Sense-pad, Contrary-gold, or HITL Contrary rows as prosody
+  training data.
+- Do not let Sound scoring admit, reject, or reorder Sense or Contrary
+  candidates. Sound may add descriptive metadata after Sense ranking.
+- Do not tune a Sound path on held-out Sense/Contrary queries.
+- Do not mix `Sound@k` and Sense@k artifacts, figures, metrics, or output
+  directories.
+- Do not replace the global Sense model, calibration, claim bars, or
+  Contrary rerankers as a side effect of a prosody update.
+- Do not promote any update until `Safe_SoundSense_Harness.md` has passed,
+  including protected-artifact hashes and the frozen Contrary replay.
+
+Any proposal that conflicts with this boundary is a separate Sense or
+Contrary project and requires explicit, separate approval.
+
+---
+
+## Remaining viable product needs
+
+### 1. Explicit `form` metadata
+
+Add a stable form distinction:
+
+- `verse`
+- `prose`
+- `note`
+
+SensePad already captures the unit (`line`, `sentence`, `paragraph`) and a
+free-form note. A first-class `form` field would improve later diagnostics
+without changing the current Sense gold relation, grade, or retrieval order.
+
+**Need:** distinguish source form in exports and evaluation strata.
+
+**Not allowed:** infer form changes into `source`, relation, split, grade, or
+live candidate ranking without a separately evaluated retrieval change.
+
+### 2. Verse/prose/note diagnostic
+
+Add a direct explanation of corpus-form pressure on a result set:
+
+- fraction of verse, prose, and notes in the top-k results
+- note/apparatus flooding by source and work
+- verse retention before and after a retrieval ablation
+
+Existing retrieval already contains verse-reservation and prose/note
+handling. The remaining need is measurement and legibility, not another
+architecture.
+
+### 3. Sentence-level Sound experiment
+
+A Sound-sentence channel is conditionally viable, but it does not exist today.
+
+Requirements:
+
+- separate sentence/prose gold, not `sound_corpus.jsonl` verse labels
+- separate candidate pool and evaluation
+- no fabricated feet or scansion for prose
+- no coupling to verse `Sound@k`
+- explicit comparison of line-only, sentence-only, and routed alternatives
+
+The line channel remains authoritative for verse scansion and structural
+couplet rhyme. The sentence channel may be tested only for portable phonetic
+effects and explicitly labeled verse↔prose or prose↔prose pairs.
+
+### 4. Exact-text reuse between separate Sound and Sense bags
+
+Keep the bags separate. A later attachment or import step may link Sound marks
+to existing Sense judgments on:
+
+1. normalized text
+2. stable source key
+3. source row ID when available
+
+This contract must never force Sense re-marking or rewrite Sense judgments.
+
+### 5. Validate the existing path-label interaction
+
+Path labels, Sound hops, and the hop trail already exist. The remaining
+product question is whether users can distinguish and use:
+
+- same-sense cadence lock
+- opposite-sense cadence lock
+- orthogonal or failed re-entry
+- a Sound hop that opens another motif
+
+Next work should be qualitative observation or a small interaction study, not
+additional vocabulary, fictional architecture, or another brightness score.
+
+### 6. Contrary upstream recall
+
+This is a real remaining retrieval need, but it is **not a Sound/prosody task**.
+The current Contrary gains are primarily post-graph reranking gains; most
+marked passages never enter the final evaluated pool.
+
+Keep this work in the Sense/Contrary roadmap:
+
+- broader Contrary recall
+- period-vocabulary expansion
+- anachronistic query handling
+- dedicated polysemy and mild-orthogonal evidence
+
+Do not use prosody indexing or Sound experiments to alter Contrary recall
+until a separate Contrary hypothesis and evaluation are approved.
+
+---
+
+## Do not build
+
+- A fused Sense+Sound embedding or shared training loss
+- A combined `MiniLM`/CMU/CMU-prior checkpoint
+- Prose or note scansion
+- A combined Sense/Sound annotation bag
+- Early fusion or rank fusion into Contrary results
+- A “pandemonium,” demon, authority, or critic subsystem
+- More path-label rhetoric before the existing interaction is tested
+- Fine-tuning from a thin or mixed Sound/Sense dataset
+- RRF over channels whose independent ranks have not first been validated
+
+---
+
+## Useful operational commands
+
+Check whether Dunciad Book 4 is present:
+
+```bash
+psql -h localhost -U postgres -d postgres -c "
+  SELECT category, book_number, COUNT(*)
+  FROM poem_nodes
+  WHERE source = 'dunciad'
+    AND book_number = 4
+  GROUP BY 1, 2
+  ORDER BY 1;
+"
+```
+
+If the corpus is absent:
+
+```bash
+python run_scrapers.py dunciad_book4
+```
+
+Only as part of a separately approved corpus/Sense restoration:
+
+```bash
+python backfill_embeddings.py
+```
+
+`backfill_embeddings.py` changes Sense embedding state and is therefore
+**not part of a prosody experiment**.
+
+Run the existing Sense and Sound evaluations from their own frozen inputs:
+
+```bash
+python -m training.eval_sense_pad
+python -m training.eval_pipeline
+python -m training.eval_sound <saved-round-id>
+```
+
+For a new prosody experiment, follow
+`Safe_SoundSense_Harness.md` and use
+`training/out/prosody/<experiment-name>/<version>/`; never reuse a Contrary
+or live Sense output directory.
+
+---
+
+## Source-of-truth documents
+
+- Sound work: `TODO.md`
+- Sound methods and existing mechanics: `TOOL_METHODS.md`
+- Sense labels and evaluation: `TODO.md`
+- Sense pipeline ablations: `TODO.md`
+- Sense hard cases: `TODO.md`
+- Evaluation legitimacy: `TODO.md`
+- Prosody regression boundary: `Safe_SoundSense_Harness.md`
+

@@ -78,3 +78,53 @@ def get_steer(window_id: str | None, *asks: str) -> dict[str, list[str]]:
 def clear() -> None:
     with _lock:
         _store.clear()
+
+
+# Generation tracking for live Contrary searches. Keyed by browser window;
+# the frontend counter increases across searches and reader decisions.
+_runs: dict[str, dict[str, int]] = {}
+
+
+def _run_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def begin_run(window_id: str | None, run_id: Any = None) -> int:
+    """Register a new Contrary run and supersede older runs in this window."""
+    wid = str(window_id or "")
+    with _lock:
+        rec = _runs.setdefault(wid, {"current": 0, "cancelled": 0})
+        rid = _run_int(run_id)
+        if not rid:
+            rid = max(rec["current"], rec["cancelled"]) + 1
+        if rid > rec["current"]:
+            rec["current"] = rid
+        return rid
+
+
+def cancel_run(window_id: str | None, run_id: Any = None) -> int:
+    """Invalidate the given run (or the active run) after Keep / Drop."""
+    wid = str(window_id or "")
+    with _lock:
+        rec = _runs.setdefault(wid, {"current": 0, "cancelled": 0})
+        rid = _run_int(run_id)
+        if not rid:
+            rid = rec["current"]
+        rec["cancelled"] = max(rec["cancelled"], rid)
+        rec["current"] = max(rec["current"], rid + 1)
+        return rec["current"]
+
+
+def is_stale_run(window_id: str | None, run_id: Any) -> bool:
+    wid = str(window_id or "")
+    rid = _run_int(run_id)
+    if not wid or not rid:
+        return False
+    with _lock:
+        rec = _runs.get(wid)
+        if not rec:
+            return False
+        return rid <= rec["cancelled"] or rid < rec["current"]

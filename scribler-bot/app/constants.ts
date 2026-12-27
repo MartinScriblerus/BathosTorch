@@ -173,6 +173,11 @@ export type SearchHitVariant = {
     text: string;
     full_text?: string;
     match_text?: string;
+    window_text?: string;
+    colon_span?: string;
+    colon_units?: string[];
+    colon_index?: number | null;
+    colon_score?: number;
     similarity: number;
     rank?: number;
     sound_score?: number;
@@ -200,6 +205,12 @@ export type SearchHit = {
     text: string;
     full_text?: string;
     match_text?: string;
+    window_text?: string;
+    /** Winning prose colon (or ±1 adjacent colon) that produced the peak Sound score. */
+    colon_span?: string;
+    colon_units?: string[];
+    colon_index?: number | null;
+    colon_score?: number;
     similarity: number;
     /** 1-based rank when channel is sound (strict score order). */
     rank?: number;

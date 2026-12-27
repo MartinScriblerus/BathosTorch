@@ -461,8 +461,9 @@ export default function HeldAskCharts({
             ];
             return {
                 bins: binScores(askScores, edges, labels),
-                histCaption:
-                    "Ask cosine for Matches — diagnostic shape (mean Ask). Motif foils claim by naming the pole, not by clearing a cosine ceiling.",
+                // histCaption:
+                //     "Ask cosine for Matches — diagnostic shape (mean Ask). Motif foils claim by naming the pole, not by clearing a cosine ceiling.",
+                histCaption: "",
                 histAxis: "Ask cosine (contrary diagnostic)",
                 sentenceBins: null as { label: string; n: number }[] | null,
                 sentenceCaption: "",

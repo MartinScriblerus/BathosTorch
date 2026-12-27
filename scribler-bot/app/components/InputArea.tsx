@@ -335,21 +335,6 @@ export default function InputArea(props: InputAreaProps) {
             return !(names.length && names.every((n) => bannedKeys.has(n)));
         });
     };
-    const showFoilDesk =
-        deskRel === "opposite" && !!foilAsk && foilDeskAskRef.current === foilAsk;
-    const foilDesk = showFoilDesk ? (
-                <FoilDesk
-                    ask={foilAsk}
-                    paths={foilPaths}
-                    rejected={foilFan?.dropped ?? []}
-                    rejectedWhy={foilFan?.dropped_why ?? {}}
-                    watch={foilFan?.watch ?? null}
-                    foilsTarget={foilMin}
-                    threadId={askResult?.thread_id}
-                    onBansChange={setBannedFoils}
-                    onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
-                />
-        ) : null;
     const hopFrame =
         hopIndex != null && hopStack && hopIndex > 0 ? hopStack[hopIndex] : null;
     const hopOpen = Boolean(hopFrame);
@@ -365,11 +350,44 @@ export default function InputArea(props: InputAreaProps) {
                   unfollowed: hopFrame?.unfollowed || [],
               }
             : askResult;
-    const deskResults = hideBanned(
-        hopOpen || liveResults.length
-            ? liveResults
-            : ((askResult?.citations as SearchHit[] | undefined) || [])
-    );
+    const deskSource = hopOpen || liveResults.length
+        ? liveResults
+        : ((askResult?.citations as SearchHit[] | undefined) || []);
+    let deskResults = hideBanned(deskSource);
+    if (
+        deskRel === "opposite" &&
+        bannedKeys.size &&
+        !hopOpen &&
+        !deskResults.length
+    ) {
+        deskResults = hideBanned(
+            (askResult?.citations as SearchHit[] | undefined) || []
+        );
+    }
+    const foilAnchors =
+        deskRel === "opposite"
+            ? (searchProgress?.anchor_lines ?? askResult?.anchor_lines ?? null)
+            : null;
+    const showFoilDesk =
+        deskRel === "opposite" && !!foilAsk && foilDeskAskRef.current === foilAsk;
+    const foilDesk = showFoilDesk ? (
+                <FoilDesk
+                    ask={foilAsk}
+                    paths={foilPaths}
+                    rejected={foilFan?.dropped ?? []}
+                    rejectedWhy={foilFan?.dropped_why ?? {}}
+                    watch={foilFan?.watch ?? null}
+                    anchors={foilAnchors}
+                    foilsTarget={foilMin}
+                    threadId={askResult?.thread_id}
+                    onBansChange={(nextBanned) => {
+                        // Keep the surviving branches on the desk. A new search
+                        // starts only when the reader explicitly reruns it.
+                        setBannedFoils(nextBanned);
+                    }}
+                    onRerun={(locked) => runAsk(foilAsk, "opposite", locked)}
+                />
+        ) : null;
 
     return (
         <div

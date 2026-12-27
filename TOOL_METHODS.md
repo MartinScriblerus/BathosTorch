@@ -4,7 +4,7 @@ Running capture of how ScriblerBot actually works. Not Research UI copy. Not a w
 
 Last updated: 2026-12-22 — Prose Sound hop shows the full sentence that holds a cola hit; sliding cola windows no longer reprint as separate cards. Prior: 2026-12-21 — Figures Sound@k popup removed (Prosody Evaluation stays). Prior same day: live-desk throughput + Figures header blurbs. Prior: 2026-12-19 — Live Contrary invent appends corpus anchor lines; frozen eval stays bare-term. Prior: 2026-12-18 — Two-tier Sound search (thorough cold / 2,500 hop); Paired Review marks Sound × Sense cells. Prior: 2026-12-15 — Invent contract is bare-term only (no enrich-on-miss / `with_anchors`); path-layer hops; drop named-contrast author branding.
 
-When a method changes, rewrite the relevant section. Do not treat this file as gold for scores.
+When a method changes, rewrite the relevant section. Frozen scores and eval harnesses below are checked against `training/out/` and the current code.
 
 ---
 
@@ -44,15 +44,15 @@ Keeping the engines separate—paired with human-verified desk gold—is also wh
 
 Full-pad MRR loops are the wrong tool for invent/cache regressions. Touch these surfaces in `backend/research_graph.py`:
 
-1. **`_contrary_invent_user` / `_llm_contrary_concepts`** — Live desk invent appends up to two corpus `anchor_lines` after `Target term: {Ask}` so foil invention can follow the archive sense. Frozen eval, gold harvest (`scripts/enrich_gold.py`), and `FOIL_CACHE_ONLY` stay **bare-term only** (`SCRIBLER_CONTRARY_ANCHOR_INVENT=0`) so push_040 cache keys keep hitting. Cache keys hash model + messages + options + format.
+1. **`_contrary_invent_user` / `_llm_contrary_concepts`** — Live desk invent leads with up to three corpus `anchor_lines` after `Target term: {Ask}` so foil invention can follow the archive sense. The foil desk shows those lines. Frozen eval, gold harvest (`scripts/enrich_gold.py`), and `FOIL_CACHE_ONLY` stay **bare-term only** (`SCRIBLER_CONTRARY_ANCHOR_INVENT=0`) so push_040 cache keys keep hitting. Cache keys hash model + messages + options + format.
 2. **`_chat` + `SCRIBLER_OLLAMA_CACHE=foil_cache.json`** — hit before Ollama preflight. `FOIL_CACHE_ONLY=1` hard-fails on miss (including **retry** invent keys, which differ from the first fork).
 3. **`_vet_invented_poles` → `_verify_contrary_concepts`** — fast-seat, explain-shield, and thin-desk pad decide whether a **retry invent** (different prompt, different cache key) runs.
 4. **Smoke before pad** — one Ask with `SCRIBLER_OLLAMA_CACHE` set: confirm invent (and any retry) hits cache, then verify poles. Do not re-run 26 Asks to debug a prompt hash.
 
-See README § “Stabilization Contract (`Invent → foil_cache → Verify`)”.
+See **Frozen Contrary / Sound evaluation** below for the stabilization contract.
 
 ### Deterministic Cache-Aside Evaluation
-To isolate retrieval and reranking performance (MRR, MAP, NDCG@k) from LLM generation variance, our evaluation harness implements a Cache-Aside (Lazy Loading) pattern over the generative foil module. During the frozen baseline run (r1_baseline), a local LLM (Ollama, fixed at temperature=0 and OLLAMA_SEED=42) populates a persistent JSON key-value store (foil_cache.json) keyed by exact model, prompt messages, and schema parameters. For all subsequent ablation rows (r2_biencoder, r3_biencoder_ce), the live LLM backend is disabled prior to execution; cache hits resolve deterministically at zero inference cost before preflight checks, while any divergent retry path fails open cleanly rather than introducing uncached generative drift.
+To isolate retrieval and reranking performance (MRR, MAP, NDCG@k) from LLM generation variance, our evaluation harness implements a Cache-Aside (Lazy Loading) pattern over the generative foil module. During the frozen baseline run (r1_baseline), a local LLM (Ollama, fixed at temperature=0 and OLLAMA_SEED=42) populates a persistent JSON key-value store (foil_cache.json) keyed by exact model, prompt messages, and schema parameters. For all subsequent ablation rows (r2_biencoder, r3_biencoder_ce), the live LLM backend is disabled prior to execution; cache hits resolve deterministically at zero inference cost before preflight checks, while a divergent retry path under `FOIL_CACHE_ONLY=1` hard-fails on miss rather than introducing uncached generative drift.
 
 ### Live-desk throughput & online–offline parity (2026-12-21)
 
@@ -108,7 +108,7 @@ Explore-from-line: Pass A → phonetic floor → Pass B blend (~75% frame / ~25%
 
 
 
-**Poetry ↔ prose Sound hop:** Verse → Verse stays on the Ridge couplet path. A Prose target, or a prose seed, uses a separate texture lane: cola windows, end-rhyme masked, stress/tape gates. The card shows the full sentence that holds the scored cola span. Checklist leftovers: [`SOUND_TODO.md`](SOUND_TODO.md). **Paper / legitimacy terminology + baselines:** [`SANITY_LEGITIMACY_TODOS.md`](SANITY_LEGITIMACY_TODOS.md) (keep **Sound@k**; map Ask→query, pad→gold judgments, hop→path label).
+**Poetry ↔ prose Sound hop:** Verse → Verse stays on the Ridge couplet path. A Prose target, or a prose seed, uses a separate texture lane: cola windows, end-rhyme masked, stress/tape gates. The card shows the full sentence that holds the scored cola span. Checklist leftovers: [Sound](TODO.md#sound). **Paper / legitimacy terminology + baselines:** [Sanity/Product](TODO.md#sanityproduct) (keep **Sound@k**; map Ask→query, pad→gold judgments, hop→path label).
 
 ### Design validation (claims → this implementation)
 
@@ -162,7 +162,7 @@ python -m training.eval_pipeline --mode full --relations opposite
 
 `PYTHONHASHSEED=2` stabilizes the initial pole-probe ordering for **Balance**. `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` keep reranking on the local model cache, so a Hugging Face 403 or network stall does not interrupt the run.
 
-Shared metric helpers: `training/sense_ir_metrics.py`. Figure renderer: `training/sense_ir_figures.py`. **Ablations** (standard IR term; informal “peel” retired): markers only until pad freeze — RAG pipeline story, subphases, and leave-one-out protocol in [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md); registry `training/sense_ablation_markers.py` (A0–A7: synonym invent · period pull · concept poles · window gen). Prefer `retrieval` / pad-pool day-to-day; sample Asks for `--mode full` (~4–5 min/Ask with Ollama).
+Shared metric helpers: `training/sense_ir_metrics.py`. Figure renderer: `training/sense_ir_figures.py`. **Ablations** (standard IR term; informal “peel” retired): markers only until pad freeze — RAG pipeline story, subphases, and leave-one-out protocol in [Sense/IR](TODO.md#senseir); registry `training/sense_ablation_markers.py` (A0–A7: synonym invent · period pull · concept poles · window gen). Prefer `retrieval` / pad-pool day-to-day; sample Asks for `--mode full` (~4–5 min/Ask with Ollama).
 
 Earlier retrieval-only result on all 159 Similar Asks: passage recall 0.40, MRR 0.187, Recall@10 0.33, and 1.7% of returned passages were ones marked as the opposite pole. Raw farthest-vector Contrary found 1 of 172 marked passages. Full-graph results will be added after the full run.
 
@@ -351,9 +351,9 @@ Hand lists are a **bootstrap for known Club Motifs** on the live desk. They are 
 
 **Invent (unmapped Contrary):** still on — hand map first, else Ollama invents poles (generic + period prompts), neighbor-filter, Sense SLM (gte-small) retrieve. No Motif hardcode required for unexpected Asks. Empty invent is not cached; desk copy names the real failure (low memory / timeout / down / **Metal** / server / neighbors-only).
 
-**Contrary quality gates (2026-11):** after invent, weak anti-paraphrase drops associative junk (`horticulture`→`fermentation`); foreign WN antonym-axis blocks off-Ask hubs (`denial` under `initiation`); phrase-foil promote rebuilds classical pairs (`leaden age`+`golden`→`golden age`, never `leaden golden`); Ask-surface contrast seats explicit `no/not/without A` lines and protects them (and Motif probes of the same couplet) through soft/CE sift so they are not parked as `motif_claim_thin`. Nested leave-one-out: `SCRIBLER_CONTRARY_ABLATION=weak_anti,foreign_axis,ask_surface` — see `SENSE_IR_ABLATIONS.md` §3.3 / `CONTRARY_GATE_ABLATIONS`.
+**Contrary quality gates (2026-11):** after invent, weak anti-paraphrase drops associative junk (`horticulture`→`fermentation`); foreign WN antonym-axis blocks off-Ask hubs (`denial` under `initiation`); phrase-foil promote rebuilds classical pairs (`leaden age`+`golden`→`golden age`, never `leaden golden`); Ask-surface contrast seats explicit `no/not/without A` lines and protects them (and Motif probes of the same couplet) through soft/CE sift so they are not parked as `motif_claim_thin`. Nested leave-one-out: `SCRIBLER_CONTRARY_ABLATION=weak_anti,foreign_axis,ask_surface` — see `TODO.md` §3.3 / `CONTRARY_GATE_ABLATIONS`.
 
-**Known — Motif-surface polysemy (label, don’t hard-gate yet):** invent foil OK (`sedate`→`excited`) can still Motif-pull wrong uses (`excite attention` vs `passionately excited`). Soft polysemy aside incomplete; Matches/Sense pad hide asides. Tag Shadow CE / `contrary_motif_sense.jsonl` for CE FT — [`SENSE_IR_CHALLENGES.md`](SENSE_IR_CHALLENGES.md) C7.
+**Known — Motif-surface polysemy (label, don’t hard-gate yet):** invent foil OK (`sedate`→`excited`) can still Motif-pull wrong uses (`excite attention` vs `passionately excited`). Soft polysemy aside incomplete; Matches/Sense pad hide asides. Tag Shadow CE / `contrary_motif_sense.jsonl` for CE FT — [Sense/IR](TODO.md#senseir) C7.
 
 *Memory preflight.* On Apple Silicon, Metal model buffers are wired memory; a load that pushes wired memory near physical RAM freezes or reboots the Mac (an 8B Q4 needs ~4.9 GB, which an 8 GB machine with ~2.6 GB already wired cannot hold). Before every chat, `_ollama_preflight` reads the pulled model size (`/api/tags`), whether it is already resident (`/api/ps`), and wired memory (`vm_stat`). A cold load is refused with status `low_memory` unless `total − wired − model ≥ OLLAMA_MIN_HEADROOM_GB` (default 2.0). Already-resident models skip the check. The preflight never loads weights; the wait cue only shows when invent will actually run.
 
@@ -422,7 +422,7 @@ Export: `corpus.jsonl` → Calibrate Sound → Try quiz → Save mix.
 | Examples bag | browser + download | Personal gold until you promote a file |
 | Shared file | `sense_pad.jsonl` / `public/` | Optional team baseline when someone commits one |
 
-Does **not** write Sound `corpus.jsonl` or Save-mix. Keep Sound and Sense bags separate; a future exact-text attachment is only a data-contract proposal (see `PRODUCT_PLAN_SENSE_SOUND.md`).
+Does **not** write Sound `corpus.jsonl` or Save-mix. Keep Sound and Sense bags separate; a future exact-text attachment is only a data-contract proposal (see `TODO.md`).
 
 ---
 
@@ -504,7 +504,7 @@ gte-small (Sense SLM) is not fine-tuned on desk JSONL. Sound ranker is not a joi
 - **Name-echo ≠ Sense.** If Sound `name_echo_score` is high and lexical token score is not, park as `name_echo_not_motif` (live scores — no word lists). Sense SLM (gte-small) surface leakage must not paint Matches.
 - **Matches require a claim.** No below-claim soft-fill into Matches. Sterile widen must not replace a stronger Ask-cosine neighbor with a weaker probe hold (`sterile_ask_keep`; reject possessive crumbs like `Tow'r's` as probes).
 - Contrary Motif poles: **curated `_MOTIF_ANTONYMS` first** (deterministic); **Ollama only when the map misses** (`_discover_contrary_poles` − Sense SLM (gte-small) neighbors). Smallness claim: Sense SLM (gte-small) Matches spine; quantized `qwen2.5:3b` invents probes only for unexpected Asks, behind a memory preflight, and reads the neighborhood once when a pole contains the Ask (`contrary_read`). Probe poles as Sense SLM (gte-small) Similar with lexical Motif lock, or the pole's cues when the pole string contains the Ask. **Sentence-shaped claim** (verse, or one prose/play sentence; a paragraph is clipped to the sentence that holds the evidence). A line claims on Ask-cosine ≤ `RESEARCH_MAX_SIM_OPPOSITE` (−0.14), on `contrary_read`, or on strong/plausible evidence that quotes at least two words from the line. One pole word above that ceiling is not a hold. Holds capped (`RESEARCH_ANTITHESIS_HOLD_MAX`). Session-cached. The Chromatic keep is the Essay on Man black-and-white couplet — see **When the pole contains the Ask**. Gates: `training/test_contrary_poles.py`, `training/test_contrary_concepts.py`. Pad Motif pairs remain eval gold. No soft-fill Matches on the contrary axis. Volume One editor length gate is **ingest-only**.
-- Modern sterile Asks (no Club claim) get a short **probe fan-out** budget (`STERILE_FANOUT_MAX`). A strong *probe* hold can keep Ask-proximity lines (`PROBE_HOLD_ASK_FLOOR` = 0.38) without rewriting Sense % to the probe cosine. Period forks: invent+verify (Ollama), lexical lines that **name** the cue, Ask % stays Ask-cosine (Motif-window unswamp on the cue sentence). Dilute period seats (Ask under claim) are **capped** (`PERIOD_ONLY_MATCH_CAP` = 5), preferring sentence Motif fit then Ask — not cue density. Exact under claim does **not** get the +1.0 sort tier. Light **cue-stripped Ask**: re-score Ask on the sentence with the period cue word removed (`ask_sans_cue`); if removing the cue collapses Ask below half the full-sentence score, park (social-type “Wits” vs faculty Motif). Negative sentence Ask parks. A far probe word (scourge for Fascism) does not qualify. Detail: `SENSE_IR_TODO.md` → Similar desk gates.
+- Modern sterile Asks (no Club claim) get a short **probe fan-out** budget (`STERILE_FANOUT_MAX`). A strong *probe* hold can keep Ask-proximity lines (`PROBE_HOLD_ASK_FLOOR` = 0.38) without rewriting Sense % to the probe cosine. Period forks: invent+verify (Ollama), lexical lines that **name** the cue, Ask % stays Ask-cosine (Motif-window unswamp on the cue sentence). Dilute period seats (Ask under claim) are **capped** (`PERIOD_ONLY_MATCH_CAP` = 5), preferring sentence Motif fit then Ask — not cue density. Exact under claim does **not** get the +1.0 sort tier. Light **cue-stripped Ask**: re-score Ask on the sentence with the period cue word removed (`ask_sans_cue`); if removing the cue collapses Ask below half the full-sentence score, park (social-type “Wits” vs faculty Motif). Negative sentence Ask parks. A far probe word (scourge for Fascism) does not qualify. Detail: `TODO.md` → Similar desk gates.
 - Do not replace fan-out with a closed modern→android synonym table. **Curated Club poles** (`curated_motif`) and book-derived motif lattices are fan-out *bait* (see **Sense ranking**); neighbor + attestation + blocklist still run.
 
 ### Typed widen (Phase 1 live)
@@ -611,9 +611,9 @@ Each gold row: Ask + Similar/Contrary + passage + unit + `split` (train|dev|test
 - **Live runner:** `python -m training.eval_sense_pad` or Research nav → **Check Sense**. API `POST /scriblerus/sense/pad-eval`. Pipeline IR: `python -m training.eval_pipeline`. Smoke coverage: `training/eval_sense.py`. **Sound@k** remains `training/eval_sound.py` — separate figures and metrics.
 - **Sense IR figures:** `training/out/sense_ir/<run>/figures.html` (new). Do not confuse with Sound quiz / Calibrate charts.
 - **Do not** let Research “Not a match” alone define gold.
-- **Ablations** (synonym invent · period pull ECCO/DNB · conceptual poles · window gen sentence/verse; irony future): [`SENSE_IR_ABLATIONS.md`](SENSE_IR_ABLATIONS.md) §3 names subphases (verify, evidence tiers, rhyme-cell quirks) without multiplying the Ollama matrix; leave-one-out vs full desk. Inert `ABLATION:` comments in `research_graph.py` / `scriblerus_search.py` + `training/sense_ablation_markers.py`. **Not wired** while Contraries are marked.
+- **Ablations** (synonym invent · period pull ECCO/DNB · conceptual poles · window gen sentence/verse; irony future): [Sense/IR](TODO.md#senseir) §3 names subphases (verify, evidence tiers, rhyme-cell quirks) without multiplying the Ollama matrix; leave-one-out vs full desk. Inert `ABLATION:` comments in `research_graph.py` / `scriblerus_search.py` + `training/sense_ablation_markers.py`. **Not wired** while Contraries are marked.
 
-**Remaining product needs:** [`PRODUCT_PLAN_SENSE_SOUND.md`](PRODUCT_PLAN_SENSE_SOUND.md) — explicit form diagnostics, a separately evaluated sentence-Sound experiment, exact-text reuse, and the prohibition against changing Sense or Contrary behavior through prosody work.
+**Remaining product needs:** [Sanity/Product](TODO.md#sanityproduct) — explicit form diagnostics, a separately evaluated sentence-Sound experiment, exact-text reuse, and the prohibition against changing Sense or Contrary behavior through prosody work.
 
 ### Book-scale training detail vs Sense SLM (gte-small) fine-tune
 
@@ -673,7 +673,7 @@ Phase 1 (freqs as probe evidence) is done. Phase 2 candidates are **separate ret
 | **`book-metadata` graph** | Later | Filters and provenance for a second index — not a Sense score. |
 | **Spelling normalizer on retrieve** | No | Destroys the orthographic edge vintage-words is meant to respect. |
 | **Sense@k hermetic pad + path-first Sense layers** | Pad gold live; Sense@k scaffold | `python -m training.eval_sense_pad` on frozen `sense_pad.jsonl` (Ask holdout, pad-pool cosine). Next: full base Sense-encoder run + Club-retrieve ablate + validate existing path labels. No live fine-tune of the **base** gte-small Sense index; Contrary Row 3 reranking remains separately tuned and live. See **Sense@k pad**. |
-| **Sentence-level Sound** | Conditional experiment | Requires separate sentence/prose gold and its own holdout eval. Do not change verse Sound@k or Sense retrieval. See `PRODUCT_PLAN_SENSE_SOUND.md` and `Safe_SoundSense_Harness.md`. |
+| **Sentence-level Sound** | Conditional experiment | Requires separate sentence/prose gold and its own holdout eval. Do not change verse Sound@k or Sense retrieval. See `TODO.md` and `Safe_SoundSense_Harness.md`. |
 | **Book-derived motif lattices (fan-out bait / pad gold)** | Yes, as lattices | Pope–Swift reading bridges into `curated_motif` + Sense@k rows — not per-Ask top-10 cheat sheets. |
 | **Closed modern→toy-synonym Ask maps** | No | Reject android-style collapse; attestation + Sense SLM (gte-small) + blocklist + Club poles. |
 | **Fine-tune the base Sense SLM (gte-small) on small Sense feedback** | No (for now) | This is distinct from the already-live, separately fine-tuned Contrary Row 3 reranker. Revisit base-model tuning only with large diverse gold + a frozen test. |
@@ -869,3 +869,525 @@ Verdict: not wired. In sample, the line-order channels separate gold pairs that 
 ## How to extend this file
 
 Dated rewrite when a quiz, desk mark, hop, ranking piece, or dataset wiring changes. Ideas that are not live stay in **Worth next** (honest triage) or **Still not a method** — not mixed into live engine tables.
+
+---
+
+## Contrary gold harvest and eval harness
+
+Merged from the former Contrary gold eval runbook.
+
+# Contrary gold eval runbook
+
+## Current process
+
+- [ ] Warm/finalize `a2_baseline` with the full top-100 pool.
+- [ ] Record reachable/unreachable counts and median best rank.
+- [ ] Preserve `contrary_gold_enriched.jsonl` as the next run's input.
+- [ ] Reuse `foil_cache.json`; do not regenerate foils unless prompts/model change.
+- [ ] Run ablation evals with the same gold, cache, seed, and run tag convention.
+- [ ] Append each completed run to `CONTRARY_GOLD_EVAL_HISTORY.md`.
+
+## Baseline
+
+```bash
+python scripts/enrich_gold.py \
+  --input contrary_gold_enriched.jsonl \
+  --output contrary_gold_enriched.jsonl \
+  --foil-cache foil_cache.json \
+  --run-tag "a2_baseline" \
+  --cause "Untuned contrary retriever baseline (top-100 pool)"
+```
+
+First run after enabling the disk cache:
+
+```bash
+python scripts/enrich_gold.py \
+  --input contrary_gold_enriched.jsonl \
+  --output contrary_gold_enriched.jsonl \
+  --foil-cache foil_cache.json \
+  --run-tag "a2_baseline" \
+  --cause "Untuned contrary retriever baseline (top-100 pool)" \
+  --reprocess-completed
+```
+
+## Ablations
+
+Canonical Contrary eval. Pin the hash seed and keep the reranker offline:
+
+```bash
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+python -m training.eval_pipeline \
+  --mode full \
+  --relations opposite
+```
+
+`PYTHONHASHSEED=2` stabilizes the initial pole-probe ordering for **Balance**. `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` keep reranking on the local model cache, so a Hugging Face 403 or network stall does not interrupt the run.
+
+Tag later passes consistently, for example:
+
+```bash
+python scripts/enrich_gold.py \
+  --input contrary_gold_enriched.jsonl \
+  --output contrary_gold_enriched.jsonl \
+  --foil-cache foil_cache.json \
+  --run-tag "a3_full_ft" \
+  --cause "Full fine-tuned retriever comparison"
+```
+
+## Invariants
+
+- Keep `reachable`, `best_rank`, `reachability_history`, and `unlocked_by`.
+- Do not delete existing history or overwrite `foil_cache.json`.
+- A cache hit bypasses Ollama preflight; a cold miss requires Ollama.
+- Use a new `run_tag` for every meaningful retriever/model change.
+
+
+
+---
+
+## Frozen Contrary / Sound evaluation
+
+#### Stabilization Contract (`Invent → foil_cache → Verify`)
+
+Stabilize caching and verification **here** rather than re-running the full evaluation pad:
+
+| Step | Code | Contract |
+| :--- | :--- | :--- |
+| **Build invent user** | `_contrary_invent_user` | Live desk: `Target term: {Ask}` plus up to three corpus anchor lines, listed first (+ lifecycle bags). Eval, gold harvest, and `FOIL_CACHE_ONLY`: bare-term only. Do **not** append anchor lines on the frozen eval path. |
+| **Disk cache** | `_chat` + `SCRIBLER_OLLAMA_CACHE` / `FOIL_CACHE_ONLY` | SHA-256 of model + messages + options + format. Prompt or options drift → miss (live Ollama, or hard fail under `FOIL_CACHE_ONLY=1`). |
+| **Vet / verify** | `_vet_invented_poles` → `_verify_contrary_concepts` | Fast-seat / explain-shield / thin-desk logic decides survivors and whether a **retry invent** (new user string → new cache key) runs. |
+| **Eval harness** | `PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m training.eval_pipeline --mode full --relations opposite` | Uses `foil_cache.json` + `OLLAMA_SEED=42`. `PYTHONHASHSEED=2` stabilizes the initial pole-probe ordering for **Balance**. The offline flags keep reranking on the local model cache, so a Hugging Face 403 or network stall does not interrupt the run. Smoke invent **and** retry keys on a handful of Asks before another 26-ask loop. |
+
+> **Cache Safety:** Do not modify existing `foil_cache.json` entry values when debugging—copy the file first if you need a writable sandbox.
+
+#### Post-Graph Neural Reranking
+
+The live Contrary graph performs all candidate discovery, admission, retries, and Ollama foil generation before either neural reranker executes. `backend/research_graph.py:_snapshot()` caps the completed Contrary list (`7` candidates by default) and passes it to `_rerank_contrary_output()`. The rerankers do not add candidates or feed scores back into graph traversal.
+
+1. **Fine-tuned bi-encoder (`SCRIBLER_CONTRARY_RERANK=1`):** A lazy singleton at `training/out/contrary_embedder` encodes the Ask and saved final passages in one batched `SentenceTransformer.encode(...)` call, recording cosine order in `contrary_embed_score`. If that checkpoint is absent, this stage fails open and the graph order stands.
+2. **Cross-encoder (`CONTRARY_OUTPUT_CE=1`, default):** A lazy `cross-encoder/ms-marco-MiniLM-L-6-v2` singleton scores each saved passage against the foil's contrast query. `_contrary_ce_pair_query` uses the verified `contrast_sentence` when present, otherwise the foil regarding the shared axis, opposite of the Ask. Finite scores are stored as `contrary_ce_score`. A load or predict failure leaves the list unreordered by the cross-encoder.
+3. **Score and desk filter:** Available component scores are converted to ranks and averaged into `contrary_output_rerank_score`. A line that cleared a relaxed gate (`ask_lemma_overlap`, thin Motif evidence, or concept similarity below `0.30`) then has `contrary_gate_penalty` subtracted. That line stays on the desk only when its penalized score is at least the weakest score among lines that passed the strict claim check. If that filter would empty the desk, the ranked list is kept. Pole-bound lines, phrase fragments, and failed Motif-sense checks still drop before this stage.
+
+### Reproducing the Current Live Contrary Reranker Safely
+
+> **Evaluation Rule:** Treat a live graph run and a frozen post-graph rerank as two separate claims. Never overwrite an existing `training/out/pipeline_eval/` run directory.
+
+#### 1. Verify Contrary contracts
+```bash
+PYTHONPATH=backend:. venv/bin/python -m pytest \
+  training/test_contrary_concepts.py \
+  training/test_hitl_contrary.py \
+  training/test_eval_pipeline.py -q
+```
+
+#### 2. Generate a fresh candidate-generation baseline
+Run with current live CE repair settings enabled, but with the fine-tuned output bi-encoder disabled:
+```bash
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+PYTHONPATH=backend:. \
+SCRIBLER_OLLAMA_CACHE="$PWD/foil_cache.json" OLLAMA_SEED=42 \
+SCRIBLER_CONTRARY_ANCHOR_INVENT=0 \
+SCRIBLER_CONTRARY_RERANK=0 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+venv/bin/python -m training.eval_pipeline \
+  --pad contrary_gold_enriched.jsonl \
+  --mode full --relations opposite --split test --limit 100 --seed 42 \
+  --run contrary_a2_<YYYYMMDD>
+```
+
+#### 3. Verify live bi-encoder wiring
+Run the same full pipeline with `SCRIBLER_CONTRARY_RERANK=1` into a **new** directory:
+```bash
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+PYTHONPATH=backend:. \
+SCRIBLER_OLLAMA_CACHE="$PWD/foil_cache.json" OLLAMA_SEED=42 \
+SCRIBLER_CONTRARY_ANCHOR_INVENT=0 \
+SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+venv/bin/python -m training.eval_pipeline \
+  --pad contrary_gold_enriched.jsonl \
+  --mode full --relations opposite --split test --limit 100 --seed 42 \
+  --run contrary_row3_live_<YYYYMMDD>
+```
+
+#### 4. Assert candidate set identity
+Both summaries must contain the same 26 test queries. Verify candidate identity before interpreting MRR:
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+base = "contrary_a2_<YYYYMMDD>"
+treatment = "contrary_row3_live_<YYYYMMDD>"
+root = Path("training/out/pipeline_eval")
+
+def rows(run):
+    path = root / run / "per_query.jsonl"
+    return {
+        row["ask"]: row
+        for row in map(json.loads, path.read_text().splitlines())
+    }
+
+a, b = rows(base), rows(treatment)
+assert set(a) == set(b)
+for ask in a:
+    a_text = [hit["text"] for hit in a[ask].get("top_hits", [])]
+    b_text = sorted(hit["text"] for hit in b[ask].get("top_hits", []))
+    assert sorted(a_text) == b_text, f"candidate set changed for {ask}"
+print("candidate sets preserved for all 26 queries")
+PY
+```
+
+#### 5. Run clean offline post-graph attribution
+Rerank the saved A2 candidate pool offline without entering `step_research()` or calling Ollama:
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+PYTHONPATH=backend:. \
+venv/bin/python -m training.replay_contrary_output \
+  training/out/pipeline_eval/contrary_a2_<YYYYMMDD>/per_query.jsonl \
+  --gold contrary_gold_enriched.jsonl
+```
+
+#### 6. Verify the historical frozen benchmark
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 \
+CONTRARY_CE_MIN=-999.0 \
+PYTHONPATH=backend:. \
+venv/bin/python -m training.replay_contrary_output \
+  training/out/pipeline_eval/contrary_ablation_r2_fullpool/per_query.jsonl \
+  --gold contrary_gold_enriched.jsonl \
+  --expected-summary training/out/pipeline_eval/contrary_ablation_r3_ce_offline/summary.json
+```
+
+> **Benchmark Invariants:** The historical replay must report **MRR `0.3635`**, **Hit@1 `0.3077`**, and **nDCG@10 `0.1421`**. Evaluate any fresh live baseline independently: candidate identity and reachability are hard invariants, and metric shifts must be reported as a new versioned baseline rather than compared directly against the historical R2 pool.
+
+---
+
+### Preliminary Contrary Reranking Ablation
+
+* **Saved artifacts:**
+  * Baseline graph: `training/out/pipeline_eval/contrary_ablation_r1_baseline/`
+  * Post-graph bi-encoder: `training/out/pipeline_eval/contrary_ablation_r2_fullpool/`
+  * Offline post-graph bi-encoder + repaired CE: `training/out/pipeline_eval/contrary_ablation_r3_ce_offline/`
+* **Fixed invariants across runs:** All three summaries contain `26` `split=test` Contrary queries and `98` returned passages (`mean_returned=3.8`, `queries_returning_nothing=3`, `errors=0`, `marked_found_anywhere=0.1452`). Row 3 is a strict identity-preserving reorder of every Row 2 candidate. *(Note: The older Row 1 artifact records `n_returned` per query but stores only the first five passage texts, so full Row 1 text identity cannot be reconstructed, though candidate-count aggregates are identical.)*
+
+| Configuration | MRR | Hit@1 | MAP | nDCG@5 | nDCG@10 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Row 1 — baseline graph | 0.2897 | 0.1538 | 0.0764 | 0.1179 | 0.1220 |
+| Row 2 — + fine-tuned bi-encoder | 0.3122 | 0.1923 | 0.0801 | 0.1213 | 0.1261 |
+| Row 3 — + repaired cross-encoder | **0.3635** | **0.3077** | **0.0908** | **0.1365** | **0.1421** |
+
+| Slice | Row 1 MRR / Hit@1 | Row 2 MRR / Hit@1 | Row 3 MRR / Hit@1 |
+| :--- | ---: | ---: | ---: |
+| Satiric (14 queries) | 0.3452 / 0.2143 | 0.3119 / 0.1429 | **0.4190 / 0.3571** |
+| Monosemous (12 queries) | 0.4028 / 0.2500 | 0.3431 / 0.1667 | **0.4681 / 0.4167** |
+| Polysemous (10 queries) | 0.2200 / 0.1000 | **0.3500 / 0.3000** | 0.3333 / **0.3000** |
+| Anachronism (8 queries) | 0.2500 / 0.1250 | 0.2500 / 0.1250 | 0.2292 / 0.1250 |
+
+**Key Takeaways:**
+* **Overall lift (Row 1 → Row 3):** **+25.5% MRR**, **+100.0% Hit@1**, **+18.8% MAP**, **+15.8% nDCG@5**, and **+16.5% nDCG@10**.
+* **Slice behavior:** Top-rank recovery is strongest on **satiric** and **monosemous** queries. The bi-encoder accounts for the full **polysemous** lift; the cross-encoder adds no further gain on that slice.
+* **Known boundaries:** Candidate recall (`marked_found_anywhere=0.1452`) and anachronism MRR remain the primary bottlenecks. `mild_orthogonal` has zero test queries in this split and is not evaluated here.
+
+---
+
+### Frontier LLM Pareto Comparison
+
+`training/pareto_llm_eval.py` reranks the same saved Row 2 candidate pool offline without re-entering graph retrieval or invoking Ollama. Before prompting each model, candidates are shuffled with `random.Random(42)`, and returned indices are repaired to a valid permutation so reranking cannot drop candidates. Telemetry subtracts the `1500 ms` pacing delay from reported mean latency to isolate net inference time.
+
+| Model | Net Rerank Latency | Parameters | Queries | MRR | Hit@1 | MAP | nDCG@5 | nDCG@10 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Row 1 — baseline graph | 0 ms / <1 ms | 33.36M base encoder | 26 | 0.2897 | 0.1538 | 0.0764 | 0.1179 | 0.1220 |
+| Row 2 — + bi-encoder | ~12 ms | +33.36M reranker | 26 | 0.3122 | 0.1923 | 0.0801 | 0.1213 | 0.1261 |
+| Row 3 — + cross-encoder | ~28 ms | +22.7M CE | 26 | **0.3635** | **0.3077** | 0.0908 | **0.1365** | **0.1421** |
+| `openai/gpt-4o` | ~715 ms | Provider undisclosed | 23 | 0.2891 | 0.1739 | 0.0657 | 0.1247 | 0.1248 |
+| `anthropic/claude-opus-4.5` | ~3582 ms | Provider undisclosed | 26 | 0.3397 | 0.2308 | **0.0904** | 0.1346 | 0.1313 |
+
+*(Note: The `gpt-4o` artifact covers `n=23` scored queries after three provider errors, with `mean_returned=4.0` across those 23 rows. The Claude artifact routed through an OpenAI-compatible endpoint while retaining the provider identifier in `pareto_meta.model`.)*
+
+| Slice | Row 1 MRR / Hit@1 | Row 2 MRR / Hit@1 | Row 3 MRR / Hit@1 | `gpt-4o` | `claude-opus-4.5` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Satiric | 0.3452 / 0.2143 | 0.3119 / 0.1429 | **0.4190 / 0.3571** | 0.2208 / 0.0833 | 0.3214 / 0.1429 |
+| Monosemous | 0.4028 / 0.2500 | 0.3431 / 0.1667 | **0.4681 / 0.4167** | 0.3288 / 0.1818 | 0.4167 / 0.2500 |
+| Polysemous | 0.2200 / 0.1000 | **0.3500 / 0.3000** | 0.3333 / **0.3000** | 0.3148 / 0.2222 | 0.2833 / 0.2000 |
+| Anachronism | 0.2500 / 0.1250 | 0.2500 / 0.1250 | 0.2292 / 0.1250 | 0.2190 / 0.1429 | **0.3125 / 0.2500** |
+
+**Interpretation:**
+* **Speed & overall accuracy:** The local **Row 3** reranker achieves the highest overall MRR (`0.3635`) and Hit@1 (`0.3077`) while running more than an order of magnitude faster than either frontier API (`~28 ms` vs. `715–3582 ms`).
+* **Slice specialization:** Row 3 leads on **satiric** and **monosemous** queries, whereas **Claude Opus 4.5** leads on **anachronism** queries (`0.3125` MRR / `0.2500` Hit@1).
+* **Parameter accounting:** Parameter counts reflect disclosed local checkpoint weights only; no claim is made regarding undisclosed commercial API parameter counts.
+
+### Cross-Genre Sound &amp; Sense Audit (35-Pair Diagnostic Benchmark)
+
+`training/eval_paired_review.py` scores a private 35-pair Paired Review diagnostic set. Each pair carries a root Ask, a seed window, and a candidate, labeled for Sound Lock and for Sense of the Ask. The gold file and the LLM caches stay outside this repository. Ollama and OpenRouter rows reuse those caches.
+
+| System | Sound ROC-AUC | Sound PR-AUC | Sound F1 | Pairwise Sense F1 | Mean Latency | Latency Ratio | Cost / 1k Pairs |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scriblerus_sound.py` | 0.5921 | 0.5934 | **0.5625** | — | 22.7 ms | 1.00× | $0.00 |
+| `qwen2.5:3b` Local SLM | 0.4013 | 0.5248 | 0.0833 | 0.2727 | 783 ms | 34.5× | $0.00 |
+| `openai/gpt-4o` | **0.6217** | **0.6294** | 0.5000 | 0.6875 | 1,152 ms | 50.8× | $0.59 |
+| `anthropic/claude-opus-4.5` | 0.5230 | 0.5549 | 0.4848 | **0.8824** | 1,137 ms | 50.1× | $1.41 |
+
+`scriblerus_sound.py` does not emit a Sense Match, so its Pairwise Sense F1 is blank.
+
+**Architectural takeaways:**
+* **Deterministic Sound retrieval:** `scriblerus_sound.py` reaches **0.5625** Sound F1 and **0.5921** overall ROC-AUC at **22.7 ms/pair** and **$0.00** cost, about **51×** faster than the frontier LLMs.
+* **Direction and origin:** ROC-AUC is **0.7857** on Poem → Poem, **0.5600** on Poem → Prose after smooth Gaussian stress decay, and **0.9583** on Cold/Hot Sound hops.
+* **Acoustic–semantic decoupling:** The semantic-inflation check is **−0.2132**, so Sound does not leak Sense.
+* **Model baselines:** `qwen2.5:3b` (Local SLM) reaches **0.0833** Sound F1 and **0.4013** ROC-AUC at **783 ms**. `openai/gpt-4o` reaches **0.5000** Sound F1, **0.6217** ROC-AUC, and **0.6875** Pairwise Sense F1 at **1,152 ms** and **$0.59 / 1k pairs**. `anthropic/claude-opus-4.5` reaches **0.4848** Sound F1, **0.5230** ROC-AUC, and **0.8824** Pairwise Sense F1 at **1,137 ms** and **$1.41 / 1k pairs**.
+* Offline research notes live in [`docs/RESEARCH_NOTES.md`](docs/RESEARCH_NOTES.md).
+
+**Slice highlights:**
+* **Poem → Poem:** Sound ROC-AUC **0.7857** on the unchanged Verse → Verse path.
+* **Poem → Prose:** Sound ROC-AUC **0.5600** after the hard ±25% stress cutoff was replaced with smooth Gaussian length-ratio decay.
+* **Cold/Hot Sound hops:** Sound ROC-AUC **0.9583**.
+* **Semantic inflation check:** **−0.2132**. Pairs marked Sense without Sound score below Neither, so the phonetic channel shows no semantic leakage.
+
+**Retriever vs. post-retrieval verifier:**
+* Claude Opus 4.5 is a strong **post-retrieval verifier**. Given a pair that has already been selected, it reads Sense well (**0.8824** Pairwise Sense F1). That is an O(1) judgment on one candidate. It is a poor acoustic judge (**0.4848** Sound F1) and remains about **50×** slower, at **$1.41 / 1k pairs**, than the local deterministic retrieval channels (**22.7 ms**, **$0.00**).
+* The local Sound and Sense channels are **retrievers**. They rank the archive cheaply. A frontier model is better reserved for checking a short list after retrieval.
+* On the **n=22** cross-genre pairs, leave-one-ask-out Ridge (α=100) looks strong in-sample (**0.7436** ROC-AUC) and collapses when an Ask is held out (**0.0769**). The zero-shot deterministic cross-genre features (**0.4615**) generalize better on this sample. A learned cross-genre ranker should wait for a larger cross-genre corpus.
+
+### Prosody / Sound@k Evals & Ablations
+
+`training/eval_sound.py` is the verse Sound instrument. Leave-one-poem-out Ridge holds out one poem at a time and ranks Sound candidates for the held-out poem. These results are separate from the Contrary retrieval benchmark above.
+
+**Leave-one-poem-out Ridge (v1)**
+
+| Policy | Scriblerian-5 MRR | Scriblerian-5 Sound@5 | All-6 MRR | All-6 Sound@5 |
+| :--- | ---: | ---: | ---: | ---: |
+| Defaults | 0.4970 | 0.6236 | 0.4573 | 0.5845 |
+| Calibrated | 0.6844 | 0.7973 | 0.6337 | 0.7615 |
+| Ridge / unweighted (α=100) | **0.6944** | **0.8094** | **0.6474** | **0.7695** |
+
+Calibration and Ridge both lift verse Sound retrieval well above the default mix.
+
+**End-rhyme ablation.** Removing `end_rhyme` is the largest prosody cut. On the v4 Ridge leave-one-poem-out run, Scriblerian-5 MRR falls from **0.6410** to **0.1987** when end-rhyme is removed.
+
+| Ablation | Rhyme-in MRR | Rhyme-out MRR |
+| :--- | ---: | ---: |
+| v2 Ridge LOPO, Scriblerian-5 | 0.6900 | 0.2258 |
+| v3 Ridge LOPO, Scriblerian-5 | 0.6392 | 0.2098 |
+| v4 Ridge LOPO, Scriblerian-5 | 0.6410 | 0.1987 |
+
+**Feature ablations on v4.** Dropping contour lowers Scriblerian-6 MRR by **0.0093** and Arbuthnot MRR by **0.0236**, so contour stays. Assonance and vowel are effectively interchangeable (difference within **0.01** MRR); v4 keeps vowel. Added stress-onset and line-stress-sequence features do not improve the locked v4 mix (Scriblerian-5 MRR **0.6327–0.6376** against a **0.641** baseline).
+
+**Matched Sound sample against a zero-shot LLM** (`n=140`, same-poem pool ≤ 12):
+
+| Policy | MRR | Sound@5 | nDCG@5 |
+| :--- | ---: | ---: | ---: |
+| Defaults | **0.8929** | 0.9714 | 0.7383 |
+| Calibrated | 0.8862 | 0.9857 | 0.7974 |
+| Ridge v4 LOPO | 0.8819 | 0.9786 | 0.7999 |
+| Zero-shot `gpt-4o-mini` | 0.8615 | **1.0000** | **0.8407** |
+
+On that matched sample the local Sound policies already rank verse echoes at least as well as the zero-shot LLM on MRR, at a small fraction of the latency.
+
+**Cross-genre Paired Review ablations** (`n=22`):
+
+| Variant | ROC-AUC |
+| :--- | ---: |
+| Full cross-genre features | 0.4615 |
+| Without cadence | 0.4615 |
+| Unweighted texture | 0.4359 |
+| Semantic cosine | 0.3504 |
+
+Cadence does not change the cross-genre result. Semantic cosine is the weakest of these variants. The Smooth Gaussian stress-length decay is the change associated with the **+0.0724** Poem → Prose AUC gain.
+
+### Figures & Frozen-Pool Evaluation
+
+* [Pareto frontier](docs/figures/contrary_pareto_frontier.svg)
+* [Diagnostic slice breakdown](docs/figures/contrary_diagnostic_slices.svg)
+* [Frozen-pool ablation progression](docs/figures/contrary_ablation_progression.svg)
+
+```bash
+# Reproduce the vector figures offline (no API calls)
+python training/pareto_figures.py
+
+# Run the frozen-pool LLM harness only when evaluating a specific provider
+python training/pareto_llm_eval.py \
+  --provider ollama \
+  --model qwen2.5:7b
+```
+*(OpenAI and Anthropic runs require `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in `.env`. The harness never calls an external provider unless explicitly executed and always scores the saved 98-passage pool.)*
+
+> **Public Repo vs. Full Artifact Setup:** A fresh clone includes all source code, evaluation harnesses, and SVG figures, and runs baseline retrieval out of the box (the fine-tuned Contrary bi-encoder fails open safely when `training/out/contrary_embedder` is absent). To reproduce the live **Row 3 neural-reranking configuration** (`MRR 0.3635`), restore the fine-tuned bi-encoder checkpoint, Cross-Encoder weights, shared Sense/Sound pads, and corpus dump from [`MartinScriblerus/ScriblerBot-data`](https://github.com/MartinScriblerus/ScriblerBot-data) (or regenerate them via `training/`).
+
+---
+
+## Discussion
+
+> *Initial `v0.1` methodological boundaries—this section outlines empirical scope and limitations rather than a completed theoretical or historical argument.*
+
+### Domain-Supervised Small Models vs. Zero-Shot Generalists
+This comparison is intentionally asymmetric: the local bi-encoder is fine-tuned on this repository's Contrary judgments, whereas `gpt-4o` and `claude-opus-4.5` rerank the saved pool zero-shot. Rather than isolating parameter scale, this setup tests a practical Pareto question: whether compact, domain-grounded supervision outperforms direct use of a frontier API on rhetorical inversion.
+
+* **Accuracy:** On the frozen sample, the local **Row 3** pipeline achieves the highest overall MRR (`0.3635` vs. `0.3397` for Claude and `0.2891` for GPT-4o) and Hit@1 (`0.3077` vs. `0.2308` and `0.1739`). Its satiric Hit@1 (`0.3571`) is **2.5×** Claude's (`0.1429`) and **4.3×** GPT-4o's (`0.0833`). While consistent with a specialist advantage, these aggregate figures do not isolate which specific component or training signal drove the lift.
+* **Latency & cost:** Row 3 requires `~28 ms` of measured warm CPU reranking with zero per-query token cost, compared to `715 ms` net for GPT-4o and `3,582 ms` net for Claude (after subtracting the `1,500 ms` pacing interval). Because provider parameter counts are undisclosed and local vs. cloud serving environments differ, treat this as an operational comparison rather than a controlled hardware benchmark.
+
+### Candidate-Pool Parity & Sample Size
+* All three local rows evaluate `26` test queries and `98` returned passages (`mean_returned=3.8`, three zero-result queries, zero errors, and fixed `marked_found_anywhere=0.1452`). Row 3 strictly reorders the Row 2 pool without adding or dropping candidates.
+* Claude evaluates the full 26-query set, whereas GPT-4o completed `23` queries due to three provider errors (`MRR 0.2891` over `n=23`; counting failed queries as zero yields a normalized 26-query MRR of `~0.2557`). Do not read GPT-4o's score as a complete 26-query paired comparison.
+* Doubling Hit@1 (`0.1538` → `0.3077`) and lifting MRR (`0.2897` → `0.3635`) are descriptive gains on a small, single-curator test set—not proof of statistical significance or broad generalization. Bootstrap intervals are preserved in the saved summaries; multi-annotator replication, paired query-level tests, and a larger held-out collection are required for stronger claims.
+
+### Upstream Recall Ceiling
+Because rerankers run *after* candidate discovery, post-graph ordering cannot recover gold passages missing from the 98-candidate pool (`Recall@10` remains `0.1322` and `marked_found_anywhere` is `0.1452`, meaning ~85% of marked passages never enter the evaluated ranking). Expanding upstream Contrary recall, period-vocabulary coverage, and prosody-aware indexing are the primary next retrieval targets—alongside **anachronism**, where Claude's slice MRR (`0.3125`) currently outperforms Row 3 (`0.2292`).
+
+### Known Gap: Motif-Surface Polysemy
+* **Problem:** Invent may seat a valid foil (`sedate` → `excited`), while Motif injection pulls wrong senses of that surface form (e.g., *"excite attention"* alongside *"passionately excited"*). Off-sense lines often park in asides and stay hidden from final Match metrics.
+* **Policy (defer hard gates):** **Do not** add one-off collocation rules yet, as they overfit individual Asks. Document examples and train later.
+* **Labeling & harvest workflow:**
+  * Mark **on-sense** Contrary passages on the Sense pad; append **off-sense** Motif-named lines to `training/out/contrary_motif_sense.jsonl` (or annotate `CONTRARY_CE_SHADOW=1` rows in `training/out/contrary_ce_shadow.jsonl`) as `{ask, foil, passage, sense: on|off}` to build `{foil}: opposite of {ask}` training triples.
+  * For logging-only harvest after pad freeze, `eval_pipeline --mode full` emits `[##fine-tuning-log]` candidate lines for zero-hold foils and unranked asides (do not treat these as live claim changes). See [`TODO.md`](TODO.md#senseir) (§3.3).
+
+---
+
+
+### Sense IR (`Pad Metrics & Figures`)
+
+| Runner | Scope | Output |
+| :--- | :--- | :--- |
+| `python -m training.eval_pipeline --mode retrieval\|full` | Corpus / Research vs. pad gold | `training/out/pipeline_eval/<run>/` + **`training/out/sense_ir/<run>/figures.html`** |
+| `python -m training.eval_sense_pad` | Hermetic pad-pool Sense SLM cliff | **`training/out/sense_ir/hermetic_sense_pad/figures.html`** |
+
+* **Metrics & reporting:** Tracks `Hit@5`/`@10`, `Recall@k`, `Precision@k` (floor), `MRR`, and `MAP` (`nDCG@5`/`@10` activates once Motif-fit ranks `1 = best` are present on the pad). Report **Similar** and **Contrary** separately, breaking out Match kind and Satiric tags when available. Sound IR (`training/eval_sound.py`) is a separate instrument—never overwrite its metrics or figures.
+* **Ablation roadmap:** Standard leave-one-out ablations are planned across the Research RAG pipeline (*synonym invent → period pull [ECCO/DNB] → conceptual poles → window generation [sentence · verse unit] → claim*; see [`TODO.md`](TODO.md#senseir)). Currently, only the nested **Contrary** gate switches (`training/sense_ablation_markers.py`) and baselines are wired—do not wire Similar leave-one-outs until Contrary gold freezes. Day-to-day Similar checks use `--mode retrieval`. Contrary Motif gold needs `--mode full --relations opposite`.
+
+#### Ablation Roadmap & Rules
+
+Standard IR terminology uses **ablation** (avoid informal *"peel"*). Primary metrics measure **leave-one-out** impact of each stage against the full desk across the Research RAG pipeline (*synonym invent → period pull [ECCO/DNB] → conceptual poles → window generation [sentence · verse unit] → claim*; narrative order follows the pipeline, though cut order does not affect leave-one-out numbers).
+
+* **Current wiring:** Only nested **Contrary** gate switches (`CONTRARY_GATE_ABLATIONS` + `SCRIBLER_CONTRARY_ABLATION` in `training/sense_ablation_markers.py`) and baselines are runnable today (see *Contrary Ablation Evaluation Notes → How to Run Locally*). Do **not** wire Similar leave-one-outs until Contrary gold freezes.
+* **Runtime & honesty (`A1`):** Full-desk runs take `~4–5 min/Ask`—prefer `retrieval` / pad-pool day-to-day and sample for `full`. Note that `--mode retrieval` defaults to Similar; `retrieval` + `opposite` is **not** equivalent to live Motif-only Contrary (always use `--mode full --relations opposite`).
+* **Similar thresholds & widen stops:** Similar uses `0.40` for consideration vs. `0.55` for Motif-less Matches (see *Similar Claim Bars*). Motif-held desks still check ECCO `period_spelling` and then **stop** before running slow `period_fork` generation.
+
+---
+
+### Fine-Tuning Roadmap (Distinguishing the Two Paths)
+
+Contrary already uses a live fine-tuned post-graph bi-encoder plus cross-encoder (**Row 3**). By contrast, the base `thenlper/gte-small` model used for Sense retrieval and PostgreSQL vectors remains stock (with score-level calibration)—Sense-pad rows do not fine-tune it today.
+
+If a future base Sense-encoder fine-tune is approved after labels, freeze, baselines, and ablations (see [`TODO.md`](TODO.md#senseir) §7):
+
+| Step | Plan |
+| :--- | :--- |
+| **Order** | Mark → freeze pad → baselines → wire ablations → **then** fine-tune → re-eval held-out Asks |
+| **Primary target** | Contrastive **`gte-small`** (Sentence Transformers / PyTorch): Similar `(Ask, passage)` positives, Contrary as hard negatives, corpus neighbors as easy negatives |
+| **Splits** | `train` / `val` / `test` **by Ask** (no Ask leakage across splits) |
+| **Export** | Preserve strata in pair dumps (`match_kind`, Satiric, ranks, Motif-rich vs. sterile) |
+| **Done criteria** | Held-out Ask `MRR` / `MAP` / `nDCG` (when ranks exist) improve over stock under identical retrieval settings (train-Ask gains alone do not count) |
+| **Optional next** | Small cross-encoder reranker if embedding fine-tuning plateaus |
+| **Defer** | Qwen / Ollama invent fine-tuning until ablations prove invent quality is the bottleneck |
+| **Out of scope** | Sound / prosody; desk routing rules such as *"pole repeats Ask"* cue searches (RAG policy, not an embedding target) |
+
+> **Checkpoint Rule:** Save fine-tuned weights alongside stock checkpoints—never overwrite the live default until held-out evaluation approves the swap.
+
+---
+
+---
+
+### Contrary Ablation Evaluation Notes
+
+Use these configurations when comparing pipeline variants by toggling individual components on or off against the full desk. These notes apply to **Contrary** only; Similar uses its own retrieval harness (`eval_pipeline --mode retrieval`).
+
+---
+
+#### How to Run Locally
+
+From the repository root, with `venv` active and PostgreSQL (plus Ollama for `--mode full`) running:
+
+**1. Unit & contract tests** *(no live Ollama invent required for most)*:
+```bash
+python -m pytest training/test_contrary_concepts.py training/test_hitl_contrary.py -q
+```
+
+**2. Nested Contrary gate ablations** *(null one or more gates and compare against a clean full desk)*:
+```bash
+# Disable a single gate (combine multiple with commas: weak_anti,foreign_axis,ask_surface,ask_ce_rank)
+# Registry: training/sense_ablation_markers.py → CONTRARY_GATE_ABLATIONS
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+SCRIBLER_CONTRARY_ABLATION=weak_anti python -m training.eval_pipeline \
+  --mode full --relations opposite
+
+# Restore the legacy hard drop for the foreign-axis gate
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+CONTRARY_FOREIGN_AXIS_HARD=1 python -m training.eval_pipeline \
+  --mode full --relations opposite
+```
+
+**3. Non-blocking Shadow CE logging**:
+```bash
+CONTRARY_CE_SHADOW=1 ./run_api.sh
+```
+Run a Contrary Ask in the UI and watch the API terminal for `@@C7 CE SHADOW · ask=… · n=… · floor=-8.8 · would_drop=…` and per-line `keep?` / `DROP? @score` diagnostics. Rows append to `training/out/contrary_ce_shadow.jsonl` (override via `CONTRARY_CE_SHADOW_LOG`).
+
+**4. Sense IR baselines & probes**:
+```bash
+python -m training.eval_nli_vs_msmarco                               # Optional NLI vs. ms-marco probe (no live pipeline changes)
+python -m training.eval_pipeline --mode retrieval                    # Similar A1 baseline (no Ollama invent)
+PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+python -m training.eval_pipeline --mode full --relations opposite    # Full Contrary desk baseline
+python -m training.eval_sense_pad                                    # Pad gold evaluation
+```
+
+> **Runtime Note:** Full-desk Asks take **~4–5 minutes** each with Ollama. Use `--mode retrieval` / pad-pool for day-to-day checks and sample Asks for `--mode full`. Leave-one-out switches for whole Similar stages (`A3`–`A6`) are documented but not yet wired—only the Contrary nested gates and baselines above are runnable today.
+
+---
+
+#### Active Ablation & Feature Switches
+
+All switches default to production behavior and are never set automatically by the UI. Combine multiple `SCRIBLER_CONTRARY_ABLATION` IDs with commas (`weak_anti,foreign_axis`); see `CONTRARY_GATE_ABLATIONS` in `training/sense_ablation_markers.py`.
+
+| Switch | Effect | Compare Against |
+| :--- | :--- | :--- |
+| `SCRIBLER_CONTRARY_ABLATION=weak_anti` | Skip the weak anti-paraphrase gate | Full desk |
+| `SCRIBLER_CONTRARY_ABLATION=foreign_axis` | Skip the foreign antonym-axis gate | Full desk |
+| `SCRIBLER_CONTRARY_ABLATION=ask_surface` | Skip the Ask-surface contrast lane | Full desk |
+| `SCRIBLER_CONTRARY_ABLATION=user_kept_trust` | Re-vet Kept foils like any unvetted invent | Full desk with the same Keeps |
+| `CONTRARY_FOREIGN_AXIS_HARD=1` | **Restore** hard drops for the foreign-antonym-axis gate | Default (soft flag only) |
+| `SCRIBLER_CONTRARY_ABLATION=ask_ce_rank` | Disable Ask-conditioned cross-encoder line ordering | `Precision@k` of top lines against line labels (held counts unchanged) |
+| `SCRIBLER_CONTRARY_ABLATION=verify_echo_retry` | Batch verification only (disable one-at-a-time re-asks on template echoes) | Foil precision; Ollama seconds per Ask |
+| `CONTRARY_CE_REPAIR=0` | Disable memory-copy repair for the output cross-encoder | Default repaired CE (use `0` only to reproduce known `NaN` behavior) |
+| `SCRIBLER_CONTRARY_ABLATION=multiword_hyphen_check` | Disable hyphen/space down-checks for multiword foils (`down to earth` ↔ `down-to-earth`) | Foils lost as one-token weak anti-paraphrase; archive-absent share |
+| `SCRIBLER_CONTRARY_ABLATION=period_child_closer_to_foil` | Require WordNet evidence only for period children (skip nearer-the-foil-than-Ask check) | Period parallels seated per archive-absent foil |
+| `SCRIBLER_CONTRARY_ABLATION=period_foil_ask_blind` | Period-translate archive-absent foils using the legacy Ask-aware prompt | Period parallels seated per archive-absent foil; share surviving Motif-end gate |
+| `CONTRARY_MOTIF_LEX_ASK_MAX=0.08` | **Restore** the legacy Ask-cosine ceiling band | Default (no band) |
+| `CONTRARY_MOTIF_ASK_STAGE_STRICT=1` | **Walk-back:** require Ask-end staging even for verified Motif reverses | Default (Motif-naming a verified foil suffices; logs `@@C7 MOTIF-NAME-ONLY WATCH` if dominant) |
+| `SCRIBLER_HITL_REPLAY=1` | Seed each Ask with its past agreed Keeps/Drops (**oracle ceiling**) | Default (non-held-out Asks only) |
+
+---
+
+#### Design Rationale & Mechanics
+
+##### Why Contrary Has No Ask-Cosine Cutoff
+While cosine similarity works well for **Similar**, it fails on **Contrary** because words on the same topic embed close together whether they agree or oppose—meaning a true foil often sits mid-to-high in embedding space, and a cosine cap rejects the very lines that name it. Consequently, the Contrary tune-popout floor and the legacy `0.08` Ask-cosine ceiling band are disabled.
+
+Cosine still participates in three specific ways:
+* **Far-pole acceptance:** Lines very far from the Ask (`Ask cosine <= -0.14`) with no Motif evidence can still claim as embedding-only holds.
+* **Noise floor:** `NEIGHBOR_PROBE_MIN` (`0.12`) filters pure noise out of the initial candidate pool.
+* **Multi-hop reject:** Distant multi-hop lines (reached via a third bridge word) still require cross-encoder validation or an archive surface to avoid rejection *(treat this rule as its own ablation row before modifying it)*.
+
+##### The Verification Sentence & Echo Mitigation
+During verification, `qwen2.5:3b` generates a `contrast_sentence` for each candidate, feeding the explain gate (`_contrary_contrast_explain_ok`), the sift cross-encoder query (`_contrary_ce_pair_query`), and the `rationale` field in training exports. In batched calls, the small model occasionally emits identical template sentences with only the final word swapped and contradictory flags (surfaced on the desk as *"the verifier wrote the same sentence for every candidate"*).
+
+Four design variants address this (evaluate against foil precision on Keep/Drop labels, lines held per kept foil, and Ollama seconds per Ask):
+1. **Batch free sentence:** Legacy behavior (restored via `verify_echo_retry`).
+2. **Targeted single-candidate retry *(built)*:** When a batch echoes a template across three or more candidates (`_template_echo_names`), only those candidates are re-queried individually and their verdicts replaced—incurring zero extra calls when batches are clean.
+3. **Structured composition:** Composing `axis`, `target_end`, and `concept_end` fields into a sentence in code.
+4. **Sentence-free ranking query *(built for ranking)*:** `_contrary_ask_ce_query` formats `{foil}: opposite of {ask}`, preventing echoed verifier sentences from corrupting final line order (while the sift query still prefers the verifier sentence).
+
+##### Shadow Cross-Encoder (`CONTRARY_CE_SHADOW=1`)
+Scores each Contrary sift candidate with the repaired Ask-rank MiniLM (`{foil}: opposite of {ask}`) and attaches `ce_shadow_score` and `ce_shadow_would_drop` (`True` when `score < CONTRARY_CE_SHADOW_FLOOR`, defaulting to **`-8.8`** from the Phase-2 held-vs-aside proxy) without affecting claims, filters, or ranking.
+* **Usage:** Use shadow logs for offline ablation evals and fine-tuning features; enable the live gate only after recalibrating `CONTRARY_CE_MIN`.
+* **Labeling Motif-surface polysemy:** Shadow rows are the right place to hand-tag `sense=on|off` when an unranked aside names a foil in the wrong sense (e.g., *"excite attention"* under `sedate` → `excited`), since the Sense pad never sees unranked lines.
+
+##### Output Ranking & Cross-Encoder Repair
+* **Output ranking:** After final Contrary capping and fair-strata selection, `_rerank_contrary_output()` optionally reorders the returned list using the fine-tuned bi-encoder and the `{foil}: opposite of {ask}` cross-encoder query without thresholding, dropping, or revising graph admission. (Legacy Ask-CE helper fields remain in the codebase but are excluded from post-graph ablation trajectories.)
+* **Cross-encoder repair:** On affected Torch/Transformers CPU stacks, memory-mapped MiniLM weights can return `NaN` for every pair. Live search defaults to `_contrary_ce_probe_and_repair()` (`CONTRARY_CE_REPAIR=1`), verifying finite probe scores and falling back without reranking if inference still fails (`CONTRARY_CE_REPAIR=0` restores the diagnostic no-repair path). Because output CE scores no longer gate or drop candidates, low logits affect rank order only.
+* **Terminology (`Neighbor`):** Replaces the earlier term *"cousin"* for words near the Ask in embedding space or WordNet (synonym, parent, child, or sibling). Identifiers reflect this (`wn_taxonomic_relative`, `neighbors_only`, `contrary_ask_neighbor_stems`), while legacy `OLLAMA_COUSIN_VERIFY_*` and `SCRIBLER_COUSIN_OLLAMA` environment variables remain supported.
+* **Regression check:** Re-run `python -m pytest training/ -q` after pipeline changes (Contrary invent/verify contracts and Similar unsupported-bar tests are aligned to the `0.40` consideration / `0.55` Motif-less Matches gates), and log any new failures alongside the ablation switch that produced them.
+
+---

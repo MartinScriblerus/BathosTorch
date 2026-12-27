@@ -69,13 +69,14 @@ export const buildSearchScope = (
     return { sources, works: workIds };
 }
 
-export const fetchData = async(endpoint: string, method: string, args?: any) => {
+export const fetchData = async(endpoint: string, method: string, args?: any, signal?: AbortSignal) => {
     const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:3000";
     const url = new URL(API_BASE_URL + endpoint, origin);
     
     // 1. Prepare options object
     const options: RequestInit = {
         method: method,
+        ...(signal ? { signal } : {}),
     };
 
     // 2. Separate logic based on HTTP method
@@ -100,8 +101,25 @@ export const fetchData = async(endpoint: string, method: string, args?: any) => 
 
     // console.log("what is URL? ", url);
 
+    const hitlContrary =
+        endpoint === "scriblerus/feedback/contrary" || endpoint === "scriblerus/steer/contrary";
     try {
-        const response = await fetch(url.toString(), options);
+        const send = async () => {
+            try {
+                return await fetch(url.toString(), options);
+            } catch (err) {
+                if (!hitlContrary) throw err;
+                return new Response("Internal Server Error", { status: 500 });
+            }
+        };
+        let response = await send();
+        // The dev rewrite can reset a keep-alive connection while Contrary is busy.
+        if (hitlContrary) {
+            for (let attempt = 0; attempt < 2 && response.status >= 500; attempt++) {
+                await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
+                response = await send();
+            }
+        }
         
         if (!response.ok) {
             const raw = await response.text();
@@ -143,6 +161,7 @@ function searchTrace(step: string, fields: Record<string, unknown>) {
 
 export type AskProgressEvent = {
     type: "preview" | "status" | "partial" | "done";
+    run_id?: number;
     preview?: string;
     phase?: string;
     loop?: number;

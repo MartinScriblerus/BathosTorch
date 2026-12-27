@@ -410,6 +410,9 @@ def test_session_poles_skip_invent(monkeypatch):
 @pytest.mark.parametrize("spin_max", [1, 2])
 def test_discover_retries_when_neighbors_only(monkeypatch, spin_max):
     """Product budget is one spin; a second spin recovers from neighbor junk."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     import research_graph as rg
     from research_graph import _discover_contrary_poles
 

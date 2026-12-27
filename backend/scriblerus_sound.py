@@ -336,6 +336,38 @@ def _cola_word_count(text: str) -> int:
     return len(re.findall(r"[A-Za-z']+", text or ""))
 
 
+def _cola_syllable_count(text: str) -> int:
+    total = 0
+    for word in re.findall(r"[A-Za-z']+", text or ""):
+        n = int(prosody_analyzer.count_syllables(word) or 0)
+        total += n if n > 0 else 1
+    return total
+
+
+def _cola_window_syllable_count(units: Sequence[str]) -> int:
+    return sum(_cola_syllable_count(unit) for unit in units)
+
+
+def colon_length_penalty(seed_syllables: int, cand_syllables: int) -> float:
+    """Mild decay when a prose colon is much longer or shorter than the seed.
+
+    Windows above ~25 syllables taper further so a bloated multi-clause
+    stage direction cannot win by taking extra max-pool draws.
+    """
+    seed_n = int(seed_syllables or 0)
+    cand_n = int(cand_syllables or 0)
+    if seed_n <= 0 or cand_n <= 0:
+        return 1.0
+    ratio = float(cand_n) / float(seed_n)
+    mismatch = math.exp(-0.5 * ((ratio - 1.0) / _COLA_SYLLABLE_SIGMA) ** 2)
+    overflow = 1.0
+    if cand_n > _PROSE_COLA_MAX_SYLLABLES:
+        overflow = math.exp(
+            -(cand_n - _PROSE_COLA_MAX_SYLLABLES) / 12.0
+        )
+    return float(mismatch * overflow)
+
+
 def strip_cola_list_prefix(text: str) -> str:
     """Drop a leading ordinal / list / Chap. marker from a prose clause."""
     raw = str(text or "").strip()
@@ -391,6 +423,17 @@ _PROSE_COLA_CACHE: dict[tuple[str, int], list[str]] = {}
 _PROSE_WRAP_CACHE: dict[tuple[str, int], str] = {}
 _PROSE_COLA_MIN_WORDS = 12
 _PROSE_COLA_MAX_WORDS = 42
+_PROSE_COLA_MIN_SYLLABLES = 15
+_PROSE_COLA_MAX_SYLLABLES = 25
+_COLA_SYLLABLE_SIGMA = 0.55
+_TAPE_VOWEL_KEYS = (
+    "IY", "IH", "EY", "EH", "AE", "AA", "AO", "OW", "UH", "UW",
+    "AH", "ER", "AY", "AW", "OY",
+)
+_TAPE_CONS_KEYS = (
+    "P", "B", "T", "D", "K", "G", "CH", "JH", "F", "V", "TH", "DH",
+    "S", "Z", "SH", "ZH", "HH", "M", "N", "NG", "L", "R", "W", "Y",
+)
 _COLA_COMMA = re.compile(r"(?<=,)\s+")
 _WRAP_NEIGHBOR_SPAN = 12
 
@@ -433,21 +476,39 @@ def stress_length_ratio_weight(seed_stresses: int, target_stresses: int) -> floa
     return float(math.exp(-0.5 * ((ratio - 1.0) / _STRESS_RATIO_SIGMA) ** 2))
 
 
-def window_tape_cosine(query_lines: Sequence[str], cand_lines: Sequence[str]) -> float:
-    """Cadence/tape cosine between two scored windows."""
+def window_tape_cosine(
+    query_lines: Sequence[str],
+    cand_lines: Sequence[str],
+    *,
+    keep_line_final_phones: bool = False,
+    mask_rhyme_slot: bool = False,
+) -> float:
+    """Cadence/tape cosine between two scored windows.
+
+    Cross-genre hops keep every seed phone, including line-final rhyme
+    vowels and codas, and may zero the structural rhyme-slot slice.
+    """
     q = " ".join(str(ln).strip() for ln in query_lines if str(ln).strip())
     c = " ".join(str(ln).strip() for ln in cand_lines if str(ln).strip())
     if not q or not c:
         return 0.0
-    qv = prosody_analyzer.create_prosody_vector(q, include_phoneme_sequence=True)
-    cv = prosody_analyzer.create_prosody_vector(c, include_phoneme_sequence=True)
+    if keep_line_final_phones or mask_rhyme_slot:
+        qv = cross_genre_query_vector(q, mask_rhyme_slot=mask_rhyme_slot)
+        cv = cross_genre_query_vector(c, mask_rhyme_slot=mask_rhyme_slot)
+    else:
+        qv = prosody_analyzer.create_prosody_vector(q, include_phoneme_sequence=True)
+        cv = prosody_analyzer.create_prosody_vector(c, include_phoneme_sequence=True)
     qn = float(np.linalg.norm(qv)) + 1e-9
     cn = float(np.linalg.norm(cv)) + 1e-9
     return float(np.dot(qv, cv) / (qn * cn))
 
 
 def mask_boundary_ranker(ranker: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """Zero end-rhyme weights and L1-renormalize remaining texture channels."""
+    """Zero structural end-rhyme pair weight and L1-renormalize texture channels.
+
+    Line-final rhyme phones stay in the vowel / consonant / stressed-vowel
+    texture bags. Only the rhyme-slot bonus is masked.
+    """
     if not ranker or not isinstance(ranker, Mapping):
         return None
     masked = copy.deepcopy(dict(ranker))
@@ -515,8 +576,13 @@ def _merge_short_cola_bits(bits: Sequence[str]) -> list[str]:
 def split_cola_secondary_commas(clause: str) -> list[str]:
     """Split an overlong clause at commas. Keep the clause if it cannot shrink."""
     raw = str(clause or "").strip()
-    if not raw or _cola_word_count(raw) <= _PROSE_COLA_MAX_WORDS:
-        return [raw] if raw else []
+    if not raw:
+        return []
+    if (
+        _cola_word_count(raw) <= _PROSE_COLA_MAX_WORDS
+        and _cola_syllable_count(raw) <= _PROSE_COLA_MAX_SYLLABLES
+    ):
+        return [raw]
     bits = [bit.strip() for bit in _COLA_COMMA.split(raw) if bit and bit.strip()]
     if len(bits) <= 1:
         return [raw]
@@ -532,11 +598,19 @@ def bound_prose_cola_clauses(clauses: Sequence[str]) -> list[str]:
     return [part for part in out if part]
 
 
-def bound_prose_cola_windows(clauses: Sequence[str]) -> list[list[str]]:
-    """Sliding prose windows kept between 12 and 42 words when the passage allows.
+def _cola_window_too_long(units: Sequence[str]) -> bool:
+    return (
+        _cola_window_word_count(units) > _PROSE_COLA_MAX_WORDS
+        or _cola_window_syllable_count(units) > _PROSE_COLA_MAX_SYLLABLES
+    )
 
-    Short 2-clause windows grow by the next clause. Overlong pairs fall back to
-    single-clause windows. No clause is dropped.
+
+def bound_prose_cola_windows(clauses: Sequence[str]) -> list[list[str]]:
+    """Sliding prose windows kept near a couplet: ~15–25 syllables.
+
+    Short 2-clause windows grow by the next clause when that stays inside
+    the syllable cap. Overlong pairs fall back to single-clause windows.
+    No clause is dropped.
     """
     units = [str(clause).strip() for clause in clauses if str(clause).strip()]
     if not units:
@@ -549,13 +623,15 @@ def bound_prose_cola_windows(clauses: Sequence[str]) -> list[list[str]]:
     for i in range(last):
         window = [units[i], units[i + 1]]
         words = _cola_window_word_count(window)
-        if words > _PROSE_COLA_MAX_WORDS:
+        syllables = _cola_window_syllable_count(window)
+        if _cola_window_too_long(window):
             windows.append([units[i]])
             covered.add(i)
             continue
-        if words < _PROSE_COLA_MIN_WORDS and i + 2 <= last:
+        short = words < _PROSE_COLA_MIN_WORDS or syllables < _PROSE_COLA_MIN_SYLLABLES
+        if short and i + 2 <= last:
             grown = window + [units[i + 2]]
-            if _cola_window_word_count(grown) <= _PROSE_COLA_MAX_WORDS:
+            if not _cola_window_too_long(grown):
                 window = grown
         windows.append(window)
         covered.update(range(i, i + len(window)))
@@ -786,16 +862,76 @@ def _float_bag_cosine(a: Mapping[str, float], b: Mapping[str, float]) -> float:
     return float(dot / (na * nb))
 
 
+def cross_genre_texture_representations(text: str) -> dict[str, dict[str, float]]:
+    """Vowel, consonant, and stressed-vowel bags for Verse↔Prose texture.
+
+    Line-final rhyme phones stay in these bags. Only the structural
+    end-rhyme pair / rhyme-slot bonus is masked against Prose targets.
+    """
+    rows = _texture_phone_rows(text)
+    stressed_vowels: dict[str, float] = {}
+    for phone, weight, kind in rows:
+        if kind != "vowel" or float(weight) < 1.0:
+            continue
+        stressed_vowels[phone] = stressed_vowels.get(phone, 0.0) + float(weight)
+    total = sum(stressed_vowels.values())
+    if total > 0:
+        stressed_vowels = {phone: value / total for phone, value in stressed_vowels.items()}
+    return {
+        "vowels": _l1_weighted_bag(rows, "vowel"),
+        "consonants": _l1_weighted_bag(rows, "cons"),
+        "stressed_vowels": stressed_vowels,
+        "phones": _l1_weighted_bag(rows),
+        "onsets": _l1_weighted_bag(rows, "onset"),
+    }
+
+
+def cross_genre_query_vector(
+    text: str,
+    *,
+    mask_rhyme_slot: bool = False,
+) -> np.ndarray:
+    """Cross-genre query/candidate tape that keeps line-final rhyme phones.
+
+    The default prosody vector truncates the phoneme sequence at 20, which
+    drops couplet anchors such as AO/NG in *along* / *strong*. This vector
+    keeps the full vowel, consonant, and stressed-vowel texture bags.
+    """
+    summary = np.array(
+        prosody_analyzer.create_prosody_vector(text, include_phoneme_sequence=False),
+        dtype=np.float32,
+        copy=True,
+    )
+    if mask_rhyme_slot and summary.shape[0] >= 35:
+        summary[33:35] = 0.0
+    reps = cross_genre_texture_representations(text)
+    vowel_vec = np.array(
+        [float(reps["vowels"].get(key, 0.0)) for key in _TAPE_VOWEL_KEYS],
+        dtype=np.float32,
+    )
+    cons_vec = np.array(
+        [float(reps["consonants"].get(key, 0.0)) for key in _TAPE_CONS_KEYS],
+        dtype=np.float32,
+    )
+    stressed_vec = np.array(
+        [float(reps["stressed_vowels"].get(key, 0.0)) for key in _TAPE_VOWEL_KEYS],
+        dtype=np.float32,
+    )
+    return np.concatenate([summary, vowel_vec, cons_vec, stressed_vec])
+
+
 def texture_channel_scores(query_text: str, cand_text: str) -> dict[str, float]:
     """M_texture channels after stopword / primary-stress weighting."""
+    q_reps = cross_genre_texture_representations(query_text)
+    c_reps = cross_genre_texture_representations(cand_text)
     q_rows = _texture_phone_rows(query_text)
     c_rows = _texture_phone_rows(cand_text)
-    q_bag = _l1_weighted_bag(q_rows)
-    c_bag = _l1_weighted_bag(c_rows)
-    q_cons = _l1_weighted_bag(q_rows, "cons")
-    c_cons = _l1_weighted_bag(c_rows, "cons")
-    q_onset = _l1_weighted_bag(q_rows, "onset")
-    c_onset = _l1_weighted_bag(c_rows, "onset")
+    q_bag = q_reps["phones"]
+    c_bag = c_reps["phones"]
+    q_cons = q_reps["consonants"]
+    c_cons = c_reps["consonants"]
+    q_onset = q_reps["onsets"]
+    c_onset = c_reps["onsets"]
     common = getattr(prosody_analyzer, "_COMMON_PHONES", set())
     rare_q = [
         (phone, weight)
@@ -930,7 +1066,61 @@ def cross_genre_window_score(
         window_stress_count(query_lines),
         window_stress_count(cand_lines),
     )
+    if prose_candidate:
+        seed_text = " ".join(str(ln).strip() for ln in query_lines if str(ln).strip())
+        cand_text = " ".join(str(ln).strip() for ln in cand_lines if str(ln).strip())
+        base *= colon_length_penalty(
+            _cola_syllable_count(seed_text),
+            _cola_syllable_count(cand_text),
+        )
     return float(base), best_span
+
+
+def winning_prose_colon(
+    query_lines: Sequence[str],
+    cand_units: Sequence[str],
+    *,
+    sound_ranker: Optional[Mapping[str, Any]] = None,
+    scansion_prior: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Pick the colon, or ±1 adjacent colon span, with the peak texture score."""
+    units = [str(unit).strip() for unit in cand_units if str(unit).strip()]
+    empty = {
+        "colon_span": "",
+        "colon_units": [],
+        "colon_index": None,
+        "colon_score": 0.0,
+    }
+    if not query_lines or not units:
+        return empty
+    best_score = -1.0
+    best_span = units[0]
+    best_units = [units[0]]
+    best_index = 0
+    spans: list[tuple[int, list[str]]] = [(i, [unit]) for i, unit in enumerate(units)]
+    for i in range(len(units) - 1):
+        pair = [units[i], units[i + 1]]
+        if _cola_window_syllable_count(pair) <= _PROSE_COLA_MAX_SYLLABLES:
+            spans.append((i, pair))
+    for index, span_units in spans:
+        score, _span = cross_genre_window_score(
+            query_lines,
+            span_units,
+            sound_ranker=sound_ranker,
+            scansion_prior=scansion_prior,
+            prose_candidate=True,
+        )
+        if score > best_score:
+            best_score = float(score)
+            best_units = list(span_units)
+            best_span = " ".join(span_units).strip()
+            best_index = index
+    return {
+        "colon_span": best_span,
+        "colon_units": best_units,
+        "colon_index": best_index,
+        "colon_score": float(best_score if best_score >= 0.0 else 0.0),
+    }
 
 
 def resolve_cross_genre_seed_window(req) -> list[str]:
@@ -1475,17 +1665,23 @@ def expand_prose_sound_hits_to_sentences(
         window = str(
             row.get("window_text") or row.get("match_text") or row.get("text") or ""
         ).strip()
+        colon = str(
+            row.get("colon_span") or row.get("match_text") or window
+        ).strip()
         passage = _lookup_prose_passage(db, str(row.get("table") or ""), row.get("id"))
-        sentence = prose_sentence_covering_window(passage or window, window)
+        sentence = prose_sentence_covering_window(passage or window, colon or window)
         key = scriblerus_search.normalize_for_dedupe(sentence)
         if key and key in seen:
             continue
         if key:
             seen.add(key)
         row["window_text"] = window
-        row["match_text"] = window
+        row["colon_span"] = colon or window
+        row["match_text"] = colon or window
         row["text"] = sentence
         row["full_text"] = sentence
+        if not row.get("colon_units"):
+            row["colon_units"] = split_cola(colon) or ([colon] if colon else [])
         row["display_unit"] = {
             "display_kind": "prose",
             "rhyme_unit": None,
@@ -2704,7 +2900,12 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
         cand_text = "\n".join(cand_units) if target_genre == "verse" else " ".join(cand_units)
         if hop_window_near_self(hop_window, cand_text):
             continue
-        tape = window_tape_cosine(query_units, cand_units)
+        tape = window_tape_cosine(
+            query_units,
+            cand_units,
+            keep_line_final_phones=True,
+            mask_rhyme_slot=(target_genre == "prose"),
+        )
         if tape < tape_floor:
             continue
         examined_count += 1
@@ -2717,6 +2918,16 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
         )
         if phonetic < 0.38:
             continue
+        colon_meta: dict[str, Any] = {}
+        match_text = match_span or cand_text
+        if target_genre == "prose":
+            colon_meta = winning_prose_colon(
+                query_units,
+                cand_units,
+                sound_ranker=masked_ranker,
+                scansion_prior=scansion_prior,
+            )
+            match_text = str(colon_meta.get("colon_span") or match_text)
         scored.append(
             {
                 "table": cand.get("table"),
@@ -2724,11 +2935,15 @@ def run_cross_genre_sound_search(db, req) -> dict[str, Any]:
                 "source": cand.get("source"),
                 "category": cand.get("category"),
                 "text": cand.get("display_text") or cand_text,
-                "match_text": match_span or cand_text,
+                "match_text": match_text,
                 "full_text": cand_text,
                 "window_text": cand_text,
                 "window_units": list(cand_units),
                 "window_index": cand.get("window_index"),
+                "colon_span": colon_meta.get("colon_span") or match_text,
+                "colon_units": list(colon_meta.get("colon_units") or []),
+                "colon_index": colon_meta.get("colon_index"),
+                "colon_score": colon_meta.get("colon_score"),
                 "similarity": float(phonetic),
                 "phonetic": round(float(phonetic), 4),
                 "meter": cand.get("meter"),

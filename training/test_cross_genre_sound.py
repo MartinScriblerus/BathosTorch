@@ -91,8 +91,13 @@ def test_cola_cadence_rewards_balanced_semicolon_windows():
         seed, balanced, prose_candidate=True
     )
     # Cadence reward still scores the window; the live mix weight is 0.
+    # Prose windows also take the mild colon length penalty.
     assert scriblerus_sound._CADENCE_WEIGHT == 0.0
-    assert rewarded == plain
+    penalty = scriblerus_sound.colon_length_penalty(
+        scriblerus_sound._cola_syllable_count(" ".join(seed)),
+        scriblerus_sound._cola_syllable_count(" ".join(balanced)),
+    )
+    assert abs(rewarded - plain * penalty) < 1e-9
 
 
 def test_split_cola_merges_short_vocatives():
@@ -124,10 +129,18 @@ def test_short_prose_cola_window_extends_instead_of_dropping():
     windows = scriblerus_sound.bound_prose_cola_windows(clauses)
     joined = [" ".join(window) for window in windows]
     assert any(
-        scriblerus_sound._cola_window_word_count(window) >= 12 for window in windows
+        scriblerus_sound._cola_window_word_count(window) >= 12
+        or scriblerus_sound._cola_window_syllable_count(window) >= 15
+        for window in windows
     )
     assert all(clause in " ".join(joined) for clause in clauses)
-    assert windows[0] == clauses[:3]
+    # Growing to three clauses would exceed the ~25-syllable colon cap.
+    assert windows[0] == clauses[:2]
+    assert all(
+        scriblerus_sound._cola_window_syllable_count(window) <= 25
+        or len(window) == 1
+        for window in windows
+    )
 
 
 def test_overlong_prose_cola_window_falls_back_to_single_clauses():

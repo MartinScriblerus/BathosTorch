@@ -105,19 +105,41 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
-def _append(row: dict[str, Any]) -> None:
+_CLIENT_EVENT_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _client_event_id(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    return text if _CLIENT_EVENT_ID.fullmatch(text) else None
+
+
+def _append(row: dict[str, Any], *, dedupe: bool = False) -> dict[str, Any]:
     EVENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(row, ensure_ascii=False) + "\n"
     with _WRITE_LOCK:
-        with EVENTS_PATH.open("a", encoding="utf-8") as f:
+        with EVENTS_PATH.open("a+", encoding="utf-8") as f:
             if fcntl is not None:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             try:
+                if dedupe:
+                    f.seek(0)
+                    event_id = str(row.get("event_id") or "")
+                    for existing_line in f:
+                        if event_id not in existing_line:
+                            continue
+                        try:
+                            existing = json.loads(existing_line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(existing, dict) and existing.get("event_id") == event_id:
+                            return existing
+                    f.seek(0, 2)
                 f.write(line)
                 f.flush()
             finally:
                 if fcntl is not None:
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return row
 
 
 def record_event(entry: dict[str, Any]) -> dict[str, Any]:
@@ -140,9 +162,10 @@ def record_event(entry: dict[str, Any]) -> dict[str, Any]:
     else:
         ref = None
 
+    supplied_id = _client_event_id(entry.get("event_id"))
     row: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "event_id": uuid.uuid4().hex,
+        "event_id": supplied_id or uuid.uuid4().hex,
         "ts": datetime.now(timezone.utc).isoformat(),
         "relation": "contrary",
         "action": action,
@@ -174,8 +197,8 @@ def record_event(entry: dict[str, Any]) -> dict[str, Any]:
         # final_retrieve: what was shown and how many lines each foil held.
         "paths": _paths_summary(entry.get("paths")),
     }
-    _append(row)
-    return {"ok": True, "event_id": row["event_id"], "recorded": row}
+    stored = _append(row, dedupe=supplied_id is not None)
+    return {"ok": True, "event_id": stored["event_id"], "recorded": stored}
 
 
 def _paths_summary(value: Any) -> list[dict[str, Any]]:

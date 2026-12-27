@@ -2468,6 +2468,34 @@ button:disabled {
   padding: 0.02rem 0.12rem;
 }
 
+.hit-prose-colon-context,
+.hit-verse-line.is-colon-context {
+  opacity: 0.42;
+}
+
+.hit-prose-colon-hit,
+.hit-verse-line.is-winning-colon {
+  opacity: 1;
+}
+
+.hit-sound-colon-toggle {
+  margin-left: auto;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(7, 30, 48, 0.55);
+  color: rgba(186, 230, 253, 0.92);
+  border-radius: 2px;
+  padding: 0.08rem 0.4rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.68rem;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+
+.hit-sound-colon-toggle:hover {
+  border-color: rgba(125, 211, 252, 0.7);
+  color: #e0f2fe;
+}
+
 .hit-sound-panel-head {
   display: flex;
   align-items: center;
@@ -6184,6 +6212,19 @@ button:disabled {
   color: rgba(180, 140, 40, 0.98);
   background: rgba(180, 140, 40, 0.08);
   border-left: 2px solid rgba(180, 140, 40, 0.55);
+}
+
+.foil-desk__anchors {
+  margin: 0.4rem 0 0.15rem;
+  padding: 0 0 0 1.15rem;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: rgba(214, 220, 230, 0.82);
+}
+
+.foil-desk__anchors li + li {
+  margin-top: 0.15rem;
 }
 
 /* Why a foil was rejected or held nothing. Small, under the word. */

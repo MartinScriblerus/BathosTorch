@@ -33,6 +33,20 @@ def test_opposite_and_contrary_are_one_path_logged_as_contrary():
     assert a["recorded"]["relation"] == b["recorded"]["relation"] == "contrary"
 
 
+def test_retried_client_event_id_is_logged_once():
+    event = {
+        "action": "lock_in",
+        "ask": "president",
+        "relation": "opposite",
+        "concept": "lawful liberty",
+        "event_id": "ab" * 16,
+    }
+    first = hitl.record_event(event)
+    second = hitl.record_event(event)
+    assert first["event_id"] == second["event_id"] == "ab" * 16
+    assert len(hitl.load_events()) == 1
+
+
 def test_unknown_action_and_missing_ask_rejected():
     with pytest.raises(ValueError):
         hitl.record_event({"action": "delete_everything", "ask": "x"})
@@ -438,6 +452,9 @@ def test_fill_proposes_only_the_missing_slots_and_never_a_dropped_foil(_live, mo
 
 def test_invent_spin_aborts_when_ollama_only_recycles_rejects(monkeypatch):
     """One spin only, even when invent ignores the reject bag."""
+    # This test covers the live product behavior.
+    monkeypatch.delenv("FOIL_CACHE_ONLY", raising=False)
+    monkeypatch.setenv("SCRIBLER_CONTRARY_ANCHOR_INVENT", "1")
     calls = {"n": 0}
     rg._last_contrary_tried[:] = ["overgrowth", "negligence", "harmony"]
 

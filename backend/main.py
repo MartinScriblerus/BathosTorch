@@ -432,6 +432,7 @@ class AskRequest(BaseModel):
     contrary_banned: list[str] | None = None
     # Browser tab id. Lets live Keep/Drop reach this run (see live_steering).
     hitl_window: str | None = None
+    run_id: int | None = None
     # With contrary_poles: also propose replacements for the empty slots.
     contrary_fill: bool | None = None
     contrary_caps: dict[str, int] | None = None
@@ -1137,6 +1138,7 @@ class ContraryHitlEvent(BaseModel):
     action: str  # lock_in | kick_out | zero_held_fallback | propose | final_retrieve | annotate
     ask: str
     relation: str | None = "opposite"
+    event_id: str | None = None  # client-chosen id so a retried post is not logged twice
     ref_event_id: str | None = None  # annotate: the event this reason belongs to
     thread_id: str | None = None
     window_id: str | None = None
@@ -1180,6 +1182,8 @@ class ContrarySteer(BaseModel):
     ask: str
     banned: list[str] | None = None
     locked: list[str] | None = None
+    run_id: int | None = None
+    cancel: bool = False
 
 
 @app.post("/scriblerus/steer/contrary")
@@ -1187,7 +1191,11 @@ def contrary_live_steer(req: ContrarySteer):
     """Live view for a search that is already running. Contrary only."""
     import live_steering
 
-    return live_steering.set_steer(req.window_id, req.ask, req.banned, req.locked)
+    snap = live_steering.set_steer(req.window_id, req.ask, req.banned, req.locked)
+    if req.cancel and req.run_id:
+        next_id = live_steering.cancel_run(req.window_id, req.run_id)
+        return {**snap, "run_id": next_id}
+    return snap
 
 
 @app.get("/scriblerus/feedback/contrary")

@@ -20,7 +20,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ContraryFanPath } from "../constants";
+import type { ContraryFanPath, CorpusAnchorLine } from "../constants";
 import {
     addBan,
     annotateHitlEvent,
@@ -51,6 +51,8 @@ type Props = {
     rejectedWhy?: Record<string, string>;
     /** Soft Motif-name-only dominance watch (walk-back hint). */
     watch?: string | null;
+    /** Archive lines invent used to ground this Ask's sense. */
+    anchors?: CorpusAnchorLine[] | null;
     foilsTarget: number;
     threadId?: string;
     /** Called after any ban change so the parent can hide that foil's lines. */
@@ -73,6 +75,7 @@ export default function FoilDesk(props: Props) {
         rejected = [],
         rejectedWhy = {},
         watch = null,
+        anchors = null,
         foilsTarget,
         threadId,
         onBansChange,
@@ -178,8 +181,8 @@ export default function FoilDesk(props: Props) {
         setBanned(nextBanned);
         setLocked(nextLocked);
         setDirty(true);
+        pushSteer(ask, nextBanned, nextLocked, true);
         onBansChange?.(nextBanned);
-        pushSteer(ask, nextBanned, nextLocked);
         setReasonFor(next === "drop" ? p.pole : reasonFor && norm(reasonFor) === k ? null : reasonFor);
         setReasonText("");
         if (next === null) {
@@ -318,6 +321,14 @@ export default function FoilDesk(props: Props) {
                 <p className="foil-desk__watch" role="status">
                     {watch}
                 </p>
+            ) : null}
+
+            {anchors && anchors.length ? (
+                <ol className="foil-desk__anchors" aria-label="Archive lines for this Ask">
+                    {anchors.slice(0, 3).map((row, i) => (
+                        <li key={`${i}-${row.text}`}>{row.text}</li>
+                    ))}
+                </ol>
             ) : null}
 
             <div className="foil-desk__scroll">
