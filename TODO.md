@@ -2,7 +2,27 @@
 
 Open checklists for Sound, Sense/IR, and Sanity/Product. Methods and frozen scores live in [`TOOL_METHODS.md`](TOOL_METHODS.md). Setup lives in [`README.md`](README.md).
 
-`SENSE_IR_TODO.md` and `SENSE_IR_CHALLENGES.md` are not in the repo. Sense labeling, ablation, and hard-case notes that remain are in **Sense/IR** below.
+Sense labeling, ablation, and hard-case notes that remain are in **Sense/IR** below.
+
+## Current status — December 27, 2026
+
+### Completed
+
+- [x] Restore evaluation-parity behavior for `SCRIBLER_CONTRARY_ANCHOR_INVENT=0`: December 20 invention prompts and schema, `num_predict=768`, 2 invention spins, 2 reinvention rounds, contrast check, and 7-passage desk cap. Keep the live default at `SCRIBLER_CONTRARY_ANCHOR_INVENT=1`.
+- [x] Verify the full test suite: **928 passed, 3 skipped, 2 xfailed**.
+- [x] Preserve `training/out/pipeline_eval/full26_stepBCD_20261220` as the canonical Contrary baseline (test split, n=26; MRR 0.3558, Hit@1 0.2308).
+
+### Paper drafting
+
+- [ ] Draft the main Contrary results from `full26_stepBCD_20261220` and Similar results from `retrieval_similar` (all splits, n=168), naming each split, query count, and run tag.
+- [ ] Report slice sizes and 95% bootstrap confidence intervals; present small-slice findings as descriptive.
+- [ ] Label the earlier 98-passage reranking ablation and v1 Sound Ridge results as historical when citing them.
+
+### Remaining evaluation work and post-paper tasks
+
+- [ ] Eliminate the remaining **48** cache misses recorded in the temporary cache of `contrary_parity_20261227_145652`, then confirm zero new nested `entries` and compare rankings against `full26_stepBCD_20261220`.
+- [ ] After the paper, warm a separate v2 cache under `SCRIBLER_CONTRARY_ANCHOR_INVENT=1` for full live-to-eval parity. `training/eval_pipeline.py` currently forces the flag to `0`, so this requires an approved way to select live mode.
+- [ ] Keep `foil_cache.json` and all frozen `training/out/` baselines unchanged when creating new evaluation runs.
 
 ---
 
@@ -38,7 +58,7 @@ Do **not** invent fake feet on prose or dump prose into phonetic neighbor retrie
 
 **Practical bridge (when built):** scale maps, not one list — line↔sentence, couplet/stanza↔paragraph. Soft veto + form detector (`verse` \| `prose` \| `note`) before any RRF of ranks. Ablate line-only / sentence-only / both / veto on·off before claiming the design in a paper.
 
-**Today’s code posture:** phonetic neighbor retrieval from a line (`from_line=true`) scores **poem + play only** — short prose was flooding weak floors. Cold Sound Search scores every eligible verse line. Sense-card follow-ups and Explore hops stay on the 2,500 shortlist. Typed sound search may touch prose tables for named or long queries, but thorough verse search does not add prose: that remains a Sound-sentence job. The 2,500 full-score cap is a shortlist led by uncommon phones. A shared word or a rhyme can enter, but it does not skip the phonetic floor. A perfect rhyme, a shared coda (near rhyme), and a shared vowel with a real coda (assonance) all count, at the line end and inside the line against the rhyme word. A perfect rhyme ranks above the other two. A bare vowel with an empty coda does not match every word that uses that vowel. Length is not an automatic gate (an explicit syllable band still is). Sound@k still calls `phonetic_similarity` with Pass A deferred off.
+**Today’s code posture:** default phonetic neighbor retrieval from a line (`from_line=true`) scores **poem + play**; the separate **Prose** toggle searches prose through cola windows. Cold Sound Search scores every eligible verse line. Sense-card follow-ups and Explore hops stay on the 2,500 shortlist. Typed sound search may touch prose tables for named or long queries, but thorough verse search does not add prose: that remains a Sound-sentence job. The 2,500 full-score cap is a shortlist led by uncommon phones. A shared word or a rhyme can enter, but it does not skip the phonetic floor. A perfect rhyme, a shared coda (near rhyme), and a shared vowel with a real coda (assonance) all count, at the line end and inside the line against the rhyme word. A perfect rhyme ranks above the other two. A bare vowel with an empty coda does not match every word that uses that vowel. Length is not an automatic gate (an explicit syllable band still is). Sound@k still calls `phonetic_similarity` with Pass A deferred off.
 
 ---
 
@@ -198,7 +218,7 @@ both the pipeline and the ablation story.
 | Bar | Value | Means |
 |---|---|---|
 | Consideration (`claim_sim`) | **0.40** (tune popout can raise) | Score / Not Followed / sentence boost |
-| Unsupported Matches (`UNSUPPORTED_APPROVE_SIM`) | **0.55** | Motif-less bare Ask-cosine may enter Matches only here (`max(claim_sim(), 0.55)`) |
+| Unsupported Matches (`unsupported_approve_sim`) | **0.40** | Motif-less bare Ask-cosine may enter Matches only here (returns `claim_sim()`) |
 
 Windowing cannot lead invent. Synonym invent cannot replace conceptual poles.
 Embedding-only near-zero is not Contrary reckoning.
@@ -380,8 +400,8 @@ matrix rows.
 #### A5 nested gate ablations (Contrary tests — wired lightly)
 
 Live desk gates that often decide Motif foils vs junk. **Not** default matrix
-rows. Full switch table + Shadow CE notes: [`README.md`](README.md) § *Contrary
-ablation eval notes*.
+rows. Full switch table + Shadow CE notes: [`TOOL_METHODS.md`](TOOL_METHODS.md) § *Contrary
+ablation evaluation notes*.
 
 **How to run locally** (repo root, `venv` on, Postgres + Ollama for `full`):
 
@@ -389,14 +409,18 @@ ablation eval notes*.
 # Contract tests for Contrary / HITL
 python -m pytest training/test_contrary_concepts.py training/test_hitl_contrary.py -q
 
-# Null one (or several) nested gates vs a clean full desk
-SCRIBLER_CONTRARY_ABLATION=weak_anti python -m training.eval_pipeline \
-  --mode full --relations opposite
+# Null one (or several) nested gates vs a clean full desk.
 # comma-separated: weak_anti,foreign_axis,ask_surface,ask_ce_rank,verify_echo_retry,…
-
-# Soft foreign-axis default vs old hard drop
-CONTRARY_FOREIGN_AXIS_HARD=1 python -m training.eval_pipeline \
-  --mode full --relations opposite
+# For the old hard drop, replace the ablation variable with CONTRARY_FOREIGN_AXIS_HARD=1.
+(
+  EVAL_TMP="$(mktemp -d /tmp/scribler_eval.XXXXXX)"
+  cp foil_cache.json "$EVAL_TMP/foil_cache.json"
+  SCRIBLER_OLLAMA_CACHE="$EVAL_TMP/foil_cache.json" \
+  SCRIBLER_CONTRARY_ANCHOR_INVENT=0 SCRIBLER_CONTRARY_ABLATION=weak_anti \
+  python -m training.eval_pipeline \
+    --pad contrary_gold_enriched.jsonl --mode full --relations opposite \
+    --split test --limit 100 --seed 42 --run "contrary_ablation_$(date +%Y%m%d_%H%M%S)"
+)
 
 # Shadow CE (non-blocking): API terminal prints @@C7 CE SHADOW + JSONL
 CONTRARY_CE_SHADOW=1 ./run_api.sh
@@ -404,7 +428,7 @@ CONTRARY_CE_SHADOW=1 ./run_api.sh
 
 # Sense IR baselines
 python -m training.eval_pipeline --mode retrieval          # Similar A1
-python -m training.eval_pipeline --mode full --relations opposite
+# Full Contrary desk: use the canonical evaluation command in README.md
 python -m training.eval_sense_pad
 ```
 
@@ -733,8 +757,8 @@ Internal “is this legitimate?” answers are incomplete without **external bas
 On the **frozen** collection, same metrics (Hit@k / MRR / MAP / nDCG when grades exist):
 
 - [ ] **BM25** (or strong lexical baseline)  
-- [ ] **Off-the-shelf dense retriever** (e.g. stock gte-small / MiniLM cosine, no Motif pipeline)  
-- [ ] **Full Motif / RAG pipeline** (current system)  
+- [x] **Off-the-shelf dense retriever** for Similar — saved run `retrieval_similar`; add a comparable full-corpus Contrary baseline if needed  
+- [x] **Full Motif / RAG pipeline** — saved runs `full26_stepBCD_20261220` (Contrary) and `prepush_20261227_132600_similar_full` (Similar)  
 - [ ] Optional: one **larger retrieve-only** embedder — not a generative “answer” baseline  
 - [ ] Opposite relation reported **separately** from similar  
 
@@ -897,7 +921,7 @@ architecture.
 
 ### 3. Sentence-level Sound experiment
 
-A Sound-sentence channel is conditionally viable, but it does not exist today.
+A general Sound-sentence channel is conditionally viable. The existing Prose toggle already scores cola windows and displays the containing sentence; the separate indexed and evaluated sentence channel described here remains planned.
 
 Requirements:
 
@@ -969,39 +993,11 @@ until a separate Contrary hypothesis and evaluation are approved.
 
 ## Useful operational commands
 
-Check whether Dunciad Book 4 is present:
-
-```bash
-psql -h localhost -U postgres -d postgres -c "
-  SELECT category, book_number, COUNT(*)
-  FROM poem_nodes
-  WHERE source = 'dunciad'
-    AND book_number = 4
-  GROUP BY 1, 2
-  ORDER BY 1;
-"
-```
-
-If the corpus is absent:
-
-```bash
-python run_scrapers.py dunciad_book4
-```
-
-Only as part of a separately approved corpus/Sense restoration:
-
-```bash
-python backfill_embeddings.py
-```
-
-`backfill_embeddings.py` changes Sense embedding state and is therefore
-**not part of a prosody experiment**.
-
 Run the existing Sense and Sound evaluations from their own frozen inputs:
 
 ```bash
 python -m training.eval_sense_pad
-python -m training.eval_pipeline
+python -m training.eval_pipeline --mode retrieval --relations similar
 python -m training.eval_sound <saved-round-id>
 ```
 

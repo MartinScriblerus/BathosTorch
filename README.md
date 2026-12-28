@@ -96,7 +96,7 @@ npm run dev
 
 ## Corpus Snapshot
 
-`backups/scriblerus-20260822.dump` is the current canonical Postgres dump (custom `-Fc` format, about 160 MB and **44k embedded rows**). It is gitignored (`backups/*.dump`) — restore from it locally; do not commit it.
+`backups/scriblerus-20260822.dump` is the current canonical Postgres dump (custom `-Fc` format, about 160 MB). It is gitignored (`backups/*.dump`) — restore from it locally; do not commit it.
 
 ```bash
 # write a new snapshot after a scrape you trust
@@ -107,6 +107,20 @@ pg_dump -Fc -h localhost -U postgres -d postgres -f backups/scriblerus-YYYYMMDD.
 pg_restore --clean --if-exists -h localhost -U postgres -d postgres \
   backups/scriblerus-20260822.dump
 ```
+
+The current local PostgreSQL database contains **42,900 rows**, all with embeddings. `search_literature` searches six of these tables, totaling **41,020 rows**; it excludes `misc_rows` (1,880 rows).
+
+| Table | Embedded rows |
+| :--- | ---: |
+| `poem_nodes` | 32,982 |
+| `chapter_prose_nodes` | 2,683 |
+| `short_general_nodes` | 2,299 |
+| `play_nodes` | 1,394 |
+| `general_nodes` | 1,355 |
+| `poem_annotation_nodes` | 307 |
+| `misc_rows` | 1,880 |
+
+The active Sound round `sound-corpus-7` (`training/out/active_round.json`) was built from **1,395 lines** and **1,483 links** across **7 poems**, producing **4,870 sound pairs**.
 
 Older dumps in `backups/` can be deleted once you no longer need them.
 
@@ -201,7 +215,7 @@ Restart the API so it picks up new rows. If Sense results still look stale after
 * **Interface:** Rather than using an anythropomorphic chatbot, the UI renders results in **line cards** (`citations`). Distinctive Sense hits (`role: echo`) surface stronger Sound controls. Each card exposes two actions: **Provide context** and **Explore sound**.
 
 ### Retrieval Paths
-There is **no separate topic table**, and external dictionaries/corpora are never indexed as second search collections—all Club matches come from a single PostgreSQL `gte-small` vector index:
+There is **no separate topic table**, and external dictionaries/corpora are never indexed as second search collections—all Club matches come from the PostgreSQL Club corpus, combining `gte-small` vectors with lexical Motif matches:
 
 * **Similar Path:** Starts with the user's raw Ask unchanged. When widening beyond a literal term, `_next_sense_query` expands through a typed ladder: curated motif synonyms → **`dnb_alias`** → period spelling / Ollama period forks → `period_vocab` (`gte-small` neighbors ∩ ECCO attestation) → semantic neighbors and aside-mined short motifs. Do not hand-map modern themes onto Club works or pin `sources` on narrow queries.
 * **Contrary Path:** Runs an independent branch inside the same graph shell (`search` / `reassess` / `guide`). Instead of widening the original term, it invents opposing conceptual Motif foils, probes them Motif-only, and seats passages that sustain a genuine thematic contrast.
@@ -266,8 +280,8 @@ PYTHONPATH=backend:. python3 -c "from research_graph import build_langgraph; pri
 * **Explore sound (`POST /scriblerus/search-by-sound`, `from_line=true`):** Uses CMU rhyme, stress, and onsets (`poetic=True`), not Sense cosine. Verse → Verse stays on the Ridge couplet path. The **Prose** toggle scores 2-clause cola windows, then shows the full sentence that holds the hit. Sliding cola windows that share a clause collapse to the higher-scoring card. Cold **Sound Search** scores every eligible verse line.
 * **Configuration defaults (`research_graph.py`):** Restart the API after editing—`_COMPILED_GRAPH` is cached in memory.
   * `TARGET_HITS=12`, `MAX_LOOPS=3`
-  * `claim_sim()` / Similar consideration floor: `~0.40`
-  * `UNSUPPORTED_APPROVE_SIM`: `0.55` (for Motif-less Matches)
+  * `claim_sim()` / Similar consideration floor: `0.40`
+  * `unsupported_approve_sim()`: returns `claim_sim()`, default `0.40` (for Motif-less Matches)
   * `_next_sense_query` ladder: `curated_motif` → `dnb_alias` → `period_spelling` → `period_fork` → `period_vocab` → `neighbors`
   * Sound scoring: `prosody_analyzer.py` + `scriblerus_sound.py` (see `TODO.md`)
 
@@ -300,16 +314,14 @@ curl -s -X POST http://127.0.0.1:8000/scriblerus/ask \
 
 ---
 
-### Similar Claim Bars (`0.40` vs. `0.55`)
-
-Do not conflate these two thresholds when reading tests or ablations:
+### Similar Claim Bars
 
 | Bar | Constant | Role |
 | :--- | :--- | :--- |
-| **Consideration (`~0.40`)** | `claim_sim()` / tune-popout Similar floor | Minimum threshold for a line to be scored, sit in *Not Followed*, receive a sentence boost, or carry `concept_similarity`. Raising the popout raises this floor. |
-| **Unsupported Matches (`0.55`)** | `UNSUPPORTED_APPROVE_SIM` | Minimum threshold for Motif-less bare Ask-cosine hits to enter **Matches**. Motif-exact, period-exact, DNB, and held `concept_hold` seats bypass this bar. |
+| **Consideration (`0.40`)** | `claim_sim()` / `RESEARCH_MIN_SIM` / tune-popout Similar floor | Minimum threshold for a line to be scored, sit in *Not Followed*, receive a sentence boost, or carry `concept_similarity`. Raising the popout raises this floor. |
+| **Unsupported Matches (`0.40`)** | `unsupported_approve_sim()` | Minimum threshold for Motif-less bare Ask-cosine hits to enter **Matches**. Motif-exact, period-exact, DNB, and held `concept_hold` seats bypass this bar. |
 
-Because `unsupported_approve_sim()` evaluates `max(claim_sim(), 0.55)`, raising the popout floor above `0.55` raises the Matches bar as well. Sentence checks can stamp scores below `0.55`, but promotion into Matches still gates through `_similar_pass_for_matches` / `_hit_hold_worthy`.
+`unsupported_approve_sim()` returns `claim_sim()`, so both bars move together when the popout floor changes. Promotion into Matches still gates through `_similar_pass_for_matches` / `_hit_hold_worthy`.
 
 ---
 
@@ -318,17 +330,107 @@ Because `unsupported_approve_sim()` evaluates `max(claim_sim(), 0.55)`, raising 
 Contrary retrieval runs in an isolated branch of `backend/research_graph.py` and never modifies Similar widen ladders or claim bars:
 
 1. **Invent & vet:** Checks curated `_MOTIF_ANTONYMS` first; otherwise prompts local `qwen2.5:3b` to invent opposing concepts (`_llm_contrary_concepts` / `_discover_generic_contrary_poles`). Live desk invent leads with up to three corpus `anchor_lines` after `Target term: {Ask}` so a new ask can follow the archive sense. The foil desk shows those lines. Frozen eval and `FOIL_CACHE_ONLY` stay **bare-term only** (`SCRIBLER_CONTRARY_ANCHOR_INVENT=0`); appending lines on that path would change the `foil_cache` key.
-2. **Filter & archive gate:** Drops Ask-morphology invent junk and root-stem nonces prior to verification. Archive-absent poles hard-drop while attested Motif nouns stay.
+2. **Filter & archive gate:** Drops Ask-morphology invent junk and root-stem nonces prior to verification. Archive-absent poles can be retained as semantic-only foils, with a limited period-translation attempt to seat attested period foils alongside them.
 3. **Structured verify (`_verify_contrary_concepts`):** Requires explicit contrast (`binary_incompatible` or `salient_dimension`), a checkable contrast sentence, and `opposite_of` naming the Ask. Timeouts fail closed without blacklisting poles as same-kind neighbors.
 4. **Bounded Ollama budget:** Caps invent/retry spins (`_CONTRARY_REINVENT_MAX`, barren rounds). Retry prompts retain rejected-neighbor history so `foil_cache` can hit exact prior user strings — a **retry** invent is a different cache key than the first fork.
-5. **Motif-only probing & desk sift:** Probes run with `motif_only=True` and a per-pole desk cap (`_CONTRARY_CONCEPT_DESK_CAP = 3`). Dense/bare Ask-cosine serves only as a fallback when no Motif foil held.
-6. **Post-graph rerank & hygiene:** A fresh Ask clears search memos; bi-encoder and cross-encoder rerankers reorder only the bounded final list (`SCRIBLER_CONTRARY_RERANK` / `CONTRARY_OUTPUT_CE`). SSE streams remain JSON-safe with heartbeats.
+5. **Motif-only probing & desk sift:** Probes run with `motif_only=True`, up to five foils per retrieve (`_CONTRARY_PROBE_POLE_MAX = 5`), into a shared heap of 32 (`_CONTRARY_HEAP`). The final desk holds 12 passages live (`_CONTRARY_CONCEPT_DESK_CAP = 12`) and 7 in offline evaluation, shared across foils. Dense/bare Ask-cosine serves only as a fallback when no Motif foil held.
+6. **Post-graph rerank & hygiene:** A fresh Ask clears search memos; bi-encoder and cross-encoder rerankers score only the bounded final list (`SCRIBLER_CONTRARY_RERANK` / `CONTRARY_OUTPUT_CE`). Offline evaluation then removes relaxed-gate lines scoring below the weakest strict line; the live desk retains those lines with their penalties. SSE streams remain JSON-safe with heartbeats.
 
 #### Evaluation harness and frozen scores
 
 Contrary invent/cache contracts, gold-harvest `run_tag` steps, rerank reproduction, ablation switches, Pareto tables, and Sound@k / Ridge tables live in [`TOOL_METHODS.md`](TOOL_METHODS.md). Open work lives in [`TODO.md`](TODO.md).
 
-The historical frozen replay must still report **MRR `0.3635`**, **Hit@1 `0.3077`**, and **nDCG@10 `0.1421`**.
+The canonical Contrary baseline is the full-pipeline run `training/out/pipeline_eval/full26_stepBCD_20261220/summary.json`.
+
+### Models used for retrieval and reranking
+
+- **Sense index:** stock `thenlper/gte-small`, a 12-layer BERT encoder producing 384-dimensional vectors (33.36M parameters). `ml.score_map` calibrates cosine scores at cutoffs.
+- **Contrary bi-encoder:** `training/out/contrary_embedder`, a separate fine-tuned `gte-small` (33.36M parameters, maximum sequence length 256). It was trained for 4 epochs on 167 examples from 117 training Asks (`training/out/contrary_embedder/eval_summary.json`). Enabled by default with `SCRIBLER_CONTRARY_RERANK=1`.
+- **Contrary cross-encoder:** `cross-encoder/ms-marco-MiniLM-L-6-v2`, 6 layers, 384 hidden dimensions, 22.71M parameters. `CONTRARY_OUTPUT_CE=1` enables output scoring; `CONTRARY_CE_REPAIR=1` reclones memory-mapped weights if the probe returns non-finite scores. Both default to enabled. The earlier per-pole sift, `CONTRARY_CE`, defaults to `0`.
+- **Sound ranker:** Ridge v4 with 13 features and α=100, fitted on 1,913 positive pairs and 11,478 contrasts.
+
+### Frozen benchmark summaries
+
+**Similar — all splits (`split=all`), n=168 queries, 1,279 marked passages — run tag `retrieval_similar` (retrieval mode).** Source: `training/out/pipeline_eval/retrieval_similar/summary.json`.
+
+| MRR | MRR 95% CI | Hit@1 | Hit@3 | Hit@5 | Hit@10 | Recall@10 | MAP | nDCG@10 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.7294 | [0.6720, 0.7809] | 0.6250 | 0.7976 | 0.8631 | 0.9107 | 0.4630 | 0.4060 | 0.4605 |
+
+**Similar — all splits (`split=all`), n=168 queries, 1,279 marked passages — run tag `prepush_20261227_132600_similar_full` (full graph).** Source: `training/out/pipeline_eval/prepush_20261227_132600_similar_full/summary.json`.
+
+| MRR | MRR 95% CI | Hit@1 | Hit@3 | Hit@5 | Hit@10 | Recall@10 | MAP | nDCG@10 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.7043 | [0.6430, 0.7632] | 0.6012 | 0.7917 | 0.8393 | 0.8750 | 0.4214 | 0.3677 | 0.4342 |
+
+**Contrary — test split, n=26 queries, 124 marked passages — run tag `full26_stepBCD_20261220` (canonical full-pipeline baseline).** Source: `training/out/pipeline_eval/full26_stepBCD_20261220/summary.json`.
+
+| MRR | MRR 95% CI | Hit@1 | Hit@3 | Hit@5 | Hit@10 | Recall@10 | MAP | nDCG@10 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3558 | [0.1987, 0.5000] | 0.2308 | 0.4615 | 0.5000 | 0.5385 | 0.1289 | 0.0873 | 0.1148 |
+
+**Contrary — test split, n=26 queries, 124 marked passages — run tag `contrary_parity_20261227_145652` (December 27 diagnostic).** Source: `training/out/pipeline_eval/contrary_parity_20261227_145652/summary.json`.
+
+| MRR | MRR 95% CI | Hit@1 | Hit@3 | Hit@5 | Hit@10 | Recall@10 | MAP | nDCG@10 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3462 | [0.1827, 0.5160] | 0.2692 | 0.4231 | 0.5000 | 0.5000 | 0.1418 | 0.0958 | 0.1101 |
+
+**Contrary — test split, n=26 queries, 98 returned passages — run tag `contrary_ablation_r3_ce_offline` (historical frozen-pool replay).** Source: `training/out/pipeline_eval/contrary_ablation_r3_ce_offline/summary.json`.
+
+| MRR | MRR 95% CI | Hit@1 | Hit@3 | Hit@5 | Hit@10 | Recall@10 | MAP | nDCG@10 |
+| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3635 | [0.1923, 0.5321] | 0.3077 | 0.3846 | 0.4615 | 0.5000 | 0.1322 | 0.0908 | 0.1421 |
+
+**Active Sound round `sound-corpus-7` — test split, same-poem pool, n=80 queries (all from Addison's *Campaign*), defaults policy.** Source: `training/out/active_round.json`.
+
+| MRR | MAP | Recall@1 | nDCG@1 | Recall@3 | nDCG@3 | Recall@5 | nDCG@5 | Recall@10 | nDCG@10 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3663 | 0.3277 | 0.1938 | 0.2250 | 0.3937 | 0.3173 | 0.4688 | 0.3474 | 0.6625 | 0.4114 |
+
+**Ridge v4 — leave-one-poem-out held-out poems, run tag `prosody/ridge_v4_final`.** Values are macro averages over poems. Source: `training/out/prosody/ridge_v4_final/sound_weights_ridge_v4.json`.
+
+| Held-out set | Queries | MRR | Sound@1 | Sound@3 | Sound@5 | nDCG@5 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rhyme in, Scriblerian poems (6) | 678 | 0.6410 | 0.3565 | 0.4912 | 0.5662 | 0.5130 |
+| Rhyme in, all poems (7) | 878 | 0.6055 | 0.3335 | 0.4766 | 0.5548 | 0.4914 |
+| Rhyme out, Scriblerian poems (6) | 474 | 0.1987 | 0.0491 | 0.1255 | 0.1875 | 0.1382 |
+
+### Run the Contrary evaluation
+
+The default interactive desk uses `SCRIBLER_CONTRARY_ANCHOR_INVENT=1`. `training/eval_pipeline.py` forces `SCRIBLER_CONTRARY_ANCHOR_INVENT=0`. Copy the cache first so new entries are written only to the temporary copy and `foil_cache.json` stays clean. Use a new run tag each time, because the harness resumes an existing run.
+
+```bash
+(
+  set -euo pipefail
+  EVAL_TMP="$(mktemp -d /tmp/scribler_eval.XXXXXX)"
+  cp foil_cache.json "$EVAL_TMP/foil_cache.json"
+  export SCRIBLER_OLLAMA_CACHE="$EVAL_TMP/foil_cache.json"
+  export PYTHONPATH="$PWD/backend:$PWD"
+  PYTHONHASHSEED=2 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OLLAMA_SEED=42 \
+  SCRIBLER_CONTRARY_ANCHOR_INVENT=0 \
+  SCRIBLER_CONTRARY_RERANK=1 CONTRARY_CE=0 \
+  CONTRARY_OUTPUT_CE=1 CONTRARY_CE_REPAIR=1 CONTRARY_CE_MIN=-999.0 \
+  venv/bin/python -m training.eval_pipeline \
+    --pad contrary_gold_enriched.jsonl \
+    --mode full --relations opposite --split test --limit 100 --seed 42 \
+    --run "contrary_eval_$(date +%Y%m%d_%H%M%S)"
+  echo "Temporary evaluation cache: $SCRIBLER_OLLAMA_CACHE"
+)
+```
+
+Compare the nested `entries` objects of the original and temporary caches to count new entries. See [`TOOL_METHODS.md`](TOOL_METHODS.md) for the mode boundary and slice metrics.
+
+### Python test suite
+
+```bash
+(
+  TEST_TMP="$(mktemp -d /tmp/scribler_test.XXXXXX)"
+  cp foil_cache.json "$TEST_TMP/foil_cache.json"
+  SCRIBLER_OLLAMA_CACHE="$TEST_TMP/foil_cache.json" venv/bin/python -m pytest -q
+)
+```
+
+Current result (December 27, 2026): **928 passed, 3 skipped, 2 xfailed**.
 
 ---
 
@@ -428,7 +530,7 @@ Matches always come from **PostgreSQL + `thenlper/gte-small` (Sense SLM)**. Olla
 | Role | Small / Deterministic Path | Ollama Fallback (Last Resort) |
 | :--- | :--- | :--- |
 | **Contrary poles** | Curated `_MOTIF_ANTONYMS` when mapped | Invent antitheses (`−` Sense SLM neighbors) |
-| **Sterile Similar** | `curated` → **`dnb_alias`** → `period_vocab` → `neighbors` | Period forks last |
+| **Sterile Similar** | `curated` → **`dnb_alias`** → `period_spelling` → `period_vocab` → `neighbors` | Period forks before `period_vocab`, when Motif has not claimed Matches |
 | **Long Ask** | Heuristic motif compression | Motif compression if heuristic is weak |
 
 ### Setup & Workflow
