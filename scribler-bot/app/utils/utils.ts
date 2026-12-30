@@ -135,7 +135,13 @@ export const fetchData = async(endpoint: string, method: string, args?: any, sig
         
         return await response.json();
     } catch (e: any) {
-        console.error(`[ERROR:] ${e.message}`);
+        const aborted =
+            Boolean(signal?.aborted) ||
+            e?.name === "AbortError" ||
+            e?.code === 20;
+        if (!aborted) {
+            console.error(`[ERROR:] ${e.message}`);
+        }
         throw e; // Re-throw so the calling component knows it failed
     }
 }
@@ -434,6 +440,11 @@ export const streamAsk = async (
         throw new Error(ASK_STREAM_CUT_MESSAGE);
     }
     await releaseWake();
+    if (signal?.aborted) {
+        const err = new Error("Ask aborted");
+        err.name = "AbortError";
+        throw err;
+    }
     if (buf.trim()) takeFrame(buf);
     if (doneSnap) return doneSnap;
     const recovered = recoverFromPartial();

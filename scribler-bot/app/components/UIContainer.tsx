@@ -900,7 +900,9 @@ export default function UIContainer() {
                 askGenRef.current !== gen ||
                 (data.relation === "opposite" &&
                     (currentContraryRunId() !== runId ||
-                        (result?.run_id != null && result.run_id !== runId)))
+                        (result?.run_id != null && result.run_id !== runId) ||
+                        result?.cancelled ||
+                        result?.phase === "cancelled"))
             ) return;
             setAskThreadId(result?.thread_id || (continueThread ? askThreadId : undefined));
             if (data.relation === "opposite") {
@@ -1018,7 +1020,12 @@ export default function UIContainer() {
             return result;
         } catch (e: unknown) {
             const err = e as { name?: string; message?: string };
-            if (err?.name === "AbortError" || ac.signal.aborted || askGenRef.current !== gen) {
+            if (
+                err?.name === "AbortError" ||
+                ac.signal.aborted ||
+                askGenRef.current !== gen ||
+                (data.relation === "opposite" && currentContraryRunId() !== runId)
+            ) {
                 return;
             }
             console.error("ask failed:", e);

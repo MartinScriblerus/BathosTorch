@@ -1814,7 +1814,7 @@ def surface_motif_forms_on_line(ask: str, text: str) -> List[str]:
     seen: set[str] = set()
     for form in [q] + list(_english_inflection_variants(q)):
         key = (form or "").lower().strip()
-        if len(key) < 3 or key in seen:
+        if len(key) < 2 or key in seen:
             continue
         seen.add(key)
         if ask_surface_on_line(form, raw):
@@ -4017,6 +4017,8 @@ _LEXICAL_STOP = {
     "do", "did", "does", "have", "has", "had", "who", "whom", "which", "what",
     "when", "where", "how", "all", "any", "each", "few", "more", "most", "other",
     "some", "such", "into", "over", "after", "before", "between", "through",
+    # Two-letter closed class — Motif floor is 2 so ``up`` can lock.
+    "he", "we", "me", "us", "it", "am", "ye", "oh", "ah",
 }
 
 
@@ -4107,7 +4109,7 @@ def content_keyword_spans(query: str) -> List[str]:
     Short motif / keyword Asks where the exact token matters more than Sense SLM (gte-small)
     neighborhood (\"dogs\" must not become Iliad feast/prey; \"automaton\" must
     not become \"train\"). Case-insensitive; 1–2 content words, little filler.
-    Length floor is 3 so dog / wit / art still lock; lowercase stopwords stay out.
+    Length floor is 2 so dog / wit / art / up still lock; lowercase stopwords stay out.
     Capitalized stopwords in a multi-word Ask stay (Thomas More — not Thomas-only).
     """
     chunks = _query_chunks_original(query)
@@ -4116,7 +4118,7 @@ def content_keyword_spans(query: str) -> List[str]:
     multi = len(chunks) >= 2
     content: List[str] = []
     for c in chunks:
-        if len(c) < 3:
+        if len(c) < 2:
             continue
         cl = c.lower()
         if cl in _LEXICAL_STOP and not (multi and c[0].isupper()):
@@ -5038,7 +5040,7 @@ def _lexical_lock_possible(query: str, text: str) -> bool:
             forms.extend(p for p in span.split("-") if p)
     for form in forms:
         raw = (form or "").lower().strip()
-        if len(raw) < 3:
+        if len(raw) < 2:
             continue
         if raw in hay:
             return True

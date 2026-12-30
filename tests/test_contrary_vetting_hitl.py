@@ -137,11 +137,18 @@ def test_contrary_vetting_and_hitl_drop(monkeypatch):
         "run_id": 10,
     }
     events = list(rg._iter_research(None, payload))
-    assert [e.get("preview") for e in events] == ["working", "first"]
+    assert [e.get("preview") for e in events] == ["working", "first", "Search paused"]
+    assert events[-1]["type"] == "done"
+    assert events[-1]["phase"] == "cancelled"
+    assert events[-1]["cancelled"] is True
     assert all(e["run_id"] == 10 for e in events)
     assert remembered == []
     snapshot.assert_not_called()
-    assert list(rg._iter_research(None, payload)) == []
+    stale = list(rg._iter_research(None, payload))
+    assert len(stale) == 1
+    assert stale[0]["type"] == "done"
+    assert stale[0]["phase"] == "cancelled"
+    assert stale[0]["run_id"] == 10
 
     # An explicit new search starts a fresh generation.
     new_id = steering.begin_run("test-window", 12)

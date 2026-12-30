@@ -1179,6 +1179,48 @@ def test_lexical_fetch_rolls_back_so_the_next_table_can_run():
     assert any("FROM play_nodes" in q for q in db.sql)
 
 
+def test_two_letter_content_motif_locks_up_not_upon():
+    """``up`` is a Motif lemma — the old 3-letter floor made Contrary of ``down`` empty."""
+    from scriblerus_search import (
+        content_keyword_spans,
+        lexical_fetch_patterns,
+        lexical_match_score,
+        query_is_lexical_anchor,
+    )
+
+    assert content_keyword_spans("up") == ["up"]
+    assert content_keyword_spans("down") == ["down"]
+    assert content_keyword_spans("to") == []
+    assert content_keyword_spans("he") == []
+    assert query_is_lexical_anchor("up")
+    assert "up" in lexical_fetch_patterns("up")
+    assert lexical_match_score("up", "They climb up the hill.") >= 0.5
+    assert lexical_match_score("up", "upon the hill they stand") < 0.5
+
+
+def test_two_letter_up_lexical_fetch_finds_archive_lines():
+    import pytest
+
+    try:
+        from db import SessionLocal
+        from scriblerus_search import fetch_lexical_hits, lexical_match_score
+    except Exception as exc:
+        pytest.skip(f"search stack unavailable: {exc}")
+    db = SessionLocal()
+    try:
+        hits = fetch_lexical_hits(db, "up", limit_per_table=8, max_total=16)
+    except Exception as exc:
+        pytest.skip(f"archive unavailable: {exc}")
+    finally:
+        db.close()
+    assert hits, "Motif fetch for ``up`` must return archive lines"
+    assert all(
+        lexical_match_score("up", h.get("text") or "") >= 0.5 for h in hits
+    )
+    joined = " ".join((h.get("text") or "") for h in hits).lower()
+    assert " up" in f" {joined}" or joined.startswith("up")
+
+
 def test_semantic_widen_allows_non_stem_near_synonym():
     # Sterile Ask: Sense SLM (gte-small) neighbors need not share a stem with the Ask.
     assert _widen_query_ok("anachronism", "novelty", semantic=True)

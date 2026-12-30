@@ -1708,7 +1708,7 @@ function SoundEchoCard({
                 >
                     {score.toFixed(2)}
                 </span>
-                {parts ? <span className="hit-sound-score-parts">{parts}</span> : null}
+                {/* {parts ? <span className="hit-sound-score-parts">{parts}</span> : null} */}
                 {proseEcho && colonSpan ? (
                     <button
                         type="button"
@@ -2216,7 +2216,7 @@ function isSameAsk(a: string, b: string): boolean {
 
 function statusWithoutAsk(preview: string, sense: string): string {
     const p = (preview || "").trim();
-    if (!p) return "Assessing search needs";
+    if (!p) return "Preparing search";
     if (!sense) return p;
     // console.log("sense??? ", sense);
     const folded = foldAsk(sense);
@@ -2744,7 +2744,7 @@ export function ResearchLiveDesk({
             ? progress.loop
             : 0;
     if (settledUnfollowed?.length > 0) {
-        console.log("SHIT!! SETTLED UNFOLLOW: ", settledUnfollowed);
+        console.log("SETTLED UNFOLLOW: ", settledUnfollowed);
     }
 
     if (lookingAt && lookingAt?.length && Object.values(lookingAt).length > 0) {
@@ -2848,7 +2848,7 @@ export function ResearchLiveDesk({
                         </p>
                         {sense ? (
                             <p className="research-live-ask">
-                                {soundMode ? "Sound query" : "Search Term"} ·{" "}
+                                {soundMode ? "Sound Query" : "Search Term"} ·{" "}
                                 <span className="italic">“{sense}”</span>
                                 {probeLive ? (
                                     <span className="research-live-probe">

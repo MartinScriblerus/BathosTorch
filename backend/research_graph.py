@@ -1141,6 +1141,27 @@ def _contrary_run_stale(state: Any) -> bool:
     return live_steering.is_stale_run(str(state.get("_hitl_window") or ""), rid)
 
 
+def _contrary_cancelled_event(run_id: Any) -> dict[str, Any]:
+    """Terminal frame when Keep/Drop supersedes a live Contrary run.
+
+    The SSE client treats a clean close with no ``type=done`` as a failed Ask.
+    Cancelled runs still finish the stream with this snapshot.
+    """
+    ev: dict[str, Any] = {
+        "type": "done",
+        "phase": "cancelled",
+        "cancelled": True,
+        "preview": "Search paused",
+    }
+    try:
+        rid = int(run_id or 0)
+    except (TypeError, ValueError):
+        rid = 0
+    if rid:
+        ev["run_id"] = rid
+    return ev
+
+
 def _check_contrary_run(state: Any = None) -> None:
     st = state
     if st is None:
@@ -2048,7 +2069,7 @@ _POLE_LEXICAL_HIT_CACHE: dict[str, int] = {}
 def _contrary_pole_lexical_hit_count(pole: str, *, cap: int = 6) -> int:
     """How many archive lines Motif-name this pole (cheap lexical probe)."""
     pl = " ".join(str(pole or "").split()).strip().lower()
-    if not pl or len(pl) < 3:
+    if not pl or len(pl) < 2:
         return 0
     cached = _POLE_LEXICAL_HIT_CACHE.get(pl)
     if cached is not None:
@@ -3088,7 +3109,7 @@ def _contrary_pole_weak_anti_paraphrase(
         pole_forms = {pl}
     for w in _content_words(ask0) or [ask_l]:
         wl = str(w).lower()
-        if len(wl) < 3:
+        if len(wl) < 2:
             continue
         try:
             _band, ants = _wn_ask_content_synonym_band(wl)
@@ -3837,7 +3858,7 @@ def _wn_ask_content_synonym_band(word: str) -> tuple[set[str], set[str]]:
     so fix/cook noise does not pollute ``fixed``.
     """
     w = " ".join(str(word or "").lower().split())
-    if len(w) < 3:
+    if len(w) < 2:
         return set(), set()
     try:
         from nltk.corpus import wordnet as wn
@@ -3927,7 +3948,7 @@ def _wn_ask_colemma_core(word: str) -> set[str]:
     fixed's band and false-dropped fluidity via fluent.s.01.
     """
     w = " ".join(str(word or "").lower().split())
-    if len(w) < 3:
+    if len(w) < 2:
         return set()
     try:
         from nltk.corpus import wordnet as wn
@@ -4041,14 +4062,14 @@ def _contrary_pole_same_polarity_ask_content(ask: str, pole: str) -> bool:
     words = [
         t.lower()
         for t in _content_words(ask0)
-        if len(t) >= 3 and t.lower() != pl.lower()
+        if len(t) >= 2 and t.lower() != pl.lower()
     ]
-    # Single-word Ask: still judge vs that lemma (grave→melancholy).
+    # Single-word Ask: still judge vs that lemma (grave→melancholy, up→down).
     if not words:
         words = [
             t.lower()
-            for t in _content_words(ask0)
-            if len(t) >= 3
+            for t in (_content_words(ask0) or [ask0])
+            if len(t) >= 2
         ]
     if not words:
         return False
@@ -5285,7 +5306,7 @@ def _contrary_ask_content_spans(ask: str) -> list[str]:
 
     def _add(s: str) -> None:
         t = " ".join((s or "").split()).strip().lower()
-        if not t or t in seen or t in _EVIDENCE_STOP or len(t) < 3:
+        if not t or t in seen or t in _EVIDENCE_STOP or len(t) < 2:
             return
         seen.add(t)
         spans.append(t)
@@ -6481,14 +6502,18 @@ _EVIDENCE_STOP = {
     "the", "and", "but", "for", "not", "nor", "all", "his", "her", "its",
     "our", "who", "you", "she", "was", "are", "has", "had", "one", "yet",
     "now", "how", "why", "may", "can", "thy", "thee", "thou", "doth", "hath",
+    # Two-letter closed class — Motif naming floor is 2 so ``up`` can hold.
+    "a", "an", "of", "to", "in", "on", "at", "by", "as", "is", "be", "or",
+    "so", "if", "do", "my", "no", "he", "we", "me", "us", "it", "am", "ye",
+    "oh", "ah",
 }
 
 
 def _evidence_tokens(text: str) -> list[str]:
-    """Lowercase word tokens (≥3 letters, not function words) for evidence checks."""
+    """Lowercase word tokens (≥2 letters, not function words) for evidence checks."""
     return [
         t for t in re.findall(r"[a-z]+", (text or "").lower())
-        if len(t) >= 3 and t not in _EVIDENCE_STOP
+        if len(t) >= 2 and t not in _EVIDENCE_STOP
     ]
 
 
@@ -15572,8 +15597,14 @@ def _wn_antonym_foil_poles(ask: str) -> list[str]:
     if not ask0:
         return []
     words = [t.lower() for t in _content_words(ask0) if len(t) >= 3]
-    if not words and " " not in ask0.lower() and len(ask0) >= 3:
-        words = [ask0.lower()]
+    if not words and " " not in ask0.lower():
+        tok = ask0.lower()
+        if (
+            tok
+            and len(tok) >= 2
+            and tok not in scriblerus_search._LEXICAL_STOP
+        ):
+            words = [tok]
     out: list[str] = []
     seen: set[str] = set()
     ask_l = ask0.lower()
@@ -25907,7 +25938,7 @@ def _ask_surface_motif_forms(ask: str) -> list[str]:
 
     def _push(raw: str) -> None:
         fl = str(raw or "").strip().lower()
-        if len(fl) < 3 or fl in seen:
+        if len(fl) < 2 or fl in seen:
             return
         seen.add(fl)
         out.append(fl)
@@ -25964,7 +25995,7 @@ def _contrary_ask_key_terms(ask: str) -> list[str]:
     for span in spans:
         for tok in _evidence_tokens(span) or [span]:
             t = str(tok or "").strip().lower()
-            if len(t) < 3 or t in seen:
+            if len(t) < 2 or t in seen:
                 continue
             seen.add(t)
             out.append(t)
@@ -26183,7 +26214,7 @@ def _contrary_line_stages_ask_opposition(
         return True
     for w in _content_words(ask0) or [ask0.lower()]:
         wl = str(w).lower()
-        if len(wl) < 3:
+        if len(wl) < 2:
             continue
         try:
             band, _ants = _wn_ask_content_synonym_band(wl)
@@ -29820,6 +29851,86 @@ def _expand_display_poems(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+_PROSE_DISPLAY_TABLES = {
+    "short_general_nodes",
+    "chapter_prose_nodes",
+    "general_nodes",
+    "misc_rows",
+}
+
+
+def _expand_display_prose(
+    hits: list[dict[str, Any]],
+    state: ResearchState,
+) -> list[dict[str, Any]]:
+    """Stitch page-break prose fragments for the Similar desk.
+
+    Search scores stay on the stored row. Display uses the existing prose
+    healer so a lowercase letter tail is shown as its full sentence.
+    """
+    relation = (state.get("relation") or "similar").lower()
+    if relation in {"opposite", "contrary"}:
+        return hits
+    pending = [
+        h
+        for h in hits
+        if isinstance(h, dict)
+        and str(h.get("table") or "") in _PROSE_DISPLAY_TABLES
+        and (h.get("display_unit") or {}).get("display_kind")
+        not in {"footnote", "verse", "speech"}
+    ]
+    if not pending:
+        return hits
+
+    from database import SessionLocal
+
+    ask = str(
+        state.get("research_interest") or state.get("sense_query") or ""
+    ).strip()
+    db = SessionLocal()
+    expanded: dict[int, dict[str, Any]] = {}
+    try:
+        for hit in pending:
+            row_id = hit.get("id")
+            source = str(hit.get("source") or "").strip()
+            table = str(hit.get("table") or "")
+            seed = str(
+                hit.get("text") or hit.get("full_text") or hit.get("match_text") or ""
+            ).strip()
+            if row_id is None or not source or not seed:
+                continue
+            try:
+                passage, unit = scriblerus_search.expand_display_unit(
+                    db,
+                    table,
+                    int(row_id),
+                    source,
+                    hit.get("category"),
+                    seed,
+                    contain_query=(ask or None),
+                )
+            except Exception:
+                _logger.warning(
+                    "Cannot stitch prose result %s in %s", row_id, source
+                )
+                continue
+            passage = str(passage or "").strip()
+            if not passage:
+                continue
+            shown = {
+                **hit,
+                "text": passage,
+                "full_text": passage,
+                "display_unit": unit,
+            }
+            if seed[:1].islower() and passage[:1].isupper():
+                shown["match_text"] = passage
+            expanded[id(hit)] = shown
+    finally:
+        db.close()
+    return [expanded.get(id(h), h) for h in hits]
+
+
 def _with_sound_revision(
     hits: list[dict[str, Any]],
     state: ResearchState,
@@ -29857,6 +29968,7 @@ def _with_sound_revision(
         print(f"sound revision skipped: {exc}")
         revised = ranked
     revised = _expand_display_poems(revised)
+    revised = _expand_display_prose(revised, state)
     if cache_key is not None:
         state["_sound_rev_key"] = cache_key
         state["_sound_rev_hits"] = revised
@@ -34084,16 +34196,12 @@ def step_research(thread_id: Optional[str], payload: dict[str, Any]) -> dict[str
             state = _run_until_wait(state)
             _check_contrary_run(run_state)
         except _ContraryRunCancelled:
-            return {
-                "type": "done",
-                "phase": "cancelled",
-                "cancelled": True,
-                "run_id": run_state.get("run_id"),
-            }
+            return _contrary_cancelled_event(run_state.get("run_id"))
         _remember_thread(tid, state)
         snap = _snapshot(tid, state)
-        if run_state.get("run_id"):
-            snap["run_id"] = run_state["run_id"]
+        run_id = run_state.get("run_id")
+        if run_id:
+            snap["run_id"] = run_id
         return snap
     finally:
         if _similar_ask.get():
@@ -34143,17 +34251,25 @@ def _iter_research(thread_id: Optional[str], payload: dict[str, Any]):
         and str(payload.get("relation") or "").lower() in {"opposite", "contrary"}
     )
     if tracked and live_steering.is_stale_run(wid, rid):
+        yield _contrary_cancelled_event(rid)
         return
     inner = _iter_research_run(thread_id, payload)
+    saw_done = False
     try:
         for ev in inner:
             if tracked:
                 if live_steering.is_stale_run(wid, rid):
+                    if not saw_done:
+                        yield _contrary_cancelled_event(rid)
                     return
                 ev = {**ev, "run_id": int(rid)}
+            if isinstance(ev, dict) and ev.get("type") == "done":
+                saw_done = True
             yield ev
     finally:
         inner.close()
+    if tracked and not saw_done and live_steering.is_stale_run(wid, rid):
+        yield _contrary_cancelled_event(rid)
 
 
 def _iter_research_run(thread_id: Optional[str], payload: dict[str, Any]):
@@ -34258,9 +34374,15 @@ def _iter_research_run(thread_id: Optional[str], payload: dict[str, Any]):
         close = getattr(stream, "close", None)
         if close:
             close()
+        yield _contrary_cancelled_event(
+            state.get("run_id") or payload.get("run_id")
+        )
         return
     except Exception as exc:
         if _contrary_run_stale(state):
+            yield _contrary_cancelled_event(
+                state.get("run_id") or payload.get("run_id")
+            )
             return
         if type(exc).__name__ != "GraphRecursionError" and "recursion" not in str(exc).lower():
             raise
@@ -34284,6 +34406,9 @@ def _iter_research_run(thread_id: Optional[str], payload: dict[str, Any]):
         last["awaiting_user"] = False
         _append(last, "framer", note)  # type: ignore[arg-type]
     if _contrary_run_stale(state):
+        yield _contrary_cancelled_event(
+            state.get("run_id") or payload.get("run_id")
+        )
         return
     # Drop transient probe/pool buffers once the turn finishes so cached
     # thread snapshots stay small in RAM.

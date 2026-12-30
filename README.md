@@ -212,7 +212,7 @@ Restart the API so it picks up new rows. If Sense results still look stale after
 
 ### Execution & UI Model
 * **Runtime:** A query enters via `POST /scriblerus/ask` → `research_graph.step_research()` → `_run_until_wait()` → `build_langgraph().invoke(...)`. State initializes via `new_state()` and persists in an in-memory `_threads` dictionary (using pinned `langgraph`—no hand-rolled loop).
-* **Interface:** Rather than using an anythropomorphic chatbot, the UI renders results in **line cards** (`citations`). Distinctive Sense hits (`role: echo`) surface stronger Sound controls. Each card exposes two actions: **Provide context** and **Explore sound**.
+* **Interface:** Rather than using an anthropomorphic chatbot, the UI renders results in **line cards** (`citations`). Distinctive Sense hits (`role: echo`) surface stronger Sound controls. Each card exposes two actions: **Provide context** and **Explore sound**.
 
 ### Retrieval Paths
 There is **no separate topic table**, and external dictionaries/corpora are never indexed as second search collections—all Club matches come from the PostgreSQL Club corpus, combining `gte-small` vectors with lexical Motif matches:

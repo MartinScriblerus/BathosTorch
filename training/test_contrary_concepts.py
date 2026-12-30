@@ -224,6 +224,16 @@ def test_resembles_names_resemble_not_similarity():
     assert not rg._line_names_concept("similarity", line)
 
 
+def test_two_letter_up_names_the_line_and_wordnet_reverses_down():
+    """Contrary of ``down`` seats ``up``; naming and WN reverse must see it."""
+    assert rg._line_names_concept("up", "They climb up the hill.")
+    assert not rg._line_names_concept("up", "upon the hill they stand")
+    assert "up" in rg._contrary_ask_key_terms("up")
+    assert "down" in rg._contrary_ask_key_terms("down")
+    assert "up" in {p.lower() for p in rg._wn_antonym_foil_poles("down")}
+    assert "down" in {p.lower() for p in rg._wn_antonym_foil_poles("up")}
+
+
 def test_flies_in_another_sense_is_not_contrary_evidence():
     """'Time flies' shares the target word, not the opposing concept."""
     cues = ["still", "rest", "calm"]
